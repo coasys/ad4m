@@ -96,7 +96,7 @@ const Wallet = () => {
   };
 
   // Registered users
-  const [registeredUsers, setRegisteredUsers] = useState<{ email: string; did: string; walletAddress?: string }[]>([]);
+  const [registeredUsers, setRegisteredUsers] = useState<{ email?: string; did: string; walletAddress?: string }[]>([]);
   useEffect(() => {
     if (!client) return;
     client.runtime.listUsers().then((users: any[]) => {
@@ -122,12 +122,12 @@ const Wallet = () => {
 
       // Fetch balance
       try {
-        const balStr = await client.runtime.unytWalletBalance();
-        if (balStr) {
-          try {
-            setBalance(JSON.parse(balStr));
-          } catch {
-            setBalance({ wHOT: balStr });
+        const bal = await client.runtime.unytWalletBalance();
+        if (bal !== null && bal !== undefined) {
+          if (typeof bal === "object" && !Array.isArray(bal)) {
+            setBalance(bal as any);
+          } else {
+            setBalance({ wHOT: String(bal) });
           }
         }
       } catch (e: any) {
@@ -147,14 +147,9 @@ const Wallet = () => {
       // Fetch history
       {
         try {
-          const histStr = await client.runtime.unytWalletHistory(undefined, 50);
-          if (histStr) {
-            try {
-              const parsed = JSON.parse(histStr);
-              setHistory(parsed);
-            } catch {
-              setHistory([]);
-            }
+          const hist = await client.runtime.unytWalletHistory(undefined, 50);
+          if (hist !== null && hist !== undefined) {
+            setHistory(Array.isArray(hist) ? (hist as any) : []);
           }
         } catch (e: any) {
           console.error("Failed to fetch history:", e);
@@ -194,7 +189,7 @@ const Wallet = () => {
   // Resolve email to wallet address
   const resolveRecipient = (input: string): string => {
     if (input.includes("@")) {
-      const user = registeredUsers.find(u => u.email.toLowerCase() === input.toLowerCase());
+      const user = registeredUsers.find(u => u.email?.toLowerCase() === input.toLowerCase());
       if (user?.walletAddress) return user.walletAddress;
     }
     return input;
@@ -216,8 +211,8 @@ const Wallet = () => {
         resolved,
         sendAmount,
       );
-      setSendResult(result?.message || "Unknown result");
-      if (result?.success) {
+      setSendResult(result || "Sent");
+      if (result) {
         setSendRecipient("");
         setSendAmount("");
         fetchWalletData();
@@ -234,10 +229,10 @@ const Wallet = () => {
     setReinstalling(true);
     try {
       const result = await client.runtime.unytReinstallDna();
-      if (result?.success) {
+      if (result) {
         fetchWalletData();
       } else {
-        setError(result?.message || "Reinstall failed");
+        setError("Reinstall failed");
       }
     } catch (e: any) {
       setError(`Reinstall error: ${e.message}`);
@@ -437,7 +432,7 @@ const Wallet = () => {
                   {(() => {
                     const q = contactFilter.toLowerCase();
                     const filtered = registeredUsers.filter(u =>
-                      u.walletAddress && (!q || u.email.toLowerCase().includes(q) || u.walletAddress.toLowerCase().includes(q))
+                      u.walletAddress && (!q || (u.email ?? u.did).toLowerCase().includes(q) || u.walletAddress.toLowerCase().includes(q))
                     );
                     if (filtered.length === 0) return null;
                     return <>
@@ -451,13 +446,13 @@ const Wallet = () => {
                             if (u.walletAddress) {
                               setSendRecipient(u.walletAddress);
                             } else {
-                              // Resolve wallet address from email
+                              // Resolve wallet address from the account's DID
                               setSendRecipient("resolving...");
                               try {
-                                const addr = await client!.runtime.userWalletAddress(u.email);
-                                setSendRecipient(addr || `no wallet for ${u.email}`);
+                                const addr = await client!.runtime.userWalletAddress(u.did);
+                                setSendRecipient(addr || `no wallet for ${u.email ?? u.did}`);
                               } catch {
-                                setSendRecipient(u.email);
+                                setSendRecipient(u.email ?? u.did);
                               }
                             }
                             setContactFilter("");
@@ -471,7 +466,7 @@ const Wallet = () => {
                           onMouseEnter={(e) => (e.currentTarget.style.background = "var(--j-color-ui-50)")}
                           onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
                         >
-                          <j-text size="400">{u.email}</j-text>
+                          <j-text size="400">{u.email ?? u.did}</j-text>
                           <j-text size="300" color="ui-400" style={{ fontFamily: "monospace" }}>
                             {u.walletAddress ? u.walletAddress.substring(0, 8) + "..." : "no wallet"}
                           </j-text>

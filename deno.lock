@@ -412,7 +412,19 @@
         "packageJson": {
           "dependencies": [
             "npm:@types/react-dom@^18.2.19",
-            "npm:@types/react@^18.2.55"
+            "npm:@types/react@^18.2.55",
+            "npm:happy-dom@14",
+            "npm:react-dom@^18.2.0",
+            "npm:react@^18.2.0",
+            "npm:vitest@^1.6.0"
+          ]
+        }
+      },
+      "ad4m-hooks/vue": {
+        "packageJson": {
+          "dependencies": [
+            "npm:vitest@^1.6.0",
+            "npm:vue@^3.4.19"
           ]
         }
       },
@@ -614,6 +626,7 @@
       "connect": {
         "packageJson": {
           "dependencies": [
+            "npm:@coasys/ad4m@0.13.1-staging.31",
             "npm:@types/node@^16.11.11",
             "npm:@undecaf/barcode-detector-polyfill@~0.9.15",
             "npm:@undecaf/zbar-wasm@~0.9.12",
@@ -628,6 +641,18 @@
             "npm:npm-run-all@^4.1.5",
             "npm:typescript@^4.6.2",
             "npm:vite@^4.1.1",
+            "npm:vitest@^1.6.0"
+          ]
+        }
+      },
+      "connect-lib": {
+        "packageJson": {
+          "dependencies": [
+            "npm:@types/node@^16.11.11",
+            "npm:esbuild@~0.15.5",
+            "npm:happy-dom@14",
+            "npm:np@^7.6.2",
+            "npm:typescript@^4.6.2",
             "npm:vitest@^1.6.0"
           ]
         }
@@ -652,6 +677,7 @@
             "npm:react@*",
             "npm:rollup@^2.56.3",
             "npm:ts-jest@29",
+            "npm:tslib@^2.8.1",
             "npm:tsx@^4.21.0",
             "npm:typescript@^4.6.2",
             "npm:ws@8.13.0"
@@ -661,8 +687,6 @@
       "dapp": {
         "packageJson": {
           "dependencies": [
-            "npm:@coasys/ad4m-connect@*",
-            "npm:@coasys/ad4m@*",
             "npm:@types/node@^16.7.13",
             "npm:@types/react-dom@18",
             "npm:@types/react@18",
@@ -693,40 +717,11 @@
           ]
         }
       },
-      "test-runner": {
-        "packageJson": {
-          "dependencies": [
-            "npm:@coasys/ad4m@*",
-            "npm:@types/express@^4.17.13",
-            "npm:@types/fs-extra@^9.0.13",
-            "npm:@types/glob@8.1.0",
-            "npm:@types/node-fetch@^2.6.1",
-            "npm:@types/node@18",
-            "npm:@types/uuid@^8.3.2",
-            "npm:@types/ws@8.5.4",
-            "npm:@types/yargs@^17.0.8",
-            "npm:browserify@17",
-            "npm:chalk@4.1.2",
-            "npm:esm@^3.2.25",
-            "npm:esmify@^2.1.1",
-            "npm:express@4.18.2",
-            "npm:fs-extra@^10.0.1",
-            "npm:get-port@^5.1.1",
-            "npm:glob@^7.2.0",
-            "npm:node-fetch@2",
-            "npm:tree-kill@^1.2.2",
-            "npm:ts-node@^10.5.0",
-            "npm:typescript@^4.6.2",
-            "npm:uuid@^8.3.2",
-            "npm:wget-improved@^3.3.0",
-            "npm:yargs@^17.3.1"
-          ]
-        }
-      },
       "tests/js": {
         "packageJson": {
           "dependencies": [
             "npm:@peculiar/webcrypto@^1.1.7",
+            "npm:@roamhq/wrtc@0.10",
             "npm:@types/chai-as-promised@*",
             "npm:@types/chai@*",
             "npm:@types/expect@*",
@@ -756,14 +751,17 @@
             "npm:mocha@*",
             "npm:node-fetch@^3.3.0",
             "npm:node-wget-js@^1.0.1",
+            "npm:playwright-core@^1.65.2",
             "npm:react@^17.0.1",
             "npm:run-script-os@^1.1.6",
             "npm:sinon@*",
             "npm:ts-mocha@*",
             "npm:ts-node@10.9.1",
+            "npm:tsx@^4.23.15",
             "npm:typescript@^4.6.2",
             "npm:unzipper@~0.10.11",
-            "npm:uuid@*"
+            "npm:uuid@*",
+            "npm:ws@^8.16.0"
           ]
         }
       },

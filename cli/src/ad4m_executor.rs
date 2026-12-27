@@ -58,7 +58,9 @@ mod perspectives;
 mod repl;
 mod run_config;
 mod runtime;
+mod unyt;
 
+use ad4m_ldk::universe::Universe;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use dev::DevFunctions;
@@ -113,21 +115,49 @@ enum Domain {
     /// Print the executor log
     Log,
     Dev {
+        /// The universe the command works on: development, staging, production or local.
+        /// Default: the universe this build is for. `generate-bootstrap` publishes to that
+        /// universe's bootstrap store and writes that universe's seed.
+        #[arg(long, env = "AD4M_UNIVERSE", value_parser = run_config::non_empty(Universe::parse))]
+        universe: Option<Universe>,
         #[command(subcommand)]
         command: DevFunctions,
     },
+    /// Prepare the data directory `run` starts from (seed, version marker). On an
+    /// existing folder this keeps its state; `--reset` empties it first for a fresh
+    /// agent (a new DID on the next `agent generate`).
     Init {
         #[arg(short, long, action)]
         data_path: Option<String>,
         #[arg(short, long, action)]
-        network_bootstrap_seed: Option<String>,
+        bootstrap_seed: Option<String>,
+        /// The universe to initialise for: development, staging, production or local. Default:
+        /// the universe this build is for. Each universe has its own default data folder
+        /// (`~/.ad4m-dev`, `~/.ad4m-staging`, `~/.ad4m`, `~/.ad4m-local`) and compiled-in seed. A data folder
+        /// already initialised for another universe is refused; select its universe to reuse it.
+        /// Choosing production is announced loudly.
+        #[arg(long, env = "AD4M_UNIVERSE", value_parser = run_config::non_empty(Universe::parse))]
+        universe: Option<Universe>,
         /// The did:scid of the identity that operates this executor. Recorded only while the
         /// data folder has no operator; another identity never replaces it (only the recorded
         /// operator can). On a data folder already initialized, only the operator is recorded
-        /// (the seed stays, unless --network-bootstrap-seed is given too). The operator is
+        /// (the seed stays, unless --bootstrap-seed is given too). The operator is
         /// recorded in this data folder: give `init` the same --data-path that `run` uses.
         #[arg(long)]
         operator: Option<String>,
+        /// Empty the data folder first: agent file and keystore, database, perspectives,
+        /// conductor data — everything `run` wrote. Refused while an executor runs on
+        /// it, on a dangerous parent directory (the filesystem root, the home or
+        /// config/data directory), when the folder shows no executor state of its
+        /// own — a directory merely containing an `ad4m` folder does not qualify —
+        /// or while AD4M_HOSTING_SESSION resolves inside the folder.
+        /// The `ad4m` CLI's login state goes with it: the cached capability token
+        /// and the saved Unyt host session and provisions (an `AD4M_HOSTING_SESSION`
+        /// override included). The next `run` starts from nothing, so `agent
+        /// generate` makes a new DID — unless a shared wallet backend answers with
+        /// the existing key, which keeps the DID.
+        #[arg(long, action)]
+        reset: bool,
     },
     /// Join an identity: claim an offer link (or offer string) its app opened, show the match
     /// code, and wait until the app confirms. Needs the operator's admin credential
@@ -254,32 +284,55 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     });
 
-    if let Domain::Dev { command } = args.domain {
+    if let Domain::Dev { universe, command } = args.domain {
+        if let Err(e) = rust_executor::init::select_universe(universe) {
+            eprintln!("{e}");
+            std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
+        }
         dev::run(command).await?;
         return Ok(());
     };
 
     if let Domain::Init {
         data_path,
-        network_bootstrap_seed,
+        bootstrap_seed,
+        universe,
         operator,
+        reset,
     } = args.domain
     {
+        if let Err(e) = rust_executor::init::select_universe(universe) {
+            eprintln!("{e}");
+            std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
+        }
         let with_operator = operator.is_some();
+        let reset_port = if reset {
+            startup::reset_executor_port(data_path.as_deref())?
+        } else {
+            None
+        };
         let done = identity::init_with_operator(
             data_path,
-            network_bootstrap_seed,
+            bootstrap_seed,
             operator.as_deref(),
+            reset,
+            &crate::unyt::session_path(),
             |data_path, seed| {
                 rust_executor::init::init(data_path, seed)
                     .map_err(|e| anyhow::anyhow!("Failed to initialize AD4M executor: {e}"))?;
                 println!("Successfully initialized AD4M executor!");
                 Ok(())
             },
+            |held, session| {
+                // The `ad4m` side of the wipe: the CLI login for the recorded port,
+                // the legacy capability token, and the saved Unyt host session.
+                // Cleared even when the `init` after the wipe fails.
+                startup::clear_login_state(reset_port, session, held)
+            },
         );
         if let Err(e) = done {
             eprintln!("{e}");
-            std::process::exit(1);
+            std::process::exit(rust_executor::exit::exit_code_of(&e));
         }
         if with_operator {
             // The device key comes with the agent (`agent.generate`, after `run`), and only a
@@ -301,7 +354,7 @@ async fn main() -> Result<()> {
     {
         let executor_url = match args.executor_url {
             Some(url) => url,
-            None => startup::get_executor_url()?,
+            None => startup::local_executor_url()?,
         };
         // No credential: an executor started with --insecure-no-admin-credential, where the
         // empty token on loopback is the operator.
@@ -319,7 +372,7 @@ async fn main() -> Result<()> {
     if let Domain::Rekey = args.domain {
         let executor_url = match args.executor_url {
             Some(url) => url,
-            None => startup::get_executor_url()?,
+            None => startup::local_executor_url()?,
         };
         let rekeyed = match identity::admin_credential(args.admin_credential, |name| {
             std::env::var(name).ok()
@@ -337,7 +390,7 @@ async fn main() -> Result<()> {
     if let Domain::LinkCode = args.domain {
         let executor_url = match args.executor_url {
             Some(url) => url,
-            None => startup::get_executor_url()?,
+            None => startup::local_executor_url()?,
         };
         let shown = match identity::admin_credential(args.admin_credential, |name| {
             std::env::var(name).ok()
@@ -356,6 +409,11 @@ async fn main() -> Result<()> {
         command: ConfigCommand::Print(run_args),
     } = args.domain
     {
+        // As `run` does: the universe picks the data folder and the transport defaults printed.
+        if let Err(e) = rust_executor::init::select_universe(run_args.universe) {
+            eprintln!("{e}");
+            std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
+        }
         let resolved = run_args.resolve(process_env)?;
         println!(
             "{}",
@@ -389,6 +447,10 @@ async fn main() -> Result<()> {
             eprintln!("{message}");
             exit(rust_executor::exit::ExitReason::ConfigRefused.code());
         };
+        // Before anything resolves the data folder or reads a seed: both follow the universe.
+        if let Err(e) = rust_executor::init::select_universe(run_args.universe) {
+            refused(e);
+        }
         let ResolvedRun {
             mut config,
             unlock_passphrase,
@@ -595,11 +657,10 @@ mod tests {
         }
     }
 
-    /// A config file's SMTP block, with the password from the environment,
-    /// reaches the executor's `Ad4mConfig.smtp_config`, so a headless node
-    /// can send verification emails like the launcher does.
+    /// The executor sends no email, so a config file's SMTP block is a key `run` does not
+    /// know: the start stops and names it, rather than ignoring a setting that does nothing.
     #[test]
-    fn run_config_takes_smtp_from_the_config_file() {
+    fn run_config_refuses_an_smtp_block_in_the_config_file() {
         let _env = lock_env();
         let dir = std::env::temp_dir().join(format!("ad4m-cli-smtp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -622,24 +683,16 @@ mod tests {
         )
         .unwrap();
         std::env::set_var("AD4M_CONFIG", &path);
-        std::env::set_var("AD4M_SMTP_PASSWORD", "smtp-secret");
         let config = parse_run(&["ad4m-executor", "run"])
             .resolve(crate::run_config::process_env)
             .map(|resolved| resolved.config);
         std::env::remove_var("AD4M_CONFIG");
-        std::env::remove_var("AD4M_SMTP_PASSWORD");
         let _ = std::fs::remove_dir_all(&dir);
 
-        let config = config.expect("the config resolves");
-        assert_eq!(config.enable_multi_user, Some(true));
-        let smtp = config
-            .smtp_config
-            .expect("the config file's SMTP settings reach Ad4mConfig");
-        assert!(smtp.enabled);
-        assert_eq!(smtp.host, "smtp.example");
-        assert_eq!(smtp.port, 465);
-        assert_eq!(smtp.username, "ad4m@example");
-        assert_eq!(smtp.from_address, "ad4m@example");
-        assert_eq!(smtp.password, "smtp-secret");
+        let error = format!("{:#}", config.err().expect("an SMTP block stops the start"));
+        assert!(
+            error.contains("unknown key `multi_user_config.smtp_config`"),
+            "{error}"
+        );
     }
 }

@@ -2,12 +2,12 @@ import { PerspectiveProxy } from "../perspectives/PerspectiveProxy";
 import { CallOptions } from "../apiClient";
 import { makeRandomId } from "./util";
 import { getPropertiesMetadata, getRelationsMetadata, setPropertyRegistryEntry, setRelationRegistryEntry, Model } from "./decorators";
-import type { PropertyOptions, PropertyMetadataEntry, RelationMetadataEntry } from "./decorators";
+import type { PropertyOptions, RelationMetadataEntry } from "./decorators";
 import { requireSingleParent, requireTotalCount, resolveParentPredicate, resolveParentRelation } from "./query-common";
 import { isArrayType, determinePredicate, determineNamespace, buildModelFromJSONSchema } from "./json-schema";
 import type { SHACLShape } from "../shacl/SHACLShape";
 import type { RegisterResult } from "../generated/api/RegisterResult";
-import type { MutateOp, ParentRef } from "../generated/api";
+import type { MutateOp, ParentRef, PerspectiveMutateResult } from "../generated/api";
 import type { JSONSchemaProperty, JSONSchema, JSONSchemaToModelOptions } from "./json-schema";
 
 import type { LiveOptions, LiveQuery } from "../perspectives/LiveQuery";
@@ -430,7 +430,7 @@ const transactionOps = new Map<string, { perspective: PerspectiveProxy; ops: Mut
  * batch they are queued instead; the transaction sends them, and runs `undo`
  * if they are never written.
  */
-async function writeOps(perspective: PerspectiveProxy, ops: MutateOp[], batchId?: string, claim?: WriteClaim): Promise<void> {
+async function writeOps(perspective: PerspectiveProxy, ops: MutateOp[], batchId?: string, claim?: WriteClaim): Promise<PerspectiveMutateResult | undefined> {
   const queued = batchId ? transactionOps.get(batchId) : undefined;
   if (queued) {
     if (queued.perspective.uuid !== perspective.uuid) {
@@ -446,8 +446,9 @@ async function writeOps(perspective: PerspectiveProxy, ops: MutateOp[], batchId?
     }
     return;
   }
-  await perspective.mutate(ops, batchId ? { batch: batchId } : {});
+  const result = await perspective.mutate(ops, batchId ? { batch: batchId } : {});
   claim?.done();
+  return result;
 }
 
 /** The fields an update op writes. */
@@ -849,16 +850,6 @@ export class Ad4mModel {
   }
 
   /**
-   * Get property metadata from decorator.
-   * @private
-   */
-  private getPropertyMetadata(key: string): PropertyMetadataEntry | undefined {
-    const ctor = this.constructor;
-    const props = getPropertiesMetadata(ctor);
-    return props[key];
-  }
-
-  /**
    * Get relation options from decorator
    * @private
    */
@@ -868,33 +859,6 @@ export class Ad4mModel {
     return rels[key];
   }
 
-  /**
-   * Refuses a write of field `key` when its class declares a call writer
-   * for it. A call writer is the mount form of a write: the executor runs it
-   * from the shape, and a language owns the record. A `mutate` update would
-   * write the field as links and bypass that language. A create hands the
-   * field on, because the executor runs the shape's constructor and setters.
-   * @private
-   */
-  private refuseCallWriter(key: string): void {
-    if (this.getPropertyMetadata(key)?.setter) {
-      throw new Error(
-        `Property "${key}" declares a call setter — call writers run only through ` +
-        `the executor's shape actions, so Ad4mModel's save path cannot ` +
-        `write it. Declare a plain @Property (no setter) for SDK-written properties.`
-      );
-    }
-    const relation = this.getRelationOptions(key);
-    if (relation?.adder || relation?.remover) {
-      const writers = [relation.adder && "adder", relation.remover && "remover"]
-        .filter(Boolean).join("/");
-      throw new Error(
-        `Relation "${key}" declares a call ${writers} — call writers run only through ` +
-        `the executor's shape actions, so Ad4mModel's save path cannot ` +
-        `write it. Declare a plain relation (no adder/remover) for SDK-written relations.`
-      );
-    }
-  }
   // ──────────────────────────────────────────────────────────
   //  Snapshot / dirty tracking
   // ──────────────────────────────────────────────────────────
@@ -1709,7 +1673,6 @@ export class Ad4mModel {
       console.warn(`Relation "${key}" has no metadata, skipping`);
       return;
     }
-    this.refuseCallWriter(key);
     if (value == null) return;
     const ids = (Array.isArray(value) ? value : [value]).map((v) => this.resolveRelationId(v));
     // A single-valued relation (`@HasOne`) has one member: adding one points the relation at it,
@@ -1785,7 +1748,8 @@ export class Ad4mModel {
     const fields = op.op === "create" ? Object.keys(this._snapshot!) : opFields(op);
     const claim = this.claimFields(fields, before);
     try {
-      await writeOps(this._perspective, [op], batchId, claim);
+      const result = await writeOps(this._perspective, [op], batchId, claim);
+      if (op.op === "create" && result?.ids[0]) this._baseExpression = result.ids[0];
     } catch (e) {
       claim.undo();
       throw e;
@@ -1950,7 +1914,6 @@ export class Ad4mModel {
     const remove: Record<string, string[]> = {};
     for (const [key, value] of Object.entries(this)) {
       if (value === undefined || !dirty.has(key)) continue;
-      this.refuseCallWriter(key);
       if (metadata.relations[key]) {
         if (!this.writableRelation(key)) continue;
         const members = this.relationMembers(value);

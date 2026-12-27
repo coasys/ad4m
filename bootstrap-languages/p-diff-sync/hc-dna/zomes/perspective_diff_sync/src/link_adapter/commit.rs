@@ -85,7 +85,7 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
                         debug!("===PerspectiveDiffSync.commit(): Chunk {}/{} verified available", idx + 1, chunk_hashes.len());
                         break;
                     }
-                    Err(e) => {
+                    Err(_) => {
                         retry_count += 1;
                         if retry_count >= MAX_RETRIES {
                             return Err(SocialContextError::InternalError(
@@ -164,7 +164,6 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
 
     let now = get_now()?;
     let now_profile = get_now()?.time();
-    //update_latest_revision::<Retriever>(diff_entry_reference.clone(), now.clone())?;
     let after = get_now()?.time();
     debug!(
         "===PerspectiveDiffSync.commit() - Profiling: Took {} to update the latest revision",

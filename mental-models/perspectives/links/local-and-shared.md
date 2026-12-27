@@ -17,9 +17,9 @@ Every stored link has a **link status**: `Shared` (the default) or `Local`. In a
 | SDNA and SHACL links (`register_shapes`) | always `Shared` |
 | Built-in `InterpretationRun.debugPrompt` / `debugResponse` | `Local` ([LinkStatus](../../../rust-executor/src/types/domain.rs)); the setters carry `local` ([hardwired_sdna/interpretation_run.json](../../../rust-executor/src/perspectives/hardwired_sdna/interpretation_run.json)) |
 
-1. The status is stored as the literal `"Local"` or `"Shared"` on the link's reifier (`ad4m://ontology/status`).
+1. The status is stored as the literal `"Local"` or `"Shared"` on the link's reifier (`ad4m:status`).
 2. After the store write, only shared links go to `spawn_commit_and_handle_error`, which commits them to the link language ([Neighbourhood sync](../neighbourhoods/sync.md)). A perspective without a neighbourhood commits nothing.
-3. Reads do not filter by status unless asked: SPARQL must match `ad4m://ontology/status` itself; a model query takes `linkStatus`; a model property declared `local: true` reads only local links.
+3. Reads do not filter by status unless asked: SPARQL must match `ad4m:status` itself; a model query takes `linkStatus`; a model property declared `local: true` reads only local links.
 
 </details>
 

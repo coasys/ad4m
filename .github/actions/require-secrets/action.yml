@@ -1,0 +1,26 @@
+name: Require secrets
+description: >-
+  Fails the job, naming each one, when a secret it needs is not set. The caller puts each secret in
+  this step's `env` under its own name.
+
+inputs:
+  names:
+    description: The secret names, space separated.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check that the secrets are set
+      shell: bash
+      env:
+        NAMES: ${{ inputs.names }}
+      run: |
+        missing=0
+        for name in $NAMES; do
+          if [ -z "${!name:-}" ]; then
+            echo "::error::The repository secret $name is not set. A repository admin has to add it before this job can release."
+            missing=1
+          fi
+        done
+        exit "$missing"

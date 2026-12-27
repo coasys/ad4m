@@ -14,6 +14,7 @@ use super::getters::evaluate_getters;
 use super::hydration::{
     filter_properties, group_results_by_source, hydrate_instances, ALWAYS_KEPT,
 };
+use super::index_path;
 use super::link_author::refuse_unanswerable_link_author;
 use super::links::{attach_links, resolve_link_keys};
 use super::projection::resolve_projections;
@@ -28,6 +29,7 @@ use super::types::{
     ScopeDirection, ShapeResolver, SortKey, SparqlPagination, WhereCondition,
 };
 use super::utils::{validate_iri, values_or_str_filter, MAX_INCLUDE_DEPTH};
+use crate::perspectives::sparql_store::TYPE_DIRT_RETRIES;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use anyhow::Error;
 use serde_json::Value;
@@ -219,12 +221,13 @@ pub(super) fn order_fully_pushable(
         Some(order) => {
             order.len() == 1 && {
                 let name = &order[0].0;
-                if name == "timestamp" || name == "createdAt" || name == "updatedAt" {
-                    true
-                } else if shape
-                    .properties
-                    .iter()
-                    .any(|p| p.name == *name && !p.is_collection && !p.predicate.is_empty())
+                if name == "timestamp"
+                    || name == "createdAt"
+                    || name == "updatedAt"
+                    || shape
+                        .properties
+                        .iter()
+                        .any(|p| p.name == *name && !p.is_collection && !p.predicate.is_empty())
                 {
                     true
                 } else if name.starts_with('$') {
@@ -564,6 +567,31 @@ pub(super) async fn select_ids(
     resolver: &dyn ShapeResolver,
     property: Option<&str>,
 ) -> Result<Option<Vec<Value>>, Error> {
+    // The plan embeds the class's index row or its structural test as
+    // `has_type_rule` reads the dirt; a rebuild marked between the plan and
+    // the reads would hand them a partial set of the changed class's rows.
+    // As `indexed_class_iris_of` does for its row reads: snapshot the dirt
+    // and run again when the mark moved — the retry finds the changed class
+    // dirty and tests the links — and when it will not settle, plan every
+    // class structurally.
+    retry_on_dirt(store, |structural: bool| async move {
+        let no_rules = NoTypeRules(resolver);
+        let resolver: &dyn ShapeResolver = if structural { &no_rules } else { resolver };
+        select_ids_once(stop, store, shape, query_input, resolver, property).await
+    })
+    .await
+}
+
+/// One attempt of [`select_ids`]: the walk, the plan and its reads, with no
+/// dirt check around them.
+async fn select_ids_once(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    shape: &ModelShape,
+    query_input: &ModelQueryInput,
+    resolver: &dyn ShapeResolver,
+    property: Option<&str>,
+) -> Result<Option<Vec<Value>>, Error> {
     refuse_unanswerable_scope(query_input)?;
     let walked_input = with_walk(stop, store, query_input)?;
     let query_input = walked_input.as_ref().unwrap_or(query_input);
@@ -627,6 +655,11 @@ pub(super) async fn execute_model_query_inner(
     resolver: &dyn ShapeResolver,
     depth: u8,
 ) -> Result<ModelQueryResult, Error> {
+    #[cfg(test)]
+    if depth == 0 {
+        let include_unverified = query_input.include_unverified == Some(true);
+        super::test_helpers::ensure_type_rules(store, &[shape], resolver, include_unverified);
+    }
     if depth > MAX_INCLUDE_DEPTH {
         log::warn!(
             "Include resolution depth {} exceeded for class '{}'; returning empty",
@@ -640,6 +673,73 @@ pub(super) async fn execute_model_query_inner(
         });
     }
 
+    // The plan embeds each class's index row or its structural test as
+    // `has_type_rule` reads the dirt; a scoped rebuild marked between the
+    // plan and the reads — its chunks write straight into the derived
+    // graphs — would hand them a partial set of the changed class's rows.
+    // As `indexed_class_iris_of` does for its row reads: snapshot the dirt
+    // across the run and run it again when the mark moved — the retry finds
+    // the changed classes dirty and tests the links — and when it will not
+    // settle, plan every class structurally.
+    retry_on_dirt(store, |structural: bool| async move {
+        let no_rules = NoTypeRules(resolver);
+        let resolver: &dyn ShapeResolver = if structural { &no_rules } else { resolver };
+        execute_model_query_once(stop, store, shape, query_input, resolver, depth).await
+    })
+    .await
+}
+
+/// Runs `run(false)` until the type dirt is the same before and after it, at most
+/// [`TYPE_DIRT_RETRIES`] times; then `run(true)`, which plans every class
+/// structurally ([`NoTypeRules`]) so no rebuild can cross it.
+async fn retry_on_dirt<T, F: std::future::Future<Output = Result<T, Error>>>(
+    store: &SparqlStore,
+    run: impl Fn(bool) -> F,
+) -> Result<T, Error> {
+    for _ in 0..TYPE_DIRT_RETRIES {
+        let before = store.type_dirt();
+        let out = run(false).await?;
+        if store.type_dirt() == before {
+            return Ok(out);
+        }
+    }
+    run(true).await
+}
+
+/// `resolver` reporting no usable type rule on any class: the last attempt of
+/// a dirt-crossed query plans every class's membership structurally — the
+/// `DirtSnapshot::ALL_STALE` of `indexed_class_iris_of`.
+struct NoTypeRules<'a>(&'a dyn ShapeResolver);
+impl ShapeResolver for NoTypeRules<'_> {
+    fn has_type_rule(&self, _class: &str) -> bool {
+        false
+    }
+    fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, Error> {
+        self.0.get_shape(class_name)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fires in `execute_model_query_once` after its plan is built and before
+    /// its first store read, so a test lands a scoped rebuild's mark and
+    /// first chunks exactly between the two — the race a shape write gives a
+    /// query that planned the index path.
+    pub(super) static AFTER_PLAN: std::cell::RefCell<
+        Option<Box<dyn FnOnce(&SparqlStore)>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// One attempt of [`execute_model_query_inner`]: refusals, the plan and
+/// every read, with no dirt check around them.
+async fn execute_model_query_once(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    shape: &ModelShape,
+    query_input: &ModelQueryInput,
+    resolver: &dyn ShapeResolver,
+    depth: u8,
+) -> Result<ModelQueryResult, Error> {
     refuse_unanswerable_scope(query_input)?;
 
     // A transitive scope over containment, bounded by `maxDepth`, or under a
@@ -908,10 +1008,18 @@ pub(super) async fn execute_model_query_inner(
         sparql_pagination.as_ref(),
         Some(resolver),
     );
+    #[cfg(test)]
+    AFTER_PLAN.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook(store);
+        }
+    });
 
     // Captures the source IRI order returned by the phase-1 pagination subquery
     // so we can restore it after hydration (which uses BTreeMap, alphabetical order).
     let mut pagination_source_order: Option<Vec<String>> = None;
+    // The scope's size when the scope index gave the page (see `index_path`).
+    let mut index_total: Option<usize> = None;
     // Cursor mode: size of the id page and its last `(first timestamp, id)`.
     let mut page_tail: Option<(usize, Option<(String, String)>)> = None;
 
@@ -946,24 +1054,44 @@ pub(super) async fn execute_model_query_inner(
                     .await?
                 }
                 _ => {
-                    let page_json = store.query_async(stop, &pagination_subquery).await?;
-                    let mut page_results: Vec<Value> = serde_json::from_str(&page_json)?;
-                    if let Some(n) = anchor_limit {
-                        slice_per_anchor(&mut page_results, n);
+                    // The scope index gives the page when the store applies the
+                    // window and the query is one it answers exactly; otherwise
+                    // the SPARQL id phase does. The index does not page by a
+                    // cursor, so a cursor query always takes the id phase.
+                    let indexed = match &sparql_pagination {
+                        Some(pg)
+                            if window_pushed
+                                && anchor_limit.is_none()
+                                && walk.is_none()
+                                && keyset.is_none() =>
+                        {
+                            index_path::index_page(stop, store, shape, query_input, pg)?
+                        }
+                        _ => None,
+                    };
+                    if let Some(page) = indexed {
+                        index_total = page.total;
+                        page.ids
+                    } else {
+                        let page_json = store.query_async(stop, &pagination_subquery).await?;
+                        let mut page_results: Vec<Value> = serde_json::from_str(&page_json)?;
+                        if let Some(n) = anchor_limit {
+                            slice_per_anchor(&mut page_results, n);
+                        }
+                        if keyset.is_some() {
+                            let last = page_results.last().and_then(|r| {
+                                Some((
+                                    r["_first_ts"].as_str()?.to_string(),
+                                    r["source"].as_str()?.to_string(),
+                                ))
+                            });
+                            page_tail = Some((page_results.len(), last));
+                        }
+                        page_results
+                            .iter()
+                            .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
+                            .collect()
                     }
-                    if keyset.is_some() {
-                        let last = page_results.last().and_then(|r| {
-                            Some((
-                                r["_first_ts"].as_str()?.to_string(),
-                                r["source"].as_str()?.to_string(),
-                            ))
-                        });
-                        page_tail = Some((page_results.len(), last));
-                    }
-                    page_results
-                        .iter()
-                        .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
-                        .collect()
                 }
             };
 
@@ -1102,6 +1230,8 @@ pub(super) async fn execute_model_query_inner(
     } else if walk.is_some() {
         Some(instances.len())
     } else if let Some(total) = page_total {
+        Some(total)
+    } else if let Some(total) = index_total {
         Some(total)
     } else if sparql_pagination.is_some() {
         if let Some(count_sparql) = build_count_sparql(shape, query_input, Some(resolver)) {
@@ -1340,6 +1470,7 @@ fn read_before_window(query: &ModelQueryInput) -> HashSet<String> {
 /// property with a non-`None` `resolve_language` falls in this bucket:
 ///   - `Some("literal")` → signed-envelope literal (per-value provenance).
 ///   - `Some(<addr>)`    → expression on that custom language.
+///
 /// Values stored as deterministic `literal:` IRIs (i.e. `resolve_language ==
 /// None`) are left untouched by the per-value check below.
 ///

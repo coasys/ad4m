@@ -78,7 +78,7 @@ fn proc_status_memory() -> String {
 }
 
 /// Recursively compute directory size in bytes.
-fn dir_size(path: &std::path::Path) -> u64 {
+pub(crate) fn dir_size(path: &std::path::Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
@@ -165,8 +165,8 @@ fn collect_perspective_stats() -> Vec<(PerspectiveMemoryStats, u64)> {
             Err(_) => return vec![],
         };
         perspectives
-            .iter()
-            .filter_map(|(_uuid, perspective_lock)| {
+            .values()
+            .filter_map(|perspective_lock| {
                 perspective_lock
                     .read()
                     .ok()
@@ -230,7 +230,7 @@ pub fn start_memory_diagnostics() {
             prev_allocated = allocated;
 
             // How much RSS is NOT accounted for by jemalloc
-            let non_jemalloc = if rss > resident { rss - resident } else { 0 };
+            let non_jemalloc = rss.saturating_sub(resident);
 
             mem_log!(
                 verbose,

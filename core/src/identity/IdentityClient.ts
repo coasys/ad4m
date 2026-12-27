@@ -3,11 +3,13 @@ import type { ClaimOfferResult } from "../generated/api/ClaimOfferResult";
 import type { DeviceKeys } from "../generated/api/DeviceKeys";
 import type { DeviceView } from "../generated/api/DeviceView";
 import type { DidResolutionResult } from "../generated/api/DidResolutionResult";
+import type { HolderFact } from "../generated/api/HolderFact";
 import type { IdentityLog } from "../generated/api/IdentityLog";
 import type { IdentityStatus } from "../generated/api/IdentityStatus";
 import type { JoinAccepted } from "../generated/api/JoinAccepted";
 import type { JoinCancelled } from "../generated/api/JoinCancelled";
 import type { JoinStatus } from "../generated/api/JoinStatus";
+import type { KeyOwner } from "../generated/api/KeyOwner";
 import type { OfferListing } from "../generated/api/OfferListing";
 import type { OfferOpened } from "../generated/api/OfferOpened";
 import type { SignedHead } from "../generated/api/SignedHead";
@@ -44,7 +46,9 @@ export class IdentityClient {
     /**
      * This agent's identity, device key, `enc` key and the cached head. `storeBehind` is set
      * (`{ since, seq }`) while the configured store answers the log behind the executor's cache,
-     * and `null` once it catches up. `store` is the identity store this executor uses
+     * and `null` once it catches up. `newerFormat` is set (`{ seq, format }`) while the store's
+     * log holds an event in a format this build cannot read (install the latest Coasys), else
+     * `null`; `log` with `fresh` and `unlinkSelf` then fail `409 newer-format: …`. `store` is the identity store this executor uses
      * (`{ url, trusted }`: its config's, else its network's) and whether it trusts a key for it;
      * `null` when its network has no store, so identities cannot be created or linked there.
      */
@@ -52,7 +56,10 @@ export class IdentityClient {
         return this.#apiClient.call("identity.status", {});
     }
 
-    /** A log through the executor's cache; `fresh` refreshes it from the store first. */
+    /**
+     * A log through the executor's cache; `fresh` refreshes it from the store first and fails
+     * when it cannot (`503` store unavailable, `409 newer-format: …` a later format).
+     */
     async log(did: string, from?: number, fresh?: boolean): Promise<IdentityLog> {
         return this.#apiClient.call("identity.log", { did, from, fresh });
     }
@@ -96,10 +103,14 @@ export class IdentityClient {
 
     /**
      * Appends signed events through the agent language. For the main agent the admin
-     * credential only; a user's session for its own agent.
+     * credential only; a user's session for its own agent. `vouchToken` goes with event #0 of
+     * a new log: the one-use token the identity services' email check gave, bound to the DID.
      */
-    async publish(events: unknown[]): Promise<SignedHead> {
-        return this.#apiClient.call("identity.publish", { events: events as any[] });
+    async publish(events: unknown[], vouchToken?: string): Promise<SignedHead> {
+        return this.#apiClient.call("identity.publish", {
+            events: events as any[],
+            ...(vouchToken === undefined ? {} : { vouchToken }),
+        });
     }
 
     /**
@@ -126,8 +137,10 @@ export class IdentityClient {
     }
 
     /**
-     * Claims an offer link for this executor: the operator (the admin credential) or the
-     * custody service of an executor started with `--custody-channel`. `canKeepMaster` says
+     * Claims an offer link with the calling agent's key: for the main agent the operator (the
+     * admin credential) or the custody service of an executor started with `--custody-channel`,
+     * never an app token; a user, or an app the user approved with `agent` `UPDATE`, for the
+     * user's own managed agent. `canKeepMaster` says
      * this device keeps the master key, and `enc` is the custody service's own X25519 key,
      * which the claim carries so a master key is sealed to it. A claim that passes either one
      * needs the custody credential: every other caller, the admin credential included, gets
@@ -147,7 +160,7 @@ export class IdentityClient {
     }
 
     /**
-     * The state of this executor's claim on `offerId`; on `spent` the main agent has joined the
+     * The state of the calling agent's claim on `offerId`; on `spent` that agent has joined the
      * identity. `awaiting-accept` while a claim with `needsAccept` waits for `acceptJoin`
      * (nothing is bound, even once the holder confirmed); `cancelled` after `cancelJoin`.
      */
@@ -176,6 +189,15 @@ export class IdentityClient {
      */
     async cancelJoin(offerId: string): Promise<JoinCancelled> {
         return this.#apiClient.call("identity.cancelJoin", { offerId });
+    }
+
+    /**
+     * The identity whose log lists `key` (a multikey), from the store's key index; `null` when
+     * no log lists it. A restore from the 12 words finds its identity by master #0 this way.
+     * A hint only: read the named log and check the key there.
+     */
+    async keyOwner(key: string): Promise<KeyOwner | null> {
+        return this.#apiClient.call("identity.keyOwner", { key });
     }
 
     /**
@@ -277,6 +299,20 @@ export class IdentityClient {
      */
     async recordPut(record: SealedRecord, request?: SignedRequest): Promise<RecordStored> {
         return this.#apiClient.call("identity.recordPut", { record, request });
+    }
+
+    /**
+     * This device's signed word on the master key it keeps (`masterIndex`) and the vault that
+     * keeps it (`vault`, a vault id; none without both), for its entry of the private record,
+     * as its fact number `n`: higher than that of every
+     * earlier fact of this device, since a reader refuses a lower one than it has seen. The
+     * executor takes the identity and the key id from the device itself, and signs for the
+     * custody channel only: every other caller gets 403. The device key alone signs: a fact
+     * that names a master counts in the record once the app that keeps that master adds
+     * `masterSig`, its signature over the same bytes.
+     */
+    async signHolderFact(n: number, masterIndex?: number, vault?: string): Promise<HolderFact> {
+        return this.#apiClient.call("identity.signHolderFact", { masterIndex, vault, n });
     }
 
     /** The request box, since `since` (unix seconds). */

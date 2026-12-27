@@ -15,6 +15,7 @@ use crate::perspectives::shacl_parser::SHACLFlow;
 /// Used for the unit test that checks pure graph shape. [`settle`] uses
 /// [`feasibly_reachable`] instead, which also requires atom evidence on every
 /// intermediate hop.
+#[cfg(test)]
 fn reachable(flow: &SHACLFlow, from: &str, to: &str) -> bool {
     let mut seen = vec![from.to_string()];
     let mut frontier = vec![from.to_string()];

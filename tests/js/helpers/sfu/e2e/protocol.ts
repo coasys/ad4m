@@ -40,16 +40,20 @@ export type Command =
   | { kind: "send"; label: string; data: string; binary: boolean }
   /** The platform says the network changed: `online` on the global object, as a browser fires it. */
   | { kind: "networkChanged" }
+  /** One RPC over the client's app socket, answered: which socket carries it is the caller's to see. */
+  | { kind: "probe" }
   | { kind: "snapshot" }
   | { kind: "close" };
 
 /** What arrives from one remote participant. */
 export interface Remote {
+  /** Audio frames received from this participant: a total that never falls, retired receivers' frames included. */
   audioFrames: number;
   /** Audio frames in the last second. */
   audioRecent: number;
   /** The tone this audio carries, or null for silence. */
   tone: number | null;
+  /** Video frames received from this participant: a total that never falls, retired receivers' frames included. */
   videoFrames: number;
   videoRecent: number;
   width: number;

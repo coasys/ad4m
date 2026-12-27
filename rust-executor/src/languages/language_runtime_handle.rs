@@ -17,6 +17,7 @@ use tokio::time::Instant;
 
 use crate::agent::AgentContext;
 use crate::languages::capability::{parse_capability_list, Capability};
+use crate::languages::language_log::{push_on_thread, set_thread_ring, LanguageLogRing};
 use crate::languages::LanguageContext;
 
 use super::language_runtime::{
@@ -160,6 +161,9 @@ pub struct LanguageRuntimeHandle {
     wasm: Arc<AtomicBool>,
     /// The script calls into this language (`GET /metrics`), shared by every clone.
     pub(crate) call_stats: Arc<crate::metrics::LanguageCallStats>,
+    /// The runtime's newest log lines (`language_log`), shared by every clone and the
+    /// runtime's thread.
+    pub(crate) log: LanguageLogRing,
 }
 
 impl LanguageRuntimeHandle {
@@ -183,6 +187,8 @@ impl LanguageRuntimeHandle {
         let runtime_running = running.clone();
         let queued = QueuedRequests::default();
         let runtime_queued = queued.clone();
+        let log = LanguageLogRing::default();
+        let thread_log = log.clone();
         // The executor's runtime runs this language's host tasks (`spawn_host_task`); a
         // current-thread one (another language's) ends with that language's thread.
         let host = tokio::runtime::Handle::try_current()
@@ -194,6 +200,9 @@ impl LanguageRuntimeHandle {
         std::thread::Builder::new()
             .name(format!("lang-{}", &addr[..prefix_len]))
             .spawn(move || {
+                // Before the runtime exists: every console line of this thread is the
+                // language's.
+                set_thread_ring(thread_log);
                 let rt = Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -209,6 +218,7 @@ impl LanguageRuntimeHandle {
                     // Execute bootstrap module to make Deno ops available
                     if let Err(e) = runtime.init().await {
                         error!("[lang:{}] Bootstrap failed: {}", addr, e);
+                        push_on_thread(log::Level::Error, &format!("Bootstrap failed: {e}"));
                         return;
                     }
 
@@ -230,6 +240,7 @@ impl LanguageRuntimeHandle {
             queued,
             stopped,
             wasm: Default::default(),
+            log,
         })
     }
 
@@ -250,6 +261,7 @@ impl LanguageRuntimeHandle {
             queued: QueuedRequests::default(),
             stopped: StopReason::default(),
             wasm: Default::default(),
+            log: LanguageLogRing::default(),
         }
     }
 
@@ -356,6 +368,7 @@ impl LanguageRuntimeHandle {
                     // either has started this call (and the check above broke out) or will
                     // skip it.
                     drop(response_rx);
+                    self.log.push(log::Level::Error, &error);
                     return Ok(Err(error));
                 }
                 limit
@@ -396,8 +409,6 @@ impl LanguageRuntimeHandle {
             self.language_address,
             op_summary(&operation)
         );
-        // A call refused below (busy, channel closed) counts as an error.
-        let counted = kind.is_some().then(|| self.call_stats.start());
         if let Some(reason) = self.stopped() {
             return Err(reason);
         }
@@ -406,7 +417,9 @@ impl LanguageRuntimeHandle {
             // would pile up in the channel. A concurrent call does not wait for that call.
             if let Some((_, since)) = self.running.lock().unwrap().ordered {
                 if since.elapsed() >= self.call_deadline {
-                    return Err(self.busy_error(since));
+                    let error = self.busy_error(since);
+                    self.log.push(log::Level::Error, &error);
+                    return Err(error);
                 }
             }
         }
@@ -434,8 +447,12 @@ impl LanguageRuntimeHandle {
                     started: started.clone(),
                 })
                 .map_err(|e| {
-                    self.stopped()
-                        .unwrap_or_else(|| format!("Language runtime channel closed: {}", e))
+                    // A heap-limit stop is in the log ring already, once.
+                    self.stopped().unwrap_or_else(|| {
+                        let error = format!("Language runtime channel closed: {}", e);
+                        self.log.push(log::Level::Error, &error);
+                        error
+                    })
                 })?;
         }
 
@@ -457,9 +474,6 @@ impl LanguageRuntimeHandle {
             self.stopped()
                 .unwrap_or_else(|| format!("Language runtime dropped without responding: {}", e))
         })?;
-        if let Some(call) = counted {
-            call.finish(result.is_ok());
-        }
 
         match &result {
             Ok(_) => debug!("[handle:{}] Operation completed OK", self.language_address),
@@ -490,6 +504,21 @@ impl LanguageRuntimeHandle {
     /// that changes no state a later call depends on and needs no position in the send
     /// order. On a WASM language every call runs ordered (`is_wasm_bundle`).
     pub(crate) async fn call(
+        &self,
+        script: String,
+        agent_context: AgentContext,
+        kind: CallKind,
+    ) -> Result<String, String> {
+        // A call refused (busy, channel closed) or dropped by its caller counts as an error.
+        let counted = self.call_stats.start();
+        let result = self.call_uncounted(script, agent_context, kind).await;
+        counted.finish(result.is_ok());
+        result
+    }
+
+    /// [`Self::call`], left out of `call_stats`: for the executor's own read of the language
+    /// in `perspective.status`, which reports those counters and must not change them.
+    pub(crate) async fn call_uncounted(
         &self,
         script: String,
         agent_context: AgentContext,
@@ -527,6 +556,13 @@ impl LanguageRuntimeHandle {
 
     pub async fn teardown(&self) -> Result<(), String> {
         self.send(LanguageOperation::Teardown).await.map(|_| ())
+    }
+
+    /// The isolate's heap. The runtime answers as the request arrives, beside its calls; a
+    /// thread held by a JS loop answers when the loop yields, so callers bound the wait.
+    pub async fn heap(&self) -> Result<super::language_runtime::LanguageHeap, String> {
+        let answer = self.send(LanguageOperation::HeapStats).await?;
+        serde_json::from_str(&answer).map_err(|e| e.to_string())
     }
 
     /// Query the language name from the JS runtime after initLanguage has run.

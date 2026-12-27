@@ -1,14 +1,14 @@
 /**
  * The mirror's keyed caches (profiles, expressions): one set per client, the expressions
- * kept through a reconnect, a persistent tier keyed by origin + acting DID + key whose
- * values are shown stale and read once per session.
+ * kept through a reconnect, a persistent tier keyed by origin + seed hash + acting DID +
+ * key whose values are shown stale and read once per session.
  */
 import { Ad4mClient } from '../Ad4mClient';
 import { AgentClient } from '../agent/AgentClient';
 import { Agent } from '../agent/Agent';
 import { LinkQuery } from '../perspectives/LinkQuery';
 import { ExpressionClient } from '../expression/ExpressionClient';
-import { KeyedCache } from '../cache/KeyedCache';
+import { KeyedCache, StoredEntry } from '../cache/KeyedCache';
 import { Mirror } from './Mirror';
 import { ApiClient } from '../apiClient';
 import { agentStatusEntry } from '../agent/statusEntry';
@@ -34,6 +34,7 @@ jest.mock('../cache/PersistentCache', () => ({
 }));
 
 const ORIGIN = 'http://127.0.0.1:12000';
+const SEED = 'sha256:test-net';
 const agentStore = () => databases.get('ad4m-agent-cache/agents')!;
 
 async function until(condition: () => boolean): Promise<void> {
@@ -46,6 +47,24 @@ let rpcLog: { type: string; token: string; params: any }[] = [];
 
 class FakeWebSocket {
     static instances: FakeWebSocket[] = [];
+    /** The universe every executor socket reports in `runtime.info.universe.seedHash`. */
+    static seed = SEED;
+    /** The `runtime.info` replies delivered — a reply's `.then` has run before the next task, so this counts the reveals applied. */
+    static answered = 0;
+    /** While set, `runtime.info` requests get no reply: the socket's seed stays unrevealed. */
+    static holdInfo = false;
+    /** While set, `runtime.info` answers with an error: the executor cannot say its universe. */
+    static failInfo = false;
+    static pendingInfo: { ws: FakeWebSocket; id: number; result: any }[] = [];
+    /** Deliver the `runtime.info` replies held back: the seed now reveals, as it would on a slow executor. */
+    static releaseInfo(): void {
+        for (const { ws, id, result } of FakeWebSocket.pendingInfo.splice(0)) {
+            setTimeout(() => {
+                FakeWebSocket.answered++;
+                ws.onmessage?.({ data: JSON.stringify({ id, result }) });
+            }, 0);
+        }
+    }
     static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
     readonly CONNECTING = 0; readonly OPEN = 1; readonly CLOSING = 2; readonly CLOSED = 3;
     onopen: ((e: any) => void) | null = null;
@@ -71,8 +90,23 @@ class FakeWebSocket {
             type === 'agent.status' ? { did: `did:test:${this.token}`, isInitialized: true, isUnlocked: true }
             : type === 'agent.byDIDs' ? params.dids.map((did: string) => ({ did, perspective: null, directMessageLanguage: 'lang://net' }))
             : type === 'expression.get' ? { author: 'did:x', timestamp: 't', data: params.url, language: { address: 'l' }, proof: { valid: true } }
+            : type === 'runtime.info' ? { ad4mExecutorVersion: 'test', ad4mExecutorCommit: null, isInitialized: true, isUnlocked: true, universe: { seedHash: FakeWebSocket.seed } }
             : true;
-        setTimeout(() => this.onmessage?.({ data: JSON.stringify({ id, result }) }), 0);
+        if (type === 'runtime.info' && FakeWebSocket.failInfo) {
+            setTimeout(() => {
+                FakeWebSocket.answered++;
+                this.onmessage?.({ data: JSON.stringify({ id, error: { code: 500, message: 'no universe' } }) });
+            }, 0);
+            return;
+        }
+        if (type === 'runtime.info' && FakeWebSocket.holdInfo) {
+            FakeWebSocket.pendingInfo.push({ ws: this, id, result });
+            return;
+        }
+        setTimeout(() => {
+            if (type === 'runtime.info') FakeWebSocket.answered++;
+            this.onmessage?.({ data: JSON.stringify({ id, result }) });
+        }, 0);
     }
 }
 
@@ -82,22 +116,37 @@ afterAll(() => { (global as any).WebSocket = originalWebSocket; });
 beforeEach(() => {
     rpcLog = [];
     FakeWebSocket.instances = [];
+    FakeWebSocket.seed = SEED;
+    FakeWebSocket.answered = 0;
+    FakeWebSocket.holdInfo = false;
+    FakeWebSocket.failInfo = false;
+    FakeWebSocket.pendingInfo = [];
     databases.clear();
 });
 
 const calls = (type: string) => rpcLog.filter(c => c.type === type);
 
+// A client's persistent tier keys on the seed hash its socket's `runtime.info` answered:
+// `answered` counts the replies delivered, and a reply's `.then` (which applies the seed)
+// has run by the time a later task sees the count.
+async function seedKnown(n = 1): Promise<void> {
+    await until(() => FakeWebSocket.answered >= n);
+}
+
 describe('two clients share nothing', () => {
     test('two tokens: each client reads its own profiles, in memory and in the persistent tier', async () => {
         const alice = new Ad4mClient(ORIGIN, 'alice');
         const bob = new Ad4mClient(ORIGIN, 'bob');
-        // Alice's earlier session left a stored profile of the DID both will read.
-        databases.set('ad4m-agent-cache/agents', new Map([
-            [`${ORIGIN}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://alice-stored' } }],
+        // Alice's earlier session left a stored profile of the DID both will read —
+        // and the meta record of the seed that session persisted under.
+        databases.set('ad4m-agent-cache/agents', new Map<string, unknown>([
+            [`${ORIGIN}|meta`, SEED],
+            [`${ORIGIN}|${SEED}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://alice-stored' } }],
         ]));
         // The persistent tier is keyed by the DID the client already knows.
         await alice.agent.status();
         await bob.agent.status();
+        await seedKnown(2);
 
         // Bob sees nothing of Alice's stored value: he reads from the executor.
         expect((await bob.agent.byDID('did:test:friend')).directMessageLanguage).toBe('lang://net');
@@ -110,11 +159,12 @@ describe('two clients share nothing', () => {
         expect(alice.agent.byDID('did:test:friend').getSnapshot().value?.directMessageLanguage).toBe('lang://net');
         expect(calls('agent.byDIDs').map(c => c.token)).toEqual(['bob', 'alice']);
 
-        // What each client wrote is under its own origin + DID.
-        await until(() => agentStore().has(`${ORIGIN}|did:test:bob|did:test:friend`));
+        // What each client wrote is under its own origin + seed + DID.
+        await until(() => agentStore().has(`${ORIGIN}|${SEED}|did:test:bob|did:test:friend`));
         expect([...agentStore().keys()].sort()).toEqual([
-            `${ORIGIN}|did:test:alice|did:test:friend`,
-            `${ORIGIN}|did:test:bob|did:test:friend`,
+            `${ORIGIN}|meta`,
+            `${ORIGIN}|${SEED}|did:test:alice|did:test:friend`,
+            `${ORIGIN}|${SEED}|did:test:bob|did:test:friend`,
         ]);
 
         // And in memory: a read by one client is no read for the other.
@@ -131,10 +181,12 @@ describe('two clients share nothing', () => {
         const alice = new Ad4mClient(ORIGIN, 'alice');
         // IndexedDB's structured clone leaves plain objects: no prototypes.
         const link = { author: 'did:x', timestamp: 't', data: { source: 's', predicate: 'p', target: 't' }, proof: { key: 'k', signature: 'sig' } };
-        databases.set('ad4m-agent-cache/agents', new Map([
-            [`${ORIGIN}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored', perspective: { links: [link] } } }],
+        databases.set('ad4m-agent-cache/agents', new Map<string, unknown>([
+            [`${ORIGIN}|meta`, SEED],
+            [`${ORIGIN}|${SEED}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored', perspective: { links: [link] } } }],
         ]));
         await alice.agent.status();
+        await seedKnown();
         const stored = await alice.agent.byDID('did:test:friend');
         expect(stored).toBeInstanceOf(Agent);
         expect(stored.perspective!.get(new LinkQuery({ predicate: 'p' }))).toHaveLength(1);
@@ -147,12 +199,15 @@ describe('two clients share nothing', () => {
         const there = new Ad4mClient('http://10.0.0.5:12000', 'alice');
         await here.agent.status();
         await there.agent.status();
+        await seedKnown(2);
         await here.agent.byDID('did:test:friend');
         await there.agent.byDID('did:test:friend');
-        await until(() => agentStore().size === 2);
+        await until(() => agentStore().size === 4);
         expect([...agentStore().keys()].sort()).toEqual([
-            'http://10.0.0.5:12000|did:test:alice|did:test:friend',
-            `${ORIGIN}|did:test:alice|did:test:friend`,
+            'http://10.0.0.5:12000|meta',
+            `http://10.0.0.5:12000|${SEED}|did:test:alice|did:test:friend`,
+            `${ORIGIN}|meta`,
+            `${ORIGIN}|${SEED}|did:test:alice|did:test:friend`,
         ]);
         here.close();
         there.close();
@@ -162,31 +217,127 @@ describe('two clients share nothing', () => {
 describe('the persistent tier never waits on a request', () => {
     test('a cold byDID() sends no agent.status before agent.byDIDs, and stores nothing while the DID is unknown', async () => {
         const client = new Ad4mClient(ORIGIN, 'alice');
-        databases.set('ad4m-agent-cache/agents', new Map([
-            [`${ORIGIN}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored' } }],
+        databases.set('ad4m-agent-cache/agents', new Map<string, unknown>([
+            [`${ORIGIN}|meta`, SEED],
+            [`${ORIGIN}|${SEED}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored' } }],
         ]));
 
         const agent = await client.agent.byDID('did:test:friend');
 
         expect(rpcLog.map(c => c.type).filter(t => t === 'agent.status' || t === 'agent.byDIDs')).toEqual(['agent.byDIDs']);
         expect(agent.directMessageLanguage).toBe('lang://net');
-        expect(agentStore().size).toBe(1);
+        expect(agentStore().size).toBe(2);
 
-        // Once the status entry holds the DID, the tier is used.
+        // Once the status entry holds the DID and the socket the seed, the tier is used.
         await client.agent.status();
+        await seedKnown();
         await client.agent.byDID('did:test:other');
-        await until(() => agentStore().has(`${ORIGIN}|did:test:alice|did:test:other`));
+        await until(() => agentStore().has(`${ORIGIN}|${SEED}|did:test:alice|did:test:other`));
         client.close();
+    });
+});
+
+describe('a universe that changes under the client', () => {
+    const storedUnder = (seed: string) => {
+        databases.set('ad4m-agent-cache/agents', new Map<string, unknown>([
+            [`${ORIGIN}|meta`, seed],
+            [`${ORIGIN}|${seed}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored' } }],
+        ]));
+    };
+
+    test('a restart reads the stored value while runtime.info has not answered', async () => {
+        storedUnder(SEED);
+        FakeWebSocket.holdInfo = true;
+        const alice = new Ad4mClient(ORIGIN, 'alice');
+        await alice.agent.status();
+
+        // The seed is unrevealed — the request is still out — yet the read
+        // answers from the remembered seed's entries, as a cold client must.
+        const read = await alice.agent.byDID('did:test:friend');
+        expect(read.directMessageLanguage).toBe('lang://stored');
+        expect(FakeWebSocket.answered).toBe(0);
+        alice.close();
+    });
+
+    test('a failed runtime.info ends the remembered reads for that socket', async () => {
+        storedUnder(SEED);
+        FakeWebSocket.failInfo = true;
+        const alice = new Ad4mClient(ORIGIN, 'alice');
+        alice.agent.status().subscribe(() => {});
+        await alice.agent.status();
+        await seedKnown();
+        // The executor could not say its universe: the remembered entry is not served,
+        // the profile is read from the executor instead.
+        const read = await alice.agent.byDID('did:test:friend');
+        expect(read.directMessageLanguage).toBe('lang://net');
+        expect(rpcLog.some((r) => r.type === 'agent.byDIDs')).toBe(true);
+        alice.close();
+    });
+
+    test('a changed seed between sessions drops the remembered value and refetches', async () => {
+        storedUnder('sha256:net-a');
+        FakeWebSocket.seed = 'sha256:net-b';
+        FakeWebSocket.holdInfo = true;
+        const alice = new Ad4mClient(ORIGIN, 'alice');
+        // The status stays watched, so the DID is known again after the drop.
+        alice.agent.status().subscribe(() => {});
+        await alice.agent.status();
+
+        // The remembered seed serves at once — before any runtime.info answer.
+        const first = await alice.agent.byDID('did:test:friend');
+        expect(first.directMessageLanguage).toBe('lang://stored');
+        const live = alice.agent.byDID('did:test:friend');
+        const snapshots: string[] = [];
+        live.subscribe((s) => snapshots.push(`${s.state}:${s.value?.directMessageLanguage ?? 'x'}`));
+
+        // The socket reports another universe: the remembered value is dropped,
+        // every subscriber is told of the drop, and the profile is read under B.
+        FakeWebSocket.releaseInfo();
+        await seedKnown();
+        await until(() => live.getSnapshot().state === 'fresh' && live.getSnapshot().value?.directMessageLanguage === 'lang://net');
+        expect(snapshots).toContain('unknown:x');
+        // No entry of the old universe is returned after the answer landed.
+        expect((await alice.agent.byDID('did:test:friend')).directMessageLanguage).toBe('lang://net');
+        await until(() => agentStore().get(`${ORIGIN}|meta`) === 'sha256:net-b');
+        expect([...agentStore().keys()].every((k) => !k.includes('net-a'))).toBe(true);
+        alice.close();
+    });
+
+    test('a reconnect compares the seed again: a restart as another universe drops the values', async () => {
+        storedUnder(SEED);
+        const alice = new Ad4mClient(ORIGIN, 'alice');
+        // The status stays watched, so the DID is known again after the drop.
+        alice.agent.status().subscribe(() => {});
+        await alice.agent.status();
+        await seedKnown();
+        const live = alice.agent.byDID('did:test:friend');
+        const snapshots: string[] = [];
+        live.subscribe((s) => snapshots.push(`${s.state}:${s.value?.directMessageLanguage ?? 'x'}`));
+        await until(() => live.getSnapshot().state === 'fresh');
+
+        // The executor restarts on the same port as another universe.
+        FakeWebSocket.seed = 'sha256:net-b';
+        FakeWebSocket.instances[0].close();
+        await seedKnown(2);
+
+        await until(() => live.getSnapshot().state === 'fresh' && live.getSnapshot().value?.directMessageLanguage === 'lang://net');
+        expect(snapshots).toContain('unknown:x');
+        expect((await alice.agent.byDID('did:test:friend')).directMessageLanguage).toBe('lang://net');
+        await until(() => agentStore().get(`${ORIGIN}|meta`) === 'sha256:net-b');
+        expect([...agentStore().keys()].every((k) => !k.includes(SEED))).toBe(true);
+        alice.close();
     });
 });
 
 describe('closeAll() while a stored profile is read again', () => {
     test('the refresh of a profile that is only watched asks the executor nothing', async () => {
         const client = new Ad4mClient(ORIGIN, 'alice');
-        databases.set('ad4m-agent-cache/agents', new Map([
-            [`${ORIGIN}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored' } }],
+        databases.set('ad4m-agent-cache/agents', new Map<string, unknown>([
+            [`${ORIGIN}|meta`, SEED],
+            [`${ORIGIN}|${SEED}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored' } }],
         ]));
         await client.agent.status();
+        await seedKnown();
         let closed = false;
         client.agent.byDID('did:test:friend').subscribe(snapshot => {
             // The stored value is shown and its refresh has started, but not gone out.
@@ -267,9 +418,11 @@ describe('expressions are fresh for EXPRESSION_TTL_MS', () => {
     test('in the persistent tier: a stored expression older than the TTL is not used', async () => {
         const client = new Ad4mClient(ORIGIN, 'alice');
         await client.agent.status();
+        await seedKnown();
         const stored = { author: 'did:x', timestamp: 't', data: 'stored', language: { address: 'l' }, proof: { valid: true } };
         const store = new Map<string, unknown>([
-            [`${ORIGIN}|did:test:alice|${url}`, { ts: Date.now() - ExpressionClient.EXPRESSION_TTL_MS - 1000, value: stored }],
+            [`${ORIGIN}|meta`, SEED],
+            [`${ORIGIN}|${SEED}|did:test:alice|${url}`, { ts: Date.now() - ExpressionClient.EXPRESSION_TTL_MS - 1000, value: stored }],
         ]);
         databases.set('ad4m-expression-cache/expressions', store);
         try {
@@ -279,7 +432,8 @@ describe('expressions are fresh for EXPRESSION_TTL_MS', () => {
             // Within the TTL a stored expression is used, with no request.
             const other = new Ad4mClient(ORIGIN, 'alice');
             await other.agent.status();
-            store.set(`${ORIGIN}|did:test:alice|${url}`, { ts: Date.now(), value: stored });
+            await seedKnown(2);
+            store.set(`${ORIGIN}|${SEED}|did:test:alice|${url}`, { ts: Date.now(), value: stored });
             expect((await other.expression.get(url)).data).toBe('stored');
             expect(calls('expression.get')).toHaveLength(1);
             other.close();
@@ -292,10 +446,106 @@ describe('expressions are fresh for EXPRESSION_TTL_MS', () => {
 describe('Mirror', () => {
     test('persistent() keeps nothing while the acting DID is unknown', async () => {
         const mirror = new Mirror(() => ORIGIN, () => {}, () => null);
+        mirror.seedRevealed(SEED);
         const store = mirror.persistent<string>('db', 'store');
         await store.put('k', 'v');
         expect(await store.get('k')).toBeUndefined();
         expect(databases.get('db/store')!.size).toBe(0);
+    });
+
+    test('persistent() keeps nothing while the seed hash is unknown and nothing is remembered', async () => {
+        const mirror = new Mirror(() => ORIGIN, () => {}, () => 'did:a');
+        const store = mirror.persistent<string>('db', 'store');
+        await store.put('k', 'v');
+        expect(await store.get('k')).toBeUndefined();
+        expect(databases.get('db/store')!.size).toBe(0);
+    });
+
+    test('persistent() serves the remembered seed before any socket reports one', async () => {
+        databases.set('db/store', new Map<string, unknown>([
+            [`${ORIGIN}|meta`, SEED],
+            [`${ORIGIN}|${SEED}|did:a|k`, 'remembered'],
+        ]));
+        const mirror = new Mirror(() => ORIGIN, () => {}, () => 'did:a');
+        const store = mirror.persistent<string>('db', 'store');
+
+        // No `runtime.info` has answered (seedRevealed never ran): the read and
+        // the write go under the seed the meta record remembers.
+        expect(await store.get('k')).toBe('remembered');
+        await store.put('k2', 'also-remembered');
+        expect([...databases.get('db/store')!.keys()].sort()).toEqual([
+            `${ORIGIN}|meta`,
+            `${ORIGIN}|${SEED}|did:a|k`,
+            `${ORIGIN}|${SEED}|did:a|k2`,
+        ]);
+    });
+
+    test('persistent() does not serve a meta record that lags a reveal of another universe', async () => {
+        databases.set('db/store', new Map<string, unknown>([
+            [`${ORIGIN}|meta`, 'sha256:net-a'],
+            [`${ORIGIN}|sha256:net-a|did:a|k`, 'foreign'],
+        ]));
+        const mirror = new Mirror(() => ORIGIN, () => {}, () => 'did:a');
+        // The reveal names another universe while no store exists yet to reconcile the
+        // meta record — it stays 'net-a' until a store's first access.
+        mirror.seedRevealed('sha256:net-b');
+        mirror.seedLost();
+        const store = mirror.persistent<string>('db', 'store');
+        // The meta lags the reveal: the dropped universe's entries are not this
+        // client's to serve, so the lagging record serves nothing.
+        expect(await store.get('k')).toBeUndefined();
+        // The first reported-seed access reconciles the record and drops the
+        // other universe's stored entries.
+        mirror.seedRevealed('sha256:net-b');
+        await until(() => databases.get('db/store')!.get(`${ORIGIN}|meta`) === 'sha256:net-b');
+        expect(databases.get('db/store')!.has(`${ORIGIN}|sha256:net-a|did:a|k`)).toBe(false);
+    });
+
+    test('persistent() discards a write started under the old seed when the seed changes before it lands', async () => {
+        const mirror = new Mirror(() => ORIGIN, () => {}, () => 'did:a');
+        mirror.seedRevealed('sha256:net-a');
+        const store = mirror.persistent<string>('db', 'store');
+        const write = store.put('k', 'from-a');
+        mirror.seedRevealed('sha256:net-b');
+        await write;
+        await store.put('probe', 'from-b');
+        const keys = [...databases.get('db/store')!.keys()];
+        expect(keys).toContain(`${ORIGIN}|sha256:net-b|did:a|probe`);
+        expect(keys.filter(k => k.endsWith('|k'))).toEqual([]);
+    });
+
+    test('a different seed in runtime.info drops every value and notifies each subscriber', async () => {
+        databases.set('db/store', new Map<string, unknown>([
+            [`${ORIGIN}|meta`, 'sha256:net-a'],
+            [`${ORIGIN}|sha256:net-a|did:a|k`, { ts: Date.now(), value: 'old-net' }],
+        ]));
+        const mirror = new Mirror(() => ORIGIN, () => {}, () => 'did:a');
+        const loads: string[] = [];
+        const cache = mirror.cache<string>({
+            method: 'm',
+            options: () => ({
+                loadMany: async (keys: string[]) => { loads.push('load'); return keys.map(() => 'loaded'); },
+                persistent: mirror.persistent<StoredEntry<string>>('db', 'store'),
+                persistentStale: true,
+            }),
+        });
+        // A remembered value under seed A is served while no socket reported.
+        expect(await cache.get('k')).toBe('old-net');
+        const live = cache.live('k');
+        const snapshots: string[] = [];
+        live.subscribe((s) => snapshots.push(`${s.state}:${s.value ?? 'x'}`));
+
+        // The socket reports seed B: the remembered value is dropped at once —
+        // the view sees the drop, then the value read under the new universe.
+        mirror.seedRevealed('sha256:net-b');
+        expect(cache.live('k').getSnapshot().value).toBeUndefined();
+        await until(() => live.getSnapshot().state === 'fresh');
+        expect(live.getSnapshot().value).toBe('loaded');
+        expect(await cache.get('k')).toBe('loaded');
+        expect(snapshots).toContain('unknown:x');
+        // And seed A's stored entries went with the reveal's clear.
+        await until(() => databases.get('db/store')!.get(`${ORIGIN}|meta`) === 'sha256:net-b');
+        expect(databases.get('db/store')!.has(`${ORIGIN}|sha256:net-a|did:a|k`)).toBe(false);
     });
 
     test('markAllStale() leaves a staleOnReconnect:false cache alone and makes the others stale', async () => {
@@ -331,10 +581,12 @@ describe('Mirror', () => {
         expect(Object.keys(handlers)).toEqual(['agent-updated']);
     });
 
-    test('persistent().clear() removes only the keys of its origin and acting DID', async () => {
+    test('persistent().clear() removes only the keys of its origin, seed and acting DID', async () => {
         let did: string | null = 'did:a';
         const a = new Mirror(() => ORIGIN, () => {}, () => did);
         const b = new Mirror(() => ORIGIN, () => {}, () => 'did:b');
+        a.seedRevealed(SEED);
+        b.seedRevealed(SEED);
         const storeA = a.persistent<string>('db', 'store');
         const storeB = b.persistent<string>('db', 'store');
         await storeA.put('k', 'a');
@@ -342,10 +594,10 @@ describe('Mirror', () => {
 
         await storeA.clear();
 
-        expect([...databases.get('db/store')!.keys()]).toEqual([`${ORIGIN}|did:b|k`]);
+        expect([...databases.get('db/store')!.keys()].sort()).toEqual([`${ORIGIN}|meta`, `${ORIGIN}|${SEED}|did:b|k`]);
         did = null;
         await storeA.clear();
-        expect(databases.get('db/store')!.size).toBe(1);
+        expect(databases.get('db/store')!.size).toBe(2);
     });
 
     test('a cache is one per RPC kind, and a mirror has its own', () => {
@@ -415,8 +667,9 @@ describe('KeyedCache views', () => {
 });
 
 describe('the persistent scope of a client', () => {
-    async function keysWritten(baseUrl: string): Promise<string[]> {
+    async function keysWritten(baseUrl: string, seed = 'sha256:test'): Promise<string[]> {
         const api = new ApiClient(baseUrl);
+        api.mirror.seedRevealed(seed);
         agentStatusEntry(api).push(new AgentStatus({ did: 'did:test:scope' }));
         const store = api.mirror.persistent<string>('scope-db', 'scope-store');
         const db = databases.get('scope-db/scope-store');
@@ -426,11 +679,33 @@ describe('the persistent scope of a client', () => {
     }
 
     test('names the executor by origin and path, so two executors on one host share nothing, and a trailing slash does not matter', async () => {
-        const [one] = await keysWritten('http://host:1/one');
+        const [one, oneEntry] = await keysWritten('http://host:1/one');
         const [two] = await keysWritten('http://host:1/two');
         const [slash] = await keysWritten('http://host:1/one/');
-        expect(one).not.toBe(two);
+        expect(one).toBe('http://host:1/one|meta');
+        expect(oneEntry).not.toBe(two);
         expect(slash).toBe(one);
-        expect(await keysWritten('http://host:1')).toEqual(['http://host:1|did:test:scope|k']);
+        expect(await keysWritten('http://host:1')).toEqual(['http://host:1|meta', 'http://host:1|sha256:test|did:test:scope|k']);
+    });
+
+    test('names the universe by its seed hash: a cache written under one seed is not read under another, and the first access under the new seed drops it', async () => {
+        const store = (seed: string) => {
+            const api = new ApiClient('http://host:2');
+            api.mirror.seedRevealed(seed);
+            agentStatusEntry(api).push(new AgentStatus({ did: 'did:test:scope' }));
+            return api.mirror.persistent<string>('scope-db', 'scope-store');
+        };
+        await store('sha256:net-a').put('k', 'under-a');
+
+        // The origin answers another universe now: 'k' is not read, and the access
+        // drops seed A's entries (the meta record rewritten) before it runs.
+        const underB = store('sha256:net-b');
+        expect(await underB.get('k')).toBeUndefined();
+        await underB.put('k', 'under-b');
+        expect([...databases.get('scope-db/scope-store')!.keys()].sort()).toEqual([
+            'http://host:2|meta',
+            'http://host:2|sha256:net-b|did:test:scope|k',
+        ]);
+        expect(await underB.get('k')).toBe('under-b');
     });
 });

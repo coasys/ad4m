@@ -35,7 +35,7 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   is below the median ÷ `factor` or below `floor`; the factor rule also needs the
   value at least `min_delta` worse than the median. `factor`
   (default 1.5), `min_delta` (default 0), `ceiling` and `floor` are per job and
-  metric, and live only in `scripts/perf/thresholds.json`; a ceiling or floor
+  metric (a rule with `params` narrows to those series), and live only in `scripts/perf/thresholds.json`; a ceiling or floor
   fails at any history. With fewer than 3 earlier runs, the factor rule only
   reports. Values with different `params` (such as another LLM
   model) never compare. A regressed run stays out of later baselines.
@@ -59,6 +59,9 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
 
     `scripts/perf/llm-e2e-results.mjs` turns them into metrics (calls, failures,
     latency, output tokens/s), with params `{model}`.
+  - `coasys-spaces`, and `feed-scale` besides its own metrics: `scripts/coasys-spaces.sh
+    rpc-report` turns the DevTools' call report into `rpc.*` metrics (calls, peak in flight,
+    p95 and other times, errors, calls per method), written by the report as `rpc-report/rpc-metrics.json` (one series per export, params `export`); `perf` records it as it is.
   - `agent-scale`: the test writes `$PERF_RESULTS_DIR/agent-scale.json`
     (`tests/js/helpers/agent-scale.ts`): every metric once per agent count (params
     `{agents: N, links}`), and its growth between the smallest and the largest count
@@ -79,12 +82,12 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
       in the nightly job, loopback) adds per member (params `{links, profile, member}`):
       `link_scale.large.publish.accepted_ms` (alice), `.join.all_links_ms` (bob, carol),
       `.catchup.all_links_ms` (bob), `.peak_rss_mib` (VmHWM) and
-      `.language_dir_bytes` (every member; ceiling 1 MB).
+      `.language_dir_bytes` (every member, without SQLite's `-wal` and `-shm` files; ceiling 1 MB).
 - A new nightly measurement writes a results JSON file (`{"metrics": [...]}`)
   into `$PERF_RESULTS_DIR`. Wrap the job's tests in `perf_setup` and
   `perf_finish` (`.circleci/config.yml`).
 - **Tests**: run `pnpm run test-perf-unit` in `tests/js`. It runs mocha for
-  `sfu-perf.unit.test.ts`, `sfu-renegotiation.unit.test.ts`, `agent-scale.unit.test.ts` and `throttle-proxy.unit.test.ts`, and `node --test 'scripts/perf/*.test.mjs'`. The git
+  `sfu-perf.unit.test.ts`, `sfu-renegotiation.unit.test.ts`, `agent-scale.unit.test.ts`, `throttle-proxy.unit.test.ts` and `sfu-t21-logs.unit.test.ts`, and `node --test 'scripts/perf/*.test.mjs'`. The git
   tests push only to bare repos in a temp directory. The `js-unit-tests` CI job
   runs them.
 

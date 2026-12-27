@@ -33,9 +33,8 @@ pub struct MigrationResult {
 /// - `ad4m://self` → `ad4m://self` (unchanged)
 /// - `did:key:z6Mk...` → `did:key:z6Mk...` (unchanged)
 pub fn convert_literal_uri(uri: &str) -> (String, bool) {
-    if uri.starts_with("literal://") {
-        // "literal://" is 10 chars; replace with "literal:" (8 chars)
-        (format!("literal:{}", &uri[10..]), true)
+    if let Some(rest) = uri.strip_prefix("literal://") {
+        (format!("literal:{rest}"), true)
     } else {
         (uri.to_string(), false)
     }
@@ -660,7 +659,7 @@ mod tests {
             .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
             .expect("Failed to get SPARQL links");
         assert!(
-            sparql_links.len() >= 1,
+            !sparql_links.is_empty(),
             "Should have at least 1 link in SPARQL"
         );
         assert!(

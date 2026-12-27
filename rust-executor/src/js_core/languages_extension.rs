@@ -186,7 +186,7 @@ fn ad4m_signal_emitted(
 // ============================================================================
 
 thread_local! {
-    static ISOLATE_STATE: RefCell<Option<IsolateState>> = RefCell::new(None);
+    static ISOLATE_STATE: RefCell<Option<IsolateState>> = const { RefCell::new(None) };
 }
 
 /// Initialize the thread-local isolate state with the language context.

@@ -159,32 +159,6 @@ pub fn get_dids_agent_key(did: String) -> SocialContextResult<Option<AgentPubKey
     }
 }
 
-pub fn get_agents_did_key(agent: AgentPubKey) -> SocialContextResult<Option<String>> {
-    let query = LinkQuery::try_new(agent, LinkTypes::DidLink)?;
-    let mut did_links = get_links(query, GetStrategy::Local)?;
-    if did_links.len() > 0 {
-        let did = get(
-            did_links
-                .remove(0)
-                .target
-                .into_entry_hash()
-                .expect("Could not get entry_hash"),
-            GetOptions::local(),
-        )?
-        .ok_or(SocialContextError::InternalError(
-            "Could not find did entry for given did entry reference",
-        ))?
-        .entry()
-        .to_app_option::<Anchor>()?
-        .ok_or(SocialContextError::InternalError(
-            "Expected element to contain app entry data",
-        ))?;
-        Ok(Some(did.0))
-    } else {
-        Ok(None)
-    }
-}
-
 /// Get ALL DIDs associated with an agent (for multi-user support)
 /// In multi-user scenarios, one Holochain agent can have multiple DIDs
 pub fn get_agents_did_keys(agent: AgentPubKey) -> SocialContextResult<Vec<String>> {

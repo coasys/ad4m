@@ -30,7 +30,7 @@ export const SHARED_AGENT_PROFILES_DIR = path.resolve(__dirname, "..", "tst-tmp"
 
 const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-function base58(bytes: Buffer): string {
+export function base58(bytes: Buffer): string {
     const digits = [0];
     for (const byte of bytes) {
         let carry = byte;
@@ -53,7 +53,7 @@ function base58(bytes: Buffer): string {
 /** The executor's address for the bootstrap language-language bundle
  *  (`ad4m-legacy-hash-v0`): "Qm" + base58btc multibase of a CIDv1 over the
  *  SHA-256 multihash. Same algorithm as
- *  bootstrap-languages/local/generate-seed.mjs; bootstrap languages keep
+ *  bootstrap-languages/local/languages.mjs; bootstrap languages keep
  *  their legacy addresses — only newly published languages get CIDv1. */
 export function languageAddress(bundle: string): string {
     const digest = createHash("sha256").update(bundle, "utf8").digest();

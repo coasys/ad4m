@@ -1,0 +1,32 @@
+
+ ┌ad4m tui  1 Node 2 Unyt [3 Perspectives] 4 Links 5 Settings─────────────────────────────────────┐
+ │Perspectives (metadata)  http://127.0.0.1:12000                                                 │
+ └────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ┌2 perspectives, 1 neighbourhoods, all───────────────┐┌Metadata──────────────────────────────────┐
+ │  Notes  1f0c-notes                                 ││Name: Town square                         │
+ │> Town square  77aa-town  neighbourhood QmLinkLangua││UUID: 77aa-town                           │
+ │                                                    ││State: Synced                             │
+ │                                                    ││Shared URL: neighbourhood://QmTown        │
+ │                                                    ││Link language: QmLinkLanguage             │
+ │                                                    ││Neighbourhood author: did:key:z6MkAuthor  │
+ │                                                    ││                                          │
+ │                                                    ││Content: not rendered in the admin TUI.   │
+ │                                                    ││A Rust renderer/template plugs in via     │
+ │                                                    ││tui::admin::PerspectiveRenderer.          │
+ │                                                    ││                                          │
+ │                                                    ││                                          │
+ │                                                    ││                                          │
+ │                                                    ││                                          │
+ │                                                    ││                                          │
+ │                                                    ││                                          │
+ │                                                    ││                                          │
+ │                                                    ││                                          │
+ │                                                    ││                                          │
+ └────────────────────────────────────────────────────┘└──────────────────────────────────────────┘
+ ┌Status──────────────────────────────────────────────────────────────────────────────────────────┐
+ │                                                                                                │
+ └────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ┌Keys────────────────────────────────────────────────────────────────────────────────────────────┐
+ │j/k move  enter links  n neighbourhoods  D remove  r refresh  ? help  q quit                    │
+ └────────────────────────────────────────────────────────────────────────────────────────────────┘
+

@@ -191,11 +191,7 @@ fn agent_list_user_emails() -> Result<Vec<String>, AnyhowWrapperError> {
     let users = crate::db_backend::db_backend()
         .list_users()
         .map_err(AnyhowWrapperError::from)?;
-    Ok(users
-        .into_iter()
-        .filter(|user| !user.did.is_empty())
-        .map(|user| user.username)
-        .collect())
+    Ok(users.into_iter().filter_map(|user| user.email).collect())
 }
 
 #[op2]
@@ -280,8 +276,8 @@ fn agent() -> Result<Agent, AnyhowWrapperError> {
             .clone()
             .ok_or_else(|| AnyhowWrapperError::from(anyhow::anyhow!("Agent not found")))?;
 
-        if agent.perspective.is_some() {
-            agent.perspective.as_mut().unwrap().verify_link_signatures();
+        if let Some(perspective) = agent.perspective.as_mut() {
+            perspective.verify_link_signatures();
         }
 
         Ok(agent)

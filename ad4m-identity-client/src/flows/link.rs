@@ -40,7 +40,7 @@ use crate::request::{
     master_request, publish_by_master, scid_of, store_of, Ending, MasterLog, MasterPosition,
 };
 use crate::secret::Secret;
-use crate::vault::{MasterUse, Unlocked, Vault};
+use crate::vault::{KeySigner, MasterUse, Unlocked, Vault};
 use crate::{ClientError, Clock, Random, RandomRng};
 
 /// Why a confirm pushed no master key: the device's record entry was not written.
@@ -92,20 +92,33 @@ pub struct LinkFlow<'a, R: ExecutorRpc> {
     signed: SignedOffer,
     offer_string: OfferString,
     _secret: Secret<[u8; 32]>,
-    /// The `r` of the device string the offer is bound to: the match code covers it, so a
-    /// ticket sender without the QR code cannot grind the code the device shows. `None` on
-    /// the offer-string path.
-    r: Option<zeroize::Zeroizing<String>>,
+    /// The `kind`, the `r` and the `commit` of the device string the offer is bound to: the match
+    /// code covers `kind`, `r` and the claim's `reveal`, which opens `commit`, so nobody can search for an
+    /// offer whose code the device shows. `None` on the offer-string path.
+    scanned: Option<(link::ShownBy, zeroize::Zeroizing<String>, String)>,
     /// `confirm` got past the add and ran the steps after it (the push, the record write).
     followed_up: Cell<bool>,
 }
 
 impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
+    /// The offer is past its expiry: it ended, whatever the unlock says.
+    pub(crate) fn expired(&self) -> bool {
+        self.clock.now() >= self.offer.expires
+    }
+
+    /// The store still takes this offer's confirmation: its claim stays live until the grace
+    /// after the expiry ([`link::CONFIRM_GRACE_S`]), as the `add` check does.
+    pub(crate) fn confirmable(&self) -> bool {
+        self.clock.now() < self.offer.expires.saturating_add(link::CONFIRM_GRACE_S)
+    }
+
     /// Opens an offer of `kind` (`Node` for an executor) for the identity `did`, whose store
     /// is at `store_url`, and makes its link. With `device` (a device string the holder scanned)
     /// the offer is bound to its signing key: only that key may claim it, its
     /// [`LinkFlow::ticket`] goes to the device's pre-join inbox ([`LinkFlow::scan`] does both),
-    /// and the match code covers the string's `r`. A `device` string past its `exp` opens no
+    /// and the claim must open the string's `commit`, which the match code covers. A `device` string
+    /// of another kind than the offer's (`kind` is `SignIn` for a browser's string, and only for
+    /// one: [`link::ShownBy::offer_kind`]) opens no offer. A `device` string past its `exp` opens no
     /// offer.
     #[allow(clippy::too_many_arguments)]
     pub async fn open(
@@ -118,13 +131,57 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         clock: &'a dyn Clock,
         random: &'a dyn Random,
     ) -> Result<LinkFlow<'a, R>, ClientError> {
+        Self::open_bound(
+            executor,
+            vault,
+            did,
+            kind,
+            device.map(|device| device.sign.as_str()),
+            device.map(|device| (device.kind, device.r.as_str(), device.commit.as_str())),
+            device.map(|device| device.exp),
+            None,
+            store_url,
+            clock,
+            random,
+        )
+        .await
+    }
+
+    /// [`LinkFlow::open`] with the bound signing key, the `(kind, r, commit)` and the `exp` of the
+    /// device string apart: a flow that knows the device's key without a scanned string (a
+    /// restore links the executor it runs against) binds the offer to `device_key` and has no
+    /// `scanned` and no `expires`. With `words` (the current master key, derived from the 12 words)
+    /// the flow signs with it and the vault is not unlocked.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_bound(
+        executor: &'a ViaExecutor<R>,
+        vault: &'a dyn Vault,
+        did: &str,
+        kind: OfferKind,
+        device_key: Option<&str>,
+        scanned: Option<(link::ShownBy, &str, &str)>,
+        expires: Option<u64>,
+        words: Option<KeySigner>,
+        store_url: &str,
+        clock: &'a dyn Clock,
+        random: &'a dyn Random,
+    ) -> Result<LinkFlow<'a, R>, ClientError> {
+        // Before the unlock: a page's string never opens an offer that adds an unmarked key.
+        if scanned.is_some_and(|(shown_by, ..)| !shown_by.takes(kind)) {
+            return Err(ClientError::Protocol(
+                "the device string is for another kind of device than the offer".into(),
+            ));
+        }
         let scid = scid_of(did)?;
         let (_, chain) = master_log_of(executor, vault, did).await?;
         let store = store_of(executor, did).await?;
         // The unlock and the offer start at the same time, so the unlock lasts exactly to the
         // end of the store's confirm grace ([`MasterUse::ttl_s`]).
         let now = clock.now();
-        let unlocked = vault.unlock(&scid, MasterUse::Link, now)?;
+        let unlocked = match words {
+            Some(signer) => Unlocked::new(Box::new(signer), MasterUse::Link, now),
+            None => vault.unlock(&scid, MasterUse::Link, now)?,
+        };
         let mut s = zeroize::Zeroizing::new([0u8; link::SECRET_LEN]);
         random.fill(&mut s[..]);
         let secret = Secret::new(*s);
@@ -134,8 +191,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             kind,
             commit: link::offer_commit(secret.expose()),
             expires: now + link::OFFER_TTL_S,
-            device_key: device.map(|device| device.sign.clone()),
-            bot: None,
+            device_key: device_key.map(str::to_string),
         };
         let signer = unlocked.signer(clock.now())?;
         let by = master_at_head(&chain, signer)?;
@@ -146,7 +202,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
         // Asked after the unlock, whose prompt can take any time: past its `exp` the device
         // reads the string's inbox no more, so its ticket could not arrive.
-        if device.is_some_and(|device| clock.now() >= device.exp) {
+        if expires.is_some_and(|exp| clock.now() >= exp) {
             return Err(ClientError::Protocol(
                 "the device string expired: scan a new one".into(),
             ));
@@ -174,7 +230,13 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             offer,
             signed,
             offer_string,
-            r: device.map(|device| zeroize::Zeroizing::new(device.r.clone())),
+            scanned: scanned.map(|(kind, r, commit)| {
+                (
+                    kind,
+                    zeroize::Zeroizing::new(r.to_string()),
+                    commit.to_string(),
+                )
+            }),
             _secret: secret,
             followed_up: Cell::new(false),
         })
@@ -326,15 +388,15 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
 
     /// Waits until the offer is claimed; fails when it ends unclaimed (expired, cancelled,
     /// superseded) or expires. A claim whose co-signature does not cover the view the store
-    /// answered (another `encKey` or `canKeepMaster`) is `ClientError::Link(LinkError::CoSig)`.
+    /// answered (another `encKey` or `canKeepMaster`) is `ClientError::Link(LinkError::CoSig)`; a sign-in
+    /// claim that asks for the master key is `LinkError::KeepMaster`.
     pub async fn wait_for_claim(&self) -> Result<Claimed, ClientError> {
         let (_, mut chain) = master_log_of(self.executor, self.vault, &self.did).await?;
         // The store's wait answers at a change or at its timeout, so the first look takes the
         // state as it is and later ones wait for the claim.
         let mut wait = 0;
         loop {
-            // Past the offer's expiry the offer ended, whatever the unlock says.
-            if self.clock.now() >= self.offer.expires {
+            if self.expired() {
                 return Err(ClientError::OfferEnded("expired".into()));
             }
             // Another flow may have used the master key at a later head during the wait.
@@ -355,15 +417,26 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                     // co-signature: check that the device signed this very view (its `encKey`
                     // and `canKeepMaster` too) before the master can sign it into the log.
                     link::verify_claim_view(&self.offer, &view)?;
+                    // Only the device-string path has these: on the offer-string path the
+                    // device scanned this offer, so its id was fixed before the device key
+                    // was known.
+                    let scanned = match &self.scanned {
+                        None => None,
+                        Some((kind, r, commit)) => {
+                            link::check_reveal(commit, view.reveal.as_deref())?;
+                            view.reveal.as_deref().map(|reveal| link::Scanned {
+                                kind: *kind,
+                                r,
+                                reveal,
+                            })
+                        }
+                    };
                     return Ok(Claimed {
-                        // `r` enters the code on the device-string path only: on the
-                        // offer-string path the device scanned this offer, so its id was
-                        // fixed before the device key was known.
                         match_code: link::match_code(
                             &self.offer.scid,
                             &self.offer.offer_id,
                             &view.device_key,
-                            self.r.as_ref().map(|r| r.as_str()),
+                            scanned,
                         ),
                         device_key: view.device_key.clone(),
                         hint: view.hint.clone(),
@@ -478,6 +551,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             key_id: key_id.clone(),
             entry: DeviceEntry {
                 holds_master: HoldsMaster::No,
+                vault: None,
                 ..device
             },
         }];
@@ -506,7 +580,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                     &events,
                     &chain,
                     &self.did,
-                    &self.unlocked,
+                    super::master::Sealer::Unlocked(&self.unlocked),
                     &key_id,
                     self.clock,
                     self.random,
@@ -534,6 +608,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                     self.executor,
                     self.vault,
                     &self.did,
+                    &chain,
                     vec![key_id.clone()],
                     self.random,
                 )

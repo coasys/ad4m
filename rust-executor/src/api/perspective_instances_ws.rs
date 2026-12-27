@@ -13,7 +13,7 @@
 //! not one an earlier op removed, so create-then-update, create-then-add-to-collection and
 //! create-then-delete of a new id work in one call.
 //!
-//! All or none. Without `batch` the ops stage into a batch of their own, committed at the end;
+//! Graph writes are all or none. Without `batch` the ops stage into a batch of their own, committed at the end;
 //! if any op is refused or fails, the batch is discarded and nothing is written. With `batch`
 //! the ops stage into that open batch, which the caller commits (`perspective.commitBatch`); if
 //! any op is refused or fails, the batch is put back as the call found it. Calls into one batch
@@ -32,12 +32,19 @@
 //! caller's `perspective:READ` on the perspective too (`Guard::perspective` with
 //! `perspective_query_capability`, checked before anything is written).
 
+//! Shape language interactions execute as the writer after each op stages, except
+//! constructors whose ids are needed to stage. They execute outside link staging. Their
+//! language effects cannot be rolled back on a later failure. Caller-owned batches refuse
+//! them; the write core's own batch only makes the graph writes atomic.
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use ts_rs::TS;
 
-use crate::agent::capabilities::{perspective_query_capability, perspective_update_capability};
+use crate::agent::capabilities::{
+    perspective_query_capability, perspective_update_capability, EXPRESSION_UPDATE_CAPABILITY,
+};
 use crate::perspectives::instances::{
     self, fetch_instance, InstanceError, MutateError, MutateOp, PerspectiveMutateResult, Returns,
     ValidationProblem,
@@ -71,7 +78,8 @@ pub struct PerspectiveMutateParams {
 ///   `emptyProperties`, `storedAsExpressions`
 /// - 404: `notFound` (no instance of the class at the URI), `batchNotFound`
 /// - 409: `alreadyExists`
-/// - 500: `failed`, `partiallyRemoved` (the store failed)
+/// - 500: `failed`, `partiallyRemoved` (the store failed), `partialEffects` (language
+///   interactions ran; repeating the mutate is unsafe)
 pub(crate) fn instance_error(error: InstanceError) -> WsRpcError {
     let (code, message) = match &error {
         InstanceError::Validation { class_name, errors } => {
@@ -161,6 +169,15 @@ pub(crate) fn instance_error(error: InstanceError) -> WsRpcError {
              written. Send the call again"
                 .to_string(),
         ),
+        InstanceError::PartialEffects { minted_ids, cause } => (
+            500,
+            format!(
+                "Language effects happened or may have happened; the mutate is not safe to repeat. \
+                 No staged graph writes were published. Minted ids: {}. Failure: {}",
+                minted_ids.join(", "),
+                serde_json::to_string(cause).unwrap_or_default()
+            ),
+        ),
         InstanceError::AlreadyExists {
             class_name,
             base_uri,
@@ -237,6 +254,21 @@ async fn mutate(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
         ));
     }
     let mut perspective = guarded_perspective(&params).await?;
+    // A write that runs a language interaction needs `expression:update`, the
+    // capability `expression.interact` checks: the interaction runs as the
+    // caller's agent. Whether one can run depends on the shapes the ops reach,
+    // so it cannot be the method's static guard — `write_runs_interactions`
+    // decides before anything is written.
+    let targets = instances::interaction_targets(&perspective, &body.ops).map_err(mutate_error)?;
+    if perspective
+        .write_runs_interactions(&targets)
+        .map_err(|e| WsRpcError::internal(format!("{e:#}")))?
+        && !ctx.session.may(&EXPRESSION_UPDATE_CAPABILITY)
+    {
+        return Err(WsRpcError::forbidden(
+            "a write that runs a language interaction needs the expression:update capability",
+        ));
+    }
     let done = instances::mutate(&mut perspective, &ctx.acts_as(), body.ops, body.batch)
         .await
         .map_err(mutate_error)?;

@@ -462,7 +462,7 @@ pub(crate) fn resolve_collection<'a, 'p>(
             item: None,
         });
     };
-    if !info.collection() && !(removing && info.relation().is_some()) {
+    if !(info.collection() || removing && info.relation().is_some()) {
         return Err(ValidationError::on(
             info,
             ValidationProblem::NotACollection,

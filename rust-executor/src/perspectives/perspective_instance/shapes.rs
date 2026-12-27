@@ -2,7 +2,7 @@
 //! and `shapes` reads them back, both against one cached registry.
 //!
 //! A class is its target class IRI. Its links are the two index links on
-//! that IRI (`rdf://type ad4m://SubjectClass`, `ad4m://shape`), its shape
+//! that IRI (`http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://SubjectClass`, `ad4m://shape`), its shape
 //! node and one node per property, as `shacl_parser::shape_links` writes
 //! them. Those are the class's *own* links (`shacl_parser::is_own_link`);
 //! any other link on the same nodes is an annotation and is never touched.
@@ -115,7 +115,7 @@ impl PerspectiveInstance {
         let mut own = own_of(ShapeNode::Class, target_class)?;
         for shape in targets_of(&own, SHAPE_PREDICATE) {
             let shape_links = own_of(ShapeNode::Shape, &shape)?;
-            for property in targets_of(&shape_links, "sh://property") {
+            for property in targets_of(&shape_links, "http://www.w3.org/ns/shacl#property") {
                 own.extend(own_of(ShapeNode::Property, &property)?);
             }
             own.extend(shape_links);
@@ -138,7 +138,7 @@ impl PerspectiveInstance {
             .query_links(
                 &EvalStop::none(),
                 None,
-                Some("rdf://type"),
+                Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
                 Some(SUBJECT_CLASS),
                 None,
                 None,
@@ -337,6 +337,7 @@ impl PerspectiveInstance {
             });
             if all_unchanged {
                 self.refuse_held_shape_uris(&shape_uris)?;
+                self.refresh_owed_type_index();
                 return Ok(RegisterResult {
                     unchanged: expected.keys().cloned().collect(),
                     written: Vec::new(),
@@ -387,6 +388,8 @@ impl PerspectiveInstance {
             // cache is keyed by what readers ask for, a class's IRI and its
             // name, and a new class of a name can change which class the name
             // reads (the least IRI).
+        } else {
+            self.refresh_owed_type_index();
         }
         self.shape_registry()?;
         for target_class in &written {
@@ -400,6 +403,22 @@ impl PerspectiveInstance {
             written,
             generation: self.shapes_generation(),
         })
+    }
+
+    /// An unchanged registration writes nothing, so no shape-own-link write
+    /// ever cleared the cache and ran `refresh_type_index`: a rebuild an
+    /// earlier install still owes — a failed scoped rebuild's pending set,
+    /// or dirt left marked — must not wait for the next real change. One
+    /// already in flight pays it: a refresh then would only widen the dirt
+    /// to every class for the rebuild's rest and queue a no-op install
+    /// behind it.
+    fn refresh_owed_type_index(&self) {
+        if self.sparql_store.type_rebuild_in_flight() {
+            return;
+        }
+        if self.sparql_store.type_index_owed() {
+            self.refresh_type_index();
+        }
     }
 
     /// [`Self::register_shapes`] for one shape given as JSON.

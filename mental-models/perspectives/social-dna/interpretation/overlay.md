@@ -30,6 +30,5 @@ Resolution (`perspective.acceptInterpretation`, `rejectInterpretation`, per inst
 
 - [interpretation/overlay/](../../../../rust-executor/src/perspectives/interpretation/overlay): [mod.rs](../../../../rust-executor/src/perspectives/interpretation/overlay/mod.rs) (`apply_with_overlay`, predicate vocabulary), [gate.rs](../../../../rust-executor/src/perspectives/interpretation/overlay/gate.rs), [write.rs](../../../../rust-executor/src/perspectives/interpretation/overlay/write.rs), [accept.rs](../../../../rust-executor/src/perspectives/interpretation/overlay/accept.rs), [classes.rs](../../../../rust-executor/src/perspectives/interpretation/overlay/classes.rs).
 - [hardwired_sdna/interpretation_overlay.json](../../../../rust-executor/src/perspectives/hardwired_sdna/interpretation_overlay.json), [interpretation_run.json](../../../../rust-executor/src/perspectives/hardwired_sdna/interpretation_run.json).
-- Design: [docs/interpretation-provenance-design.md](../../../../docs/interpretation-provenance-design.md).
 
 </details>

@@ -275,6 +275,7 @@ fn verified_outputs(
 ///
 /// A fired `stop` ends verification early; the answer is then partial, and
 /// only a caller that checks the stop may use it.
+#[cfg(test)]
 pub fn produced_by_flow(
     stop: &EvalStop,
     catalogue: &HashMap<String, SHACLFlow>,

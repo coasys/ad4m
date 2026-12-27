@@ -14,8 +14,7 @@
     "wagmi": "^1.4.7",
     "@wagmi/core": "^1.4.7",
     "web-vitals": "^2.1.0",
-    "@coasys/ad4m-connect": "*",
-    "@coasys/ad4m": "*"
+    "@coasys/ad4m": "workspace:*"
   },
   "devDependencies": {
     "vite": "^5.0.0",

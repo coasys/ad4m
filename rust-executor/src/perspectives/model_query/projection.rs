@@ -42,7 +42,7 @@ fn typed_number_literal(n: f64) -> Option<String> {
     };
     Some(format!("\"{s}\"^^<{dt}>"))
 }
-use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use crate::perspectives::sparql_store::{timestamp_literal, EvalStop, SparqlStore};
 use crate::types::LinkStatus;
 
 /// Resolve all projections for a set of parent instances.
@@ -55,10 +55,11 @@ use crate::types::LinkStatus;
 /// hydrated model instances via a recursive `execute_model_query_inner` call
 /// (one batch per projection key, eliminating TS-side round-trips). That call
 /// inherits the parent query's `link_status` and `include_unverified`.
+#[allow(clippy::too_many_arguments)] // projection resolution carries the query context plus its own inputs
 pub(super) async fn resolve_projections(
     stop: &EvalStop,
     store: &SparqlStore,
-    instances: &mut Vec<Value>,
+    instances: &mut [Value],
     projections: &HashMap<String, ProjectionInput>,
     shape: &ModelShape,
     resolver: &dyn ShapeResolver,
@@ -182,7 +183,7 @@ pub(super) async fn resolve_projections(
             None
         };
 
-        if let Some(ref pairs) = walked.as_ref().filter(|_| proj.count) {
+        if let Some(pairs) = walked.as_ref().filter(|_| proj.count) {
             for inst in instances.iter_mut() {
                 if let Some(obj) = inst.as_object_mut() {
                     let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -456,7 +457,7 @@ pub(super) fn build_projection_where_patterns(
     // records whether each property carries `resolveLanguage: "literal"` —
     // only that resolver stores deterministic `literal:*:` targets that we
     // can probe directly. Other resolvers wrap values in author-signed
-    // expression IRIs, so we fall back to `fn/parse_literal` for those.
+    // expression IRIs, so we fall back to `fn/expression_data` for those.
     let (pred_lookup, resolution_failed) = if let Some(ref target_name) = proj.target_class_name {
         match resolver.get_shape(target_name) {
             Ok(target_shape) => {
@@ -574,7 +575,7 @@ pub(super) fn build_projection_where_patterns(
                     let escaped = escape_sparql_string(val);
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) = \"{escaped}\")\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{escaped}\")\n",
                     ));
                 }
             }
@@ -585,7 +586,7 @@ pub(super) fn build_projection_where_patterns(
                     let bval = if *b { "true" } else { "false" };
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) = \"{bval}\")\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{bval}\")\n",
                     ));
                 }
             }
@@ -599,7 +600,7 @@ pub(super) fn build_projection_where_patterns(
                 } else {
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) = \"{n}\")\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{n}\")\n",
                     ));
                 }
             }
@@ -623,7 +624,7 @@ pub(super) fn build_projection_where_patterns(
                         .join(", ");
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) IN ({list}))\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) IN ({list}))\n",
                     ));
                 }
             }
@@ -647,7 +648,7 @@ pub(super) fn build_projection_where_patterns(
                         .join(", ");
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) IN ({list}))\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) IN ({list}))\n",
                     ));
                 }
             }
@@ -814,9 +815,10 @@ pub(super) fn build_projection_reifier_patterns(proj: &ProjectionInput, safe_pre
     if let Some(cond) = timestamp_cond {
         patterns.push("    ?_prj_reif <ad4m://ontology/timestamp> ?_prj_timestamp .\n".to_string());
         if let WhereCondition::String(ts) = cond {
-            let escaped = escape_sparql_string(ts);
+            // By instant: the stored time is an `xsd:dateTime`.
             patterns.push(format!(
-                "    FILTER(STR(?_prj_timestamp) = \"{escaped}\")\n"
+                "    FILTER(?_prj_timestamp = {})\n",
+                timestamp_literal(ts)
             ));
         }
     }

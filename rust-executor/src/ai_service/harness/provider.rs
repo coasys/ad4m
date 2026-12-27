@@ -41,22 +41,17 @@ use std::sync::Arc;
 /// name has an explicit entry, so a new `#[tool]` method added without a
 /// matching table row fails the test — the default never masks silent
 /// drift on the write side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SideEffect {
     /// Read-only tool — safe for a class-scoped interpretation pass to
     /// call at will. `query_*`, `get_*`, `list_*`, `find_*`, `search_*`,
     /// class introspection, model reads.
+    #[default]
     Read,
     /// Write / mutation / side-effect creator. Blocked from the harness
     /// read-only cut; only the propose-* wrappers can enqueue mutations,
     /// which then drain through `apply_with_overlay`.
     Write,
-}
-
-impl Default for SideEffect {
-    fn default() -> Self {
-        Self::Read
-    }
 }
 
 /// LLM-facing description of one tool. The three schema fields map 1-to-1
@@ -378,6 +373,10 @@ impl<T> HintBuffer<T> {
 
     pub fn len(&self) -> usize {
         self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
     }
 }
 

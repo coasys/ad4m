@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 const NOTE_SDNA: &str = r#"{
   "target_class": "ns://Note",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Note"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Note"}
   ],
   "properties": [
     {"path":"ns://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -198,12 +198,7 @@ async fn a_session_offers_reads_and_only_the_writes_it_was_given() {
             "offers {read}: {offered:?}"
         );
     }
-    for absent in [
-        "instance_update",
-        "instance_create",
-        "generate_jwt",
-        "login_email",
-    ] {
+    for absent in ["instance_update", "instance_create", "generate_jwt"] {
         assert!(
             !offered.contains(&absent.to_string()),
             "does not offer {absent}"

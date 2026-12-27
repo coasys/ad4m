@@ -5,7 +5,7 @@
 //! The store records each write under the write generation it ends, in
 //! [`WriteLog`]. A write that only added links records them as
 //! [`AddedLink`]s; any other write (a removal, a link written again over
-//! its own reifier, a clear or reload, a repair) records [`WriteDelta::Other`].
+//! its own reifier, a clear, a repair) records [`WriteDelta::Other`].
 //! [`WriteLog::additions_since`] answers the links added after a generation,
 //! or `None` when a write in between was not additions only, or when the log
 //! no longer reaches back that far: the reader must then read everything
@@ -235,8 +235,8 @@ mod tests {
     }
 
     /// Each store write logs what it did: adding new links logs them; a
-    /// removal, a link written again, a diff with removals and a clear (or a
-    /// reload, which starts with one) log `Other`.
+    /// removal, a link written again, a diff with removals and a clear log
+    /// `Other`.
     #[test]
     fn each_store_write_logs_what_it_did() {
         use crate::agent::signatures::TestSigner;
@@ -261,7 +261,7 @@ mod tests {
                 status: Some(LinkStatus::Shared),
             }
         };
-        let links: Vec<LinkExpression> = (0..7).map(make).collect();
+        let links: Vec<LinkExpression> = (0..6).map(make).collect();
         let make = |i: usize| links[i].clone();
         let store = SparqlStore::new(None).unwrap();
         let g = |s: &SparqlStore| s.write_generation();
@@ -291,12 +291,12 @@ mod tests {
         assert_eq!(since(&store, before), None, "a diff with a removal");
 
         let before = g(&store);
-        store.reload(vec![make(5)]).unwrap();
-        assert_eq!(since(&store, before), None, "a reload");
-        let after_reload = g(&store);
-        store.add_link(&make(6)).unwrap();
+        store.clear().unwrap();
+        assert_eq!(since(&store, before), None, "a clear");
+        let after_clear = g(&store);
+        store.add_link(&make(5)).unwrap();
         assert_eq!(
-            since(&store, after_reload).map(|l| l.len()),
+            since(&store, after_clear).map(|l| l.len()),
             Some(1),
             "additions after it are logged again"
         );

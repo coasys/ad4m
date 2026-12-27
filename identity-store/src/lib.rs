@@ -10,8 +10,10 @@
 //! `identity-store/AGENTS.md`). It can withhold an event, never forge one: every client checks
 //! the events' own signatures again. Of inbox messages and records it keeps only ciphertext.
 //!
-//! The store has no brake buckets, vouching notes or sign-up pairing yet:
-//! see [`log::admit_new_log`] for where the brake attaches.
+//! A new log is admitted by a vouching token the store redeems at the identity services
+//! (`vouch.rs`, table `notes`) or, where no token is required, by a proof of work. The store has
+//! no brake buckets or sign-up pairing yet: see [`log::admit_new_log`] for where the brake
+//! attaches.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -33,6 +35,8 @@ pub mod private;
 pub mod request;
 pub mod request_box;
 pub mod routes;
+pub mod transfer;
+pub mod vouch;
 
 pub use error::ApiError;
 pub use head::StoreKey;
@@ -79,11 +83,25 @@ pub struct Settings {
     /// at most this, and the whole fold at most twice this. An append past either is
     /// `400 log-too-large`, unless all its events are `rotate`s (the recovery from a stolen
     /// master is never refused by it). A thief can pad the live part to the budget; after the
-    /// owner rotates and revokes the thief's keys, the live part drops and the owner appends
+    /// owner revokes the thief's keys (a rotation only unlinks, which keeps a record live), the live part drops and the owner appends
     /// again, up to the whole-fold bound. A log stolen and padded twice can reach that bound
     /// and stays full. It bounds what a miss in the held folds costs (the parse and hashing of
     /// one log) and keeps every log within it holdable.
     pub log_fold_bytes: usize,
+    /// `IDENTITY_SERVICES`: the base URL of the identity services of the universe (`runtime.info.network`'s
+    /// `identityServices`; no path). The store redeems vouching tokens at
+    /// `{IDENTITY_SERVICES}/api/vouch/redeem` and reads the note-signing key at
+    /// `{IDENTITY_SERVICES}/api/vouch/key`. None: a token gets `503 vouch-unavailable`.
+    pub identity_services: Option<String>,
+    /// `VOUCH_CREDENTIAL` (or the file `VOUCH_CREDENTIAL_FILE`): the store's own bearer at the
+    /// vouching service. Never logged.
+    pub vouch_credential: Option<vouch::Credential>,
+    /// `VOUCH_KEYS`: comma-separated multikeys of the vouching keys whose notes the store takes
+    /// and reads as `vouched`. Empty: the store takes the key the service answers at `GET /key`.
+    pub vouch_keys: Vec<String>,
+    /// `VOUCH_REQUIRED`: a new log needs a vouching token (`403 vouch-required` without one; a
+    /// proof of work does not replace it). Off: a proof of work (or none, with no brake) admits.
+    pub vouch_required: bool,
 }
 
 impl Default for Settings {
@@ -96,19 +114,22 @@ impl Default for Settings {
             identity_refill_s: 60,
             held_log_bytes: DEFAULT_HELD_LOG_BYTES,
             log_fold_bytes: DEFAULT_LOG_FOLD_BYTES,
+            identity_services: None,
+            vouch_credential: None,
+            vouch_keys: Vec::new(),
+            vouch_required: false,
         }
     }
 }
 
-/// The default of [`Settings::held_log_bytes`]: 256 MiB, about 670 000 events of the costliest
-/// common kind (a rotation, about 400 B held; `tests/held_memory.rs`), so a full log of
+/// The default of [`Settings::held_log_bytes`]: 256 MiB, about 600 000 events of the costliest
+/// common kind (a rotation, about 430 B held; `tests/held_memory.rs`), so a full log of
 /// rotations (`log::MAX_LOG_EVENTS`) takes under 3 % of it.
 pub const DEFAULT_HELD_LOG_BYTES: usize = 256 << 20;
 
 /// The default of [`Settings::log_fold_bytes`]: 16 MiB. A full log of rotations
-/// (`log::MAX_LOG_EVENTS`, the costliest common kind) takes about 6.5 MB, so no ordinary log
-/// comes near it; what reaches it is a log padded on purpose (a `scope` may name its actions
-/// many times over). The held folds' default bound holds 8 logs at the whole-fold bound
+/// (`log::MAX_LOG_EVENTS`, the costliest common kind) takes about 4.9 MB, so no ordinary log
+/// comes near it. The held folds' default bound holds 8 logs at the whole-fold bound
 /// (32 MiB each).
 pub const DEFAULT_LOG_FOLD_BYTES: usize = 16 << 20;
 
@@ -122,6 +143,19 @@ impl Settings {
                  fold to twice LOG_FOLD_BYTES and must fit in the held folds",
                 self.held_log_bytes, self.log_fold_bytes
             ));
+        }
+        if self.vouch_required && self.identity_services.is_none() {
+            return Err(
+                "VOUCH_REQUIRED needs IDENTITY_SERVICES: a token can only be redeemed there"
+                    .to_string(),
+            );
+        }
+        if let Some(bad) = self
+            .vouch_keys
+            .iter()
+            .find(|k| !ad4m_identity_core::is_ed25519_multikey(k))
+        {
+            return Err(format!("VOUCH_KEYS: {bad} is no Ed25519 multikey"));
         }
         Ok(())
     }
@@ -150,6 +184,10 @@ pub struct Store {
     started_at: u64,
     waits: Mutex<Waits>,
     fault: AtomicU8,
+    /// The client of the vouching service.
+    http: reqwest::Client,
+    /// The vouching key fetched from the service (`vouch.rs`), when `VOUCH_KEYS` lists none.
+    service_key: Mutex<Option<String>>,
     /// Run once by [`Store::checked`].
     #[cfg(test)]
     after_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -167,6 +205,8 @@ impl Store {
             started_at,
             waits: Mutex::new(Waits::default()),
             fault: AtomicU8::new(Fault::None as u8),
+            http: vouch::client(),
+            service_key: Mutex::new(None),
             #[cfg(test)]
             after_check: Mutex::new(None),
         })

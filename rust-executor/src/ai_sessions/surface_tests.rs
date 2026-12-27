@@ -115,14 +115,14 @@ async fn a_turn_reaches_only_what_session_and_caller_share() {
 }
 
 /// The tools that answer before a caller is authenticated, less the two that only read:
-/// what is left logs in, signs up, asks for a capability or mints a token.
+/// what is left asks for a capability or mints a token.
 fn session_opening_tools() -> Vec<&'static str> {
     let opening: Vec<&str> = crate::mcp::tools::AUTH_TOOLS
         .iter()
         .copied()
         .filter(|tool| !["get_documentation", "auth_status"].contains(tool))
         .collect();
-    assert_eq!(opening.len(), 6, "{opening:?}");
+    assert_eq!(opening.len(), 2, "{opening:?}");
     opening
 }
 
@@ -707,7 +707,7 @@ fn note_shape() -> String {
         "target_class": "attack://Note",
         "constructor_actions": [{
             "action": "addLink", "source": "this",
-            "predicate": "rdf://type", "target": "attack://Note",
+            "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "attack://Note",
         }],
         "properties": [
             {

@@ -324,7 +324,7 @@ fn exists_guarded_members() -> String {
 /// The same subjects by the join form: a valid reifier of the link.
 const JOINED_MEMBERS: &str = "SELECT DISTINCT ?s WHERE { ?s <sg://member> ?o . \
      ?_r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?s <sg://member> ?o )>> . \
-     ?_r <ad4m://ontology/proofValid> \"true\" . }";
+     ?_r <ad4m://ontology/proofValid> true . }";
 
 /// The rows `query` gives on `store`, sorted.
 fn member_rows(store: &SparqlStore, query: &str) -> Vec<String> {

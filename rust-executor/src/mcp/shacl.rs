@@ -14,7 +14,7 @@ use crate::types::LinkStatus;
 ///
 /// Contains enough information to construct SPARQL subscription queries
 /// and generate dynamic MCP tools without hardcoding type-specific predicates.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShaclClass {
     /// Class name (e.g., "Channel", "Message", "Task")
     pub name: String,
@@ -24,27 +24,27 @@ pub struct ShaclClass {
     pub properties: Vec<ShaclProperty>,
     /// The SHACL shape URI (the target of the class's `ad4m://shape` link)
     pub shape_uri: Option<String>,
-    /// All predicate URIs used by this class's properties (derived from sh://path).
+    /// All predicate URIs used by this class's properties (derived from http://www.w3.org/ns/shacl#path).
     /// Useful for constructing targeted subscription queries.
     pub all_predicates: Vec<String>,
 }
 
 /// A property on a SHACL subject class
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShaclProperty {
     /// Property name (e.g., "name", "content", "status")
     pub name: String,
     /// Whether this is a collection (max_count > 1) or a scalar property
     pub is_collection: bool,
-    /// The predicate URI used in links for this property (from sh://path)
+    /// The predicate URI used in links for this property (from http://www.w3.org/ns/shacl#path)
     pub predicate: Option<String>,
-    /// SHACL datatype constraint (e.g., "xsd://string", "xsd://dateTime")
+    /// SHACL datatype constraint (e.g., "http://www.w3.org/2001/XMLSchema#string", "http://www.w3.org/2001/XMLSchema#dateTime")
     pub datatype: Option<String>,
-    /// Minimum cardinality (sh://minCount)
+    /// Minimum cardinality (http://www.w3.org/ns/shacl#minCount)
     pub min_count: Option<u32>,
-    /// Maximum cardinality (sh://maxCount)
+    /// Maximum cardinality (http://www.w3.org/ns/shacl#maxCount)
     pub max_count: Option<u32>,
-    /// Node kind (e.g., "sh://IRI", "sh://Literal")
+    /// Node kind (e.g., "http://www.w3.org/ns/shacl#IRI", "http://www.w3.org/ns/shacl#Literal")
     pub node_kind: Option<String>,
     /// Pre-computed getter expression for reading this property/relation.
     /// For relations with a target model, this encodes conformance filtering.
@@ -55,7 +55,7 @@ pub struct ShaclProperty {
     /// Sole selector of storage mode (`ad4m://resolveLanguage`):
     ///   - `None`             → deterministic typed literal (fast path).
     ///   - `Some("literal")`  → signed envelope on the built-in literal
-    ///                          language.
+    ///     language.
     ///   - `Some(<addr>)`     → expression on that custom language.
     pub resolve_language: Option<String>,
     /// Natural-language hint describing this property (or relation's) meaning.
@@ -104,7 +104,8 @@ impl ShaclProperty {
     /// Human-readable type description for tool documentation
     pub fn type_description(&self) -> String {
         let base = if let Some(ref dt) = self.datatype {
-            dt.replace("xsd://", "").replace("xsd:", "")
+            dt.replace("http://www.w3.org/2001/XMLSchema#", "")
+                .replace("xsd:", "")
         } else if let Some(ref nk) = self.node_kind {
             if nk.contains("IRI") {
                 "URI reference".to_string()
@@ -175,7 +176,7 @@ fn shape_to_shacl_class(class_name: &str, shape: &ModelShape) -> ShaclClass {
             let datatype = p.datatype.clone();
             let is_collection = p.is_collection;
             let node_kind = if shape.include_relations.iter().any(|r| r.name == p.name) {
-                Some("sh://IRI".to_string())
+                Some("http://www.w3.org/ns/shacl#IRI".to_string())
             } else {
                 None
             };
@@ -244,7 +245,7 @@ pub(crate) static LOCAL_LOOKUP_FAILS_FOR: std::sync::Mutex<Option<String>> =
 fn shape_for_locality(
     perspective: &PerspectiveInstance,
     class_name: &str,
-) -> Result<Option<std::sync::Arc<ModelShape>>, deno_core::error::AnyError> {
+) -> Result<Option<std::sync::Arc<ModelShape>>, anyhow::Error> {
     #[cfg(test)]
     if LOCAL_LOOKUP_FAILS_FOR
         .lock()

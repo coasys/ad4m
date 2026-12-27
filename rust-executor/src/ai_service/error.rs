@@ -9,7 +9,6 @@ pub enum AIServiceError {
     ServiceNotInitialized,
     #[allow(dead_code)]
     LockError,
-    CrazyError(String),
     /// Eight utterances already wait on this stream. This audio was not queued.
     UtteranceQueueFull,
     /// The worker is gone, so the stream accepted nothing more.
@@ -41,7 +40,7 @@ impl fmt::Display for AIServiceError {
             AIServiceError::ServiceNotInitialized => write!(f, "Service not initialized"),
             AIServiceError::LockError => write!(f, "Lock error"),
             AIServiceError::StreamNotFound => write!(f, "Transcription stream not found"),
-            AIServiceError::CrazyError(msg) => write!(f, "Something crazy happened: {}", msg),
+
             AIServiceError::UtteranceQueueFull => write!(
                 f,
                 "The utterance queue of this stream is full. This audio was not accepted."

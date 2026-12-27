@@ -22,8 +22,8 @@ use ad4m_identity_core::record::{
 };
 use ad4m_identity_core::REQUEST_DOMAIN;
 use ad4m_identity_core::{
-    commitment, did_of, encode_x25519_multikey, fold, signing_bytes, BotScope, DeviceKey, Event,
-    KelChain, KelPolicy, KeyLife, Op,
+    commitment, did_of, encode_x25519_multikey, fold, signing_bytes, DeviceKey, Event, KelChain,
+    KelPolicy, KeyLife, Op,
 };
 use ad4m_identity_core::{x25519_secret_of_ed25519, X25519Secret};
 use ad4m_ldk::identity::{AgentRecord, RequestBody, SignedRequest};
@@ -288,7 +288,6 @@ impl Person {
         &mut self,
         kind: OfferKind,
         bound: Option<String>,
-        bot: Option<BotScope>,
         expires: u64,
     ) -> (SignedOffer, [u8; 32]) {
         self.offers += 1;
@@ -302,7 +301,6 @@ impl Person {
             commit: offer_commit(&s),
             expires,
             device_key: bound,
-            bot,
         };
         let signed = sign_offer(offer, self.signed_by(), &self.current_master()).unwrap();
         (signed, s)
@@ -336,9 +334,9 @@ impl Person {
     }
 
     /// The `rotate` to the next master (not pushed).
-    pub fn rotate(&self, revoke: &[&str]) -> Event {
+    pub fn rotate(&self, unlink: &[&str]) -> Event {
         let n = self.n + 1;
-        let ids: Vec<String> = revoke.iter().map(|s| s.to_string()).collect();
+        let ids: Vec<String> = unlink.iter().map(|s| s.to_string()).collect();
         build::rotate(
             &self.chain,
             &self.master(n),
@@ -586,7 +584,10 @@ impl Person {
                 address: None,
                 runs_executor: true,
                 holds_master: HoldsMaster::Yes,
+                master_index: None,
+                vault: None,
                 operator: None,
+                holder_fact: None,
             },
         );
         seal_record(

@@ -4,7 +4,7 @@ export default {
   testTimeout: 200000,
   setupFiles: ["../jest-setup.ts"],
   transform: {
-    '^.+\\.tsx?$': 'ts-jest',
+    '^.+\\.tsx?$': ['ts-jest', { tsconfig: '<rootDir>/../tsconfig.jest.json' }],
     '^.+\\.jsx?$': ['ts-jest', { tsconfig: { allowJs: true } }],
   },
   transformIgnorePatterns: [
