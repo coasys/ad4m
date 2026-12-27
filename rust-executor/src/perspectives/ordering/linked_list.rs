@@ -324,6 +324,16 @@ impl OrderingStrategy for LinkedListStrategy {
             previous = item.clone();
         }
 
+        // The comparison above reads the order as it was before this save. The new entries
+        // can move a member whose own entry was kept: one that shares its `after` with
+        // another member goes behind the newer of the two. So read back what the save
+        // produces, and write the whole chain when it is not the order asked for.
+        let mut after_save = current_ordering.to_vec();
+        after_save.extend(add.iter().cloned());
+        if self.reconstruct(&projected_members, &after_save) != desired_items {
+            add = self.generate_full(&desired_items, predicate, agent_did, now_ms);
+        }
+
         OrderingDiff { add }
     }
 

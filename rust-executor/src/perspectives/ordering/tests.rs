@@ -513,6 +513,77 @@ fn an_item_named_twice_counts_at_its_last_position() {
     assert_eq!(s().reconstruct(&members, &all), names(&["b", "a", "c"]));
 }
 
+/// A kept entry can read at another place once the save's new entries are there: `d` keeps
+/// `after: c`, and `b`, now also after `c`, does not take `a` with it.
+#[test]
+fn a_save_that_would_read_back_in_another_order_writes_the_whole_chain() {
+    let names = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let members: Vec<(String, String)> = names(&["a", "b", "c", "d"])
+        .into_iter()
+        .map(|t| (t, "2026-09-01T00:00:00.000Z".to_string()))
+        .collect();
+    let stored = vec![
+        entry("a", LIST_HEAD, &make_pid(1_000, 0, "did:x")),
+        entry("b", LIST_HEAD, &make_pid(1_000, 1, "did:x")),
+        entry("d", "c", &make_pid(1_000, 2, "did:x")),
+        entry("c", "d", &make_pid(1_000, 3, "did:x")),
+    ];
+    let desired = names(&["c", "b", "a", "d"]);
+    let mut all = stored.clone();
+    all.extend(
+        s().diff(&stored, &members, &desired, PRED, "did:x", 2_000)
+            .add,
+    );
+    assert_eq!(s().reconstruct(&members, &all), desired);
+}
+
+/// Whatever is stored (forks, loops, entries of removed members, members without an entry),
+/// a save reads back in the order asked for. The seed is fixed, so a failure repeats.
+#[test]
+fn any_save_over_any_entries_reads_back_in_the_order_asked_for() {
+    let mut state: u64 = 0x2348_0001_2348_0001;
+    let mut next = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    for round in 0..5_000 {
+        let names: Vec<String> = (0..7).map(|n| format!("m{n}")).collect();
+        let stored: Vec<OrderingEntry> = (0..next(12))
+            .map(|n| {
+                let after = match next(8) {
+                    7 => LIST_HEAD.to_string(),
+                    k => names[k % 7].clone(),
+                };
+                let pid = make_pid(1_000 + next(4) as u64, n as u64, "did:x");
+                entry(&names[next(7)], &after, &pid)
+            })
+            .collect();
+        // Some of the seven are members, in a random order.
+        let mut desired = names.clone();
+        for i in (1..desired.len()).rev() {
+            desired.swap(i, next(i + 1));
+        }
+        desired.truncate(1 + next(7));
+        let members: Vec<(String, String)> = desired
+            .iter()
+            .map(|t| (t.clone(), format!("2026-09-01T00:00:00.00{}Z", next(3))))
+            .collect();
+
+        let mut all = stored.clone();
+        all.extend(
+            s().diff(&stored, &members, &desired, PRED, "did:x", 2_000)
+                .add,
+        );
+        assert_eq!(
+            s().reconstruct(&members, &all),
+            desired,
+            "round {round}, stored {stored:?}"
+        );
+    }
+}
+
 #[test]
 fn diff_of_an_unchanged_array_writes_nothing() {
     let ordering = s().generate_full(&["a".into(), "b".into(), "c".into()], PRED, "did:x", 1_000);
