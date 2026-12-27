@@ -109,15 +109,20 @@ const NEWEST_RECORD_WINDOW: u32 = 64;
 
 /// The newest private record of the app entry type `entry_index` of this zome on the source
 /// chain, or `None` when there is none. It returns the record a full descending query would
-/// put first. It reads a window of sequence numbers back from the chain head and doubles the
-/// window until the window holds a record or reaches the chain start, so the cost follows the
-/// distance to the newest record and not the length of the chain.
+/// put first. Call it before the call writes a record of this type: Holochain puts the records
+/// of the current call after the flushed ones, so after such a write a full query and this
+/// function can disagree. It reads a window of sequence numbers back from the chain head and
+/// doubles the window until the window holds a record or reaches the chain start, so the cost
+/// follows the distance to the newest record and not the length of the chain. Each round reads
+/// only the part older than the round before, so no action is read twice and a chain without
+/// the record costs one full scan, as before.
 pub fn newest_private_record(entry_index: u8) -> ExternResult<Option<Record>> {
     let head_seq = agent_info()?.chain_head.1;
     let mut window = NEWEST_RECORD_WINDOW;
+    // The first end bound stays open: it keeps records of this call that the head may not count.
+    let mut end = u32::MAX;
     loop {
         let start = head_seq.saturating_sub(window);
-        // The end bound stays open: it keeps records of this call that the head may not count.
         let records = query(
             QueryFilter::new()
                 .entry_type(EntryType::App(AppEntryDef {
@@ -125,7 +130,7 @@ pub fn newest_private_record(entry_index: u8) -> ExternResult<Option<Record>> {
                     zome_index: 0.into(),
                     visibility: EntryVisibility::Private,
                 }))
-                .sequence_range(ChainQueryFilterRange::ActionSeqRange(start, u32::MAX))
+                .sequence_range(ChainQueryFilterRange::ActionSeqRange(start, end))
                 .include_entries(true)
                 .descending(),
         )?;
@@ -135,6 +140,7 @@ pub fn newest_private_record(entry_index: u8) -> ExternResult<Option<Record>> {
         if start == 0 {
             return Ok(None);
         }
+        end = start - 1;
         window = window.saturating_mul(2);
     }
 }
