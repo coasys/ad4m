@@ -8,6 +8,11 @@ export type RuntimeInfo = { ad4mExecutorVersion: string,
  */
 ad4mExecutorCommit: string | null, isInitialized: boolean, isUnlocked: boolean, 
 /**
+ * Optional executor features a client can test for, e.g. `hostingAutoPayout`
+ * (the `hosting.payout*` RPCs).
+ */
+features: Array<string>, 
+/**
  * The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
  * `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
  * `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `unytBootstrapUrl`,
