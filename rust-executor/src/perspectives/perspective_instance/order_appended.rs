@@ -2,8 +2,9 @@
 
 use super::PerspectiveInstance;
 use crate::agent::AgentContext;
-use crate::types::LinkStatus;
+use crate::types::{DecoratedLinkExpression, LinkStatus};
 use anyhow::Error as AnyError;
+use std::collections::{HashMap, HashSet};
 
 impl PerspectiveInstance {
     /// Write the ordering entry for `added` members just appended to `source`'s `predicate`
@@ -32,6 +33,51 @@ impl PerspectiveInstance {
         )
         .await
     }
+}
+
+/// Members an append that stores its entries as `status` may chain onto.
+///
+/// Each item is `(target, timestamp)`. A Shared append leaves out a member
+/// whose counting links (`proof.valid == Some(true)`) are all
+/// [`LinkStatus::Local`]: peers receive the new entry and never that member,
+/// so `after` must not name it. A member that also has a Shared counting link
+/// stays, once. A Local append keeps every link, in the order they were given.
+pub(crate) fn members_for_append(
+    links: &[DecoratedLinkExpression],
+    status: &LinkStatus,
+) -> Vec<(String, String)> {
+    if *status != LinkStatus::Shared {
+        return links
+            .iter()
+            .map(|link| (link.data.target.clone(), link.timestamp.clone()))
+            .collect();
+    }
+    let mut on_chain: HashMap<&str, bool> = HashMap::new();
+    for link in links {
+        if !link.counts() {
+            continue;
+        }
+        let shared = link.status.as_ref() != Some(&LinkStatus::Local);
+        on_chain
+            .entry(link.data.target.as_str())
+            .and_modify(|flag| *flag |= shared)
+            .or_insert(shared);
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for link in links {
+        if !on_chain
+            .get(link.data.target.as_str())
+            .copied()
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if seen.insert(link.data.target.as_str()) {
+            out.push((link.data.target.clone(), link.timestamp.clone()));
+        }
+    }
+    out
 }
 
 /// The order of a collection after an append: the members in the order the ordering entries

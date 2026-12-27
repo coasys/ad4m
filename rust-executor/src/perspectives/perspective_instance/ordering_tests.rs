@@ -355,7 +355,15 @@ async fn an_append_after_a_raw_member_stays_reachable_from_the_head() {
     let at = chrono::DateTime::parse_from_rfc3339("2099-06-01T00:00:00.000Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
-    store_counted_link(&perspective, &signer, parent, "we://children", "we://z", at);
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://z",
+        LinkStatus::Shared,
+        at,
+    );
 
     for child in ["we://b", "we://a"] {
         add_ordered_member(&mut perspective, parent, child).await;
@@ -386,12 +394,204 @@ async fn an_append_after_a_raw_member_stays_reachable_from_the_head() {
     );
 }
 
+/// A Local member `l` and a Shared member `s` are already stored on the
+/// ordered relation. A Shared `add*` of `n` must not publish an ordering
+/// entry whose `after` is `l`: peers receive that entry and never `l`.
+/// The Shared chain from the head is `s` then `n`, and `l` is not on it.
+#[tokio::test]
+async fn a_shared_add_leaves_a_local_member_out_of_the_chain() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/shared-add-skips-local";
+    create_ordered_parent(&mut perspective, parent).await;
+    for child in ["we://l", "we://s", "we://n"] {
+        create_ordered_child(&mut perspective, child).await;
+    }
+    let signer = TestSigner::generate();
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://s",
+        LinkStatus::Shared,
+        at("2020-01-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://l",
+        LinkStatus::Local,
+        at("2020-01-02T00:00:00.000Z"),
+    );
+    assert_counting(&perspective, parent, "we://s", LinkStatus::Shared).await;
+    assert_counting(&perspective, parent, "we://l", LinkStatus::Local).await;
+
+    add_ordered_member(&mut perspective, parent, "we://n").await;
+
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let (entry, status) = entry_for(&links, "we://n");
+    assert_ne!(
+        entry.after.as_deref(),
+        Some("we://l"),
+        "a Shared add must not name the Local member as after: {links:?}"
+    );
+    assert_eq!(
+        status,
+        &Some(LinkStatus::Shared),
+        "the entry a Shared add publishes is Shared"
+    );
+    let chain = shared_chain(&links);
+    assert_eq!(
+        chain,
+        vec!["we://s".to_string(), "we://n".to_string()],
+        "the Shared chain from the head is s then n, links {links:?}"
+    );
+    assert!(
+        !chain.iter().any(|item| item == "we://l"),
+        "l is not in the Shared chain: {chain:?}"
+    );
+}
+
+/// A member that has a counting Local link and a counting Shared link stays
+/// on the Shared chain. A Local-only member still does not: `n` follows `m`,
+/// and `l` is not on the chain.
+#[tokio::test]
+async fn a_shared_add_keeps_a_member_that_also_has_a_shared_link() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/shared-add-keeps-mixed";
+    create_ordered_parent(&mut perspective, parent).await;
+    for child in ["we://m", "we://l", "we://n"] {
+        create_ordered_child(&mut perspective, child).await;
+    }
+    let signer = TestSigner::generate();
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://m",
+        LinkStatus::Local,
+        at("2020-02-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://m",
+        LinkStatus::Shared,
+        at("2020-02-02T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://l",
+        LinkStatus::Local,
+        at("2020-02-03T00:00:00.000Z"),
+    );
+    assert_counting(&perspective, parent, "we://m", LinkStatus::Local).await;
+    assert_counting(&perspective, parent, "we://m", LinkStatus::Shared).await;
+    assert_counting(&perspective, parent, "we://l", LinkStatus::Local).await;
+
+    add_ordered_member(&mut perspective, parent, "we://n").await;
+
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let chain = shared_chain(&links);
+    assert!(
+        chain.iter().any(|item| item == "we://m"),
+        "a member with a Shared link stays in the chain: {chain:?} links {links:?}"
+    );
+    assert_eq!(
+        chain,
+        vec!["we://m".to_string(), "we://n".to_string()],
+        "the Shared chain is the mixed member then n, links {links:?}"
+    );
+    assert!(
+        !chain.iter().any(|item| item == "we://l"),
+        "the Local-only member is not in the Shared chain: {chain:?}"
+    );
+    let (entry, _) = entry_for(&links, "we://n");
+    assert_ne!(
+        entry.after.as_deref(),
+        Some("we://l"),
+        "a Shared add must not name the Local-only member as after"
+    );
+}
+
+/// A Local add chains on every member, including a Local one. `l` is Local,
+/// `s` is Shared, and the Local add of `n` places `n` after `l` as well.
+#[tokio::test]
+async fn a_local_add_chains_after_a_local_member_too() {
+    let mut perspective = ordered_collection_perspective_with(true).await;
+    let parent = "we://parent/local-add-keeps-all";
+    create_ordered_parent(&mut perspective, parent).await;
+    for child in ["we://l", "we://s", "we://n"] {
+        create_ordered_child(&mut perspective, child).await;
+    }
+    let signer = TestSigner::generate();
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://s",
+        LinkStatus::Shared,
+        at("2020-03-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://l",
+        LinkStatus::Local,
+        at("2020-03-02T00:00:00.000Z"),
+    );
+
+    add_ordered_member(&mut perspective, parent, "we://n").await;
+
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let chain = chain_of(&links, |_| true);
+    let l_at = chain
+        .iter()
+        .position(|item| item == "we://l")
+        .unwrap_or_else(|| panic!("a Local add keeps l: {chain:?} links {links:?}"));
+    let n_at = chain
+        .iter()
+        .position(|item| item == "we://n")
+        .unwrap_or_else(|| panic!("a Local add places n: {chain:?}"));
+    assert!(
+        chain.iter().any(|item| item == "we://s"),
+        "a Local add keeps the Shared member: {chain:?}"
+    );
+    assert!(l_at < n_at, "Local n chains after l: {chain:?}");
+    assert_eq!(chain.last().map(String::as_str), Some("we://n"));
+    let (entry, status) = entry_for(&links, "we://n");
+    assert_eq!(status, &Some(LinkStatus::Local), "{entry:?}");
+    assert_eq!(
+        member_status(&perspective, parent, "we://n").await,
+        Some(LinkStatus::Local),
+        "a local collection writes a Local membership link"
+    );
+}
+
+fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
 fn store_counted_link(
     perspective: &PerspectiveInstance,
     signer: &TestSigner,
     source: &str,
     predicate: &str,
     target: &str,
+    status: LinkStatus,
     at: chrono::DateTime<chrono::Utc>,
 ) {
     let mut link: LinkExpression = signer
@@ -405,11 +605,139 @@ fn store_counted_link(
             at,
         )
         .into();
-    link.status = Some(LinkStatus::Shared);
+    link.status = Some(status);
     perspective
         .sparql_store
         .add_link(&link)
         .unwrap_or_else(|e| panic!("store {predicate} {target}: {e}"));
+}
+
+async fn assert_counting(
+    perspective: &PerspectiveInstance,
+    parent: &str,
+    target: &str,
+    status: LinkStatus,
+) {
+    let found = perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some("we://children".to_string()),
+            target: Some(target.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("member links")
+        .into_iter()
+        .any(|link| link.counts() && link.status == Some(status.clone()));
+    assert!(
+        found,
+        "expected a counting {status:?} link {parent} -> {target}"
+    );
+}
+
+async fn member_status(
+    perspective: &PerspectiveInstance,
+    parent: &str,
+    target: &str,
+) -> Option<LinkStatus> {
+    perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some("we://children".to_string()),
+            target: Some(target.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("member link")
+        .into_iter()
+        .find_map(|link| link.status)
+}
+
+async fn ordering_links_with_status(
+    perspective: &PerspectiveInstance,
+    parent: &str,
+) -> Vec<(
+    crate::perspectives::ordering::OrderingEntry,
+    Option<LinkStatus>,
+)> {
+    perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some(crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("order links")
+        .into_iter()
+        .filter_map(|link| {
+            let entry = crate::perspectives::ordering::parse_ordering_entries(
+                std::slice::from_ref(&link.data.target),
+                "we://children",
+            )
+            .into_iter()
+            .next()?;
+            Some((entry, link.status))
+        })
+        .collect()
+}
+
+fn entry_for<'a>(
+    links: &'a [(
+        crate::perspectives::ordering::OrderingEntry,
+        Option<LinkStatus>,
+    )],
+    item: &str,
+) -> &'a (
+    crate::perspectives::ordering::OrderingEntry,
+    Option<LinkStatus>,
+) {
+    use crate::perspectives::ordering::LIST_HEAD;
+    links
+        .iter()
+        .filter(|(entry, _)| entry.item == item)
+        .max_by(|left, right| {
+            let left_key = (
+                left.0.pid.as_str(),
+                left.0.after.as_deref().unwrap_or(LIST_HEAD),
+            );
+            let right_key = (
+                right.0.pid.as_str(),
+                right.0.after.as_deref().unwrap_or(LIST_HEAD),
+            );
+            left_key.cmp(&right_key)
+        })
+        .unwrap_or_else(|| panic!("no ordering entry for {item}: {links:?}"))
+}
+
+/// The chain from the head over the entries `include` keeps. Every item those
+/// entries name is a member of the walk, so a Local member that received a
+/// Shared entry shows up here.
+fn chain_of(
+    links: &[(
+        crate::perspectives::ordering::OrderingEntry,
+        Option<LinkStatus>,
+    )],
+    include: impl Fn(Option<&LinkStatus>) -> bool,
+) -> Vec<String> {
+    let entries: Vec<_> = links
+        .iter()
+        .filter(|(_, status)| include(status.as_ref()))
+        .map(|(entry, _)| entry.clone())
+        .collect();
+    let mut members: Vec<String> = entries.iter().map(|entry| entry.item.clone()).collect();
+    members.sort();
+    members.dedup();
+    chain_from_head(&entries, &members)
+        .unwrap_or_else(|why| panic!("ordering entries are not a chain from the head: {why}"))
+}
+
+fn shared_chain(
+    links: &[(
+        crate::perspectives::ordering::OrderingEntry,
+        Option<LinkStatus>,
+    )],
+) -> Vec<String> {
+    chain_of(links, |status| status != Some(&LinkStatus::Local))
 }
 
 async fn member_pairs(perspective: &PerspectiveInstance, parent: &str) -> Vec<(String, String)> {
@@ -428,6 +756,12 @@ async fn member_pairs(perspective: &PerspectiveInstance, parent: &str) -> Vec<(S
 }
 
 async fn ordered_collection_perspective() -> PerspectiveInstance {
+    ordered_collection_perspective_with(false).await
+}
+
+/// `local_children` declares the `children` relation `local: true`, so an
+/// `add*` through the instance API writes Local links.
+async fn ordered_collection_perspective_with(local_children: bool) -> PerspectiveInstance {
     let mut perspective = super::tests::setup().await;
     let ctx = AgentContext::main_agent();
     let child_shacl = r#"{
@@ -440,28 +774,35 @@ async fn ordered_collection_perspective() -> PerspectiveInstance {
             {"action": "addLink", "source": "this", "predicate": "we://flag", "target": "we://child"}
         ]
     }"#;
-    let parent_shacl = r#"{
+    let local = if local_children {
+        "\"local\": true, "
+    } else {
+        ""
+    };
+    let parent_shacl = format!(
+        r#"{{
         "target_class": "we://Parent",
         "properties": [
-            { "path": "we://flag", "name": "flag", "has_value": "we://parent",
-              "min_count": 1, "max_count": 1 },
-            { "path": "we://children", "name": "children", "collection": true,
-              "relation_kind": "hasMany", "ordering": "linkedList",
+            {{ "path": "we://flag", "name": "flag", "has_value": "we://parent",
+              "min_count": 1, "max_count": 1 }},
+            {{ "path": "we://children", "name": "children", "collection": true,
+              "relation_kind": "hasMany", "ordering": "linkedList", {local}
               "target_class_name": "Child",
-              "getter": "SELECT ?target WHERE { <Base> <we://children> ?target . ?target <we://flag> <we://child> . }",
-              "setter": [{"action": "collectionSetter", "source": "this", "predicate": "we://children", "target": "value"}] },
-            { "path": "ad4m://collection_order", "name": "_collectionOrder" }
+              "getter": "SELECT ?target WHERE {{ <Base> <we://children> ?target . ?target <we://flag> <we://child> . }}",
+              "setter": [{{"action": "collectionSetter", "source": "this", "predicate": "we://children", "target": "value"}}] }},
+            {{ "path": "ad4m://collection_order", "name": "_collectionOrder" }}
         ],
         "constructor_actions": [
-            {"action": "addLink", "source": "this", "predicate": "we://flag", "target": "we://parent"}
+            {{"action": "addLink", "source": "this", "predicate": "we://flag", "target": "we://parent"}}
         ]
-    }"#;
+    }}"#
+    );
     perspective
         .register_shape_json(child_shacl, &ctx)
         .await
         .expect("register Child");
     perspective
-        .register_shape_json(parent_shacl, &ctx)
+        .register_shape_json(&parent_shacl, &ctx)
         .await
         .expect("register Parent");
     for id in ["we://a", "we://b", "we://c"] {
