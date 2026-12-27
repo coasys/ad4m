@@ -408,8 +408,14 @@ impl PerspectiveInstance {
     /// An unchanged registration writes nothing, so no shape-own-link write
     /// ever cleared the cache and ran `refresh_type_index`: a rebuild an
     /// earlier install still owes — a failed scoped rebuild's pending set,
-    /// or dirt left marked — must not wait for the next real change.
+    /// or dirt left marked — must not wait for the next real change. One
+    /// already in flight pays it: a refresh then would only widen the dirt
+    /// to every class for the rebuild's rest and queue a no-op install
+    /// behind it.
     fn refresh_owed_type_index(&self) {
+        if self.sparql_store.type_rebuild_in_flight() {
+            return;
+        }
         if self.sparql_store.type_index_owed() {
             self.refresh_type_index();
         }

@@ -1971,3 +1971,280 @@ async fn an_unchanged_registration_retries_an_owed_type_rebuild() {
         Vec::<String>::new()
     );
 }
+
+/// `register_shapes` on its own thread and current-thread runtime: `arm` runs
+/// there first, because the rebuild's test hooks are thread-locals and only
+/// the thread the install runs on may arm them.
+fn register_on_thread(
+    mut perspective: PerspectiveInstance,
+    shapes: Vec<SHACLShape>,
+    ctx: AgentContext,
+    arm: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<Result<RegisterResult, AnyError>> {
+    std::thread::spawn(move || {
+        arm();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(perspective.register_shapes(shapes, &ctx))
+    })
+}
+
+/// A member link of `ns://Note` under the flag-only rule (`kind` alone).
+fn note_member(perspective: &PerspectiveInstance, signer: &TestSigner, subject: &str) {
+    let signed = signer.sign(
+        Link {
+            source: subject.to_string(),
+            predicate: Some("ns://kind".to_string()),
+            target: "ns://note".to_string(),
+        }
+        .normalize(),
+    );
+    perspective
+        .sparql_store
+        .add_link(&LinkExpression {
+            author: signed.author,
+            timestamp: signed.timestamp,
+            data: signed.data,
+            proof: signed.proof,
+            status: Some(LinkStatus::Shared),
+        })
+        .unwrap();
+}
+
+/// While a shape write's scoped rebuild is in flight, an unchanged
+/// registration writes nothing and owes nothing: the rebuild already pays
+/// what `type_index_owed` reports. Running `refresh_type_index` there marked
+/// every class stale (`invalidate_types` sets `All`) for the rest of the
+/// rebuild, and the rebuild's own publish then left the mark.
+#[tokio::test]
+async fn a_repeated_registration_during_a_scoped_rebuild_dirties_no_other_class() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note(), task("t://")], &ctx)
+        .await
+        .unwrap();
+    let signer = TestSigner::generate();
+    note_member(&perspective, &signer, "ns://s0");
+    let member = signer.sign(
+        Link {
+            source: "t://s0".to_string(),
+            predicate: Some("t://kind".to_string()),
+            target: "t://task".to_string(),
+        }
+        .normalize(),
+    );
+    perspective
+        .sparql_store
+        .add_link(&LinkExpression {
+            author: member.author,
+            timestamp: member.timestamp,
+            data: member.data,
+            proof: member.proof,
+            status: Some(LinkStatus::Shared),
+        })
+        .unwrap();
+
+    // The changed registration's scoped rebuild is held where its dirt is
+    // marked: the diff's classes are dirty and the diff is pending, but no
+    // chunk has committed yet.
+    let (marked_tx, marked_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let changed = register_on_thread(
+        perspective.clone(),
+        vec![note_requiring_title(), task("t://")],
+        ctx.clone(),
+        move || {
+            crate::perspectives::sparql_store::TYPE_DIRT_MARK.with(|m| {
+                *m.borrow_mut() = Some(Box::new(move |_store| {
+                    let _ = marked_tx.send(());
+                    let _ = release_rx.recv();
+                }));
+            });
+        },
+    );
+    marked_rx.recv().unwrap();
+    assert!(perspective.sparql_store.class_dirty("ns://Note"));
+    assert!(!perspective.sparql_store.class_dirty("t://Task"));
+
+    // Registering the same shapes again writes nothing — and must not widen
+    // the dirt the rebuild in flight is paying. With the bug, its refresh's
+    // `invalidate_types` sets `All` before `publish_types` waits on the
+    // writer lock the rebuild holds; with the fix the call returns at once.
+    let again = register_on_thread(
+        perspective.clone(),
+        vec![note_requiring_title(), task("t://")],
+        ctx.clone(),
+        || {},
+    );
+    let mut widened = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !again.is_finished() {
+        if perspective.sparql_store.type_dirt().classes.is_none() {
+            // `classes` reads `Some` only while the dirt is per class: `None`
+            // during a held rebuild means it was marked `All`.
+            widened = true;
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the unchanged registration neither returned nor marked the dirt"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    release_tx.send(()).unwrap();
+    let changed = changed.join().unwrap().unwrap();
+    let again = again.join().unwrap().unwrap();
+    assert_eq!(changed.written, vec!["ns://Note".to_string()]);
+    assert!(again.written.is_empty());
+    assert!(
+        !widened,
+        "the unchanged registration widened the dirt to every class during the rebuild"
+    );
+    assert!(!perspective.sparql_store.class_dirty("t://Task"));
+    assert_eq!(
+        type_index::types_of(&perspective.sparql_store, type_index::ALL_GRAPH, "t://s0"),
+        vec!["t://Task"],
+        "the unchanged class's index rows were kept"
+    );
+    // The rebuild in flight paid what was owed: no dirt is left and nothing
+    // is pending once it publishes.
+    assert!(!perspective.sparql_store.types_dirty());
+    assert!(!perspective.sparql_store.type_index_owed());
+    assert_eq!(
+        type_index::types_of(&perspective.sparql_store, type_index::ALL_GRAPH, "ns://s0"),
+        Vec::<String>::new(),
+        "ns://s0 lost its row under the new rule"
+    );
+}
+
+/// The skip is only a wait, not a loss: an unchanged registration that ran
+/// while the rebuild was in flight retried nothing, but when that rebuild
+/// then fails its pending set and marked dirt stay owed — and the next
+/// unchanged registration runs the retry.
+#[tokio::test]
+async fn a_rebuild_failing_after_the_skipped_retry_keeps_its_debt() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note(), task("t://")], &ctx)
+        .await
+        .unwrap();
+    let signer = TestSigner::generate();
+    note_member(&perspective, &signer, "ns://s0");
+
+    let (marked_tx, marked_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let changed = register_on_thread(
+        perspective.clone(),
+        vec![note_requiring_title(), task("t://")],
+        ctx.clone(),
+        move || {
+            crate::perspectives::sparql_store::TYPE_DIRT_MARK.with(|m| {
+                *m.borrow_mut() = Some(Box::new(move |_store| {
+                    let _ = marked_tx.send(());
+                    let _ = release_rx.recv();
+                }));
+            });
+            type_index::FAIL_TYPE_REBUILD.with(|f| f.set(true));
+        },
+    );
+    marked_rx.recv().unwrap();
+
+    // The unchanged registration while the rebuild holds skips the refresh:
+    // it returns before the writer lock is free.
+    let again = register_on_thread(
+        perspective.clone(),
+        vec![note_requiring_title(), task("t://")],
+        ctx.clone(),
+        || {},
+    );
+    let mut widened = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !again.is_finished() {
+        if perspective.sparql_store.type_dirt().classes.is_none() {
+            widened = true;
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the unchanged registration neither returned nor marked the dirt"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    release_tx.send(()).unwrap();
+    changed.join().unwrap().unwrap();
+    again.join().unwrap().unwrap();
+    assert!(
+        !widened,
+        "the unchanged registration widened the dirt during the rebuild"
+    );
+
+    // The rebuild failed: its classes stay dirty and pending, so a retry is
+    // still owed — the skipped call paid nothing.
+    assert!(perspective.sparql_store.class_dirty("ns://Note"));
+    assert!(perspective.sparql_store.type_index_owed());
+
+    let retried = perspective
+        .register_shapes(vec![note_requiring_title(), task("t://")], &ctx)
+        .await
+        .unwrap();
+    assert!(retried.written.is_empty());
+    assert!(!perspective.sparql_store.types_dirty());
+    assert!(!perspective.sparql_store.type_index_owed());
+    assert_eq!(
+        type_index::types_of(&perspective.sparql_store, type_index::ALL_GRAPH, "ns://s0"),
+        Vec::<String>::new(),
+        "the retried rebuild installed the new rule's answer"
+    );
+}
+
+/// Dirt widened by anything else while a scoped rebuild is in flight —
+/// `invalidate_types` here stands for any path that marks `All` without the
+/// writer lock — outlives that rebuild: the moved generation keeps the
+/// rebuild's publish from clearing it, so it stays owed until a later
+/// registration retries it.
+#[tokio::test]
+async fn dirt_widened_during_a_scoped_rebuild_stays_owed_until_retried() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note(), task("t://")], &ctx)
+        .await
+        .unwrap();
+
+    let (marked_tx, marked_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let changed = register_on_thread(
+        perspective.clone(),
+        vec![note_requiring_title(), task("t://")],
+        ctx.clone(),
+        move || {
+            crate::perspectives::sparql_store::TYPE_DIRT_MARK.with(|m| {
+                *m.borrow_mut() = Some(Box::new(move |_store| {
+                    let _ = marked_tx.send(());
+                    let _ = release_rx.recv();
+                }));
+            });
+        },
+    );
+    marked_rx.recv().unwrap();
+    assert!(!perspective.sparql_store.class_dirty("t://Task"));
+
+    perspective.sparql_store.invalidate_types();
+    assert!(perspective.sparql_store.class_dirty("t://Task"));
+    release_tx.send(()).unwrap();
+    changed.join().unwrap().unwrap();
+
+    // The rebuild's publish found the moved generation and left the `All`:
+    // the wider debt was not the rebuild's to pay, and it is not lost.
+    assert!(perspective.sparql_store.types_dirty());
+    assert!(perspective.sparql_store.type_index_owed());
+
+    let again = perspective
+        .register_shapes(vec![note_requiring_title(), task("t://")], &ctx)
+        .await
+        .unwrap();
+    assert!(again.written.is_empty());
+    assert!(!perspective.sparql_store.types_dirty());
+    assert!(!perspective.sparql_store.type_index_owed());
+}

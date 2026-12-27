@@ -1012,7 +1012,7 @@ thread_local! {static FAIL_INDEX_COMMIT:std::cell::Cell<bool>=const{std::cell::C
 pub(crate) type TypeDirtMark = Option<Box<dyn Fn(&SparqlStore)>>;
 #[cfg(test)]
 thread_local! {
-    static TYPE_DIRT_MARK: std::cell::RefCell<TypeDirtMark> =
+    pub(crate) static TYPE_DIRT_MARK: std::cell::RefCell<TypeDirtMark> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -3395,6 +3395,15 @@ impl SparqlStore {
             || self
                 .rebuild_all_owed
                 .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The scoped type-index rebuild holds the writer lock now
+    /// ([`Self::type_rebuild_active`]). While it does, what
+    /// [`Self::type_index_owed`] reports — the pending set and the marked
+    /// dirt — is what that rebuild is already paying.
+    pub(crate) fn type_rebuild_in_flight(&self) -> bool {
+        self.type_rebuild_active
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn publish_types(
