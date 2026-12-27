@@ -17,13 +17,14 @@
 //! records of both indexes.
 //!
 //! A read declines (`None`) when it cannot be exact: a store whose index does not agree with its
-//! quads, a scope with a time that is not an instant, a private part past [`MAX_PRIVATE`], an
+//! quads, a class whose rows a scoped rebuild of the type index is rewriting
+//! ([`Guard::reads_dirty`]), a scope with a time that is not an instant, a private part past [`MAX_PRIVATE`], an
 //! instant that holds more than [`MAX_TIE_READ`] entries past the window, and a dataset that
 //! reads the links that are not admitted (their evidence is in no index) or the private store
 //! alone.
 
 use super::type_index::TypeRules;
-use super::{EvalStop, SparqlStore};
+use super::{DirtSnapshot, EvalStop, SparqlStore};
 use crate::perspectives::scope_index::Scope;
 use anyhow::Error;
 use oxigraph::model::{GraphNameRef, NamedNode, Term};
@@ -89,12 +90,14 @@ pub(crate) struct Window {
 }
 
 /// What a read of the index checks again after it has read: no write to the dataset landed, no
-/// rules were installed, and the indexes still agree with the quads. The dataset is the one the
-/// reader reads ([`SparqlStore::dataset_generation`]): a write to the private store of another
-/// agent does not move it.
+/// rules were installed, the dirt of the type index did not move, and the indexes still agree
+/// with the quads. The dataset is the one the reader reads
+/// ([`SparqlStore::dataset_generation`]): a write to the private store of another agent does not
+/// move it.
 pub(crate) struct Guard {
     generation: u64,
     rules: Arc<TypeRules>,
+    dirt: DirtSnapshot,
 }
 
 /// What [`Guard::check`] found.
@@ -113,7 +116,18 @@ impl Guard {
         Guard {
             generation: store.dataset_generation(),
             rules: store.type_rules(),
+            dirt: store.type_dirt(),
         }
+    }
+
+    /// Whether a class of `targets` has index rows that a rebuild is rewriting. Such a read
+    /// runs without the index; a read of any other class keeps it. A scoped rebuild does not
+    /// move the generation, so the dirt is the guard's account of it.
+    pub(crate) fn reads_dirty(&self, targets: &[Target]) -> bool {
+        targets.iter().any(|target| match target {
+            Target::Members { class, .. } => self.dirt.stale(class),
+            Target::Links { .. } => false,
+        })
     }
 
     /// The rules the guard was opened with.
@@ -132,6 +146,11 @@ impl Guard {
                 .is_some_and(|private| !private.scope_index.is_ready())
         {
             return Ok(Check::Changed);
+        }
+        // A rebuild started or ended while the read ran: its chunks changed rows the read may
+        // have crossed. The read is made again against the dirt as it is then.
+        if store.type_dirt() != self.dirt {
+            return Ok(Check::Written);
         }
         Ok(
             if store.settled_dataset_generation()? == Some(self.generation) {

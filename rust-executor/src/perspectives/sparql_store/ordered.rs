@@ -821,6 +821,9 @@ fn read_page(
     select: &dyn Fn(GraphPattern) -> Query,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
 ) -> Result<Read, Error> {
+    if guard.reads_dirty(&page.targets) {
+        return Ok(Read::Declined);
+    }
     let Some(reader) = Reader::open(store) else {
         return Ok(Read::Declined);
     };
@@ -866,6 +869,9 @@ fn read_count(
     select: &dyn Fn(GraphPattern) -> Query,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
 ) -> Result<Read, Error> {
+    if guard.reads_dirty(&count.targets) {
+        return Ok(Read::Declined);
+    }
     let Some(reader) = Reader::open(store) else {
         return Ok(Read::Declined);
     };

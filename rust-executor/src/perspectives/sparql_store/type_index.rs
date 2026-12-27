@@ -45,9 +45,20 @@
 //! **When it changes.**
 //! - A link is added or removed, or judged again: [`refresh`] recomputes the subjects of the
 //!   links, in the same transaction. A link whose predicate no rule names costs nothing.
-//! - A shape is added or changed: the perspective gives the store new [`TypeRules`], and
-//!   [`rebuild`] computes every subject again, in one transaction, for the shared store and
-//!   for every private store alike: readers keep the old graphs until the new ones commit.
+//! - A shape is added or changed: the perspective gives each store (the shared store and every
+//!   private store) the new [`TypeRules`], and the store rebuilds only the classes the change
+//!   names ([`rules_diff`], [`rebuild_classes`]): the changed classes' `rdf:type` rows, the
+//!   abstracts that read them, and the current values of the single-valued properties they
+//!   declare, in the admitted and the wide view, with the `since` rows and the scope index
+//!   entries of those classes. While it runs, only those classes are dirty, so a reader of
+//!   another class keeps the index path and a reader of a changed one tests its links. Its
+//!   chunks write straight into the derived graphs — one transaction per chunk of subjects,
+//!   which moves the scope index entries of the chunk's subjects too — so a raw read of them
+//!   can cross a partial set of the changed classes' rows, the same window the import
+//!   rebuild gives. A private store
+//!   works out every subject it holds again, the rows of the changed classes and no others.
+//!   [`rebuild`] — every subject again, in one transaction — stays
+//!   for the callers that write inside their own transaction.
 //! - A bulk import: the store is `types_dirty` from before the load commits until the rebuild
 //!   that follows it succeeds, so readers use structural membership. That rebuild is
 //!   [`rebuild_committed`]: it reads the committed links and writes the derived quads in one
@@ -59,17 +70,19 @@
 //!   when it opens a stored store (`initialize_from_db`), after the start-up sweep and
 //!   migrations, which do not refresh the index themselves.
 //!
-//! **What it was built from.** [`rebuild`] records [`TypeRules::fingerprint`] in its own
-//! transaction, and a store given rules with the recorded fingerprint is not rebuilt: writes
-//! have kept the index up to date since. A write that does not (one before the store has rules,
-//! a clear, a bulk load) removes the record, so the next install rebuilds.
+//! **What it was built from.** Each rebuild records [`TypeRules::fingerprint`], and a store
+//! given rules with the recorded fingerprint is not rebuilt: writes have kept the index up to
+//! date since. A write that does not (one before the store has rules, a clear, a bulk load)
+//! removes the record, so the next install rebuilds. A scoped rebuild removes the record when it
+//! starts and records the new rules when it ends, so one that stops leaves a store that the next
+//! start builds in full.
 
 use super::current::{self, SingleProperty};
 use super::{
     annotation_values, status_str, target_to_storage_term, timestamp_literal, QuadSource,
     ONT_AUTHOR, ONT_STATUS, ONT_TIMESTAMP, RDF_REIFIES,
 };
-use crate::perspectives::scope_index::writer::{time_of, Record, Upkeep};
+use crate::perspectives::scope_index::writer::{time_of, Record, ScopeDelta, Upkeep};
 use crate::perspectives::scope_index::{BUILT_FROM_KEY, LAYOUT_VERSION};
 use crate::types::LinkStatus;
 use anyhow::Error;
@@ -199,18 +212,7 @@ impl TypeRules {
     fn classify(&self, facts: &HashMap<String, Vec<Term>>) -> BTreeSet<String> {
         let mut types = BTreeSet::new();
         for rule in &self.classes {
-            if !rule.constrains() {
-                continue;
-            }
-            let flags = rule.flags.iter().all(|(p, v)| {
-                let want = target_to_storage_term(v);
-                facts.get(p).is_some_and(|have| have.contains(&want))
-            });
-            let required = rule
-                .required
-                .iter()
-                .all(|p| facts.get(p).is_some_and(|have| !have.is_empty()));
-            if flags && required {
+            if rule_matches(rule, facts) {
                 types.insert(rule.class.clone());
             }
         }
@@ -221,6 +223,35 @@ impl TypeRules {
         }
         types
     }
+
+    /// The rule of `class`, when the set holds one.
+    pub fn rule(&self, class: &str) -> Option<&ClassRule> {
+        self.classes.iter().find(|rule| rule.class == class)
+    }
+
+    /// The concrete classes `abstract_class` reads, when the set holds the list.
+    pub fn resolution(&self, abstract_class: &str) -> Option<&[String]> {
+        self.abstracts
+            .iter()
+            .find(|(name, _)| name == abstract_class)
+            .map(|(_, concrete)| concrete.as_slice())
+    }
+}
+
+/// Whether a subject carrying `facts` is an instance of `rule`'s class.
+fn rule_matches(rule: &ClassRule, facts: &HashMap<String, Vec<Term>>) -> bool {
+    if rule.flags.is_empty() && rule.required.is_empty() {
+        return false;
+    }
+    let flags = rule.flags.iter().all(|(p, v)| {
+        let want = target_to_storage_term(v);
+        facts.get(p).is_some_and(|have| have.contains(&want))
+    });
+    let required = rule
+        .required
+        .iter()
+        .all(|p| facts.get(p).is_some_and(|have| !have.is_empty()));
+    flags && required
 }
 
 /// One counting reifier of a subject and a predicate.
@@ -616,6 +647,97 @@ pub const DERIVED_GRAPHS: [&str; 4] = [ALL_GRAPH, WIDE_TYPES, current::ALL_GRAPH
 /// How many subjects a rebuild derives before it hands their quads on.
 const REBUILD_CHUNK: usize = 16384;
 
+// When set, `rebuild_classes` fails after its chunk writes: for tests of the
+// pending-diff carry in `SparqlStore::install_rules_locked`.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_TYPE_REBUILD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's smaller [`REBUILD_CHUNK`], so a chunk boundary lands inside a
+    /// handful of subjects. `None` keeps the real size.
+    pub(crate) static REBUILD_CHUNK_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    /// Fires in [`rebuild_classes`] after each chunk's transaction commits —
+    /// between two chunks of a rebuild in flight. `Err` aborts the rebuild
+    /// there: the committed chunks stay, and the caller keeps its dirt and
+    /// pending diff.
+    pub(crate) static BETWEEN_CHUNKS: std::cell::RefCell<
+        Option<Box<dyn FnMut(&Store) -> Result<(), Error>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+// Fires in `rebuild_committed` after the derived graphs are
+// cleared, before the first chunk write: a test sees the empty window a
+// reader can cross while the rebuild holds the writer lock.
+#[cfg(test)]
+type StoreMark = Option<Box<dyn Fn(&Store)>>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TYPE_COMMITTED_CLEARED: std::cell::RefCell<StoreMark> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// When set, `rebuild_committed` fails right after clearing the graphs: a
+// test of the chunked rebuild's failure case.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_COMMITTED_REBUILD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+// Counts the current-value rows [`derive_partial`]'s stored-value scans
+// iterate: a test proves they stay inside the visited subjects when a changed
+// class's single-valued predicate is another's too. An atomic, not a cell: the
+// scans run on the chunk's derive threads.
+#[cfg(test)]
+pub(crate) static CURRENT_ROWS_SCANNED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The link a member of `rule` carries, chosen to list its candidates: the first flag's
+/// `(predicate, target)` pair — a member carries every flag, so the first alone selects a
+/// superset of the members — else the first required predicate's mere presence. `None` when
+/// the rule pins nothing: it matches no subject, so it has no members to find.
+fn selector(rule: &ClassRule) -> Option<(NamedNode, Option<Term>)> {
+    if let Some((p, v)) = rule.flags.first() {
+        Some((
+            NamedNode::new_unchecked(p.clone()),
+            Some(target_to_storage_term(v)),
+        ))
+    } else {
+        rule.required
+            .first()
+            .map(|p| (NamedNode::new_unchecked(p.clone()), None))
+    }
+}
+
+/// The subjects carrying `rule`'s selector, in either link graph: its candidate members.
+fn candidates_of<R: QuadSource + ?Sized>(
+    reader: &R,
+    rule: &ClassRule,
+) -> Result<Vec<NamedNode>, Error> {
+    let Some((predicate, target)) = selector(rule) else {
+        return Ok(Vec::new());
+    };
+    let mut subjects = Vec::new();
+    for g in super::link_graphs() {
+        for quad in reader.find(
+            None,
+            Some(predicate.as_ref()),
+            target.as_ref().map(|t| t.as_ref()),
+            Some(g),
+        ) {
+            if let NamedOrBlankNode::NamedNode(s) = quad?.subject {
+                subjects.push(s);
+            }
+        }
+    }
+    Ok(subjects)
+}
+
 /// The subjects a rebuild computes, from both link graphs (the wide view reads both, and the
 /// admitted view is a part of it). A subject of a class carries every predicate of the class,
 /// so on the shared store one predicate per class finds all candidates. A private store has
@@ -785,6 +907,16 @@ pub fn rebuild_committed(
     for name in DERIVED_GRAPHS {
         store.clear_graph(graph(name))?;
     }
+    #[cfg(test)]
+    TYPE_COMMITTED_CLEARED.with(|mark| {
+        if let Some(observe) = mark.borrow_mut().take() {
+            observe(store);
+        }
+    });
+    #[cfg(test)]
+    if FAIL_COMMITTED_REBUILD.with(|fail| fail.replace(false)) {
+        return Err(Error::msg("type index: injected committed rebuild failure"));
+    }
     let mut up = Upkeep::default();
     let mut held = 0;
     let no_classes = BTreeSet::new();
@@ -852,6 +984,642 @@ fn derive_parallel(
         out.members.append(&mut part.members);
     }
     Ok(out)
+}
+
+/// The classes and abstracts whose index rows a rule change can move: the names `old` and
+/// `rules` do not carry with the same value — a class added, dropped or re-shaped, an
+/// abstract whose resolution list changed.
+#[derive(Debug, Default)]
+pub struct RulesDiff {
+    pub classes: BTreeSet<String>,
+    pub abstracts: BTreeSet<String>,
+}
+
+impl RulesDiff {
+    /// No class and no abstract named.
+    pub fn is_empty(&self) -> bool {
+        self.classes.is_empty() && self.abstracts.is_empty()
+    }
+
+    /// The abstracts whose `?s rdf:type` rows a rebuild of this diff can move: the ones it
+    /// names, plus every abstract that reads a class it names — their rows follow their
+    /// members'.
+    pub fn touched_abstracts(&self, old: &TypeRules, rules: &TypeRules) -> BTreeSet<String> {
+        let mut abstracts = self.abstracts.clone();
+        for (name, classes) in old.abstracts.iter().chain(rules.abstracts.iter()) {
+            if classes.iter().any(|c| self.classes.contains(c)) {
+                abstracts.insert(name.clone());
+            }
+        }
+        abstracts
+    }
+}
+
+/// What the shape write that produced `rules` changed, against `old`, the rules the index
+/// was built under.
+pub fn rules_diff(old: &TypeRules, rules: &TypeRules) -> RulesDiff {
+    let classes = old
+        .classes
+        .iter()
+        .chain(rules.classes.iter())
+        .map(|rule| rule.class.clone())
+        .filter(|class| {
+            // The test fixture's evidence flag decides membership for every class.
+            #[cfg(test)]
+            if old.fixture != rules.fixture {
+                return true;
+            }
+            old.rule(class) != rules.rule(class)
+        })
+        .collect();
+    let abstracts = old
+        .abstracts
+        .iter()
+        .chain(rules.abstracts.iter())
+        .map(|(name, _)| name.clone())
+        .filter(|name| old.resolution(name) != rules.resolution(name))
+        .collect();
+    RulesDiff { classes, abstracts }
+}
+
+/// What a partial rebuild needs once, not per subject.
+struct Partial<'a> {
+    /// The rules the rebuild installs: its rules and resolutions are the wanted end state.
+    rules: &'a TypeRules,
+    /// The concrete classes whose rule moved — `diff.classes`.
+    changed: &'a BTreeSet<String>,
+    /// Concrete class names that keep a rule in `old` or `rules`, minus the changed ones: a
+    /// stored `rdf:type` row naming one is a membership the rebuild trusts and keeps.
+    kept: BTreeSet<String>,
+    /// Abstract classes whose `?s rdf:type` rows can move: the changed ones plus every
+    /// abstract that reads a changed class.
+    abstracts: BTreeSet<String>,
+    /// Single-valued properties a changed class declares, either side: a current-value row
+    /// in another predicate cannot change, so it is neither read nor written.
+    affected: BTreeSet<String>,
+    /// The evidence predicates of the changed classes' new rules.
+    predicates: BTreeSet<String>,
+}
+
+/// The subjects a partial rebuild must visit: the candidates of each changed class's new
+/// rule (a new member it does not know yet), the stored members of each changed class (an
+/// old member that may lose it), and the stored members of every class a touched abstract
+/// reads (its `?s rdf:type <abstract>` row may join or leave).
+fn partial_candidates(
+    store: &Store,
+    peer: Option<&Store>,
+    old: &TypeRules,
+    rules: &TypeRules,
+    diff: &RulesDiff,
+    abstracts: &BTreeSet<String>,
+) -> Result<Vec<NamedNode>, Error> {
+    fn members_of(
+        store: &Store,
+        class: &str,
+        subjects: &mut BTreeSet<NamedNode>,
+    ) -> Result<(), Error> {
+        for name in [ALL_GRAPH, WIDE_TYPES] {
+            for quad in store.quads_for_pattern(
+                None,
+                Some(NamedNodeRef::new_unchecked(RDF_TYPE)),
+                Some(NamedNodeRef::new_unchecked(class).into()),
+                Some(graph(name)),
+            ) {
+                if let NamedOrBlankNode::NamedNode(s) = quad?.subject {
+                    subjects.insert(s);
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut subjects: BTreeSet<NamedNode> = BTreeSet::new();
+    if peer.is_some() {
+        // A private store holds few subjects, and what it derives for a subject depends on
+        // the shared links too: it works every subject it holds a link of again, under the
+        // old rules (rows the new rules drop) and the new ones (rows they add).
+        subjects.extend(candidates(store, true, old)?);
+        subjects.extend(candidates(store, true, rules)?);
+        return Ok(subjects.into_iter().collect());
+    }
+    for class in &diff.classes {
+        if let Some(rule) = rules.rule(class) {
+            for s in candidates_of(store, rule)? {
+                subjects.insert(s);
+            }
+        }
+        members_of(store, class, &mut subjects)?;
+    }
+    for abstract_class in abstracts {
+        for class in old
+            .resolution(abstract_class)
+            .into_iter()
+            .chain(rules.resolution(abstract_class))
+            .flatten()
+        {
+            members_of(store, class, &mut subjects)?;
+        }
+    }
+    Ok(subjects.into_iter().collect())
+}
+
+/// The rows `subject` loses and gains under `rules`, limited to what `ctx` says can change.
+/// Rows no diff could move — an unchanged class, an untouched abstract, a current value of
+/// an unaffected predicate — are neither read nor written; the stored `rdf:type` rows of
+/// kept classes are trusted as the index last computed them.
+fn derive_partial(
+    store: &Store,
+    ctx: &Partial<'_>,
+    subject: &NamedNode,
+    removes: &mut Vec<Quad>,
+    inserts: &mut Vec<Quad>,
+    members: &mut Vec<MemberChange>,
+) -> Result<(), Error> {
+    let mut held: EvidenceOf = EvidenceOf::new();
+    for predicate in &ctx.predicates {
+        let found = evidence(store, None, subject, predicate)?;
+        if !found.is_empty() {
+            held.insert(predicate.clone(), found);
+        }
+    }
+    for wide in [false, true] {
+        let (types_graph, values_graph) = outputs(wide);
+        // The stored types name the subject's classes as the index last computed them:
+        // classes the diff does not name are trusted as they are, the changed ones are
+        // tested again under the new rules.
+        let mut stored: BTreeSet<String> = BTreeSet::new();
+        for quad in store.quads_for_pattern(
+            Some(subject.as_ref().into()),
+            Some(NamedNodeRef::new_unchecked(RDF_TYPE)),
+            None,
+            Some(graph(types_graph)),
+        ) {
+            if let Term::NamedNode(t) = quad?.object {
+                stored.insert(t.into_string());
+            }
+        }
+        let facts = facts(&held, wide);
+        let mut concrete: BTreeSet<String> = stored.intersection(&ctx.kept).cloned().collect();
+        for class in ctx.changed {
+            if ctx
+                .rules
+                .rule(class)
+                .is_some_and(|rule| rule_matches(rule, &facts))
+            {
+                concrete.insert(class.clone());
+            }
+        }
+        // Wanted rows among the ones the diff can move: the changed classes the subject
+        // belongs to, and the touched abstracts a remaining concrete type feeds.
+        let mut wanted: BTreeSet<String> = ctx
+            .abstracts
+            .iter()
+            .filter(|a| {
+                ctx.rules
+                    .resolution(a)
+                    .is_some_and(|classes| classes.iter().any(|c| concrete.contains(c)))
+            })
+            .cloned()
+            .collect();
+        wanted.extend(concrete.intersection(ctx.changed).cloned());
+        // The `since` row of each changed class the subject belongs to, and the scope index's
+        // record of it (the admitted view's). A class that has no rule any more, or none the
+        // subject meets, loses both.
+        let mut since_rows: Vec<Quad> = Vec::new();
+        for class in ctx.changed {
+            let found = ctx
+                .rules
+                .rule(class)
+                .filter(|_| concrete.contains(class))
+                .and_then(|rule| since_of(&held, wide, rule));
+            if !wide {
+                members.push(MemberChange {
+                    member: subject.clone(),
+                    class: class.clone(),
+                    record: found
+                        .as_ref()
+                        .map(|since| Record::of(&since.timestamp, &since.author)),
+                });
+            }
+            if let Some(found) = found {
+                since_rows.push(Quad::new(
+                    subject.clone(),
+                    NamedNode::new_unchecked(since_predicate(class)),
+                    timestamp_literal(&found.timestamp),
+                    NamedNode::new_unchecked(types_graph),
+                ));
+            }
+            for quad in store.quads_for_pattern(
+                Some(subject.as_ref().into()),
+                Some(NamedNodeRef::new_unchecked(&since_predicate(class))),
+                None,
+                Some(graph(types_graph)),
+            ) {
+                let stored = quad?;
+                if !since_rows.contains(&stored) {
+                    removes.push(stored);
+                }
+            }
+        }
+        for row in since_rows {
+            let held_already = store
+                .quads_for_pattern(
+                    Some(subject.as_ref().into()),
+                    Some(row.predicate.as_ref()),
+                    Some(row.object.as_ref()),
+                    Some(graph(types_graph)),
+                )
+                .next()
+                .transpose()?
+                .is_some();
+            if !held_already {
+                inserts.push(row);
+            }
+        }
+        for class in &stored {
+            if (ctx.changed.contains(class) || ctx.abstracts.contains(class))
+                && !wanted.contains(class)
+            {
+                removes.push(Quad::new(
+                    subject.clone(),
+                    NamedNode::new_unchecked(RDF_TYPE),
+                    NamedNode::new_unchecked(class),
+                    NamedNode::new_unchecked(types_graph),
+                ));
+            }
+        }
+        for class in &wanted {
+            if !stored.contains(class) {
+                inserts.push(Quad::new(
+                    subject.clone(),
+                    NamedNode::new_unchecked(RDF_TYPE),
+                    NamedNode::new_unchecked(class),
+                    NamedNode::new_unchecked(types_graph),
+                ));
+            }
+        }
+        // Current values: only the predicates a changed class declares on either side can
+        // move, and only when a still-held type declares them.
+        let held_values: Vec<Quad> = store
+            .quads_for_pattern(
+                Some(subject.as_ref().into()),
+                None,
+                None,
+                Some(graph(values_graph)),
+            )
+            .inspect(|_| {
+                #[cfg(test)]
+                CURRENT_ROWS_SCANNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })
+            .collect::<Result<_, _>>()?;
+        for quad in held_values
+            .into_iter()
+            .filter(|quad| ctx.affected.contains(quad.predicate.as_str()))
+        {
+            removes.push(quad);
+        }
+        let singles = ctx.rules.singles(&concrete);
+        for predicate in &ctx.affected {
+            let Some(property) = singles.iter().find(|p| &p.predicate == predicate) else {
+                continue;
+            };
+            if !held.contains_key(predicate) {
+                let found = evidence(store, None, subject, predicate)?;
+                held.insert(predicate.clone(), found);
+            }
+            inserts.extend(current::value(
+                values_graph,
+                subject,
+                property,
+                held[predicate].iter().filter(|link| wide || link.admitted),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The rows a private store has to change for `subject`: what [`derive`] gives against what the
+/// store holds of the subject in the four derived graphs. A private store holds few subjects,
+/// so it works the whole subject out again; its rows then equal those of a full rebuild. Its
+/// scope index entries follow the classes it held the subject in and holds it in now.
+fn derive_replace(
+    store: &Store,
+    peer: &Store,
+    rules: &TypeRules,
+    subject: &NamedNode,
+    removes: &mut Vec<Quad>,
+    inserts: &mut Vec<Quad>,
+    members: &mut Vec<MemberChange>,
+) -> Result<(), Error> {
+    let mut wanted = Vec::new();
+    let now = derive(store, Some(peer), rules, subject, &mut wanted)?;
+    let mut stored: Vec<Quad> = Vec::new();
+    for name in DERIVED_GRAPHS {
+        for quad in
+            store.quads_for_pattern(Some(subject.as_ref().into()), None, None, Some(graph(name)))
+        {
+            stored.push(quad?);
+        }
+    }
+    // The scope index lists the members of the admitted graph: the classes it held the subject
+    // in, and the ones it holds it in now.
+    let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
+    let before: BTreeSet<&str> = stored
+        .iter()
+        .filter(|q| q.predicate.as_ref() == rdf_type && q.graph_name == admitted_graph())
+        .filter_map(|q| match &q.object {
+            Term::NamedNode(class) => Some(class.as_str()),
+            _ => None,
+        })
+        .collect();
+    for rule in rules.classes.iter().filter(|r| r.constrains()) {
+        let record = now
+            .iter()
+            .find(|(class, _)| *class == rule.class)
+            .map(|(_, since)| Record::of(&since.timestamp, &since.author));
+        if record.is_some() || before.contains(rule.class.as_str()) {
+            members.push(MemberChange {
+                member: subject.clone(),
+                class: rule.class.clone(),
+                record,
+            });
+        }
+    }
+    // A class the new rules no longer hold takes its members' entries with it. A name that
+    // never had entries (an abstract class) has no record to remove: nothing is written.
+    for class in before {
+        if !rules
+            .classes
+            .iter()
+            .any(|rule| rule.class == class && rule.constrains())
+        {
+            members.push(MemberChange {
+                member: subject.clone(),
+                class: class.to_string(),
+                record: None,
+            });
+        }
+    }
+    removes.extend(stored.iter().filter(|q| !wanted.contains(q)).cloned());
+    inserts.extend(wanted.into_iter().filter(|q| !stored.contains(q)));
+    Ok(())
+}
+
+/// The graph of the admitted view's classes.
+fn admitted_graph() -> GraphName {
+    GraphName::NamedNode(NamedNode::new_unchecked(ALL_GRAPH))
+}
+
+/// A change of the scope index a scoped rebuild writes in the transaction of the derived rows it
+/// belongs to: the record of `member` in `class` (`None`: not a member), applied with
+/// [`Upkeep::set_member`], which moves the class's member list, the lists of the class under
+/// the member's parents and the counters, and writes nothing when the record is the stored one.
+struct MemberChange {
+    member: NamedNode,
+    class: String,
+    record: Option<Record>,
+}
+
+/// [`rebuild_committed`] for a shape write, which moves only the rows the rules diff names:
+/// [`rebuild`] and [`rebuild_committed`] clear the derived graphs and compute every subject
+/// again — the answer to "everything may have changed" that a bulk import is — while here the
+/// diff says exactly which classes' membership moved, so the other classes' rows stay and,
+/// just as important, stay *readable*: the caller holds the writer lock and marks only the
+/// diff's classes dirty, so a query on an unchanged class keeps the index path while the
+/// changed ones' reads test the links.
+///
+/// Chunked like `rebuild_committed`: candidate subjects are derived in parallel and written
+/// in one small transaction per chunk. A raw read of the derived graphs — a `querySparql`
+/// that names them — can cross a partial set of the changed classes' rows, the same window
+/// the import rebuild gives; the dirt keeps a model query or `subjectClassesOf` on those
+/// classes on the links meanwhile. The changed abstracts' `rdfs:subClassOf` rows are
+/// rewritten whole — few, and not per-subject rows — in the first chunk's transaction, so
+/// a rebuild of at most [`REBUILD_CHUNK`] subjects is one transaction.
+///
+/// A failure between chunk commits leaves the changed classes' rows mixed: the subjects of
+/// the committed chunks hold the new rows, the rest still hold the old ones. The caller keeps
+/// those classes dirty and their diff pending, so the next install retries their rebuild
+/// before the index is trusted again.
+pub fn rebuild_classes(
+    store: &Store,
+    peer: Option<&Store>,
+    old: &TypeRules,
+    rules: &TypeRules,
+    diff: &RulesDiff,
+    removed: &dyn Fn(&[ScopeDelta]),
+) -> Result<usize, Error> {
+    // The derived state is built from neither the old rules nor the new ones until the last
+    // transaction: a stop in between leaves the store marked to rebuild in full.
+    let mut forget = store.start_transaction()?;
+    forget.aux_delete(&BUILT_FROM_KEY);
+    forget.commit()?;
+    // The abstracts the diff reaches: the ones it names, and every abstract reading a
+    // changed class — their `?s rdf:type` rows may follow their members'.
+    let abstracts: BTreeSet<String> = diff.touched_abstracts(old, rules);
+
+    let mut kept: BTreeSet<String> = old
+        .classes
+        .iter()
+        .chain(rules.classes.iter())
+        .map(|rule| rule.class.clone())
+        .collect();
+    kept.retain(|class| !diff.classes.contains(class));
+    let mut affected = BTreeSet::new();
+    let mut predicates = BTreeSet::new();
+    for class in &diff.classes {
+        for rule in [old.rule(class), rules.rule(class)].into_iter().flatten() {
+            affected.extend(rule.single.iter().map(|s| s.predicate.clone()));
+        }
+        if let Some(rule) = rules.rule(class) {
+            predicates.extend(rule.flags.iter().map(|(p, _)| p.clone()));
+            predicates.extend(rule.required.iter().cloned());
+        }
+    }
+    let ctx = Partial {
+        rules,
+        changed: &diff.classes,
+        kept,
+        abstracts,
+        affected,
+        predicates,
+    };
+    let subjects = partial_candidates(store, peer, old, rules, diff, &ctx.abstracts)?;
+    #[cfg(test)]
+    let chunk_size = REBUILD_CHUNK_OVERRIDE
+        .with(|o| o.get())
+        .unwrap_or(REBUILD_CHUNK);
+    #[cfg(not(test))]
+    let chunk_size = REBUILD_CHUNK;
+    let mut held = 0;
+    let mut first = true;
+    for chunk in subjects.chunks(chunk_size) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let parts: Vec<_> = {
+            let ctx = &ctx;
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            std::thread::scope(|scope| {
+                let shares: Vec<_> = chunk
+                    .chunks(chunk.len().div_ceil(cores))
+                    .map(|share| {
+                        scope.spawn(move || {
+                            let (mut removes, mut inserts) = (Vec::new(), Vec::new());
+                            let mut members = Vec::new();
+                            for subject in share {
+                                derive_scoped(
+                                    store,
+                                    peer,
+                                    ctx,
+                                    subject,
+                                    &mut removes,
+                                    &mut inserts,
+                                    &mut members,
+                                )?;
+                            }
+                            Ok::<_, Error>((removes, inserts, members))
+                        })
+                    })
+                    .collect();
+                shares
+                    .into_iter()
+                    .map(|share| share.join().expect("type index: a derive thread panicked"))
+                    .collect()
+            })
+        };
+        #[cfg(target_arch = "wasm32")]
+        let parts = vec![{
+            let (mut removes, mut inserts) = (Vec::new(), Vec::new());
+            let mut members = Vec::new();
+            for subject in chunk {
+                derive_scoped(
+                    store,
+                    peer,
+                    &ctx,
+                    subject,
+                    &mut removes,
+                    &mut inserts,
+                    &mut members,
+                )?;
+            }
+            Ok::<_, Error>((removes, inserts, members))
+        }];
+        let mut tx = store.start_transaction()?;
+        if first {
+            first = false;
+            if peer.is_none() {
+                rewrite_abstract_rows(&mut tx, rules, diff)?;
+            }
+        }
+        // The scope index moves with the rows in the same transaction, so a reader that sees
+        // a chunk's rows sees its entries.
+        let mut up = Upkeep::default();
+        for part in parts {
+            let (removes, inserts, members) = part?;
+            for quad in &removes {
+                tx.remove(quad);
+            }
+            for quad in &inserts {
+                tx.insert(quad);
+            }
+            for change in &members {
+                up.set_member(
+                    &mut tx,
+                    &change.member,
+                    &change.class,
+                    change.record.clone(),
+                )?;
+            }
+            held += inserts
+                .iter()
+                .filter(|q| {
+                    q.predicate.as_str() == RDF_TYPE
+                        && q.graph_name == GraphName::NamedNode(NamedNode::new_unchecked(ALL_GRAPH))
+                })
+                .count();
+        }
+        tx.commit()?;
+        if up.removed_any() {
+            removed(up.deltas());
+        }
+        #[cfg(test)]
+        BETWEEN_CHUNKS.with(|hook| match hook.borrow_mut().as_mut() {
+            Some(hook) => hook(store),
+            None => Ok(()),
+        })?;
+    }
+    if first && peer.is_none() && !diff.abstracts.is_empty() {
+        // No subject to visit: the rewrite still runs, in a transaction of its own.
+        let mut tx = store.start_transaction()?;
+        rewrite_abstract_rows(&mut tx, rules, diff)?;
+        tx.commit()?;
+    }
+    #[cfg(test)]
+    if FAIL_TYPE_REBUILD.with(|fail| fail.replace(false)) {
+        return Err(Error::msg("type index: injected scoped rebuild failure"));
+    }
+    let mut tx = store.start_transaction()?;
+    tx.aux_put(&BUILT_FROM_KEY, &rules.fingerprint());
+    tx.commit()?;
+    Ok(held)
+}
+
+/// The rows `subject` loses and gains in a scoped rebuild: the shared store's partial work, or
+/// a private store's whole-subject work.
+fn derive_scoped(
+    store: &Store,
+    peer: Option<&Store>,
+    ctx: &Partial<'_>,
+    subject: &NamedNode,
+    removes: &mut Vec<Quad>,
+    inserts: &mut Vec<Quad>,
+    members: &mut Vec<MemberChange>,
+) -> Result<(), Error> {
+    match peer {
+        None => derive_partial(store, ctx, subject, removes, inserts, members),
+        Some(peer) => derive_replace(store, peer, ctx.rules, subject, removes, inserts, members),
+    }
+}
+
+/// The `rdfs:subClassOf` rows of the abstracts the diff names, removed and written again
+/// from `rules`: the resolutions the diff keeps no longer hold. Runs inside the first
+/// chunk's transaction.
+fn rewrite_abstract_rows(
+    tx: &mut Transaction<'_>,
+    rules: &TypeRules,
+    diff: &RulesDiff,
+) -> Result<(), Error> {
+    let subclass_of = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
+    for abstract_class in &diff.abstracts {
+        let Some(object) = NamedNode::new(abstract_class).ok() else {
+            continue;
+        };
+        for name in [ALL_GRAPH, WIDE_TYPES] {
+            let stale: Vec<Quad> = tx
+                .quads_for_pattern(
+                    None,
+                    Some(subclass_of),
+                    Some(object.as_ref().into()),
+                    Some(graph(name)),
+                )
+                .collect::<Result<_, _>>()?;
+            for quad in &stale {
+                tx.remove(quad);
+            }
+            let Some(concrete) = rules.resolution(abstract_class) else {
+                continue;
+            };
+            for class in concrete {
+                let Ok(class) = NamedNode::new(class) else {
+                    continue;
+                };
+                tx.insert(&Quad::new(
+                    class,
+                    subclass_of,
+                    object.clone(),
+                    NamedNode::new_unchecked(name),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The classes of `subject` in the derived graph `graph_name`, as the viewer of `store` reads
@@ -1180,9 +1948,18 @@ mod tests {
         let mut changed = rules();
         changed.classes[1].required.push(HAS_IMAGE.into());
         store.set_type_rules(changed.clone()).unwrap();
-        assert_eq!(store.rebuilds(), before + 1, "other rules rebuild");
+        assert_eq!(
+            store.rebuilds(),
+            before,
+            "other rules rebuild the changed class alone, not the whole store"
+        );
+        assert_eq!(
+            store.built_from().unwrap().as_deref(),
+            Some(&changed.fingerprint()[..]),
+            "the store records the rules of the scoped rebuild"
+        );
         store.set_type_rules(changed).unwrap();
-        assert_eq!(store.rebuilds(), before + 1);
+        assert_eq!(store.rebuilds(), before);
     }
 
     /// The fingerprint is of the rules, not of the order they are listed in; every part that
@@ -1248,7 +2025,11 @@ mod tests {
             .collect();
         for item in store.store.aux_scan(&[], &[], false) {
             let (key, value) = item.unwrap();
-            if matches!(key.first(), Some(&ENTRY) | Some(&RECORD) | Some(&COUNT)) {
+            // A counter at zero is a list with no member, as no counter is: a class a rebuild
+            // empties keeps the counter its members moved down to zero.
+            let empty_counter = key.first() == Some(&COUNT) && value.iter().all(|b| *b == 0);
+            if matches!(key.first(), Some(&ENTRY) | Some(&RECORD) | Some(&COUNT)) && !empty_counter
+            {
                 out.push(format!("index {key:?} {value:?}"));
             }
         }
@@ -1579,5 +2360,95 @@ mod tests {
             all(&store, &format!("t://s{}", n - 1)),
             vec![TEXT_CONTENT, POST, TEXT_BLOCK]
         );
+    }
+
+    /// A shape write rebuilds only the classes it changes, in the shared store and in each
+    /// private store. Both stores then hold the rows a full rebuild gives: the admitted and the
+    /// wide view, the classes, the abstract rows and the current values.
+    #[test]
+    fn a_scoped_rebuild_matches_a_full_rebuild_in_every_store() {
+        let store = SparqlStore::new(None).unwrap();
+        store.set_type_rules(rules()).unwrap();
+        let signer = TestSigner::generate();
+        let owner = link(&signer, "t://x", FLAG, "t://y", LinkStatus::Local).author;
+        for i in 0..12 {
+            let s = format!("t://p{i}");
+            store
+                .add_link(&link(
+                    &signer,
+                    &s,
+                    HAS_TEXT,
+                    "literal:string:x",
+                    LinkStatus::Shared,
+                ))
+                .unwrap();
+            if i % 2 == 0 {
+                store
+                    .add_link(&link(
+                        &signer,
+                        &s,
+                        HAS_IMAGE,
+                        "t://i.png",
+                        LinkStatus::Shared,
+                    ))
+                    .unwrap();
+            }
+            if i % 3 == 0 {
+                let flag = link(&signer, &s, FLAG, "t://text_block", LinkStatus::Local);
+                store.view_for(&owner).add_link(&flag).unwrap();
+            }
+            if i % 3 != 2 {
+                let title = link(&signer, &s, TITLE, "literal:string:mine", LinkStatus::Local);
+                store.view_for(&owner).add_link(&title).unwrap();
+            }
+            if i % 4 == 0 {
+                store
+                    .add_link(&link(
+                        &signer,
+                        &s,
+                        TITLE,
+                        "literal:string:pub",
+                        LinkStatus::Shared,
+                    ))
+                    .unwrap();
+            }
+        }
+        // The change: TextBlock gets a single-valued title, `ImagePost` goes, and the abstract
+        // class reads TextBlock too.
+        let mut changed = rules();
+        changed.classes[0].single.push(current::SingleProperty {
+            predicate: TITLE.into(),
+            local: false,
+        });
+        changed.classes.remove(2);
+        changed.abstracts[0].1.push(TEXT_BLOCK.into());
+        store.set_type_rules(changed.clone()).unwrap();
+
+        let private = store
+            .private
+            .get(&owner)
+            .expect("the owner's private store");
+        let scoped = (derived_quads(&store), derived_quads(&private));
+        assert!(
+            scoped.1.iter().any(|q| q.contains("\"mine\"")),
+            "the private store holds the own title as TextBlock's current value: {:?}",
+            scoped.1
+        );
+        assert!(!scoped.0.iter().any(|q| q.contains(IMAGE_POST)));
+        assert!(!scoped.1.iter().any(|q| q.contains(IMAGE_POST)));
+
+        rebuild_committed(&store.store, None, &changed).unwrap();
+        rebuild_committed(&private.store, Some(&store.store), &changed).unwrap();
+        for (name, scoped, full) in [
+            ("the shared store", &scoped.0, derived_quads(&store)),
+            ("the private store", &scoped.1, derived_quads(&private)),
+        ] {
+            let only_scoped: Vec<_> = scoped.iter().filter(|q| !full.contains(q)).collect();
+            let only_full: Vec<_> = full.iter().filter(|q| !scoped.contains(q)).collect();
+            assert!(
+                only_scoped.is_empty() && only_full.is_empty(),
+                "{name}: only the scoped rebuild wrote {only_scoped:?}; only the full rebuild wrote {only_full:?}"
+            );
+        }
     }
 }

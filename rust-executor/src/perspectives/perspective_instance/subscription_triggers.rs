@@ -1012,7 +1012,7 @@ impl<'a> StoreLookups<'a> {
         if let Some(hit) = self.instances.get(&key) {
             return *hit;
         }
-        let hit = self.store.types_dirty()
+        let hit = self.store.class_dirty(class)
             || type_index::types_of(self.store, type_index::ALL_GRAPH, node)
                 .iter()
                 .any(|c| c == class);

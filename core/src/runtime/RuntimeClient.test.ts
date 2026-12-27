@@ -10,6 +10,7 @@ describe("RuntimeClient.info universe wire contract", () => {
             ad4mExecutorCommit: null,
             isInitialized: false,
             isUnlocked: false,
+            features: ["hostingAutoPayout"],
             universe: {
                 name: "development",
                 seedHash: "sha256:test",

@@ -1383,7 +1383,7 @@ mod produced_by_flow_filter_tests {
 /// a fully typed JSON object.
 #[derive(Debug)]
 pub(crate) struct InstanceLinks {
-    pub(super) source: String,
+    pub(crate) source: String,
     /// (predicate, target, author, timestamp) for each link
-    pub(super) links: Vec<(String, String, String, String)>,
+    pub(crate) links: Vec<(String, String, String, String)>,
 }

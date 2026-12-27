@@ -33,6 +33,7 @@ use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::LinkExpression;
 
 mod guard;
+mod scoped;
 mod since;
 mod split;
 
@@ -921,6 +922,8 @@ async fn a_new_rule_during_the_reads_goes_to_sparql() {
 
 /// The rules replaced and then installed again during the reads: the rules are the same at the
 /// end, but the reads may hold the other rules' entries, so the query goes to the plain path.
+/// Two rule installs move the dirt mark of the store, so the model query runs once more
+/// (`retry_on_dirt`): that run finds the index right and it serves the one page.
 #[tokio::test]
 async fn a_rule_replaced_and_restored_during_the_reads_goes_to_sparql() {
     let world = small_world(5);
@@ -932,7 +935,7 @@ async fn a_rule_replaced_and_restored_during_the_reads_goes_to_sparql() {
             store.set_type_rules(other_rules()).unwrap();
             store.set_type_rules(rules).unwrap();
         }),
-        0,
+        1,
         &["si://m/4", "si://m/3", "si://m/2"],
     )
     .await;
