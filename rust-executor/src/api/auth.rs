@@ -69,6 +69,7 @@ where
         if let Some(did) = ctx.user_did() {
             crate::agent::capabilities::track_last_seen(did).await;
         }
+        crate::presence::note_main_agent_activity(ctx.session.as_ref());
 
         Ok(ctx)
     }

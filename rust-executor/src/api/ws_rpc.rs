@@ -371,6 +371,7 @@ async fn handle_ws(
     if let Some(did) = ctx.user_did() {
         track_last_seen(did).await;
     }
+    crate::presence::note_main_agent_activity(ctx.session.as_ref());
 
     let (ws_sink, ws_stream) = socket.split();
     let (tx, rx) = mpsc::unbounded_channel::<String>();
@@ -926,6 +927,7 @@ impl Connection {
             if let Some(did) = base_ctx.user_did() {
                 track_last_seen(did).await;
             }
+            crate::presence::note_main_agent_activity(base_ctx.session.as_ref());
 
             // Build a per-request context that carries the cancel token,
             // so handlers can clone it into long-running operations.

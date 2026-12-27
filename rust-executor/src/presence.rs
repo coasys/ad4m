@@ -69,6 +69,22 @@ pub fn is_online(last_seen: Option<i64>, now: i64) -> bool {
 /// request, as `hosted_status` is empty then too. `i64::MIN` marks "never".
 static MAIN_AGENT_LAST_ACTIVE: AtomicI64 = AtomicI64::new(i64::MIN);
 
+/// Record the request `session` made as its agent's activity: for a session
+/// acting as the main agent, [`note_main_agent_activity_at`] with `now`. Only
+/// a session holding a grant counts — an app's session on the main agent, the
+/// same caller `track_last_seen` tracks for a managed agent. The operator, the
+/// custody service and an anonymous caller are not the agent's activity, and
+/// `Session::in_process` carries no grant: the executor's own work (the
+/// auto-processor's pass, which acts as the main agent) never keeps it online.
+pub fn note_main_agent_activity(session: &crate::agent::session::Session) {
+    use crate::agent::session::Principal;
+    if session.grant().is_some()
+        && matches!(&session.principal, Principal::Agent(agent) if agent.is_main_agent())
+    {
+        note_main_agent_activity_at(chrono::Utc::now().timestamp());
+    }
+}
+
 /// Record the main agent's activity at `now` — the write side the request
 /// paths share, and the hook a test sets the stored time through instead of
 /// sleeping a window.
@@ -201,5 +217,54 @@ mod tests {
                 reaped_by - START
             );
         }
+    }
+
+    /// Only a grant on the main agent counts as its activity: the operator,
+    /// an anonymous caller and the executor's own `Session::in_process` do
+    /// not — an in-process pass acting as the main agent (the
+    /// auto-processor's) must not keep it online, nor may a request any
+    /// caller sends.
+    #[test]
+    fn main_agent_activity_counts_a_granted_session_only() {
+        use crate::agent::capabilities::{AuthInfo, ListenerReach};
+        use crate::agent::session::Session;
+        use crate::agent::AgentContext;
+
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let app = Session::open(
+            &crate::test_utils::granted_token(AuthInfo {
+                app_name: "an app".to_string(),
+                ..Default::default()
+            }),
+            &None,
+            ListenerReach::Network,
+        )
+        .expect("the granted token opens a session");
+        let operator = Session::open("", &None, ListenerReach::Loopback)
+            .expect("a loopback caller of a credential-less executor is the operator");
+        let anonymous = Session::open(
+            "",
+            &Some("admin-credential".into()),
+            ListenerReach::Loopback,
+        )
+        .expect("a tokenless caller is anonymous where the operator needs the credential");
+        let in_process = Session::in_process(AgentContext::main_agent(), vec![]);
+
+        note_main_agent_activity_at(10);
+        for session in [&operator, &anonymous, &in_process] {
+            note_main_agent_activity(session);
+            assert_eq!(
+                main_agent_last_active(),
+                Some(10),
+                "{:?} must not count as main-agent activity",
+                session.principal
+            );
+        }
+        note_main_agent_activity(&app);
+        assert!(
+            main_agent_last_active().unwrap() > 10,
+            "an app's session on the main agent counts"
+        );
     }
 }

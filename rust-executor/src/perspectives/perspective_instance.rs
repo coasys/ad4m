@@ -5273,14 +5273,19 @@ impl PerspectiveInstance {
             // `send_signal`, `send_broadcast` and `register_local_agents`
             // use (`event_recipients`): an owner, or the one member of an
             // unowned perspective. It has no `last_seen` (it is not a
-            // managed user); the activity signal it has is the status it
-            // announced on this executor — `hosted_status`, the set
-            // `set_online_status` publishes from (`to_publish` counts it as
-            // current whenever one is recorded). A member with a status
-            // here is online, with that status — the same entry remote
-            // nodes unpack from the bundle.
+            // managed user): its online signal is the last-active
+            // `note_main_agent_activity` records for a grant on it — an
+            // app's session — read through the same `is_online` window;
+            // its status is the one it announced on this executor
+            // (`hosted_status`). A member active within the window with a
+            // status here is online, with that status — the same entry
+            // remote nodes unpack from the bundle.
             if let Ok(main_did) = did_for_context(&AgentContext::main_agent()) {
                 if super::event_recipients(&handle).contains(&main_did)
+                    && crate::presence::is_online(
+                        crate::presence::main_agent_last_active(),
+                        chrono::Utc::now().timestamp(),
+                    )
                     && !agents.iter().any(|a| a.did == main_did)
                 {
                     if let Some(status) = hosted_status::status_of(neighbourhood, &main_did) {
@@ -7928,6 +7933,7 @@ mod tests {
         )
         .expect("the main agent signs its status");
         hosted_status::record(&url, &status);
+        crate::presence::note_main_agent_activity_at(chrono::Utc::now().timestamp());
 
         let agents = perspective.online_agents().await.expect("a roster");
         let listed = agents
@@ -8139,6 +8145,7 @@ mod tests {
             )
             .unwrap(),
         );
+        crate::presence::note_main_agent_activity_at(chrono::Utc::now().timestamp());
 
         let agents = perspective.online_agents().await.expect("a roster");
         let online: Vec<String> = agents.into_iter().map(|a| a.did).collect();
