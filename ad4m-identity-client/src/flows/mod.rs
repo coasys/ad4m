@@ -8,3 +8,4 @@ pub mod restore;
 pub mod revoke;
 pub mod rotate;
 pub mod unlink;
+pub mod vouch;

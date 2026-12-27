@@ -360,6 +360,11 @@ pub struct PrivateRecord {
     /// Reserved; empty.
     #[serde(default)]
     pub safeguards: serde_json::Map<String, serde_json::Value>,
+    /// The relationship credentials this person made, each as both ends signed it
+    /// ([`crate::vrc::Vrc`]), no two with one `id`. A reader checks one against both logs
+    /// ([`crate::vrc::check_vrc`]) before it counts it. Left out of the JSON while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<crate::vrc::Vrc>,
 }
 
 /// One device of the record.

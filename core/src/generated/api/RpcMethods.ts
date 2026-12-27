@@ -300,6 +300,13 @@ import type { UsersRevokeAllSessionsParams } from "./UsersRevokeAllSessionsParam
 import type { UsersSetCreditsParams } from "./UsersSetCreditsParams";
 import type { ValidOutput } from "./ValidOutput";
 import type { VerifySignatureRequest } from "./VerifySignatureRequest";
+import type { VrcCheckParams } from "./VrcCheckParams";
+import type { VrcOffer } from "./VrcOffer";
+import type { VrcProposeParams } from "./VrcProposeParams";
+import type { VrcReceiveParams } from "./VrcReceiveParams";
+import type { VrcReceived } from "./VrcReceived";
+import type { VrcSealed } from "./VrcSealed";
+import type { VrcVerdict } from "./VrcVerdict";
 
 /** Every executor RPC method: its params and result. */
 export interface RpcMethods {
@@ -425,6 +432,10 @@ export interface RpcMethods {
   "identity.status": { params: Record<string, never>; result: IdentityStatus };
   "identity.unlinkSelf": { params: Record<string, never>; result: SignedHead };
   "identity.unwrapRecordKey": { params: UnwrapRecordKeyParams; result: RecordKey };
+  "identity.vrcCheck": { params: VrcCheckParams; result: VrcVerdict };
+  "identity.vrcOffer": { params: Record<string, never>; result: VrcOffer };
+  "identity.vrcPropose": { params: VrcProposeParams; result: VrcSealed };
+  "identity.vrcReceive": { params: VrcReceiveParams; result: VrcReceived };
   "language.all": { params: LanguageListParams; result: Array<LanguageHandle> };
   "language.applyTemplate": { params: ApplyTemplateRequest; result: LanguageRef };
   "language.applyTemplateLocal": { params: ApplyTemplateRequest; result: LanguageRef };
@@ -628,6 +639,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "identity.requests",
   "identity.resolve",
   "identity.status",
+  "identity.vrcCheck",
   "language.all",
   "language.get",
   "language.meta",

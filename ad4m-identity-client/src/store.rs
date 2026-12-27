@@ -1644,6 +1644,8 @@ impl ViaStore {
                         let kind = match &payload.body {
                             InboxBody::Master { .. } => "master",
                             InboxBody::OfferTicket { .. } => "offer-ticket",
+                            InboxBody::VrcProposal(_) => "vrc-proposal",
+                            InboxBody::VrcAccept { .. } => "vrc-accept",
                         };
                         entries.push(json!({
                             "id": id,
@@ -1742,7 +1744,8 @@ impl ViaStore {
         };
         let scid = match &payload.body {
             InboxBody::OfferTicket(ticket) => ticket.scid.clone(),
-            InboxBody::Master { .. } => {
+            // A pre-join address holds linking messages only.
+            InboxBody::Master { .. } | InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => {
                 self.ack_pre(pre, &id).await;
                 return Ok(None);
             }
@@ -2117,6 +2120,8 @@ impl Drop for Opened {
             // A `MasterSecret` wipes itself when it drops.
             InboxBody::Master { .. } => {}
             InboxBody::OfferTicket(ticket) => ticket.s.zeroize(),
+            // Signed terms and a credential: nothing secret.
+            InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => {}
         }
     }
 }

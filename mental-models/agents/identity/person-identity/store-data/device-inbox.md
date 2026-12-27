@@ -16,7 +16,7 @@ sender                              identity store                    device
                                     delete the message ◄───────────── acknowledge
 ```
 
-1. A message carries one of two bodies (`InboxBody`): `OfferTicket`, an offer for the device to claim; or `Master`, a master key for a device that keeps it.
+1. A message carries one of four bodies (`InboxBody`): `OfferTicket`, an offer for the device to claim; `Master`, a master key for a device that keeps it; or `VrcProposal` and `VrcAccept`, the two sealed texts of a relationship credential. A joined inbox takes writes from the current master key of its own identity only, so the VRC texts of two people do not pass through it ([Relationship credentials](../relationship-credentials.md)).
 2. An inbox has one of two addresses (`InboxAddress`):
 
 | Address | Writer | Reader | The store drops a message |
