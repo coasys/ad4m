@@ -1071,6 +1071,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+// Runs inside `private_for_write` after the open read the shared rules, before it registers
+// the store: a test runs an install in that gap.
+#[cfg(test)]
+thread_local! {
+    static PRIVATE_OPEN_READ_RULES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 // Runs inside `commit_indexed` before its transaction commits, while the caller holds the
 // writer lock: a test observes the store mid-write — `settled_dataset_generation`, say.
 #[cfg(test)]
@@ -4183,7 +4191,11 @@ impl SparqlStore {
     }
 
     /// The private store of `did`, opened when it is not yet. It takes the shared store's rules;
-    /// a store with no quads yet agrees with them, and records so.
+    /// a store with no quads yet agrees with them, and records so. The open reads the shared
+    /// rules and registers the store while it holds the registry's write lock, and an install
+    /// publishes the shared rules before it lists the private stores (`install_type_rules`)
+    /// under that lock's read side: an install whose rules this open missed lists, and so
+    /// installs, the new store.
     fn private_for_write(&self, did: &str) -> Result<SparqlStore, Error> {
         self.private.get_or_open(did, |dir| {
             let store = Self::open(
@@ -4201,6 +4213,12 @@ impl SparqlStore {
                 *store.type_rules.write().unwrap_or_else(|e| e.into_inner()) = rules;
                 store.scope_index.set_has_rules();
             }
+            #[cfg(test)]
+            PRIVATE_OPEN_READ_RULES.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
             Ok(store)
         })
     }
@@ -11723,6 +11741,50 @@ mod tests {
             type_index::types_of(&private, type_index::ALL_GRAPH, "t://m/0"),
             vec!["t://Message"]
         );
+    }
+
+    #[test]
+    fn a_private_store_opened_during_an_install_takes_the_new_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = SparqlStore::new(dir.path().to_str()).unwrap();
+        let rules = |class: &str| TypeRules {
+            classes: vec![type_index::ClassRule {
+                class: class.into(),
+                flags: vec![("t://entry_type".into(), "t://message".into())],
+                required: vec![],
+                single: vec![],
+            }],
+            ..Default::default()
+        };
+        shared.set_type_rules(rules("t://Old")).unwrap();
+        let (read, has_read) = std::sync::mpsc::channel();
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        let opener = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                PRIVATE_OPEN_READ_RULES.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        read.send(()).unwrap();
+                        may_go.recv().unwrap();
+                    }))
+                });
+                shared.private_for_write("did:test:late").unwrap()
+            })
+        };
+        // The open has read the old rules and not yet registered the store.
+        has_read.recv().unwrap();
+        let installer = {
+            let shared = shared.clone();
+            std::thread::spawn(move || shared.set_type_rules(rules("t://New")).unwrap())
+        };
+        // The install publishes the shared rules, then lists the private stores.
+        while shared.type_rules().classes[0].class != "t://New" {
+            std::thread::yield_now();
+        }
+        go.send(()).unwrap();
+        let private = opener.join().unwrap();
+        installer.join().unwrap();
+        assert_eq!(private.type_rules().classes[0].class, "t://New");
     }
 
     /// A shape write that adds a class rebuilds only that class's rows: while the rebuild
