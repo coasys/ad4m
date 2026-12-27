@@ -269,6 +269,10 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
         .map_err(|e| WsRpcError::internal(format!("rehydrate task join: {}", e)))?;
     }
 
+    // The start-up opens the perspectives in the background while the API already answers. A
+    // list taken before it ends misses some, and the SDK keeps the first list it reads: no
+    // event announces a perspective the start-up opens.
+    crate::perspectives::opened().await;
     let all: Vec<PerspectiveInstance> = crate::perspectives::all_perspectives();
 
     // Admin sees everything; regular users see only their own perspectives
