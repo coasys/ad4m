@@ -75,16 +75,21 @@ impl Upkeep {
         chunk: usize,
     ) -> Result<(), Error> {
         let mut tx = store.start_transaction()?;
-        let mut pending = 0;
-        for link in admitted_links(store) {
-            let (scope, time_ns, exact, reifier) = link?;
-            self.put_link(&mut tx, &scope, time_ns, exact, &reifier);
-            pending += 1;
-            if pending == chunk {
-                tx.commit()?;
-                tx = store.start_transaction()?;
-                pending = 0;
+        let mut scan = scanned_links(store);
+        loop {
+            let mut links = Vec::with_capacity(chunk);
+            for link in scan.by_ref().take(chunk) {
+                links.push(link?);
             }
+            if links.is_empty() {
+                break;
+            }
+            let times = times_of(store, &links)?;
+            for ((scope, reifier), (time_ns, exact)) in links.iter().zip(times) {
+                self.put_link(&mut tx, scope, time_ns, exact, reifier);
+            }
+            tx.commit()?;
+            tx = store.start_transaction()?;
         }
         tx.commit()?;
         Ok(())
@@ -96,6 +101,24 @@ impl Upkeep {
 fn admitted_links(
     store: &Store,
 ) -> impl Iterator<Item = Result<(Scope, u64, bool, NamedNode), Error>> + '_ {
+    scanned_links(store).map(move |link| {
+        let (scope, reifier) = link?;
+        let (time_ns, exact) = time_of_reifier(store, &reifier)?;
+        Ok((scope, time_ns, exact, reifier))
+    })
+}
+
+/// The key time of `reifier` and whether it is exact: the greatest of its timestamps.
+fn time_of_reifier(store: &Store, reifier: &NamedNode) -> Result<(u64, bool), Error> {
+    let timestamp = annotation_values(store, reifier, ONT_TIMESTAMP)?
+        .into_iter()
+        .max()
+        .unwrap_or_default();
+    Ok(time_of(&timestamp))
+}
+
+/// The scope and reifier of every admitted link of `store`, without its time.
+fn scanned_links(store: &Store) -> impl Iterator<Item = Result<(Scope, NamedNode), Error>> + '_ {
     store
         .quads_for_pattern(
             None,
@@ -103,7 +126,7 @@ fn admitted_links(
             None,
             Some(GraphNameRef::DefaultGraph),
         )
-        .filter_map(move |quad| {
+        .filter_map(|quad| {
             let quad = match quad {
                 Ok(quad) => quad,
                 Err(e) => return Some(Err(Error::from(e))),
@@ -116,15 +139,51 @@ fn admitted_links(
             let NamedOrBlankNode::NamedNode(source) = triple.subject else {
                 return None;
             };
-            let timestamp = match annotation_values(store, &reifier, ONT_TIMESTAMP) {
-                Ok(values) => values.into_iter().max().unwrap_or_default(),
-                Err(e) => return Some(Err(e)),
-            };
-            let (time_ns, exact) = time_of(&timestamp);
             let scope = Scope::Links {
                 source: source.into_string(),
                 predicate: triple.predicate.into_string(),
             };
-            Some(Ok((scope, time_ns, exact, reifier)))
+            Some(Ok((scope, reifier)))
         })
+}
+
+/// The key times of `links`, in their order, read in one share for each core. The reads of a
+/// link do not depend on another's.
+fn times_of(store: &Store, links: &[(Scope, NamedNode)]) -> Result<Vec<(u64, bool)>, Error> {
+    // The wasm32 build has no threads.
+    #[cfg(target_arch = "wasm32")]
+    let parts: Vec<Result<Vec<(u64, bool)>, Error>> = vec![links
+        .iter()
+        .map(|(_, reifier)| time_of_reifier(store, reifier))
+        .collect()];
+    #[cfg(not(target_arch = "wasm32"))]
+    let parts: Vec<Result<Vec<(u64, bool)>, Error>> = {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let share = links.len().div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = links
+                .chunks(share)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .map(|(_, reifier)| time_of_reifier(store, reifier))
+                            .collect()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("link scope fill: a worker panicked"))
+                    })
+                })
+                .collect()
+        })
+    };
+    let mut out = Vec::with_capacity(links.len());
+    for part in parts {
+        out.append(&mut part?);
+    }
+    Ok(out)
 }
