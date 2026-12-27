@@ -28,6 +28,8 @@ enum Step {
 pub struct MakeWords {
     /// `None` only while a step moves the state on.
     step: Option<Step>,
+    /// The vouching token that goes with event #0 ([`MakeWords::vouched_by`]).
+    vouch_token: Option<String>,
 }
 
 fn random_index(random: &dyn Random, below: usize) -> usize {
@@ -47,8 +49,27 @@ impl MakeWords {
     /// A make over given words (tests, and a surface that made them itself).
     pub fn from_words(words: Words) -> MakeWords {
         MakeWords {
+            vouch_token: None,
             step: Some(Step::Shown(words)),
         }
+    }
+
+    /// The vouching token of the person's checked email, bound to the new identity's DID, that
+    /// [`MakeWords::finish`] sends with event #0.
+    pub fn vouched_by(&mut self, token: impl Into<String>) {
+        self.vouch_token = Some(token.into());
+    }
+
+    /// The DID that [`MakeWords::finish`] makes on the executor `status` describes, once the words
+    /// are confirmed: what the vouching service binds its token to.
+    pub fn new_did(
+        &self,
+        status: &ad4m_identity_client::executor::IdentityStatus,
+    ) -> Result<String, ClientError> {
+        let Some(Step::Confirmed(seed)) = &self.step else {
+            return Err(ClientError::Step("new_did follows confirm"));
+        };
+        ad4m_identity_client::flows::create::new_did(seed, status)
     }
 
     /// The 12 words, to show while they are written down; `None` once they are confirmed (they
@@ -133,7 +154,16 @@ impl MakeWords {
         let Some(Step::Confirmed(seed)) = &self.step else {
             return Err(ClientError::Step("finish follows confirm"));
         };
-        create_from_seed(seed, executor, vault, this_device, clock, random).await
+        create_from_seed(
+            seed,
+            executor,
+            vault,
+            this_device,
+            clock,
+            random,
+            self.vouch_token.as_deref(),
+        )
+        .await
     }
 }
 

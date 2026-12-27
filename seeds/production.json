@@ -25,5 +25,6 @@
   "unytTrustedSigners": [
     "uhCAkhBegasX6Q3X_scPipYUZ-58pgAZCMYiY1HRSX_sEJIW7nta-"
   ],
-  "webApp": "https://beta.coasys.app"
+  "webApp": "https://beta.coasys.app",
+  "identityServices": "https://coasys.id"
 }

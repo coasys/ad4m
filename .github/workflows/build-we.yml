@@ -27,6 +27,7 @@ on:
       - .github/actions/upload-release-file/**
       - .github/workflows/build-apps.yml
       - .github/workflows/build-we.yml
+      - .github/workflows/web.yml
       - .github/workflows/release.yml
 
 permissions:

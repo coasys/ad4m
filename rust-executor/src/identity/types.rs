@@ -193,13 +193,19 @@ pub struct CosignInceptParams {
     pub event: Value,
 }
 
-/// `identity.publish` params. No vouching token or proof of work: the store has no brake yet
-/// and admits a new log without one.
+/// `identity.publish` params. A vouching token comes only with event #0 of a new log: the store
+/// redeems it at the vouching service and admits the log on the note it answers. There is no
+/// proof of work.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishParams {
     /// Signed events that continue the log's head (or start a log), as JSON.
     pub events: Vec<Value>,
+    /// The one-use token the vouching service gave after it checked an email address, bound to
+    /// the log's DID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub vouch_token: Option<String>,
 }
 
 /// What an offer is for: `node` is an executor.
@@ -209,6 +215,9 @@ pub enum OfferKind {
     Device,
     Node,
     Bot,
+    /// A key that only proves the person is here; serialised `"sign-in"`.
+    #[serde(rename = "sign-in")]
+    SignIn,
 }
 
 /// An offer. Absent fields are left out: the signature covers the JCS form.
@@ -308,6 +317,11 @@ pub struct ClaimView {
     pub co_sig: String,
     #[ts(type = "number")]
     pub claimed_at: u64,
+    /// On the device-string path: opens the scanned string's `commit`. Without it the holder
+    /// refuses the claim.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<String>,
 }
 
 /// An offer's state.
@@ -1107,8 +1121,10 @@ pub enum KeyPurpose {
 pub enum SessionClient {
     /// A native app that signed with its own device key (a desktop or phone shell).
     Native,
-    /// A web page that signed through the auth domain. Not accepted yet: a web login answers a
-    /// one-time code, which this executor does not issue.
+    /// A web page the person's master key signed in (the coasys.id site holds it). The login answers
+    /// a one-time code ([`WebLoginCode`]), never a token. `origin` is the page's origin: the
+    /// executor reads no registry, it keeps this origin with the grant (`app_url`), and a
+    /// renewal must name the same one.
     Web { origin: String },
 }
 
@@ -1140,7 +1156,8 @@ pub struct KeyStatement {
     /// The challenge from `user.sessionChallenge`.
     pub challenge: String,
     pub client: SessionClient,
-    /// PKCE for a web login; a native statement carries none.
+    /// PKCE for a web login (S256 of the verifier the app's page holds, base64url, 43
+    /// characters); a native statement and a renewal carry none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub code_challenge: Option<String>,
@@ -1148,9 +1165,26 @@ pub struct KeyStatement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub grant: Option<String>,
+    /// The app a web login is for, signed with the rest: a web login carries it, a native
+    /// statement and a renewal carry none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub app: Option<StatementApp>,
     /// Unix seconds; within 120 s of the executor's clock.
     #[ts(type = "number")]
     pub issued_at: u64,
+}
+
+/// What a web login asks for, in the statement the sign-in key signs: the executor grants
+/// exactly this, whatever else the call carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StatementApp {
+    /// The app's own name for itself, kept with the grant: 1 to 64 of `[A-Za-z0-9-_.]`, not
+    /// starting with `.`. Only its shape is checked; no registry lists it.
+    pub app_id: String,
+    /// The capabilities the grant holds (the main agent's grant may narrow them, never widen).
+    pub capabilities: Vec<crate::types::CapabilityInput>,
 }
 
 /// A key statement with its signature (multibase base58btc, as a proof value).
@@ -1180,8 +1214,39 @@ pub struct SessionChallenge {
 pub struct LoginWithKeyParams {
     pub proof: SignedKeyStatement,
     /// The app the session is for: its name and the capabilities it asks for. The operator
-    /// role holds every capability whatever it asks.
+    /// role holds every capability whatever it asks. For a web statement the capabilities
+    /// and the app id are the signed statement's (`app`); this one carries the name,
+    /// description and icon only, and no capabilities.
     pub app: crate::types::AuthInfoInput,
+}
+
+/// `user.loginWithKey` for a web statement: the code that `user.redeemCode` turns into the
+/// session, with the verifier of the statement's `codeChallenge`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WebLoginCode {
+    /// 32 random bytes, base64url without padding; good for one redeem.
+    pub code: String,
+    /// Unix seconds: 60 s after the login.
+    #[ts(type = "number")]
+    pub expires_at: u64,
+}
+
+/// What `user.loginWithKey` answers: a session for a native statement, a code for a web one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(untagged)]
+pub enum LoginWithKeyResult {
+    Session(KeySessionResult),
+    Code(WebLoginCode),
+}
+
+/// `user.redeemCode` params.
+#[derive(Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RedeemCodeParams {
+    pub code: String,
+    /// The PKCE verifier whose S256 is the login's `codeChallenge`.
+    pub code_verifier: String,
 }
 
 /// The role of a session.
@@ -1300,7 +1365,6 @@ pub struct SignSessionStatementParams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     /// The mirrors read and write the agent language's JSON unchanged.
     #[test]
@@ -1333,16 +1397,23 @@ mod tests {
         let back: ad4m_ldk::identity::SignedOffer = convert(&mirror).unwrap();
         assert_eq!(back, offer);
 
-        let state: OfferState = serde_json::from_value(json!({
-            "state": "claimed",
-            "claim": {"deviceKey": "z6Mk", "encKey": "z6LS", "canKeepMaster": false,
-                      "hint": null, "coSig": "z", "claimedAt": 3}
-        }))
-        .unwrap();
-        let ldk: ad4m_ldk::identity::OfferState = convert(&state).unwrap();
-        assert!(matches!(
-            ldk,
-            ad4m_ldk::identity::OfferState::Claimed { .. }
-        ));
+        // Every field of a claim reaches the holder through this executor.
+        let claimed = ad4m_ldk::identity::OfferState::Claimed {
+            claim: ad4m_ldk::identity::ClaimView {
+                device_key: "z6Mk".into(),
+                enc_key: "z6LS".into(),
+                can_keep_master: true,
+                hint: Some("Pixel 8".into()),
+                co_sig: "z".into(),
+                claimed_at: 3,
+                reveal: Some("zReveal".into()),
+            },
+        };
+        let mirror: OfferState = convert(&claimed).unwrap();
+        let back: ad4m_ldk::identity::OfferState = convert(&mirror).unwrap();
+        assert_eq!(back, claimed);
+        // An identity's sign-in offer is listed too: an unknown kind fails the whole list.
+        let sign_in: OfferKind = convert(&ad4m_ldk::identity::OfferKind::SignIn).unwrap();
+        assert_eq!(serde_json::to_value(sign_in).unwrap(), "sign-in");
     }
 }

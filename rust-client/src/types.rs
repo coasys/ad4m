@@ -159,7 +159,16 @@ pub struct UniverseDescriptor {
     pub identity_store: Option<UniverseIdentityStore>,
     pub link_server: String,
     pub bootstrap_store_gateway: String,
+    /// The base URL (no path) of the universe's identity services, when it has them.
+    #[serde(default)]
+    pub identity_services: Option<String>,
     pub unyt_trusted_signers: Vec<String>,
+    #[serde(default)]
+    pub unyt_bootstrap_url: Option<String>,
+    #[serde(default)]
+    pub unyt_relay_url: Option<String>,
+    #[serde(default)]
+    pub unyt_auth_url: Option<String>,
 }
 
 /// An identity store the universe descriptor reports: the store's base URL and the keys its
@@ -310,26 +319,6 @@ impl From<Resource> for ResourceInput {
 pub struct OnlineAgent {
     pub did: String,
     pub status: Option<serde_json::Value>,
-}
-
-/// `user.requestVerification`'s reply: where the sign-in goes next
-/// (`VerificationRequestResult` executor-side).
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct VerificationRequestResult {
-    pub success: bool,
-    pub message: String,
-    pub requires_password: bool,
-    pub is_existing_user: bool,
-}
-
-/// `user.create`'s reply (`UserCreationResult` executor-side).
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct UserCreationResult {
-    pub did: String,
-    pub success: bool,
-    pub error: Option<String>,
 }
 
 #[cfg(test)]

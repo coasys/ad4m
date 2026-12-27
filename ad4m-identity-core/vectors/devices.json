@@ -1,5 +1,28 @@
 {
   "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || \"<scid>/<keyId>\" for a joined address, and \"coasys:inbox\" || 0x00 || \"pre:<a>\" || 0x00 || r for a pre-join address (r, the device string's secret, is never sent to the store); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey, keyHash}), keyHash the sha2-256 multihash of the record key; its recoveryKey carries recoveryAttestation {keyId, n, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId, n}), n the master's attestation counter; its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, kelHash, time, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq and kelHash the head and time the store's clock (seconds) when it accepted the write. A pre-join address is base58btc(sha256(hashInput)); a pre-join read carries no r and is signed over signing_bytes(\"coasys:inbox-read\", the read without sig). The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\"). A device entry's holderFact {scid, keyId, holdsMaster, masterIndex, vault, n, sig} is that device's own key over signing_bytes(\"coasys:holder-fact\", {scid, keyId, holdsMaster, masterIndex, vault, n}), masterIndex and vault (the id of the vault that keeps the copy, base58btc of 16 bytes) left out when it keeps none, n the device's fact counter; holderFact below is d1's, which counts for master 0 on this log.",
+  "deviceKinds": {
+    "browserEntry": {
+      "canonical": "{\"address\":null,\"holdsMaster\":false,\"kind\":\"browser\",\"name\":\"Firefox on Pixel 8\",\"operator\":null,\"place\":null,\"runsExecutor\":false}",
+      "value": {
+        "address": null,
+        "holdsMaster": false,
+        "kind": "browser",
+        "name": "Firefox on Pixel 8",
+        "operator": null,
+        "place": null,
+        "runsExecutor": false
+      }
+    },
+    "kinds": [
+      "desktop-app",
+      "phone-app",
+      "browser",
+      "server",
+      "community-host",
+      "coasys-cloud",
+      "bot"
+    ]
+  },
   "holderFact": {
     "masterIndex": 0,
     "signingBytes": "{\"domain\":\"coasys:holder-fact\",\"holdsMaster\":true,\"keyId\":\"d1\",\"masterIndex\":0,\"n\":1,\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"vault\":\"sLDDSz4DCdAn1W1xf36N2\"}",

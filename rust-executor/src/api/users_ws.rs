@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ts_rs::TS;
 
 use crate::agent::capabilities::*;
-use crate::types::{RequestContext, UserCreationResult, UserStatistics, VerificationRequestResult};
+use crate::types::{RequestContext, UserStatistics};
 
 use super::guards::Guard;
 use super::types::*;
@@ -88,205 +88,6 @@ async fn set_user_free_access(
     Ok(Value::Bool(true))
 }
 
-async fn create_user(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    use crate::user_management as um;
-
-    let body: CreateUserRequest = serde_json::from_value(params)
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let email = body.email.trim().to_lowercase();
-
-    if !um::is_multi_user_enabled() {
-        return Ok(serde_json::json!({
-            "did": "",
-            "success": false,
-            "error": "Multi-user mode is not enabled"
-        }));
-    }
-
-    let user_exists = crate::db_backend::db_backend().get_user(&email).is_ok();
-
-    if user_exists {
-        match um::verify_credentials(&email, &body.password) {
-            Ok(()) => {
-                let did = crate::agent::AgentService::did_for_email(&email)
-                    .map_err(|e| WsRpcError::internal(e.to_string()))?;
-                return Ok(serde_json::json!({ "did": did, "success": true }));
-            }
-            Err(e) => {
-                return Ok(serde_json::json!({
-                    "did": "",
-                    "success": false,
-                    "error": e,
-                }));
-            }
-        }
-    }
-
-    let did =
-        um::create_user(&email, &body.password).map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    // Detached: the reply does not wait for the agent-language publish (see
-    // `init_user_profile`).
-    let _publish = um::init_user_profile(&did).map_err(WsRpcError::internal)?;
-
-    let code = um::create_verification_code(&email, "signup")
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-    um::send_verification_email(&email, &code, "signup", None)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(serde_json::json!({ "did": did, "success": true }))
-}
-
-async fn login_user(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: UsersLoginParams = serde_json::from_value(params)
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let email = body.email.trim().to_lowercase();
-    let app_name = body.app_name.as_deref().unwrap_or("ad4m");
-    let jwt = crate::user_management::login_user(&email, &body.password, app_name)
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(Value::String(jwt))
-}
-
-async fn verify_email(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: UsersVerifyEmailParams = serde_json::from_value(params)
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let email = body.email.trim().to_lowercase();
-    let verification_type = body.verification_type.as_deref().unwrap_or("signup");
-    let app_name = body.app_name.as_deref().unwrap_or("ad4m");
-    let jwt =
-        crate::user_management::verify_and_login(&email, &body.code, verification_type, app_name)
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(Value::String(jwt))
-}
-
-async fn email_test(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: UsersEmailTestParams = serde_json::from_value(params)
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    match body.action {
-        UsersEmailTestAction::Send => Err(WsRpcError::internal(
-            "send_test_email not available as standalone function",
-        )),
-        UsersEmailTestAction::Enable => {
-            crate::email_service::enable_test_mode();
-            Ok(Value::Bool(true))
-        }
-        UsersEmailTestAction::Disable => {
-            crate::email_service::disable_test_mode();
-            Ok(Value::Bool(true))
-        }
-        UsersEmailTestAction::GetCode => {
-            let email = body
-                .email
-                .ok_or_else(|| WsRpcError::bad_request("'email' required"))?;
-            let code = crate::email_service::get_test_code(&email);
-            Ok(serde_json::to_value(code).unwrap_or_default())
-        }
-        UsersEmailTestAction::Clear | UsersEmailTestAction::ClearCodes => {
-            crate::email_service::clear_test_codes();
-            Ok(Value::Bool(true))
-        }
-        UsersEmailTestAction::SetExpiry => {
-            let email = body
-                .email
-                .ok_or_else(|| WsRpcError::bad_request("'email' required"))?;
-            let verification_type = body
-                .verification_type
-                .ok_or_else(|| WsRpcError::bad_request("'verificationType' required"))?;
-            let expires_at = body
-                .expires_at
-                .ok_or_else(|| WsRpcError::bad_request("'expiresAt' required"))?;
-
-            crate::db_backend::db_backend()
-                .set_verification_code_expiry(&email, &verification_type, expires_at)
-                .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-            Ok(Value::Bool(true))
-        }
-    }
-}
-
-async fn request_verification(
-    params: Value,
-    _ctx: Arc<RequestContext>,
-) -> Result<Value, WsRpcError> {
-    use crate::user_management as um;
-
-    let body: UsersRequestVerificationParams = serde_json::from_value(params)
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let email = body.email.trim().to_lowercase();
-
-    if !um::is_multi_user_enabled() {
-        return Ok(serde_json::json!({
-            "success": false,
-            "message": "Multi-user mode is not enabled",
-            "requiresPassword": false,
-            "isExistingUser": false,
-        }));
-    }
-
-    let user_exists = crate::db_backend::db_backend().get_user(&email).is_ok();
-
-    if !user_exists {
-        return Ok(serde_json::json!({
-            "success": true,
-            "message": "No account found yet. Provide a password to create one.",
-            "requiresPassword": true,
-            "isExistingUser": false,
-        }));
-    }
-
-    let smtp_available = crate::config::SMTP_CONFIG
-        .lock()
-        .ok()
-        .and_then(|cfg| cfg.clone())
-        .map(|c| c.enabled)
-        .unwrap_or(false);
-    let test_mode = crate::email_service::EMAIL_TEST_MODE
-        .lock()
-        .ok()
-        .map(|mode| *mode)
-        .unwrap_or(false);
-
-    if !smtp_available && !test_mode {
-        return Ok(serde_json::json!({
-            "success": true,
-            "message": "Email not configured. Please log in with your password.",
-            "requiresPassword": true,
-            "isExistingUser": true,
-        }));
-    }
-
-    let app_name = body
-        .app_info
-        .as_ref()
-        .and_then(|info| info.app_name.as_deref())
-        .unwrap_or("ad4m");
-
-    match um::request_login_code(&email, Some(app_name)).await {
-        Ok(()) => Ok(serde_json::json!({
-            "success": true,
-            "message": "Verification code sent. Use verify_email_code to complete login.",
-            "requiresPassword": false,
-            "isExistingUser": true,
-        })),
-        Err(e) if e.contains("Please wait") => Ok(serde_json::json!({
-            "success": false,
-            "message": e,
-            "requiresPassword": false,
-            "isExistingUser": true,
-        })),
-        Err(e) => Err(WsRpcError::internal(e.to_string())),
-    }
-}
-
 /// user.logout — revokes the caller's own grant: its token stops working and its open
 /// sockets close. Every session a token opened has one: a user's login, an app's grant, a key
 /// login (the operator role included). The caller's other sessions keep working, and a key
@@ -360,20 +161,6 @@ async fn users_credits(params: Value, _ctx: Arc<RequestContext>) -> Result<Value
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
-    // Signing up, logging in and verifying an email: callers without a token hold these
-    // capabilities while multi-user mode is on.
-    map.method::<CreateUserRequest, UserCreationResult>("user.create", create_user)
-        .guard(Guard::Cap(
-            RUNTIME_USER_MANAGEMENT_CREATE_CAPABILITY.clone(),
-        ));
-    // The session JWT.
-    map.method::<UsersLoginParams, String>("user.login", login_user)
-        .guard(Guard::Cap(RUNTIME_USER_MANAGEMENT_LOGIN_CAPABILITY.clone()));
-    // The session JWT.
-    map.method::<UsersVerifyEmailParams, String>("user.verifyEmail", verify_email)
-        .guard(Guard::Cap(
-            RUNTIME_USER_MANAGEMENT_VERIFY_CAPABILITY.clone(),
-        ));
     // Open: a session ends itself whatever its capabilities. Revokes the caller's own grant
     // (a login, an app, a key session); 400 for a session without one. Answers `true`.
     map.method::<NoParams, bool>("user.logout", logout)
@@ -410,16 +197,6 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::Executor(
             RUNTIME_USER_MANAGEMENT_READ_CAPABILITY.clone(),
         ));
-    // Test hooks of the email service, for the executor's own test runs.
-    map.method::<UsersEmailTestParams, UsersEmailTestResult>("user.emailTest", email_test)
-        .guard(Guard::Executor(ALL_CAPABILITY.clone()));
-    map.method::<UsersRequestVerificationParams, VerificationRequestResult>(
-        "user.requestVerification",
-        request_verification,
-    )
-    .guard(Guard::Cap(
-        RUNTIME_USER_MANAGEMENT_VERIFY_CAPABILITY.clone(),
-    ));
 }
 
 // ── Contracts ──
@@ -444,93 +221,11 @@ pub struct UsersDidParams {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct UsersLoginParams {
-    pub email: String,
-    pub password: String,
-    /// Defaults to `ad4m`.
-    #[ts(optional)]
-    pub app_name: Option<String>,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct UsersVerifyEmailParams {
-    pub email: String,
-    pub code: String,
-    /// Defaults to `signup`.
-    #[ts(optional)]
-    pub verification_type: Option<String>,
-    /// Defaults to `ad4m`.
-    #[ts(optional)]
-    pub app_name: Option<String>,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct UsersRevokeAllSessionsParams {
     /// The user whose sessions to revoke. A user may leave it out or name themselves; the
     /// operator must name the user.
     #[ts(optional)]
     pub email: Option<String>,
-}
-
-/// The part of the caller's app info that login-code requests read.
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct UsersAppInfo {
-    #[ts(optional)]
-    pub app_name: Option<String>,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct UsersRequestVerificationParams {
-    pub email: String,
-    #[ts(optional)]
-    pub app_info: Option<UsersAppInfo>,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "kebab-case")]
-#[ts(export)]
-pub enum UsersEmailTestAction {
-    Send,
-    Enable,
-    Disable,
-    GetCode,
-    Clear,
-    ClearCodes,
-    SetExpiry,
-}
-
-/// `get-code` and `set-expiry` require `email`; `set-expiry` also requires
-/// `verificationType` and `expiresAt`.
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct UsersEmailTestParams {
-    pub action: UsersEmailTestAction,
-    #[ts(optional)]
-    pub email: Option<String>,
-    #[ts(optional)]
-    pub verification_type: Option<String>,
-    /// Unix seconds; a JSON number, well inside `Number.MAX_SAFE_INTEGER`.
-    #[ts(optional, type = "number")]
-    pub expires_at: Option<i64>,
-}
-
-/// `get-code` answers the captured code (`null` when none); every other
-/// action answers `true`.
-#[derive(Deserialize, TS)]
-#[serde(untagged)]
-#[ts(export)]
-pub enum UsersEmailTestResult {
-    Done(bool),
-    Code(Option<String>),
 }
 
 #[cfg(test)]

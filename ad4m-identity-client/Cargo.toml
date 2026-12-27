@@ -27,6 +27,10 @@ required-features = ["ws", "test-vault"]
 name = "store"
 required-features = ["store"]
 
+[[test]]
+name = "site_record"
+required-features = ["store"]
+
 [dependencies]
 # The words make master keys here, never on a node (the executor enables `build` only).
 ad4m-identity-core = { path = "../ad4m-identity-core", features = ["build", "words"] }

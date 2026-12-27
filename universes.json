@@ -1,5 +1,5 @@
 {
-  "$comment": "The public inputs of each AD4M universe (one deployment's own set of bootstrap languages): its services (URLs), its public keys and the agents that sign its languages. scripts/build-universe-seeds.mjs writes seeds/<universe>.json from this file and from the universe's own languages (each universe has its own: bootstrap-languages are built once per universe with these URLs, see bootstrap-languages/universe-build.ts). Only public URLs and public keys belong here, never a secret. A value that starts with TODO is not decided yet; see todo.",
+  "$comment": "The public inputs of each AD4M universe (one deployment's own set of bootstrap languages): its services (URLs), its public keys and the agents that sign its languages. scripts/build-universe-seeds.mjs writes seeds/<universe>.json from this file and from the universe's own languages (each universe has its own: bootstrap-languages are built once per universe with these URLs, see bootstrap-languages/universe-build.ts). identityServices is the base URL (no path) of the identity services (email vouching); the local universe has none. Only public URLs and public keys belong here, never a secret. A value that starts with TODO is not decided yet; see todo.",
   "todo": [
     "development.identityStore.keys: the store-dev.coasys.app key was made on the dev host under Nico's dev-only exception; Josh may ask for a human-made key, which would replace it.",
     "staging.trustedAgents: the first DID is the staging publisher (its key is in bootstrap-publish-staging). The two others are the earlier publishers, which signed the languages of staging spaces made before the move to bootstrap-staging.coasys.app; remove them when the staging gateway's read-through (FALLBACK_GATEWAY) ends."
@@ -17,6 +17,9 @@
       "linkServer": "https://link-dev.coasys.app",
       "bootstrapStoreGateway": "https://bootstrap-dev.coasys.app",
       "unytTrustedSigners": ["uhCAkNQsJqZDDNbrMkH9iCWDzLIwvK541Oxd1h1tBvoMcGLO4afgy"],
+      "unytBootstrapUrl": "http://bootstrap.ad4m.dev:4433",
+      "unytRelayUrl": "http://bootstrap.ad4m.dev:4433",
+      "identityServices": "https://dev.coasys.id",
       "webApp": "https://dev.coasys.app"
     },
     "staging": {
@@ -35,6 +38,7 @@
       "linkServer": "https://link-staging.coasys.app",
       "bootstrapStoreGateway": "https://bootstrap-staging.coasys.app",
       "unytTrustedSigners": ["uhCAkhBegasX6Q3X_scPipYUZ-58pgAZCMYiY1HRSX_sEJIW7nta-"],
+      "identityServices": "https://staging.coasys.id",
       "webApp": "https://staging.coasys.app"
     },
     "production": {
@@ -49,6 +53,7 @@
       "linkServer": "https://link.coasys.app",
       "bootstrapStoreGateway": "https://bootstrap.coasys.app",
       "unytTrustedSigners": ["uhCAkhBegasX6Q3X_scPipYUZ-58pgAZCMYiY1HRSX_sEJIW7nta-"],
+      "identityServices": "https://coasys.id",
       "webApp": "https://beta.coasys.app"
     },
     "local": {

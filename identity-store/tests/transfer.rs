@@ -6,6 +6,7 @@ mod common;
 use ad4m_identity_core::link::OfferKind;
 use axum::http::StatusCode;
 use common::agent::{did_key_record, key, multikey, Device, Person};
+use common::vouch::{vouching_multikey, VouchServer};
 use common::{TestStore, T0};
 use identity_store::held::fold_bytes_of;
 use identity_store::transfer::{export, import, ImportSummary};
@@ -552,4 +553,67 @@ async fn a_private_record_of_a_writer_revoked_since_imports() {
         (after.status, after.body, after.raw),
         (before.status, before.body, before.raw)
     );
+}
+
+/// A store that trusts the test vouching service's key from its settings, with no network call.
+fn keyed_store() -> TestStore {
+    TestStore::with_settings(Settings {
+        pow_bits: 8,
+        feed_token: Some("mirror-token".into()),
+        vouch_keys: vec![vouching_multikey()],
+        ..Settings::default()
+    })
+}
+
+async fn vouched_export() -> (Person, Vec<u8>) {
+    let server = VouchServer::start(T0 - 5).await;
+    let source = TestStore::with_settings(TestStore::vouch_settings(&server.url()));
+    server.give("t-alice", "alice@example.org");
+    let alice = Person::new("alice");
+    let body =
+        json!({ "events": [serde_json::to_value(&alice.events[0]).unwrap()], "vouch": "t-alice" });
+    let reply = source
+        .post(&format!("/v1/logs/{}/events", alice.scid()), &body)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    (alice, exported(&source))
+}
+
+async fn vouched(t: &TestStore, alice: &Person) -> (bool, bool) {
+    let reply = t.get(&format!("/v1/logs/{}", alice.scid())).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    (reply.body["vouched"] == true, !reply.body["note"].is_null())
+}
+
+#[tokio::test]
+async fn a_vouch_note_survives_export_and_import() {
+    let (alice, ndjson) = vouched_export().await;
+    let fresh = keyed_store();
+    let (summary, errors) = imported(&fresh, &ndjson);
+    assert_eq!(errors, "");
+    assert_eq!(summary.identities, 1);
+    assert_eq!(vouched(&fresh, &alice).await, (true, true));
+    assert_eq!(fresh.count("notes"), 1);
+}
+
+#[tokio::test]
+async fn a_tampered_note_is_not_imported_and_the_log_is() {
+    let (alice, ndjson) = vouched_export().await;
+    let mut line: Value = serde_json::from_slice(&ndjson).unwrap();
+    assert!(line["note"].is_object(), "the export carries the note");
+    line["note"]["time"] = json!(T0);
+    let tampered = format!("{line}\n");
+    let fresh = keyed_store();
+    let (summary, errors) = imported(&fresh, tampered.as_bytes());
+    assert_eq!(errors, "");
+    assert_eq!(summary.identities, 1);
+    assert_eq!(fresh.count("notes"), 0);
+    assert_eq!(vouched(&fresh, &alice).await, (false, false));
+
+    // A store that knows no vouching key cannot verify the genuine note either.
+    let (_, ndjson) = vouched_export().await;
+    let bare = TestStore::new();
+    let (summary, _) = imported(&bare, &ndjson);
+    assert_eq!(summary.identities, 1);
+    assert_eq!(bare.count("notes"), 0);
 }

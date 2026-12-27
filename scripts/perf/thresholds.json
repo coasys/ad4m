@@ -51,6 +51,7 @@
     { "job": "agent-scale", "metric": "agent_scale.*.p95", "min_delta": 50, "_min_delta": "A p95 is one slow call out of 10 to 100 (a scheduler pause, a flush): it jitters by tens of ms." },
     { "job": "agent-scale", "metric": "agent_scale.*.max", "min_delta": 50, "_metric": "The slowest of N concurrent calls: as noisy as a p95." },
     { "job": "agent-scale", "metric": "agent_scale.*.wall", "min_delta": 500, "_min_delta": "The wall time of all agents at once: 0.2 to 20 s over the counts, with a spread of a few hundred ms." },
+    { "job": "agent-scale", "metric": "agent_scale.onboard.mint_ms.wall", "min_delta": 30000, "_min_delta": "Every user joins the host by a key from its own key log, and each of them starts a person's executor for it: the wall time is starts of a process, so it spreads by tens of seconds." },
     { "job": "agent-scale", "metric": "agent_scale.write.total_ms", "min_delta": 500, "_metric": "The wall time of every user's perspective and links: it grows with the agent count by design, so the series is per count." },
     { "job": "agent-scale", "metric": "agent_scale.shared.all_see_ms", "min_delta": 500 },
     { "job": "agent-scale", "metric": "agent_scale.restart.*_ms", "min_delta": 1000, "_min_delta": "Stopping and starting a process is disk and scheduler bound: a second of spread." },

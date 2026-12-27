@@ -240,7 +240,7 @@ impl Ad4mDb {
         owner_did: Option<&str>,
         id: &str,
     ) -> Result<bool, rusqlite::Error> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         tx.execute(
             "DELETE FROM ai_messages WHERE session_id IN
                 (SELECT id FROM ai_sessions WHERE id = ?1 AND owner_did IS ?2)",

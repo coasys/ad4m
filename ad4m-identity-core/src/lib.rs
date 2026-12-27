@@ -19,16 +19,31 @@ mod policy;
 mod seal;
 mod state;
 
+pub mod device;
 pub mod document;
 pub mod domain;
 pub mod inbox;
+pub mod key_log_file;
 pub mod link;
 pub mod pow;
 pub mod record;
 pub mod requests;
+pub mod vouch;
 
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod browser_link;
 #[cfg(feature = "build")]
 pub mod build;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod holder;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod rotate_past;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod site_key;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod site_record;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod site_rotation;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 #[cfg(feature = "words")]
@@ -51,6 +66,9 @@ pub use keys::{
 };
 pub use policy::{newer_format_message, FoldError, FormatError, KelPolicy};
 pub use state::{KeyRecord, KeyState};
+#[cfg(feature = "build")]
+pub use vouch::sign_note;
+pub use vouch::{verify_note, VouchNote, METHOD_EMAIL, VOUCH_DOMAIN};
 
 /// The format identifier every event carries.
 pub const FORMAT: &str = "coasys/1";

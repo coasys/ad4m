@@ -281,7 +281,7 @@ async fn verified<H: Http>(store: &Store<H>, record: &AgentRecord) -> LanguageRe
     let state = chain.state();
     // Device keys only, never a master: the master never signs for the person.
     let device_id = state.device_key_id_of(&key.to_string());
-    Ok(device_id.is_some_and(|id| !state.is_bot(id) && state.key_valid_at(id, anchor)))
+    Ok(device_id.is_some_and(|id| state.speaks_for_person(id) && state.key_valid_at(id, anchor)))
 }
 
 /// The whole log of `did` from the store, replayed (every event's signatures checked).

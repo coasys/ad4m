@@ -6,7 +6,6 @@ pub mod config;
 pub mod config_file;
 pub mod config_rpc;
 pub mod content_hash;
-pub mod email_service;
 pub mod entanglement_service;
 pub mod exit;
 #[cfg(unix)]
@@ -14,6 +13,7 @@ pub mod fd_limit;
 mod globals;
 pub mod helpers;
 pub mod holochain_service;
+pub mod hosting;
 pub mod identity;
 pub mod js_core;
 pub mod mcp;
@@ -58,7 +58,7 @@ pub mod types;
 use std::thread::JoinHandle;
 
 use deno_core::error::AnyError;
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 
 use crate::prolog_service::init_prolog_service;
 use crate::{
@@ -332,8 +332,22 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         );
     }
 
+    // One executor per data folder, before anything in it is opened or written — the seed
+    // refresh below writes — and before the log rotation: a refused start must not rename
+    // the running executor's log. It reports to stdout.
+    if let Err(e) = exit::hold_data_folder(&config.data_folder()) {
+        crate::logging::init_cli_logging(config.log_config.as_ref());
+        return refused_start(e);
+    }
+
     // Load the checked seed before prepare resolves transport defaults, so URLs come from
     // this folder's active seed rather than a second compiled-in default.
+    // An upgraded executor replaces an older built-in seed of the same universe in the folder.
+    // The logger does not exist yet: what the refresh has to say is logged once it does.
+    let seed_refresh = match config.bootstrap_seed {
+        Some(_) => Ok(init::SeedRefresh::Unchanged),
+        None => init::refresh_stale_seed(&config.data_folder()).map_err(|e| e.to_string()),
+    };
     let seed_path = config
         .bootstrap_seed
         .as_ref()
@@ -421,14 +435,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         }
     });
 
-    // One executor per data folder, before anything in it is opened, and before the log
-    // rotation: a refused start must not rename the running executor's log. It reports to
-    // stdout.
-    if let Err(e) = exit::hold_data_folder(&config.data_folder()) {
-        crate::logging::init_cli_logging(config.log_config.as_ref());
-        return refused_start(e);
-    }
-
     // Logging: to rotated files in `log_dir` when set, else to stdout. Respects RUST_LOG.
     match config.log_dir.as_deref() {
         Some(dir) => {
@@ -442,6 +448,12 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             }
         }
         None => crate::logging::init_cli_logging(config.log_config.as_ref()),
+    }
+    match seed_refresh {
+        Ok(init::SeedRefresh::Unchanged) => {}
+        Ok(init::SeedRefresh::Replaced(message)) => info!("{message}"),
+        Ok(init::SeedRefresh::Kept(message)) => warn!("{message}"),
+        Err(e) => warn!("Could not refresh the data folder's seed: {e}"),
     }
 
     // `exit_with_parent`: end with the process that started us, however it ended. A launcher
@@ -739,6 +751,16 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         );
     }
 
+    // The config file's `host` section becomes the stored host policy (AR-05 4.3). After the
+    // checks above, so a refused start leaves the stored policy as it was.
+    if let Some(section) = &config.host {
+        if let Err(e) = crate::hosting::policy::seed_from_config(section) {
+            return failed_start(format!(
+                "Could not apply the config file's host section: {e}"
+            ));
+        }
+    }
+
     // Before the AI service loads, so the models the config file names start with it.
     if let Some(ai_settings) = &config.ai_settings {
         ai_service::endpoints::config::apply(ai_settings, |var| std::env::var(var).ok());
@@ -768,14 +790,27 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             .expect("Failed to migrate notification owners");
     }
 
-    // Spawn background task to clean up expired verification codes every 5 minutes
+    // Tenants: a joining device key becomes active once the person's log lists it, a join
+    // that never completes expires, and a key the log revoked ends its tenant (AR-05 4.6, 4.8).
     tokio::spawn(async {
+        let env = crate::hosting::live::LiveEnv;
+        // A leave that finishes here deletes perspectives, so they must be open first.
+        crate::perspectives::opened().await;
+        let mut polls = 0u32;
         loop {
-            tokio::time::sleep(tokio::time::Duration::from_secs(300)).await;
-            if let Err(e) = crate::db_backend::db_backend().cleanup_expired_codes() {
-                error!("Failed to cleanup expired verification codes: {}", e);
+            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+            if !crate::user_management::is_multi_user_enabled() {
+                continue;
+            }
+            // Every 120th poll (10 minutes) also asks the store about each active key.
+            polls = (polls + 1) % 120;
+            let swept = if polls == 0 {
+                crate::hosting::tenants::sweep(&env).await
             } else {
-                debug!("Cleaned up expired verification codes");
+                crate::hosting::tenants::sweep_pending(&env).await
+            };
+            if let Err(e) = swept {
+                warn!("tenant sweep failed: {}", e);
             }
         }
     });
@@ -1254,5 +1289,49 @@ mod start_tests {
             .expect("the handle does not panic")
             .unwrap_err();
         assert_eq!(reason.to_string(), "Could not load the grants: no database");
+    }
+
+    /// A second start on a held folder is refused (79) before the seed refresh
+    /// writes: seed and origin record keep their bytes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_busy_data_folder_is_refused_before_the_seed_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        // A stale seed whose record proves it built-in: a start that got the
+        // lock would refresh it.
+        let mut stale: serde_json::Value = serde_json::from_str(
+            crate::runtime_service::embedded_seed(crate::runtime_service::selected_universe()),
+        )
+        .unwrap();
+        stale["holochainRelay"] = "https://old-relay.example".into();
+        let stale = stale.to_string();
+        std::fs::write(dir.path().join("mainnet_seed.seed"), &stale).unwrap();
+        crate::init::write_seed_origin(
+            dir.path(),
+            crate::init::SeedOrigin::BuiltIn,
+            &crate::runtime_service::seed_hash(&stale).unwrap(),
+        )
+        .unwrap();
+        let origin = std::fs::read_to_string(dir.path().join("mainnet_seed.origin")).unwrap();
+
+        let _held = crate::exit::DataFolderLock::take(dir.path()).unwrap();
+        let mut config = crate::Ad4mConfig::unprepared();
+        config.app_data_path = Some(dir.path().to_string_lossy().into_owned());
+        let handle = super::run(config).await;
+        let error = handle
+            .join()
+            .expect("the refused start's thread does not panic")
+            .unwrap_err();
+        assert_eq!(
+            super::exit::exit_code_of(&error),
+            super::exit::ExitReason::DataFolderBusy.code()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("mainnet_seed.seed")).unwrap(),
+            stale
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("mainnet_seed.origin")).unwrap(),
+            origin
+        );
     }
 }
