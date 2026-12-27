@@ -9,8 +9,59 @@
 //!   applied by `run`).
 
 use crate::types::Link;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// How one interpretation pass ended. The executor stores it on the pass's
+/// `InterpretationRun` (`outcome`) and sends it on the `Processed` event.
+/// The lines of the pass count as done for every value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub enum RunOutcome {
+    /// The pass created or changed at least one instance, or wrote an overlay.
+    Wrote,
+    /// The answer had items, and the pass wrote nothing: all were already
+    /// present, or were updates that change nothing.
+    NothingNew,
+    /// The answer was empty, also after the empty-answer retry.
+    NoAnswer,
+    /// A source line did not fit the model window.
+    DoesNotFit,
+}
+
+impl RunOutcome {
+    /// The outcome of a pass that ends with an answer: `wrote` says the pass
+    /// wrote something, `answer_was_empty` says the model named no item.
+    pub fn of_answer(wrote: bool, answer_was_empty: bool) -> Self {
+        if wrote {
+            Self::Wrote
+        } else if answer_was_empty {
+            Self::NoAnswer
+        } else {
+            Self::NothingNew
+        }
+    }
+
+    /// The string stored in `ad4m://interp/outcome`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wrote => "wrote",
+            Self::NothingNew => "nothingNew",
+            Self::NoAnswer => "noAnswer",
+            Self::DoesNotFit => "doesNotFit",
+        }
+    }
+
+    /// The outcome of one pass that ran as several runs (a batch that was
+    /// split): the first of `Wrote`, `NothingNew`, `NoAnswer` that a part had.
+    /// A part that does not fit fails the pass, so it is not merged here.
+    pub fn merge(parts: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let parts: Vec<Self> = parts.into_iter().collect();
+        [Self::Wrote, Self::NothingNew, Self::NoAnswer]
+            .into_iter()
+            .find(|outcome| parts.contains(outcome))
+    }
+}
 
 /// One instance the LLM proposes writing: the target class name plus a flat
 /// map of field-name -> value. Extra/unknown fields are tolerated (kept in

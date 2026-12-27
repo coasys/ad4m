@@ -6,7 +6,7 @@ use super::{
     identity_property, mint_scope_parents, normalize_identity, parse_interpretation_output,
     plan_interpretation_ops_resolved, resolve_already_present_with_strategy, DedupStrategy,
     ExistingInstances, ExistingLinks, InterpretationOp, InterpretationOutput,
-    InterpretationRunCursor, TranscriptTurn,
+    InterpretationRunCursor, RunOutcome, TranscriptTurn,
 };
 use crate::agent::AgentContext;
 use crate::ai_service::harness::flow_propose::{FlowProposalBuffer, FlowTransitionProposeProvider};
@@ -629,7 +629,7 @@ pub async fn run_interpretation_observed(
     scope: Option<&Scope>,
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     mint_scopes: &[Scope],
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<InterpretationOutcome> {
     run_interpretation_with_strategy_and_model_linked(
         perspective,
         shapes,
@@ -646,7 +646,6 @@ pub async fn run_interpretation_observed(
         mint_scopes,
     )
     .await
-    .map(|out| out.bases)
 }
 
 /// [`run_interpretation`] with an explicit [`DedupStrategy`] — same pipeline,
@@ -716,6 +715,8 @@ pub struct InterpretationOutcome {
     /// URIs of the `FlowTransitionProposal`s the deterministic flow pass
     /// minted after this pass's writes were committed.
     pub flow_proposals: Vec<String>,
+    /// How the pass ended; the same value is stored on the pass's run.
+    pub run_outcome: RunOutcome,
 }
 
 /// [`run_interpretation_with_strategy`] with a per-call model override.
@@ -1057,6 +1058,7 @@ pub(super) async fn run_interpretation_once(
                 }
             }
         }
+        let answer_was_empty = parsed.instances.is_empty() && parsed.flow_proposals.is_empty();
         let InterpretationOutput {
             instances,
             flow_proposals: llm_proposals,
@@ -1113,6 +1115,7 @@ pub(super) async fn run_interpretation_once(
         } else {
             None
         };
+        let run_outcome = RunOutcome::of_answer(!ops.is_empty(), answer_was_empty);
         let (bases, flow_proposals) = apply_ops_and_run_flow_passes(
             perspective,
             shapes,
@@ -1127,6 +1130,7 @@ pub(super) async fn run_interpretation_once(
             &flow_subjects,
             flow_filter,
             mint_scopes,
+            run_outcome,
         )
         .await?;
 
@@ -1134,6 +1138,7 @@ pub(super) async fn run_interpretation_once(
             bases,
             debug,
             flow_proposals,
+            run_outcome,
         })
     }
     .await;
@@ -1232,6 +1237,7 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
     flow_subjects: &[String],
     flow_filter: Option<&[String]>,
     mint_scopes: &[Scope],
+    run_outcome: RunOutcome,
 ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     // Captured before `ops` moves into the apply: the spawn pass below is
     // scoped to *created* instances (design §10 v1), and the returned
@@ -1248,6 +1254,7 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
         cursor,
         debug,
         mint_scopes,
+        run_outcome,
     )
     .await?;
 
@@ -1592,6 +1599,7 @@ pub async fn run_interpretation_with_harness_and_model(
     // path), collapse duplicate Creates and filter stale AddLinks before
     // handing off to the overlay gate.
     let ops = buffer.drain();
+    let buffered = ops.len();
     let ops = if dedup_on_drain {
         dedup_ops_against_existing(ops, &existing_ctx, shapes, &existing_links)
     } else {
@@ -1617,6 +1625,11 @@ pub async fn run_interpretation_with_harness_and_model(
     // once the shape is agreed.
     // Same tail as the single-shot path — one shared unit, so the
     // capture-before-move ordering can't drift between the two.
+    let flow_proposals_buffered = flow_buffer.drain();
+    let run_outcome = RunOutcome::of_answer(
+        !ops.is_empty(),
+        buffered == 0 && flow_proposals_buffered.is_empty(),
+    );
     let (bases, flow_proposals) = apply_ops_and_run_flow_passes(
         perspective,
         shapes,
@@ -1627,10 +1640,11 @@ pub async fn run_interpretation_with_harness_and_model(
         context,
         cursor,
         None,
-        &flow_buffer.drain(),
+        &flow_proposals_buffered,
         &flow_subjects,
         flow_filter,
         mint_scopes,
+        run_outcome,
     )
     .await?;
 
@@ -1648,6 +1662,7 @@ pub async fn run_interpretation_with_harness_and_model(
         // loop; per-tool-call events carry the debug surface instead.
         debug: None,
         flow_proposals,
+        run_outcome,
     })
 }
 
@@ -2793,6 +2808,7 @@ mod tests {
             &[],
             flow_filter,
             &[],
+            RunOutcome::NothingNew,
         )
         .await
         .expect("apply_ops_and_run_flow_passes failed")
@@ -3049,7 +3065,7 @@ mod tests {
 /// the same stub the thinking-off retry uses.
 #[cfg(test)]
 mod empty_answer_retry_tests {
-    use super::run_interpretation_with_strategy_and_model;
+    use super::{run_interpretation_with_strategy_and_model, RunOutcome};
     use crate::ai_service::AIService;
     use crate::db::Ad4mDb;
     use crate::perspectives::auto_processor::config::processor_node;
@@ -3058,7 +3074,7 @@ mod empty_answer_retry_tests {
     use crate::perspectives::interpretation::InterpretationRunCursor;
     use crate::perspectives::interpretation::TranscriptTurn;
     use crate::perspectives::interpretation_test_support::{
-        graph_titles_lower, seed_instance, setup_perspective_no_llm, TASK_SDNA,
+        graph_titles_lower, run_outcomes, seed_instance, setup_perspective_no_llm, TASK_SDNA,
     };
     use crate::types::{Endpoint, EndpointKind, ModelInput, ModelType};
 
@@ -3894,5 +3910,118 @@ mod empty_answer_retry_tests {
         first.assert_async().await;
         second.assert_async().await;
         third.assert_async().await;
+    }
+
+    /// One pass with an AutoProcessor cursor over `source`, so the pass mints a
+    /// run. `seeded` is a Task title that is in the graph before the pass.
+    /// Returns the pass outcome, the `outcome` of every run in the graph, and
+    /// whether the cursor names `source`.
+    async fn pass_with_cursor(
+        base_url: &str,
+        seeded: Option<&str>,
+    ) -> (super::InterpretationOutcome, Vec<String>, bool) {
+        let (mut perspective, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        if let Some(title) = seeded {
+            seed_instance(
+                &mut perspective,
+                &ctx,
+                &shapes[0],
+                "soa://run-outcome/existing",
+                title,
+            )
+            .await;
+        }
+        install_llama(base_url).await;
+        let cursor = InterpretationRunCursor {
+            processor: processor_node("run-outcome"),
+            sources: vec!["turn-outcome".into()],
+        };
+        let outcome = run_interpretation_with_strategy_and_model(
+            &mut perspective,
+            &shapes,
+            &said("Please write the spec by Friday"),
+            "ad4m://empty-retry/",
+            &ctx,
+            &DedupStrategy::default(),
+            None,
+            None,
+            Some(&cursor),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("the pass finishes");
+        let processed = load_processed_source_ids(
+            &perspective,
+            "run-outcome",
+            chrono::Utc::now().timestamp_millis(),
+            None,
+        )
+        .await
+        .expect("cursor");
+        (
+            outcome,
+            run_outcomes(&perspective),
+            processed.contains("turn-outcome"),
+        )
+    }
+
+    /// `[]` twice: the run says `noAnswer`, the model is called exactly twice
+    /// as before, and the line still counts as done.
+    #[tokio::test]
+    async fn two_empty_answers_mint_a_no_answer_run_and_the_cursor_moves_on() {
+        let mut upstream = mockito::Server::new_async().await;
+        let calls = upstream
+            .mock("POST", "/v1/chat/completions")
+            .with_body(reply("[]", "stop"))
+            .expect(2)
+            .create_async()
+            .await;
+
+        let (outcome, runs, consumed) = pass_with_cursor(&upstream.url(), None).await;
+        assert_eq!(outcome.run_outcome, RunOutcome::NoAnswer);
+        assert_eq!(runs, vec!["noAnswer".to_string()]);
+        assert!(consumed, "the cursor names the line of a noAnswer run");
+        calls.assert_async().await;
+    }
+
+    /// An answer with a record that is written: `wrote`.
+    #[tokio::test]
+    async fn a_written_record_mints_a_wrote_run() {
+        let mut upstream = mockito::Server::new_async().await;
+        let only = upstream
+            .mock("POST", "/v1/chat/completions")
+            .with_body(reply(RECORD, "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+
+        let (outcome, runs, consumed) = pass_with_cursor(&upstream.url(), None).await;
+        assert_eq!(outcome.run_outcome, RunOutcome::Wrote);
+        assert_eq!(runs, vec!["wrote".to_string()]);
+        assert!(consumed);
+        only.assert_async().await;
+    }
+
+    /// An answer whose only record is in the graph already: `nothingNew`,
+    /// after one model call.
+    #[tokio::test]
+    async fn an_already_present_answer_mints_a_nothing_new_run() {
+        let mut upstream = mockito::Server::new_async().await;
+        let only = upstream
+            .mock("POST", "/v1/chat/completions")
+            .with_body(reply(RECORD, "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+
+        let (outcome, runs, consumed) =
+            pass_with_cursor(&upstream.url(), Some("Write the spec")).await;
+        assert!(outcome.bases.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.run_outcome, RunOutcome::NothingNew);
+        assert_eq!(runs, vec!["nothingNew".to_string()]);
+        assert!(consumed);
+        only.assert_async().await;
     }
 }

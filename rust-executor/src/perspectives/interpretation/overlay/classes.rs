@@ -3,6 +3,7 @@
 
 use crate::agent::AgentContext;
 use crate::perspectives::hardwired_class::{ensure_subject_classes, HardwiredClass};
+use crate::perspectives::interpretation::RunOutcome;
 use crate::perspectives::perspective_instance::{PerspectiveInstance, SubjectClassOption};
 use crate::types::AITask;
 use sha2::{Digest, Sha256};
@@ -66,6 +67,9 @@ pub(crate) struct InterpretationRunMeta {
     pub debug_prompt: Option<String>,
     /// Optional live-debug response string, same rules as `debug_prompt`.
     pub debug_response: Option<String>,
+    /// How the pass ended; stored as `outcome` on the run. A run with no
+    /// `outcome` is a run from before this property.
+    pub outcome: RunOutcome,
 }
 
 impl InterpretationRunMeta {
@@ -73,7 +77,12 @@ impl InterpretationRunMeta {
     /// caller-supplied `run_id`/`ran_at` (kept as params so this stays pure and
     /// unit-testable without a clock). `prompt_version` hashes the system prompt
     /// and every few-shot example, so any prompt change yields a new version.
-    pub(crate) fn from_task(task: &AITask, run_id: String, ran_at: String) -> Self {
+    pub(crate) fn from_task(
+        task: &AITask,
+        run_id: String,
+        ran_at: String,
+        outcome: RunOutcome,
+    ) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(task.system_prompt.as_bytes());
         for ex in &task.prompt_examples {
@@ -90,6 +99,7 @@ impl InterpretationRunMeta {
             ran_at,
             debug_prompt: None,
             debug_response: None,
+            outcome,
         }
     }
 }
@@ -97,7 +107,7 @@ impl InterpretationRunMeta {
 /// Idempotently register the hard-wired [`INTERP_RUN_CLASS`] +
 /// [`INTERP_OVERLAY_CLASS`] subject classes into the perspective. A
 /// perspective that registered an older revision of the run class (before
-/// `debug_response`, its newest property) gets this one, so `write_processor`
+/// `outcome`, its newest property) gets this one, so `write_processor`
 /// finds every setter it writes through.
 pub(crate) async fn ensure_interpretation_overlay_classes(
     perspective: &mut PerspectiveInstance,
@@ -114,11 +124,11 @@ pub(crate) async fn ensure_interpretation_overlay_classes(
 /// The hard-wired `InterpretationOverlay` class.
 pub(crate) const INTERPRETATION_OVERLAY: HardwiredClass = HardwiredClass::new(INTERP_OVERLAY_SDNA);
 
-/// The hard-wired `InterpretationRun` class; `debugResponse` is its newest
+/// The hard-wired `InterpretationRun` class; `outcome` is its newest
 /// property.
 pub(crate) const INTERPRETATION_RUN: HardwiredClass = HardwiredClass {
     sdna: INTERP_RUN_SDNA,
-    newest_path: Some("ad4m://interp/debug_response"),
+    newest_path: Some("ad4m://interp/outcome"),
     removed_path: None,
 };
 
@@ -145,6 +155,7 @@ pub(crate) async fn mint_interpretation_run(
         "model": meta.model,
         "promptVersion": meta.prompt_version,
         "ranAt": meta.ran_at,
+        "outcome": meta.outcome.as_str(),
     });
     if let Some(c) = cursor {
         values["processor"] = c.processor.clone().into();
@@ -187,3 +198,84 @@ pub(crate) async fn mint_interpretation_run(
 // hardcoded Rust-side reference set here would fork the source of truth
 // (2026-08-20 bug: paths matched, names diverged, both Rust and TS parity
 // tests passed while `create_subject` writes silently no-op'd).
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perspectives::interpretation_test_support::{
+        run_outcomes, setup_perspective_no_llm,
+    };
+    use crate::perspectives::shacl_parser::SHACLShape;
+
+    /// The run class as it was before `outcome`: its newest property is
+    /// `debugResponse`. Kept as a copy, so the test does not follow the
+    /// bundled SDNA.
+    const RUN_SDNA_BEFORE_OUTCOME: &str = r#"{
+  "target_class": "ad4m://InterpretationRun",
+  "interpretation_hint": "One interpretation pass: the model + prompt version that wrote a batch of inferred data.",
+  "constructor_actions": [
+    {"action": "addLink", "source": "this", "predicate": "ad4m://interp/run_id", "target": "placeholder"}
+  ],
+  "properties": [
+    {"path": "ad4m://interp/run_id",       "name": "runId",         "identity": true, "min_count": 1, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://interp/run_id", "target": "value"}]},
+    {"path": "ad4m://interp/model",        "name": "model",                           "min_count": 0, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://interp/model", "target": "value"}]},
+    {"path": "ad4m://interp/prompt_version","name": "promptVersion",                  "min_count": 0, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://interp/prompt_version", "target": "value"}]},
+    {"path": "ad4m://interp/ran_at",       "name": "ranAt",                           "min_count": 0, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://interp/ran_at", "target": "value"}]},
+    {"path": "ad4m://interp/processor",    "name": "processor",                       "min_count": 0, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://interp/processor", "target": "value"}]},
+    {"path": "ad4m://interp/sources",      "name": "sources",       "collection": true,"datatype": "xsd:string", "min_count": 0, "setter": [{"action": "addLink", "source": "this", "predicate": "ad4m://interp/sources", "target": "value"}]},
+    {"path": "ad4m://interp/debug_prompt", "name": "debugPrompt",                     "min_count": 0, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://interp/debug_prompt", "target": "value", "local": true}]},
+    {"path": "ad4m://interp/debug_response","name": "debugResponse",                  "min_count": 0, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://interp/debug_response", "target": "value", "local": true}]}
+  ]
+}"#;
+
+    fn declares_outcome(perspective: &PerspectiveInstance) -> bool {
+        perspective
+            .shapes(Some(vec!["InterpretationRun".into()]))
+            .expect("shapes")
+            .iter()
+            .any(|stored| {
+                stored
+                    .shape
+                    .properties
+                    .iter()
+                    .any(|p| p.path == "ad4m://interp/outcome")
+            })
+    }
+
+    /// A space that registered the run class before `outcome` gets the new
+    /// revision on the next ensure, and then stores and returns `outcome`.
+    #[tokio::test]
+    async fn a_space_with_the_run_class_before_outcome_stores_the_outcome() {
+        let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+        let before: SHACLShape =
+            serde_json::from_str(RUN_SDNA_BEFORE_OUTCOME).expect("the old run class parses");
+        perspective
+            .register_shapes(vec![before], &ctx)
+            .await
+            .expect("register the old run class");
+        assert!(
+            !declares_outcome(&perspective),
+            "the stored class is the old revision"
+        );
+
+        ensure_interpretation_overlay_classes(&mut perspective, &ctx)
+            .await
+            .expect("ensure");
+        assert!(declares_outcome(&perspective), "the class was upgraded");
+
+        let task = AITask {
+            model_id: "m".into(),
+            ..Default::default()
+        };
+        let meta = InterpretationRunMeta::from_task(
+            &task,
+            "run-old-class".into(),
+            "0".into(),
+            RunOutcome::NoAnswer,
+        );
+        mint_interpretation_run(&mut perspective, &meta, None, None, &ctx)
+            .await
+            .expect("mint");
+        assert_eq!(run_outcomes(&perspective), vec!["noAnswer".to_string()]);
+    }
+}

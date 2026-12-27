@@ -468,6 +468,23 @@ fn e2e_endpoint(
     endpoint
 }
 
+/// The `outcome` of every `InterpretationRun` in `perspective`, sorted.
+pub(crate) fn run_outcomes(perspective: &PerspectiveInstance) -> Vec<String> {
+    let json = perspective
+        .sparql_query("SELECT ?outcome WHERE { ?run <ad4m://interp/outcome> ?outcome }".into())
+        .expect("outcome query");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&json).expect("outcome rows");
+    let mut outcomes: Vec<String> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let raw = row.get("outcome")?.as_str()?.to_string();
+            Some(super::interpretation::decode_literal_string(&raw).unwrap_or(raw))
+        })
+        .collect();
+    outcomes.sort();
+    outcomes
+}
+
 /// Read back the links written under each affected `base`. Production
 /// `run_interpretation` is link-free (it returns only base URIs), but a few e2e
 /// tests assert on the *edges* a run wrote (a resolved `topic-of` relation, a

@@ -17,7 +17,8 @@
 use super::run::run_interpretation_once;
 use super::{
     ensure_interpretation_task_for_model, mint_and_commit_interpretation_run, DedupStrategy,
-    InterpretationOutcome, InterpretationRunCursor, InterpretationRunMeta, TranscriptTurn,
+    InterpretationOutcome, InterpretationRunCursor, InterpretationRunMeta, RunOutcome,
+    TranscriptTurn,
 };
 use crate::agent::AgentContext;
 use crate::perspectives::model_query::types::{ModelShape, Scope};
@@ -165,6 +166,8 @@ fn merge_outcomes(outcomes: Vec<InterpretationOutcome>) -> InterpretationOutcome
     let mut bases = Vec::new();
     let mut flow_proposals = Vec::new();
     let mut debug = None;
+    let run_outcome = RunOutcome::merge(outcomes.iter().map(|outcome| outcome.run_outcome))
+        .unwrap_or(RunOutcome::NoAnswer);
     for outcome in outcomes {
         bases.extend(outcome.bases);
         flow_proposals.extend(outcome.flow_proposals);
@@ -174,6 +177,7 @@ fn merge_outcomes(outcomes: Vec<InterpretationOutcome>) -> InterpretationOutcome
         bases,
         debug,
         flow_proposals,
+        run_outcome,
     }
 }
 
@@ -191,6 +195,7 @@ async fn record_item_that_does_not_fit(
         &task,
         uuid::Uuid::new_v4().to_string(),
         chrono::Utc::now().timestamp_millis().to_string(),
+        RunOutcome::DoesNotFit,
     );
     meta.debug_response = Some(message.to_string());
     mint_and_commit_interpretation_run(
@@ -611,6 +616,11 @@ mod tests {
         assert!(
             notes.contains("will not be retried"),
             "a single over-window item must fail once with a clear error, got {notes:?}"
+        );
+        assert_eq!(
+            crate::perspectives::interpretation_test_support::run_outcomes(&perspective),
+            vec!["doesNotFit".to_string()],
+            "the run of the item that does not fit says so"
         );
         let processed = load_processed_source_ids(&perspective, "overflow-once", now_ms, None)
             .await

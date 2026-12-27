@@ -53,7 +53,7 @@ pub(crate) use classes::{
 use gate::{gate_update, inferred_snapshot};
 use write::write_overlay;
 
-use super::InterpretationOp;
+use super::{InterpretationOp, RunOutcome};
 use crate::agent::AgentContext;
 use crate::perspectives::model_query::types::{ModelShape, Scope};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
@@ -172,6 +172,9 @@ pub(crate) async fn mint_and_commit_interpretation_run(
 /// anchor, **or** when an AutoProcessor cursor must be recorded (even if the
 /// LLM wrote nothing — those turns are still consumed).
 ///
+/// The run records how the pass ended: [`RunOutcome::Wrote`] when `ops` is not
+/// empty, else `outcome_without_ops`, which the caller knows from the answer.
+///
 /// For every `Create` op and every [`Scope::Raw`] in `mint_scopes`, the
 /// `scope.id --scope.predicate--> base` link joins the real ops' batch, so a
 /// record and its scope links commit together. An `Update` is a pre-existing
@@ -188,11 +191,13 @@ pub(crate) async fn apply_with_overlay(
     cursor: Option<&InterpretationRunCursor>,
     debug: Option<&crate::perspectives::interpretation::InterpretationDebug>,
     mint_scopes: &[Scope],
+    outcome_without_ops: RunOutcome,
 ) -> anyhow::Result<Vec<String>> {
     let parents = mint_scope_parents(mint_scopes)?;
     if ops.is_empty() {
         if cursor.is_some() {
-            let mut meta = InterpretationRunMeta::from_task(task, run_id, ran_at);
+            let mut meta =
+                InterpretationRunMeta::from_task(task, run_id, ran_at, outcome_without_ops);
             if let Some(d) = debug {
                 meta.debug_prompt = Some(d.prompt.clone());
                 meta.debug_response = Some(d.response.clone());
@@ -321,7 +326,7 @@ pub(crate) async fn apply_with_overlay(
     // `real != inferred` and permanently classify the property as
     // human-diverged, dropping every subsequent LLM proposal on that field.
     if !overlays.is_empty() || cursor.is_some() {
-        let mut meta = InterpretationRunMeta::from_task(task, run_id, ran_at);
+        let mut meta = InterpretationRunMeta::from_task(task, run_id, ran_at, RunOutcome::Wrote);
         if let Some(d) = debug {
             meta.debug_prompt = Some(d.prompt.clone());
             meta.debug_response = Some(d.response.clone());
@@ -419,6 +424,7 @@ pub(crate) async fn seed_overlay(
         ran_at: "0".to_string(),
         debug_prompt: None,
         debug_response: None,
+        outcome: RunOutcome::Wrote,
     };
     let run_uri = mint_interpretation_run(perspective, &meta, None, None, context).await?;
     let ow = OverlayWrite {
@@ -435,7 +441,7 @@ mod tests {
     use super::write::overlay_exists;
     use super::{apply_with_overlay, INFERRED_PREFIX};
     use crate::agent::AgentContext;
-    use crate::perspectives::interpretation::InterpretationOp;
+    use crate::perspectives::interpretation::{InterpretationOp, RunOutcome};
     use crate::perspectives::interpretation_test_support::*;
     use crate::perspectives::model_query::types::ModelShape;
     use crate::perspectives::perspective_instance::{PerspectiveInstance, SubjectClassOption};
@@ -502,6 +508,7 @@ mod tests {
             None,
             None,
             &[],
+            RunOutcome::NothingNew,
         )
         .await
         .expect("apply_with_overlay")
@@ -832,8 +839,18 @@ mod tests {
     async fn from_task_prompt_version_tracks_prompt_changes() {
         // prompt_version must be a stable hash of system prompt + few-shots, so a
         // prompt change yields a new version and an identical prompt reproduces it.
-        let a = InterpretationRunMeta::from_task(&dummy_task(), "r".into(), "0".into());
-        let b = InterpretationRunMeta::from_task(&dummy_task(), "r".into(), "0".into());
+        let a = InterpretationRunMeta::from_task(
+            &dummy_task(),
+            "r".into(),
+            "0".into(),
+            RunOutcome::Wrote,
+        );
+        let b = InterpretationRunMeta::from_task(
+            &dummy_task(),
+            "r".into(),
+            "0".into(),
+            RunOutcome::Wrote,
+        );
         assert_eq!(
             a.prompt_version, b.prompt_version,
             "same prompt → same version"
@@ -841,7 +858,8 @@ mod tests {
 
         let mut changed = dummy_task();
         changed.system_prompt = "Different system prompt.".into();
-        let c = InterpretationRunMeta::from_task(&changed, "r".into(), "0".into());
+        let c =
+            InterpretationRunMeta::from_task(&changed, "r".into(), "0".into(), RunOutcome::Wrote);
         assert_ne!(
             a.prompt_version, c.prompt_version,
             "a changed system prompt → a different prompt_version"
