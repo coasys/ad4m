@@ -277,7 +277,7 @@ impl<'scope, 'env> PrivateLoads<'scope, 'env> {
                             LoadStep::Commit => {
                                 store.invalidate_types();
                                 store
-                                    .rebuild_after_import
+                                    .rebuild_all_owed
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
                                 loader.commit()?;
                                 store.widen_table_cache();
