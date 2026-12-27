@@ -629,6 +629,10 @@ pub fn rebuild_committed(store: &Store, rules: &TypeRules) -> Result<usize, Erro
 pub struct RulesDiff {
     pub classes: BTreeSet<String>,
     pub abstracts: BTreeSet<String>,
+    /// The predicates the named classes declare single-valued, in the rules before the change
+    /// or after it. Kept with a failed rebuild's diff: its retry no longer has the rules
+    /// before, and a predicate only they declare has current values to remove.
+    pub singles: BTreeSet<String>,
 }
 
 impl RulesDiff {
@@ -654,7 +658,7 @@ impl RulesDiff {
 /// What the shape write that produced `rules` changed, against `old`, the rules the index
 /// was built under.
 pub fn rules_diff(old: &TypeRules, rules: &TypeRules) -> RulesDiff {
-    let classes = old
+    let classes: BTreeSet<String> = old
         .classes
         .iter()
         .chain(rules.classes.iter())
@@ -675,7 +679,17 @@ pub fn rules_diff(old: &TypeRules, rules: &TypeRules) -> RulesDiff {
         .map(|(name, _)| name.clone())
         .filter(|name| old.resolution(name) != rules.resolution(name))
         .collect();
-    RulesDiff { classes, abstracts }
+    let singles = [old, rules]
+        .into_iter()
+        .flat_map(|side| side.classes.iter())
+        .filter(|rule| classes.contains(&rule.class))
+        .flat_map(|rule| rule.single.iter().map(|s| s.predicate.clone()))
+        .collect();
+    RulesDiff {
+        classes,
+        abstracts,
+        singles,
+    }
 }
 
 /// What a partial rebuild needs once, not per subject.
@@ -699,8 +713,10 @@ struct Partial<'a> {
 
 /// The subjects a partial rebuild must visit: the candidates of each changed class's new
 /// rule (a new member it does not know yet), the stored members of each changed class (an
-/// old member that may lose it), and the stored members of every class a touched abstract
-/// reads (its `?s rdf:type <abstract>` row may join or leave).
+/// old member that may lose it), the stored members of every class a touched abstract reads
+/// (its `?s rdf:type <abstract>` row may join), and the subjects that hold that row now (it
+/// may leave: the retry of a failed rebuild has `old` equal to `rules`, so no resolution
+/// names a class the abstract stopped reading).
 fn partial_candidates(
     store: &Store,
     old: &TypeRules,
@@ -737,6 +753,7 @@ fn partial_candidates(
         members_of(store, class, &mut subjects)?;
     }
     for abstract_class in abstracts {
+        members_of(store, abstract_class, &mut subjects)?;
         for class in old
             .resolution(abstract_class)
             .into_iter()
@@ -916,12 +933,8 @@ pub fn rebuild_classes(
         .map(|rule| rule.class.clone())
         .collect();
     kept.retain(|class| !diff.classes.contains(class));
-    let mut affected = BTreeSet::new();
     let mut predicates = BTreeSet::new();
     for class in &diff.classes {
-        for rule in [old.rule(class), rules.rule(class)].into_iter().flatten() {
-            affected.extend(rule.single.iter().map(|s| s.predicate.clone()));
-        }
         if let Some(rule) = rules.rule(class) {
             predicates.extend(rule.flags.iter().map(|(p, _)| p.clone()));
             predicates.extend(rule.required.iter().cloned());
@@ -932,7 +945,7 @@ pub fn rebuild_classes(
         changed: &diff.classes,
         kept,
         abstracts,
-        affected,
+        affected: diff.singles.clone(),
         predicates,
     };
     let subjects = partial_candidates(store, old, rules, diff, &ctx.abstracts)?;

@@ -3515,6 +3515,7 @@ impl SparqlStore {
                 let mut diff = type_index::rules_diff(&old, &rules);
                 diff.classes.extend(pending.classes.iter().cloned());
                 diff.abstracts.extend(pending.abstracts.iter().cloned());
+                diff.singles.extend(pending.singles.iter().cloned());
                 let touched = diff.touched_abstracts(&old, &rules);
                 scope = format!(
                     "{} classes, {} abstracts",
@@ -3529,6 +3530,7 @@ impl SparqlStore {
                     type_index::RulesDiff {
                         classes: diff.classes.clone(),
                         abstracts: touched,
+                        singles: diff.singles.clone(),
                     };
                 // The scoped rebuild's own writer hold is not a link write in flight:
                 // the marker covers the mark and the rebuild both.
@@ -3564,6 +3566,12 @@ impl SparqlStore {
             }
             Err(e) => {
                 log::warn!("Type index: {path} rebuild of {scope} failed after {ms} ms: {e}");
+                // The rules are installed already: without the mark, the next install of
+                // the same rules would find nothing changed and leave the graphs as they are.
+                if full {
+                    self.rebuild_all_owed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 return Err(e);
             }
         };
@@ -11130,6 +11138,113 @@ mod tests {
         assert_eq!(post("t://s4"), vec!["t://Post"]);
         assert_eq!(post("t://s5"), Vec::<String>::new());
         assert_eq!(post("t://s2"), vec!["t://Post"]);
+    }
+
+    /// Six members of `t://Post`, their index built under `rules`, and chunks
+    /// of two subjects.
+    fn six_posts(rules: TypeRules) -> SparqlStore {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        svc.set_type_rules(rules).unwrap();
+        for i in 0..6 {
+            for (p, o) in [("t://flag", "t://post"), ("t://text", "literal:string:x")] {
+                svc.add_link(&make_link(&signer, &format!("t://s{i}"), p, o))
+                    .unwrap();
+            }
+        }
+        type_index::REBUILD_CHUNK_OVERRIDE.with(|o| o.set(Some(2)));
+        svc
+    }
+
+    /// Install `rules` with a rebuild that aborts after its first chunk, then
+    /// install the same rules again.
+    fn abort_after_one_chunk_then_retry(svc: &SparqlStore, rules: TypeRules) {
+        {
+            type_index::BETWEEN_CHUNKS.with(|h| {
+                *h.borrow_mut() = Some(Box::new(|_| Err(anyhow!("test: abort between chunks"))));
+            });
+            let _unarm_chunks = UnarmChunks;
+            assert!(svc.set_type_rules(rules.clone()).is_err());
+        }
+        svc.set_type_rules(rules).unwrap();
+        assert!(!svc.type_index_owed());
+    }
+
+    /// An abstract stops reading a class whose own rule did not change, and
+    /// the rebuild aborts. The retry has only the new rules, which no longer
+    /// name that class: it finds the members by the abstract row they hold.
+    #[test]
+    fn a_retry_drops_the_abstract_from_a_class_it_no_longer_reads() {
+        let rules = |reads: &[&str]| TypeRules {
+            classes: vec![post_rule(&["t://text"])],
+            abstracts: vec![(
+                "t://Text".into(),
+                reads.iter().map(|c| c.to_string()).collect(),
+            )],
+            ..Default::default()
+        };
+        let svc = six_posts(rules(&["t://Post"]));
+        abort_after_one_chunk_then_retry(&svc, rules(&[]));
+        for i in 0..6 {
+            assert_eq!(
+                type_index::types_of(&svc, type_index::ALL_GRAPH, &format!("t://s{i}")),
+                vec!["t://Post"],
+                "s{i}"
+            );
+        }
+    }
+
+    /// A class stops declaring a single-valued property, and the rebuild
+    /// aborts. The retry has only the new rules, which no longer name the
+    /// predicate: the pending diff carries it, so its current values go.
+    #[test]
+    fn a_retry_drops_the_current_values_of_a_property_no_longer_declared() {
+        let rules = |single: bool| {
+            let mut post = post_rule(&["t://text"]);
+            if single {
+                post.single.push(current::SingleProperty {
+                    predicate: "t://text".into(),
+                    local: false,
+                });
+            }
+            TypeRules {
+                classes: vec![post],
+                ..Default::default()
+            }
+        };
+        let values = |svc: &SparqlStore| {
+            svc.raw_store()
+                .quads_for_pattern(
+                    None,
+                    None,
+                    None,
+                    Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
+                        current::ALL_GRAPH,
+                    ))),
+                )
+                .count()
+        };
+        let svc = six_posts(rules(true));
+        assert_eq!(values(&svc), 6);
+        abort_after_one_chunk_then_retry(&svc, rules(false));
+        assert_eq!(values(&svc), 0);
+    }
+
+    /// The first install's rebuild fails after its rules were installed: the
+    /// index still owes every row, so an install of the same rules rebuilds it
+    /// and does not take the equal-rules shortcut.
+    #[test]
+    fn a_failed_first_install_is_retried_in_full() {
+        let svc = six_posts(TypeRules::default());
+        let rules = TypeRules {
+            classes: vec![post_rule(&["t://text"])],
+            ..Default::default()
+        };
+        type_index::FAIL_COMMITTED_REBUILD.with(|f| f.set(true));
+        assert!(svc.set_type_rules(rules.clone()).is_err());
+        assert!(svc.type_index_owed());
+        assert_eq!(svc.set_type_rules(rules).unwrap(), 6);
+        assert!(!svc.type_index_owed());
     }
 
     /// Fixed seeds: random link writes interleaved between a scoped
