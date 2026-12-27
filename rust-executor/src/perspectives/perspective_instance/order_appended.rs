@@ -4,7 +4,7 @@ use super::PerspectiveInstance;
 use crate::agent::AgentContext;
 use crate::types::{DecoratedLinkExpression, LinkStatus};
 use anyhow::Error as AnyError;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 impl PerspectiveInstance {
     /// Write the ordering entry for `added` members just appended to `source`'s `predicate`
@@ -41,7 +41,10 @@ impl PerspectiveInstance {
 /// whose counting links (`proof.valid == Some(true)`) are all
 /// [`LinkStatus::Local`]: peers receive the new entry and never that member,
 /// so `after` must not name it. A member that also has a Shared counting link
-/// stays, once. A Local append keeps every link, in the order they were given.
+/// stays, once, with the earliest timestamp among its links (a tie keeps the
+/// first). `reconstruct` places an unpositioned member by that timestamp, and
+/// this list is not sorted by it: a batch lists committed links before staged
+/// additions. A Local append keeps every link, in the order they were given.
 pub(crate) fn members_for_append(
     links: &[DecoratedLinkExpression],
     status: &LinkStatus,
@@ -63,8 +66,8 @@ pub(crate) fn members_for_append(
             .and_modify(|flag| *flag |= shared)
             .or_insert(shared);
     }
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut out = Vec::new();
+    let mut index_of: HashMap<&str, usize> = HashMap::new();
+    let mut out: Vec<(String, String)> = Vec::new();
     for link in links {
         if !on_chain
             .get(link.data.target.as_str())
@@ -73,7 +76,13 @@ pub(crate) fn members_for_append(
         {
             continue;
         }
-        if seen.insert(link.data.target.as_str()) {
+        let target = link.data.target.as_str();
+        if let Some(&i) = index_of.get(target) {
+            if link.timestamp.as_str() < out[i].1.as_str() {
+                out[i].1 = link.timestamp.clone();
+            }
+        } else {
+            index_of.insert(target, out.len());
             out.push((link.data.target.clone(), link.timestamp.clone()));
         }
     }

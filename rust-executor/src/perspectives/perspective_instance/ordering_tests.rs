@@ -522,6 +522,171 @@ async fn a_shared_add_keeps_a_member_that_also_has_a_shared_link() {
     );
 }
 
+/// Two counting Shared links can name one member, and the earlier one is not
+/// always first in the list an append sees. A batch lists committed links
+/// before staged additions, so a staged copy with an older timestamp arrives
+/// second. The append must leave the members where that earlier timestamp
+/// places them.
+///
+/// A@2019 is the only member with an ordering entry, at the head. C@2021 and
+/// B@2022 are committed and unpositioned. B@2020 is staged, then N is
+/// appended in that batch. The order before the append is [A, B, C]; after
+/// it, [A, B, C, N].
+#[tokio::test]
+async fn a_shared_add_keeps_the_earlier_timestamp_of_a_duplicate_member() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/earlier-duplicate";
+    create_ordered_parent(&mut perspective, parent).await;
+    create_ordered_child(&mut perspective, "we://n").await;
+    let signer = TestSigner::generate();
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://a",
+        LinkStatus::Shared,
+        at("2019-01-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://c",
+        LinkStatus::Shared,
+        at("2021-01-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://b",
+        LinkStatus::Shared,
+        at("2022-01-01T00:00:00.000Z"),
+    );
+    let head = crate::perspectives::ordering::OrderingEntry {
+        predicate: "we://children".to_string(),
+        item: "we://a".to_string(),
+        pid: crate::perspectives::ordering::make_pid(1, 0, &crate::agent::did()),
+        after: Some(crate::perspectives::ordering::LIST_HEAD.to_string()),
+        position: None,
+    };
+    let target =
+        crate::perspectives::ordering::encode_ordering_entry(&head).expect("encode A's entry");
+    perspective
+        .add_link(
+            Link {
+                source: parent.to_string(),
+                predicate: Some(
+                    crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                ),
+                target,
+            },
+            LinkStatus::Shared,
+            None,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .expect("plant A's ordering entry at the head");
+
+    let batch = perspective.create_batch().await;
+    let staged: LinkExpression = signer
+        .sign_at(
+            Link {
+                source: parent.to_string(),
+                predicate: Some("we://children".to_string()),
+                target: "we://b".to_string(),
+            }
+            .normalize(),
+            at("2020-01-01T00:00:00.000Z"),
+        )
+        .into();
+    perspective
+        .add_link_expression(staged, LinkStatus::Shared, Some(batch.clone()))
+        .await
+        .expect("stage B at 2020");
+
+    let effective = perspective
+        .get_links_effective(
+            &LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                ..Default::default()
+            },
+            Some(&batch),
+        )
+        .await
+        .expect("members the append sees");
+    let pairs: Vec<(String, String)> = effective
+        .iter()
+        .map(|link| (link.link.data.target.clone(), link.link.timestamp.clone()))
+        .collect();
+    let b_stamps: Vec<&str> = pairs
+        .iter()
+        .filter(|(target, _)| target == "we://b")
+        .map(|(_, stamp)| stamp.as_str())
+        .collect();
+    assert!(
+        b_stamps.iter().any(|stamp| stamp.starts_with("2020-"))
+            && b_stamps.iter().any(|stamp| stamp.starts_with("2022-")),
+        "both B links reach the append, committed then staged: {b_stamps:?} pairs={pairs:?}"
+    );
+    let entries = ordering_entries(&perspective, parent).await;
+    assert_eq!(entries.len(), 1, "only A is positioned: {entries:?}");
+    let strategy =
+        crate::perspectives::ordering::create_strategy("linkedList").expect("linkedList");
+    let before = strategy.reconstruct(&pairs, &entries);
+    assert_eq!(
+        before,
+        vec![
+            "we://a".to_string(),
+            "we://b".to_string(),
+            "we://c".to_string()
+        ],
+        "B@2020 sorts ahead of C before the append: {pairs:?}"
+    );
+
+    let added = instances::add_to_collection(
+        &mut perspective,
+        &AgentContext::main_agent(),
+        InstanceAddToCollection {
+            class_name: "Parent".to_string(),
+            base_uri: parent.to_string(),
+            collection: "children".to_string(),
+            item_uri: "we://n".to_string(),
+            batch_id: Some(batch.clone()),
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("append n: {e:?}"));
+    assert_eq!(added.links_added, 1, "n is a new member");
+    perspective
+        .commit_batch(batch, &AgentContext::main_agent())
+        .await
+        .expect("commit the append");
+
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let chain = shared_chain(&links);
+    let mut expected = before.clone();
+    expected.push("we://n".to_string());
+    assert_eq!(
+        chain, expected,
+        "append N keeps the existing order; keeping B@2022 instead of B@2020 writes [A, C, B, N]. links={links:?}"
+    );
+    assert_eq!(
+        &chain[..before.len()],
+        before.as_slice(),
+        "the members already there stay in their order"
+    );
+    assert_eq!(
+        read_ordered_children(&perspective, parent).await,
+        expected,
+        "the read follows the entries the append wrote"
+    );
+}
+
 /// A Local add chains on every member, including a Local one. `l` is Local,
 /// `s` is Shared, and the Local add of `n` places `n` after `l` as well.
 #[tokio::test]
