@@ -314,6 +314,27 @@ pub(crate) fn query_deadline() -> Duration {
     )
 }
 
+/// The gate one `perspective.subscribe` call runs under: the deadline, the
+/// request's cancel of a read, and the same query count — but not a
+/// connection's running-query slot. The run itself is bounded by the
+/// executor's subscription share of the run slots, so a live query opening
+/// needs no per-connection bound; a page that opens its live queries first
+/// would otherwise hold every slot of its own connection behind them and
+/// queue the reads it is waiting on. The deadline covers the wait for a
+/// share slot too — an open that is still queued when it ends answers with
+/// the stop instead of taking a slot past its deadline.
+pub(crate) fn subscribe_gate(
+    ctx: &crate::types::domain::RequestContext,
+    perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
+) -> EvalGate {
+    let mut gate = EvalGate::request(query_deadline(), ctx.cancel_token.clone());
+    gate.time_query(crate::metrics::QueryTimer::start(
+        perspective.metrics.clone(),
+        ctx.session.acts_as_did().as_deref(),
+    ));
+    gate
+}
+
 /// The gate one WS query call runs under: [`read_gate`], and the call counts as one query of
 /// `perspective` and of the caller's agent (`GET /metrics`) from the slot on, until its evals
 /// have ended.
