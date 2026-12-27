@@ -721,6 +721,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("host.joinStatus", || json!({ "joinHandle": "h" })),
     ("host.leave", || json!({ "keepData": true })),
+    ("host.renew", || json!({ "entitlement": "e" })),
     (
         "data.exportChunk",
         || json!({ "exportId": "e", "index": 0 }),

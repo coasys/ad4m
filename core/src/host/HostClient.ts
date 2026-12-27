@@ -8,6 +8,7 @@ import type { InviteView } from "../generated/api/InviteView";
 import type { JoinResult } from "../generated/api/JoinResult";
 import type { LeaveResult } from "../generated/api/LeaveResult";
 import type { RemoveTenantResult } from "../generated/api/RemoveTenantResult";
+import type { RenewResult } from "../generated/api/RenewResult";
 import type { TenantUsage } from "../generated/api/TenantUsage";
 import type { TenantView } from "../generated/api/TenantView";
 
@@ -101,6 +102,17 @@ export class HostClient {
     /** The calling tenant leaves; `keepData` false deletes its perspectives. */
     async leave(keepData: boolean): Promise<LeaveResult> {
         return this.#api().call("host.leave", { keepData });
+    }
+
+    /**
+     * The calling tenant presents a fresh entitlement token (`GET /v1/entitlement`). A host that
+     * keeps each tenant's entitlement `exp` refuses the tenant's calls with `entitlement-invalid:
+     * expired` after it, until a renewal; the token is checked as `join` checks it. Answers the
+     * `exp` the host keeps, or `null` for a host that keeps none. `keepEntitlementFresh` calls
+     * this before `exp`.
+     */
+    async renew(entitlement: string): Promise<RenewResult> {
+        return this.#api().call("host.renew", { entitlement });
     }
 
     /** The sign-up policy (operator). */

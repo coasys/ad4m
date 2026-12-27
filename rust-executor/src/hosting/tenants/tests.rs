@@ -2879,3 +2879,200 @@ async fn a_fleet_host_admits_by_the_entitlement_it_fetched_not_by_a_presented_on
     holder.accept(&presented).unwrap();
     join_entitled(&env, "a", None).await.unwrap();
 }
+
+// ---- The entitlement `exp` of a pool tenant -----------------------------------------------
+
+/// A pool tenant `a`, joined with a token that lives 10 minutes from the platform's `NOW`: its
+/// env, the platform, its row and its device.
+async fn pool_tenant() -> (
+    FakeEnv,
+    crate::hosting::entitlement_gate::test_support::Platform,
+    JoinResult,
+    String,
+) {
+    use crate::hosting::entitlement_gate::test_support::Platform;
+    fresh();
+    open(SignupPolicy::Anyone);
+    let platform = Platform::new("k1");
+    let env = pool_env(&platform);
+    env.knows(&did("a"));
+    let token = platform.live(&did("a"), "active");
+    let joined = join_entitled(&env, "a", Some(&token)).await.unwrap();
+    let device = row_of(&joined.tenant_id).row.device_did.unwrap();
+    (env, platform, joined, device)
+}
+
+fn expired() -> Result<(), HostRefusal> {
+    Err(HostRefusal::EntitlementInvalid("expired".into()))
+}
+
+fn stored_exp(tenant_id: &str) -> Option<u64> {
+    db_backend().tenant_entitlement_exp(tenant_id).unwrap()
+}
+
+#[tokio::test]
+async fn a_pool_join_keeps_the_exp_of_the_admitted_entitlement() {
+    use crate::hosting::entitlement_gate::test_support::NOW;
+    let (_env, _platform, joined, _device) = pool_tenant().await;
+    assert_eq!(stored_exp(&joined.tenant_id), Some(NOW + 600));
+}
+
+#[tokio::test]
+async fn a_pool_tenants_calls_are_refused_after_its_exp_and_reads_and_the_held_list_stay() {
+    use crate::hosting::entitlement_gate::test_support::NOW;
+    let (_env, _platform, _joined, device) = pool_tenant().await;
+    let write = "perspective.addLink";
+    assert_eq!(
+        admit_call_at(&device, write, false, NOW + 599, true),
+        Ok(())
+    );
+    assert_eq!(
+        admit_call_at(&device, write, false, NOW + 600, true),
+        expired()
+    );
+    assert_eq!(
+        admit_call_at(&device, "ai.embed", false, NOW + 9_000, true),
+        expired()
+    );
+    for allowed in [
+        "host.renew",
+        "host.usage",
+        "host.leave",
+        "data.exportPrepare",
+    ] {
+        assert_eq!(
+            admit_call_at(&device, allowed, false, NOW + 9_000, true),
+            Ok(()),
+            "{allowed}"
+        );
+    }
+    assert_eq!(
+        admit_call_at(&device, "perspective.queryLinks", true, NOW + 9_000, true),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn a_host_without_a_pool_gate_never_refuses_by_exp() {
+    use crate::hosting::entitlement_gate::test_support::NOW;
+    let (_env, _platform, joined, device) = pool_tenant().await;
+    // Gate off, or a fleet gate: `pool` is false, whatever a record holds.
+    assert_eq!(
+        admit_call_at(&device, "perspective.addLink", false, NOW + 9_000, false),
+        Ok(())
+    );
+    // A tenant that joined with no pool gate has no exp and is never refused by it.
+    crate::db::Ad4mDb::with_global_instance(|db| {
+        db.exec_for_test("DELETE FROM tenant_entitlements").unwrap()
+    });
+    assert_eq!(stored_exp(&joined.tenant_id), None);
+    assert_eq!(
+        admit_call_at(&device, "perspective.addLink", false, NOW + 9_000, true),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn a_join_on_a_host_without_a_pool_gate_keeps_no_exp() {
+    use crate::hosting::entitlement_gate::test_support::{Platform, NOW};
+    use crate::hosting::entitlement_gate::{EntitlementGate, FleetEntitlement};
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let off = join_entitled(&env, "a", None).await.unwrap();
+    assert_eq!(stored_exp(&off.tenant_id), None);
+    let row = row_of(&off.tenant_id).row;
+    assert_eq!(renew(&env, &row, "any").unwrap(), RenewResult { exp: None });
+
+    let platform = Platform::new("k1");
+    let holder = std::sync::Arc::new(FleetEntitlement::new(
+        platform.keys(),
+        "http://billing.invalid",
+        crate::secret::Secret::new("instance-token"),
+        std::sync::Arc::new(|| NOW),
+    ));
+    let mut fleet = FakeEnv::new();
+    fleet.gate = Some(EntitlementGate::fleet(platform.keys(), holder.clone()));
+    at_platform_time(&fleet);
+    fleet.knows(&did("b"));
+    holder.accept(&platform.live(&did("b"), "active")).unwrap();
+    let joined = join_entitled(&fleet, "b", None).await.unwrap();
+    assert_eq!(stored_exp(&joined.tenant_id), None);
+    let row = row_of(&joined.tenant_id).row;
+    assert_eq!(
+        renew(&fleet, &row, &platform.live(&did("b"), "active")).unwrap(),
+        RenewResult { exp: None }
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_token_renews_a_tenant_whose_exp_passed() {
+    use crate::hosting::entitlement_gate::test_support::NOW;
+    let (env, platform, joined, device) = pool_tenant().await;
+    let later = NOW + 700;
+    *env.now.lock().unwrap() = later;
+    assert_eq!(
+        admit_call_at(&device, "perspective.addLink", false, later, true),
+        expired()
+    );
+    let row = row_of(&joined.tenant_id).row;
+    let fresh_token = platform.token(&did("a"), "active", later, later + 600);
+    assert_eq!(
+        renew(&env, &row, &fresh_token).unwrap(),
+        RenewResult {
+            exp: Some(later + 600)
+        }
+    );
+    assert_eq!(stored_exp(&joined.tenant_id), Some(later + 600));
+    assert_eq!(
+        admit_call_at(&device, "perspective.addLink", false, later, true),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn a_refused_renewal_leaves_the_old_exp_and_the_tenant_refused() {
+    use crate::hosting::entitlement_gate::test_support::{Platform, NOW};
+    let (env, platform, joined, device) = pool_tenant().await;
+    let later = NOW + 700;
+    *env.now.lock().unwrap() = later;
+    let row = row_of(&joined.tenant_id).row;
+    let other = Platform::new("k2");
+    let refused = [
+        (
+            platform.token(&did("a"), "held", later, later + 600),
+            HostRefusal::EntitlementRefused("held"),
+        ),
+        (
+            platform.token(&did("a"), "closed", later, later + 600),
+            HostRefusal::EntitlementRefused("closed"),
+        ),
+        (
+            platform.token(&did("b"), "active", later, later + 600),
+            HostRefusal::EntitlementInvalid("sub".into()),
+        ),
+        (
+            platform.token(&did("a"), "active", NOW, NOW + 650),
+            HostRefusal::EntitlementInvalid("expired".into()),
+        ),
+        (
+            other.token(&did("a"), "active", later, later + 600),
+            HostRefusal::EntitlementInvalid("signature".into()),
+        ),
+    ];
+    for (token, why) in refused {
+        let answer = renew(&env, &row, &token);
+        match (&answer, &why) {
+            (Err(got), want) if got == want => {}
+            // The kind of an unverifiable token is the verifier's: only its code is pinned.
+            (Err(got), HostRefusal::EntitlementInvalid(_)) if got.code() == why.code() => {}
+            _ => panic!("{answer:?}, wanted {why:?}"),
+        }
+        assert_eq!(stored_exp(&joined.tenant_id), Some(NOW + 600));
+        assert_eq!(
+            admit_call_at(&device, "perspective.addLink", false, later, true),
+            expired()
+        );
+    }
+}

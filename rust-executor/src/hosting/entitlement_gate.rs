@@ -21,6 +21,11 @@
 //! served. Tier `free` is the platform's plan with no hosted executor (`planAllowsExecutor`): a
 //! cancel sets the plan to `free` and leaves the account `active`.
 //!
+//! A pool host keeps the `exp` of the token it admitted for each tenant. After it the tenant's
+//! calls answer 403 `entitlement-invalid: expired` ([`super::tenants::admit_call`]) until the
+//! tenant presents a fresh token with `host.renew`, which is checked as `host.join` checks it.
+//! The rule of the held tenant limits what still works: reads, exports, usage and leave.
+//!
 //! Refusals ([`HostRefusal`]): `entitlement-required` (no token presented, or the fleet holds
 //! no valid one), `entitlement-invalid` (the token does not verify, expired, or names another
 //! person; the reason follows the code) and `entitlement-refused` (`held`, `closed` or
@@ -146,17 +151,40 @@ impl EntitlementGate {
         did_scid: &str,
         now: u64,
     ) -> Result<(), HostRefusal> {
-        let entitlement = match &self.fleet {
-            Some(holder) => holder
-                .current_at(now)
-                .ok_or(HostRefusal::EntitlementRequired)?,
+        self.admit_with_exp(presented, did_scid, now).map(|_| ())
+    }
+
+    /// [`admit`](Self::admit), and the `exp` of the presented token on a pool host. A fleet host
+    /// answers none: it holds the one entitlement itself and refreshes it.
+    pub fn admit_with_exp(
+        &self,
+        presented: Option<&str>,
+        did_scid: &str,
+        now: u64,
+    ) -> Result<Option<u64>, HostRefusal> {
+        let (entitlement, presented_exp) = match &self.fleet {
+            Some(holder) => (
+                holder
+                    .current_at(now)
+                    .ok_or(HostRefusal::EntitlementRequired)?,
+                false,
+            ),
             None => {
                 let token = presented.ok_or(HostRefusal::EntitlementRequired)?;
-                verify_entitlement(token, &self.keys, now, DEFAULT_SKEW_SECS)
-                    .map_err(|e| HostRefusal::EntitlementInvalid(e.kind().into()))?
+                (
+                    verify_entitlement(token, &self.keys, now, DEFAULT_SKEW_SECS)
+                        .map_err(|e| HostRefusal::EntitlementInvalid(e.kind().into()))?,
+                    true,
+                )
             }
         };
-        check(&entitlement, did_scid, now)
+        check(&entitlement, did_scid, now)?;
+        Ok(presented_exp.then_some(entitlement.exp))
+    }
+
+    /// Whether tenants present their own tokens (a pool host), and so have an `exp` to keep.
+    pub fn is_pool(&self) -> bool {
+        self.fleet.is_none()
     }
 }
 
@@ -330,6 +358,16 @@ pub fn installed() -> Option<&'static EntitlementGate> {
     INSTALLED.get().and_then(Option::as_ref)
 }
 
+/// Whether this executor runs a pool gate: its tenants present their own entitlements, and the
+/// host keeps each one's `exp` and refuses the tenant's calls after it.
+pub fn pool_gate_installed() -> bool {
+    #[cfg(test)]
+    if test_support::POOL_FORCED.load(Ordering::SeqCst) {
+        return true;
+    }
+    installed().is_some_and(EntitlementGate::is_pool)
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::super::entitlement::JwkSet;
@@ -338,6 +376,11 @@ pub(crate) mod test_support {
     use ed25519_dalek::{Signer, SigningKey};
 
     pub(crate) const NOW: u64 = 1_800_000_000;
+
+    /// Tests of the dispatcher turn the pool gate on without installing one (the installed gate
+    /// is set once per process).
+    pub(crate) static POOL_FORCED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     /// A throwaway platform: an Ed25519 key made at run time and the JWK set that lists it.
     pub(crate) struct Platform {

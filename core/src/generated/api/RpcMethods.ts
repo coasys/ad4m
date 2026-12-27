@@ -219,6 +219,8 @@ import type { RedeemCodeParams } from "./RedeemCodeParams";
 import type { RegisterResult } from "./RegisterResult";
 import type { RemoveTenantParams } from "./RemoveTenantParams";
 import type { RemoveTenantResult } from "./RemoveTenantResult";
+import type { RenewRequest } from "./RenewRequest";
+import type { RenewResult } from "./RenewResult";
 import type { RenewSessionParams } from "./RenewSessionParams";
 import type { RenewedSession } from "./RenewedSession";
 import type { RequestCapabilityRequest } from "./RequestCapabilityRequest";
@@ -386,6 +388,7 @@ export interface RpcMethods {
   "host.listInvites": { params: Record<string, never>; result: Array<InviteView> };
   "host.policy": { params: Record<string, never>; result: HostPolicyView };
   "host.removeTenant": { params: RemoveTenantParams; result: RemoveTenantResult };
+  "host.renew": { params: RenewRequest; result: RenewResult };
   "host.revokeInvite": { params: RevokeInviteParams; result: boolean };
   "host.setPolicy": { params: HostPolicyPatch; result: HostPolicyView };
   "host.tenants": { params: Record<string, never>; result: Array<TenantView> };
