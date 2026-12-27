@@ -37,9 +37,23 @@ const fail = (msg) => { throw new Error(msg); };
 const events = [];
 let nextId = 0;
 
+// The calls go over one connection of the core (`connect`, no token: the operator), as a
+// page's WorkerSocket sends them. Opened after `boot`.
+let callConn;
+const pending = new Map();
+function openCalls() {
+  callConn = core.connect('', (text) => {
+    const frame = JSON.parse(text);
+    pending.get(frame.id)?.(frame);
+    pending.delete(frame.id);
+  }, () => {});
+}
+
 async function call(type, params) {
   const id = `smoke-${++nextId}`;
-  const reply = JSON.parse(await core.dispatch(JSON.stringify({ id, type, params })));
+  const replied = new Promise((resolve) => pending.set(id, resolve));
+  if (!callConn.send(JSON.stringify({ id, type, params }))) fail('the call connection is closed');
+  const reply = await replied;
   if (reply.id !== id) fail(`reply id ${reply.id} for request ${id}`);
   if (reply.error) fail(`${reply.error.code} ${reply.error.message}`);
   return reply.result;
@@ -89,7 +103,23 @@ let passed = 0;
 const t0 = performance.now();
 core.boot('{}', process.env.SMOKE_LOG || 'error');
 console.log(`boot ${ms(performance.now() - t0)}`);
-core.on_event((frame) => events.push(JSON.parse(frame)));
+openCalls();
+// The events: one connection of the core's own loop (`connect`), watching the three kinds the
+// calls cause. The calls themselves go over the call connection, one frame each.
+const watch = { 'agent-status-changed': null, 'perspective-added': null, 'link-added': null };
+const eventsSeen = Promise.withResolvers();
+let watchConn; // Keep the wasm Connection alive until its final watched event.
+await new Promise((resolve) => {
+  watchConn = core.connect('', (frame) => {
+    const msg = JSON.parse(frame);
+    if (msg.id === 'watch') resolve();
+    else if (msg.type) {
+      events.push(msg);
+      if (msg.type === 'link-added' && msg.link?.data?.target === TGT) eventsSeen.resolve();
+    }
+  }, () => {});
+  watchConn.send(JSON.stringify({ id: 'watch', type: 'events.watch', params: watch }));
+});
 for (const [type, params, check] of steps) {
   const start = performance.now();
   try {
@@ -100,6 +130,58 @@ for (const [type, params, check] of steps) {
   } catch (e) {
     console.log(`${type} (${ms(performance.now() - start)}): FAIL ${e.message}`);
   }
+}
+
+// Two real wasm RPC loops. Reusing an id would conflict if close leaked it;
+// observing the survivor's next delta catches accidentally sweeping both loops.
+const within = (p, what) => Promise.race([p, new Promise((_, reject) =>
+  realSetTimeout(() => reject(new Error('missing ' + what)), 5000))]);
+// An update for unordered rows carries either a full `result` or a delta `added`,
+// depending on insertion order; accept both, still only for the survivor's id.
+function survivorSaw(frame) {
+  if (frame.type !== 'query-subscription-update' || frame.subscriptionId !== 'survivor') return false;
+  return JSON.stringify(frame.result ?? frame.added ?? []).includes('test://smoke/live-target');
+}
+for (const [shape, frame] of [
+  ['result', { type: 'query-subscription-update', subscriptionId: 'survivor', result: [{ o: 'test://smoke/live-target' }] }],
+  ['added', { type: 'query-subscription-update', subscriptionId: 'survivor', added: [{ o: 'test://smoke/live-target' }] }],
+]) if (!survivorSaw(frame)) throw new Error('survivor check misses a ' + shape + ' update');
+if (survivorSaw({ type: 'query-subscription-update', subscriptionId: 'closed', result: [{ o: 'test://smoke/live-target' }] }))
+  throw new Error('survivor check accepts another subscription');
+if (survivorSaw({ type: 'query-subscription-update', subscriptionId: 'survivor', result: [{ o: 'test://smoke/other' }] }))
+  throw new Error('survivor check accepts another target');
+function queryConnection() {
+  const closed = Promise.withResolvers(), changed = Promise.withResolvers();
+  const replies = new Map();
+  const conn = core.connect('', (text) => {
+    const frame = JSON.parse(text);
+    replies.get(frame.id)?.resolve(frame);
+    if (survivorSaw(frame)) changed.resolve();
+  }, closed.resolve);
+  return {
+    async subscribe(subscriptionId) {
+      const id = 'subscribe-' + subscriptionId, reply = Promise.withResolvers();
+      replies.set(id, reply);
+      conn.send(JSON.stringify({ id, type: 'perspective.subscribe', params: {
+        uuid, subscriptionId, sparql: `SELECT ?o WHERE { <${SRC}> <${PRED}> ?o }`,
+      } }));
+      const frame = await within(reply.promise, id);
+      if (frame.result?.subscriptionId !== subscriptionId) fail(JSON.stringify(frame));
+    },
+    close: () => { conn.close(); return within(closed.promise, 'core on_closed'); },
+    changed: changed.promise,
+  };
+}
+if (passed === steps.length) {
+  const a = queryConnection(), b = queryConnection();
+  await a.subscribe('reusable');
+  await b.subscribe('survivor');
+  await a.close();
+  await b.subscribe('reusable');
+  await call('perspective.addLink', { uuid, link: { source: SRC, predicate: PRED, target: 'test://smoke/live-target' } });
+  await within(b.changed, 'surviving live query update');
+  await b.close();
+  console.log('live-query connection cleanup ok');
 }
 
 const idle = +(process.env.SMOKE_IDLE_MS || 0);
@@ -114,6 +196,10 @@ if (idle > 0) {
   const delays = [...timers.byDelay].sort((a, b) => a[0] - b[0]).map(([d, n]) => `${n}×${d}ms`).join(', ');
   console.log(`idle ${idle} ms with ${perspectives} perspective(s): ${timers.count} timer wake-ups (${delays || 'none'})`);
 }
+await Promise.race([eventsSeen.promise, new Promise((_, reject) =>
+  realSetTimeout(() => reject(new Error('missing smoke event: ' + events.map((e) => e.type))), 5000))]);
+watchConn.close();
+callConn.close();
 console.log(`events: ${events.length} (${[...new Set(events.map((e) => e.type))].join(', ')})`);
 console.log(`${passed}/6 ok`);
 process.exit(passed === 6 ? 0 : 1);

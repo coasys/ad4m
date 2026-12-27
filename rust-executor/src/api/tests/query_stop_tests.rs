@@ -21,9 +21,9 @@ use crate::agent::capabilities::get_user_default_capabilities;
 use crate::agent::session::{Principal, Session};
 use crate::agent::AgentContext;
 use crate::api::events_ws::build_event_stream;
+use crate::api::rpc_session::{serve_with_events, Connection, MAX_RUNNING_QUERIES_PER_CONNECTION};
 use crate::api::tests::support::{admin_ctx, registered_perspective};
 use crate::api::ws_handler::build_handler_map;
-use crate::api::ws_rpc::{serve, Connection, MAX_RUNNING_QUERIES_PER_CONNECTION};
 use crate::config::{get_global_config, set_global_config};
 use crate::perspectives::sparql_store::eval_count;
 use crate::types::{Link, LinkStatus};
@@ -67,7 +67,11 @@ impl Socket {
         let (input, incoming) = mpsc::unbounded_channel();
         let conn = Connection::new(Arc::new(build_handler_map()), ctx, tx);
         let events = build_event_stream(listener(DID), conn.interest(), Some(connection_id)).await;
-        let served = tokio::spawn(serve(conn, UnboundedReceiverStream::new(incoming), events));
+        let served = tokio::spawn(serve_with_events(
+            conn,
+            UnboundedReceiverStream::new(incoming),
+            events,
+        ));
         Self {
             input: Some(input),
             out,

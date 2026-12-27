@@ -184,7 +184,8 @@ async fn cancel_during_constructor_keeps_the_minted_result() {
     shape["constructor_actions"][0]["target"] = json!(r#"{"waitForRelease":true}"#);
     let p = mount_thing_perspective(&shape.to_string()).await;
     let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
-    let conn = crate::api::ws_rpc::Connection::new(Arc::new(build_handler_map()), admin_ctx(), tx);
+    let conn =
+        crate::api::rpc_session::Connection::new(Arc::new(build_handler_map()), admin_ctx(), tx);
     conn.handle_text(
         &json!({"id":"create","type":"perspective.mutate","params":create_params(&p.0)})
             .to_string(),
@@ -229,7 +230,8 @@ async fn cancel_before_dispatch_does_not_mint() {
     let lang = load_mount_test_language().await;
     let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
     let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
-    let conn = crate::api::ws_rpc::Connection::new(Arc::new(build_handler_map()), admin_ctx(), tx);
+    let conn =
+        crate::api::rpc_session::Connection::new(Arc::new(build_handler_map()), admin_ctx(), tx);
     // Neither handle_text call yields to the spawned handler on this current-thread test.
     conn.handle_text(
         &json!({"id":"create","type":"perspective.mutate","params":create_params(&p.0)})

@@ -81,10 +81,9 @@ mod containment;
 mod shapes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use interaction_commands::complete_started_interaction_commands;
 pub(crate) use interaction_commands::{
-    defer_interaction_commands, language_interaction_attempted, track_language_interaction_effects,
+    complete_started_interaction_commands, defer_interaction_commands,
+    language_interaction_attempted, track_language_interaction_effects,
     with_owned_language_interaction_batch,
 };
 pub use shapes::{RegisterResult, ShapeSummary};
