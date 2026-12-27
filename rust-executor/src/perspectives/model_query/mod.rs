@@ -140,7 +140,7 @@ mod selection_guard_tests;
 pub(crate) mod shape;
 pub(crate) mod sparql_builder;
 #[cfg(test)]
-mod test_helpers;
+pub(crate) mod test_helpers;
 #[cfg(test)]
 mod timestamp_probe_tests;
 pub(crate) mod types;
