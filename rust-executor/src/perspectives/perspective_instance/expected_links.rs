@@ -19,11 +19,13 @@ type HeldLink = (String, String, String);
 /// What a batch expects the store to hold when it commits
 /// ([`PerspectiveInstance::commit_batch_if`]): the links from one source along one predicate, as
 /// [`PerspectiveInstance::expect_links`] found them. A link written again with the same target is
-/// a change too: it has a new timestamp.
+/// a change too: it has a new timestamp. With `prefix` set, `predicate` is a prefix and the links
+/// are those of every predicate that starts with it (a predicate the read did not have counts).
 #[derive(Debug, Clone)]
 pub struct ExpectedLinks {
     source: String,
     predicate: String,
+    prefix: bool,
     links: Vec<HeldLink>,
 }
 
@@ -52,7 +54,8 @@ impl PerspectiveInstance {
         Ok(ExpectedLinks {
             source: source.to_string(),
             predicate: predicate.to_string(),
-            links: self.links_held(source, predicate)?,
+            prefix: false,
+            links: self.links_held(source, predicate, false)?,
         })
     }
 
@@ -80,16 +83,60 @@ impl PerspectiveInstance {
             .map(|l| (l.author.clone(), l.timestamp.clone(), l.data.target.clone()))
             .collect();
         links.sort();
-        if batch
-            .reads
-            .iter()
-            .any(|e| e.source == source && &e.predicate == predicate && e.links == links)
-        {
+        if batch.reads.iter().any(|e| {
+            !e.prefix && e.source == source && &e.predicate == predicate && e.links == links
+        }) {
             return;
         }
         batch.reads.push(ExpectedLinks {
             source: source.to_string(),
             predicate: predicate.clone(),
+            prefix: false,
+            links,
+        });
+    }
+
+    /// [`Self::record_read`] for every predicate of `source` that starts with `prefix`: `links`
+    /// is all the links of `source` as one read found them, and those whose predicate starts
+    /// with `prefix` are what the commit expects. A link at a predicate that read did not have
+    /// is a change at the commit. No batch, or one that is not open, records nothing.
+    pub(crate) async fn record_read_prefix(
+        &self,
+        batch_id: &Option<String>,
+        source: &str,
+        prefix: &str,
+        links: &[DecoratedLinkExpression],
+    ) {
+        let Some(batch_id) = batch_id else {
+            return;
+        };
+        let mut batches = self.batch_store.write().await;
+        let Some(batch) = batches.get_mut(batch_id) else {
+            return;
+        };
+        let mut links: Vec<HeldLink> = links
+            .iter()
+            .filter(|l| {
+                l.data.source == source
+                    && l.data
+                        .predicate
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with(prefix))
+            })
+            .map(|l| (l.author.clone(), l.timestamp.clone(), l.data.target.clone()))
+            .collect();
+        links.sort();
+        if batch
+            .reads
+            .iter()
+            .any(|e| e.prefix && e.source == source && e.predicate == prefix && e.links == links)
+        {
+            return;
+        }
+        batch.reads.push(ExpectedLinks {
+            source: source.to_string(),
+            predicate: prefix.to_string(),
+            prefix: true,
             links,
         });
     }
@@ -134,7 +181,9 @@ impl PerspectiveInstance {
             let reads: Vec<usize> = expected
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.source == removal.data.source && e.predicate == predicate)
+                .filter(|(_, e)| {
+                    !e.prefix && e.source == removal.data.source && e.predicate == predicate
+                })
                 .map(|(position, _)| position)
                 .collect();
             if reads.is_empty() {
@@ -150,19 +199,33 @@ impl PerspectiveInstance {
         Ok(Some(expected))
     }
 
-    fn links_held(&self, source: &str, predicate: &str) -> Result<Vec<HeldLink>, AnyError> {
+    /// The links from `source` along `predicate`; with `prefix`, along every predicate that
+    /// starts with it.
+    fn links_held(
+        &self,
+        source: &str,
+        predicate: &str,
+        prefix: bool,
+    ) -> Result<Vec<HeldLink>, AnyError> {
         let mut links: Vec<HeldLink> = self
             .sparql_store
             .query_links(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 Some(source),
-                Some(predicate),
+                (!prefix).then_some(predicate),
                 None,
                 None,
                 None,
                 None,
             )?
             .into_iter()
+            .filter(|l| {
+                !prefix
+                    || l.data
+                        .predicate
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with(predicate))
+            })
             .map(|l| (l.author, l.timestamp, l.data.target))
             .collect();
         links.sort();
@@ -295,7 +358,7 @@ impl PerspectiveInstance {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             for e in expected {
-                if self.links_held(&e.source, &e.predicate)? != e.links {
+                if self.links_held(&e.source, &e.predicate, e.prefix)? != e.links {
                     return Err(LinksChanged.into());
                 }
             }

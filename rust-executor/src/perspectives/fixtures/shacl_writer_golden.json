@@ -168,6 +168,7 @@
   "shape": {
     "node_shape_uri": "memo://NoteShape",
     "target_class": "memo://Note",
+    "adoption": "never",
     "constructor_actions": [],
     "destructor_actions": [],
     "properties": [
@@ -184,6 +185,7 @@
     {"source": "memo://Note", "predicate": "ad4m://shape", "target": "memo://NoteShape"},
     {"source": "memo://NoteShape", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "http://www.w3.org/ns/shacl#NodeShape"},
     {"source": "memo://NoteShape", "predicate": "http://www.w3.org/ns/shacl#targetClass", "target": "memo://Note"},
+    {"source": "memo://NoteShape", "predicate": "ad4m://adoption", "target": "literal:string:never"},
     {"source": "memo://NoteShape", "predicate": "ad4m://constructor", "target": "literal:string:[]"},
     {"source": "memo://NoteShape", "predicate": "ad4m://destructor", "target": "literal:string:[]"},
     {"source": "memo://NoteShape", "predicate": "http://www.w3.org/ns/shacl#property", "target": "memo://Note.body"},

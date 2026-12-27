@@ -911,3 +911,46 @@ describe('SHACLShape', () => {
     });
   });
 });
+
+describe('SHACLShape adoption rule', () => {
+  it('writes one ad4m://adoption link on the shape node and reads it back', () => {
+    const shape = new SHACLShape('task://Task');
+    shape.adoption = 'auto';
+    const links = shape.toLinks();
+    expect(links.filter(l => l.predicate === 'ad4m://adoption')).toEqual([
+      { source: shape.nodeShapeUri, predicate: 'ad4m://adoption', target: 'literal:string:auto' },
+    ]);
+    expect(SHACLShape.fromLinks(links, shape.nodeShapeUri).adoption).toBe('auto');
+    expect(SHACLShape.fromJSON(shape.toJSON()).adoption).toBe('auto');
+    expect((shape.toJSON() as any).adoption).toBe('auto');
+  });
+
+  it('writes nothing when no rule is set', () => {
+    const shape = new SHACLShape('task://Task');
+    expect(shape.toLinks().some(l => l.predicate === 'ad4m://adoption')).toBe(false);
+    expect(SHACLShape.fromLinks(shape.toLinks(), shape.nodeShapeUri).adoption).toBeUndefined();
+    expect(shape.toJSON().adoption).toBeUndefined();
+  });
+});
+
+describe('SHACLShape adoption rule: absent, ask and unreadable', () => {
+  it('sends an explicit ask to the executor, which an absent rule does not', () => {
+    const shape = new SHACLShape('task://Task');
+    shape.adoption = 'ask';
+    expect(shape.toJSON().adoption).toBe('ask');
+    expect(SHACLShape.fromJSON(shape.toJSON()).adoption).toBe('ask');
+    // `ask` is the absence of the link.
+    expect(shape.toLinks().some(l => l.predicate === 'ad4m://adoption')).toBe(false);
+    expect(new SHACLShape('task://Task').toJSON().adoption).toBeUndefined();
+  });
+
+  it('reads a value with a bad percent escape as no rule instead of throwing', () => {
+    const shape = new SHACLShape('task://Task');
+    const links = [
+      ...shape.toLinks(),
+      { source: shape.nodeShapeUri, predicate: 'ad4m://adoption', target: 'literal:string:100%' },
+    ];
+    expect(() => SHACLShape.fromLinks(links, shape.nodeShapeUri)).not.toThrow();
+    expect(SHACLShape.fromLinks(links, shape.nodeShapeUri).adoption).toBeUndefined();
+  });
+});

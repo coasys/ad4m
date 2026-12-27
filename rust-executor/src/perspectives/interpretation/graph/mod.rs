@@ -124,6 +124,21 @@ pub(crate) fn class_label(target_class: &str, shapes: &[ModelShape]) -> String {
     }
 }
 
+/// The registered class IRI behind `label` (a [`class_label`] over `shapes`).
+///
+/// The label is short, and unique only among the shapes a pass offers. A read
+/// or write by a bare label resolves by local name over every registered class
+/// (`load_shape`), so a class the pass dropped (adoption `never`) that shares
+/// the local name could win. Reads and writes name the class by this IRI, which
+/// resolves by exact match. A label no shape owns comes back unchanged.
+pub(crate) fn registered_class(label: &str, shapes: &[ModelShape]) -> String {
+    shapes
+        .iter()
+        .find(|s| class_label(&s.target_class, shapes) == label)
+        .map(|s| s.target_class.clone())
+        .unwrap_or_else(|| label.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +158,19 @@ mod tests {
         let shapes = vec![shape("soa://Task"), shape("soa://Belief")];
         assert_eq!(class_label("soa://Task", &shapes), "Task");
         assert_eq!(class_label("soa://Belief", &shapes), "Belief");
+    }
+
+    #[test]
+    fn registered_class_names_the_kept_shape_when_a_namesake_was_filtered_out() {
+        // `a://Task` was dropped (adoption `never`): the pass labels `b://Task`
+        // "Task", but a read of "Task" would resolve to `a://Task`.
+        let kept = vec![shape("b://Task"), shape("b://Belief")];
+        assert_eq!(class_label("b://Task", &kept), "Task");
+        assert_eq!(registered_class("Task", &kept), "b://Task");
+        assert_eq!(registered_class("Belief", &kept), "b://Belief");
+        assert_eq!(registered_class("Unknown", &kept), "Unknown");
+        let both = vec![shape("a://Task"), shape("b://Task")];
+        assert_eq!(registered_class("b://Task", &both), "b://Task");
     }
 
     #[test]

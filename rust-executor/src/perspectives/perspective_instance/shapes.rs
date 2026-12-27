@@ -24,8 +24,9 @@ use ts_rs::TS;
 use super::PerspectiveInstance;
 use crate::agent::AgentContext;
 use crate::perspectives::shacl_parser::{
-    canonical_json, class_name_of, is_own_link, shape_from_links, shape_links, SHACLShape,
-    ShapeNode, SHAPE_PREDICATE, SUBJECT_CLASS,
+    canonical_json, class_name_of, current_shape_uri, is_own_link, newest_counting_adoption,
+    shape_from_links, shape_links, SHACLShape, ShapeNode, ADOPTION_PREDICATE, SHAPE_PREDICATE,
+    SUBJECT_CLASS,
 };
 use crate::perspectives::sparql_store::canonical_target;
 use crate::perspectives::sparql_store::EvalStop;
@@ -65,6 +66,39 @@ pub(super) type Triple = (String, String, String);
 /// A class's stored own links by target class IRI, as `register_shapes`
 /// compares them: the cache entry the fast path reads.
 pub(super) type OwnLinks = BTreeMap<String, BTreeSet<Triple>>;
+
+fn is_adoption(predicate: &Option<String>) -> bool {
+    predicate.as_deref() == Some(ADOPTION_PREDICATE)
+}
+
+/// The node `links` name as `target_class`'s current shape, as the parser
+/// and the pass choose it (a class points at two nodes while a move syncs).
+fn current_node<'a>(
+    target_class: &str,
+    links: impl IntoIterator<Item = &'a Link>,
+) -> Option<&'a str> {
+    current_shape_uri(
+        links
+            .into_iter()
+            .filter(|l| l.source == target_class && l.predicate.as_deref() == Some(SHAPE_PREDICATE))
+            .map(|l| l.target.as_str()),
+    )
+}
+
+/// The rule in force for `target_class` among its stored own links: the
+/// newest adoption link that counts on its current shape node.
+fn ruling_adoption(
+    target_class: &str,
+    stored: &[DecoratedLinkExpression],
+) -> Option<DecoratedLinkExpression> {
+    let node = current_node(target_class, stored.iter().map(|l| &l.data))?;
+    let on_node: Vec<DecoratedLinkExpression> = stored
+        .iter()
+        .filter(|l| l.data.source == node)
+        .cloned()
+        .collect();
+    newest_counting_adoption(&on_node).cloned()
+}
 
 fn triple(link: &Link) -> Triple {
     (
@@ -151,17 +185,25 @@ impl PerspectiveInstance {
         let mut registry = Vec::new();
         let mut own_links = BTreeMap::new();
         for target_class in classes {
-            let links: Vec<Link> = self
-                .own_shape_links(&target_class)?
-                .into_iter()
-                .map(|l| l.data)
-                .collect();
+            let stored = self.own_shape_links(&target_class)?;
             // The triple set is kept for every class, also one whose shape
             // does not parse: the fast path still must not read it again.
             own_links.insert(
                 target_class.clone(),
-                links.iter().map(triple).collect::<BTreeSet<Triple>>(),
+                stored
+                    .iter()
+                    .map(|l| triple(&l.data))
+                    .collect::<BTreeSet<Triple>>(),
             );
+            // The shape reads the rule the pass reads: the newest adoption
+            // link that counts on the current shape node, whatever others the
+            // store holds.
+            let ruling = ruling_adoption(&target_class, &stored);
+            let links: Vec<Link> = stored
+                .into_iter()
+                .filter(|l| !is_adoption(&l.data.predicate) || ruling.as_ref() == Some(l))
+                .map(|l| l.data)
+                .collect();
             if let Some(shape) = shape_from_links(&target_class, &links) {
                 registry.push(ShapeSummary {
                     name: class_name_of(&target_class),
@@ -297,8 +339,14 @@ impl PerspectiveInstance {
         context: &AgentContext,
     ) -> Result<RegisterResult, AnyError> {
         let mut expected: BTreeMap<String, Vec<Link>> = BTreeMap::new();
+        // Classes whose shape gives no `adoption`: the stored rule is not
+        // the shape's to compare or to remove.
+        let mut keeps_rule: BTreeSet<String> = BTreeSet::new();
         for shape in shapes {
             let target_class = shape.target_class.clone();
+            if shape.adoption.is_none() {
+                keeps_rule.insert(target_class.clone());
+            }
             let links = shape_links(shape, &class_name_of(&target_class))?;
             if expected.insert(target_class.clone(), links).is_some() {
                 return Err(anyhow!(
@@ -333,7 +381,12 @@ impl PerspectiveInstance {
         if let Some((own_links, generation)) = self.shape_own_links()? {
             let all_unchanged = expected.iter().all(|(target_class, links)| {
                 let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
-                own_links.get(target_class) == Some(&wanted)
+                own_links.get(target_class).map(|held| {
+                    held.iter()
+                        .filter(|t| !keeps_rule.contains(target_class) || t.1 != ADOPTION_PREDICATE)
+                        .cloned()
+                        .collect::<BTreeSet<Triple>>()
+                }) == Some(wanted)
             });
             if all_unchanged {
                 self.refuse_held_shape_uris(&shape_uris)?;
@@ -354,8 +407,35 @@ impl PerspectiveInstance {
         let mut written = Vec::new();
         let mut mutations = LinkMutations::default();
         for (target_class, links) in expected {
+            let keeps = keeps_rule.contains(&target_class);
+            let own = self.own_shape_links(&target_class)?;
+            // A shape that names no rule keeps the stored one. Moved to a new
+            // node, it takes the rule along: both readers read the new node.
+            // On a move the node's adoption links are reconciled to the rule
+            // in force (none: ask), so a stale link there is removed.
+            let mut carried = None;
+            let mut moved = false;
+            if keeps {
+                let node = current_node(&target_class, &links);
+                let old_node = current_node(&target_class, own.iter().map(|l| &l.data));
+                moved = matches!((node, old_node), (Some(n), Some(o)) if n != o);
+                let ruling = ruling_adoption(&target_class, &own);
+                if let (Some(node), Some(ruling)) = (node, ruling) {
+                    if ruling.data.source != node {
+                        carried = Some(Link {
+                            source: node.to_string(),
+                            predicate: Some(ADOPTION_PREDICATE.to_string()),
+                            target: ruling.data.target,
+                        });
+                    }
+                }
+            }
+            let links: Vec<Link> = links.into_iter().chain(carried.clone()).collect();
             let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
-            let stored = self.own_shape_links(&target_class)?;
+            let stored: Vec<DecoratedLinkExpression> = own
+                .into_iter()
+                .filter(|l| !(keeps && !moved && is_adoption(&l.data.predicate)))
+                .collect();
             let held: BTreeSet<Triple> = stored.iter().map(|l| triple(&l.data)).collect();
             if wanted == held {
                 unchanged.push(target_class);
