@@ -12,10 +12,12 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 // One entry per ad4m package WE depends on. A WE package that names another one fails the build,
-// which would otherwise ship an app built from npm.
+// which would otherwise ship an app built from npm. WE's own `@coasys/*` packages (a `workspace:`
+// dependency) are not ad4m's and stay as they are.
 const LINKS = {
   '@coasys/ad4m': 'core',
-  '@coasys/ad4m-connect': 'connect',
+  '@coasys/connect': 'connect-lib',
+  '@coasys/identity-wasm': 'identity-wasm',
 }
 
 const FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies']
@@ -29,7 +31,11 @@ function dependencies(we, root) {
     .filter(Boolean)
   const found = manifests.flatMap((manifest) => {
     const pkg = JSON.parse(fs.readFileSync(path.join(we, manifest), 'utf8'))
-    const names = FIELDS.flatMap((field) => Object.keys(pkg[field] ?? {}))
+    const names = FIELDS.flatMap((field) =>
+      Object.entries(pkg[field] ?? {})
+        .filter(([, spec]) => !String(spec).startsWith('workspace:'))
+        .map(([name]) => name),
+    )
     return names
       .filter((name) => name.startsWith('@coasys/'))
       .map((name) => {

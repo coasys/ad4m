@@ -35,7 +35,7 @@ const SESSION_ID_PARAM: IdParam = IdParam::Field(&["sessionId"]);
 fn session_error(e: SessionError) -> WsRpcError {
     match e {
         SessionError::NotFound(_) => WsRpcError::not_found(e.to_string()),
-        SessionError::Busy | SessionError::TooManyTurns => WsRpcError {
+        SessionError::Busy | SessionError::TooManyTurns | SessionError::Moving => WsRpcError {
             data: None,
             code: 409,
             message: e.to_string(),

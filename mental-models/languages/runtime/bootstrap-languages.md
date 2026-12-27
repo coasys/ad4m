@@ -10,7 +10,7 @@ The **bootstrap seed** (`BootstrapSeed`) is a JSON file that names the languages
 
 When the seed languages load (the executor's whole boot order is on [Executor startup](../../agents/executor/startup.md)):
 
-1. `init` writes the seed to `<data>/mainnet_seed.seed` (the built-in `seeds/<universe>.json`, or `--bootstrap-seed <file>`). `RuntimeService::init_global_instance` reads it; a seed that fails to load refuses the start (exit 78).
+1. `init` writes the seed to `<data>/mainnet_seed.seed` (the built-in `seeds/<universe>.json`, or `--bootstrap-seed <file>`), and its provenance to `<data>/mainnet_seed.origin`: `built-in <seed hash>` or `operator <seed hash>`. At every start `run` refreshes a stale seed — but only one the record proves built-in; a folder an older `init` wrote has no record and keeps its seed, which may be an operator's ([Executor startup](../../agents/executor/startup.md) for the order, [Executor data](../../agents/executor/data.md) for the files). `RuntimeService::init_global_instance` reads the seed; a seed that fails to load refuses the start (exit 78).
 2. On agent generate or unlock (`agent_ws.rs`), `load_core_system_languages` loads the language language from the inline bundle, then the agent, neighbourhood, perspective and file storage languages by address, in parallel, and registers the aliases.
 3. With `run_holochain`, `conductor_startup.rs` starts the Holochain conductor in the background and, once the system languages have loaded, runs `load_link_and_installed_languages` (not with `language_language_only`): the known link languages, then every other `languages/<addr>/bundle.js`. Without `run_holochain`, neither runs at unlock.
 

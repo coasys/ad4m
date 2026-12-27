@@ -4,6 +4,8 @@ packages:
   - 'docs-src'
   - 'ui'
   - 'connect'
+  - 'connect-lib'
+  - 'identity-wasm'
   - 'bootstrap-languages/*'
   - 'ad4m-ldk/js'
   - 'link-server'

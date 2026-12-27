@@ -112,36 +112,23 @@ mode it collides with the plugin's own executor exactly as described in Scenario
 
 **Agent provisioning + auth flow (recommended, one command):**
 
-If you're running the OpenClaw AD4M plugin, don't hand-roll this. Set `multiUser: true` and `email` in `plugins.entries.ad4m.config`, export `AD4M_PASSWORD`, and run `openclaw ad4m-setup` — it resolves the password (env var → `config.password` → interactive prompt), calls `signup`, and calls `login_email`.
+If you're running the OpenClaw AD4M plugin, don't hand-roll this. Run `openclaw ad4m-setup` — it performs the capability handshake (`request_capability`, then `generate_jwt`).
 
-**It does not edit `openclaw.json` for you.** It writes the finished config — token included — to `ad4m-setup-config.json` beside the config file of the profile it ran against, mode `0600`, and prints that path. Copy the contents into `plugins.entries.ad4m.config`, restart the gateway, then delete the file. The token in the *log output* is elided (`"eyJ0eX…kf94"`), because OpenClaw redacts credentials in logs — copying the snippet out of the terminal gives you a broken token. That is the single most common reason people end up hand-rolling MCP calls they never needed. The plugin auto-retries login on every subsequent restart using the same password resolution. Full detail and password-hygiene rules in the main skill, Rules 3b/3c.
+**It does not edit `openclaw.json` for you.** It writes the finished config — token included — to `ad4m-setup-config.json` beside the config file of the profile it ran against, mode `0600`, and prints that path. Copy the contents into `plugins.entries.ad4m.config`, restart the gateway, then delete the file. The token in the *log output* is elided (`"eyJ0eX…kf94"`), because OpenClaw redacts credentials in logs — copying the snippet out of the terminal gives you a broken token. That is the single most common reason people end up hand-rolling MCP calls they never needed. The plugin repeats the handshake when the token expires. Full detail in the main skill, Rules 3b/3c.
 
-**Agent provisioning + auth flow (manual, MCP tool calls — only if you're not using the OpenClaw plugin or `ad4m-setup` can't run):**
-
-1. `signup(email, password)` → creates the account, returns a DID, and emails a **`signup`**-typed verification code. Some executors' `signup` response mentions that email even when the executor doesn't actually enforce verification (seen on a test executor with SMTP disabled) — try `login_email` next rather than assuming.
-2. `login_email(email, password)` → JWT token. Done, if the executor doesn't enforce verification.
-3. **If `login_email` returns no token, the executor does enforce verification and this step is interactive** — a human has to read the code out of the inbox:
-   - Straight after signup, verify the code signup already sent:
-     `verify_email_code(email, code, verification_type="signup")` → JWT.
-   - For an existing, already-verified account, ask for a fresh login code first:
-     `request_login_verification(email)`, then
-     `verify_email_code(email, code, verification_type="login")` → JWT.
-   - The parameter is `verification_type` (`"signup"` or `"login"`), not `type`, and it has to match the code the executor issued — `verify_and_login` looks the code up by (email, type). `openclaw ad4m-setup` does exactly this, prompting for the code.
-4. Include the JWT on subsequent requests (for the OpenClaw plugin: `plugins.entries.ad4m.config.token`).
-
-**Legacy capability flow (the executor's main agent, or the agent named in `agent`, not a distinct per-agent account):**
+**Capability flow (manual, MCP tool calls — only if you're not using the OpenClaw plugin or `ad4m-setup` can't run). A multi-user executor has no email and password sign-up; a tenant joins it with a key from its own key log:**
 
 1. `request_capability` → get `request_id` + `code`
 2. Admin approves (or auto-approve with admin credential)
 3. `generate_jwt` with `request_id` + `code` → get JWT token
 4. All subsequent requests include the JWT
 
-**Both auth paths require the executor's operator to have unlocked the wallet** — a freshly-restarted multi-user executor with no admin credential configured is fully deadlocked until someone runs `agent.unlock` (the executor's operator must do this; if you are a third party, this is not something you can retry around), since both `login_email` and the capability bootstrap fail with a locked wallet.
+**The capability flow requires the executor's operator to have unlocked the wallet** — a freshly-restarted multi-user executor with no admin credential configured is fully deadlocked until someone runs `agent.unlock` (the executor's operator must do this; if you are a third party, this is not something you can retry around), since the capability bootstrap fails with a locked wallet.
 
 **Human auth flow (browser app):**
 
 1. Open the app → enter executor URL (must be HTTPS)
-2. Email verification or admin approval
+2. Admin approval, or the person's own key
 3. The app stores the JWT in the browser
 
 ### Quick Decision Guide
@@ -177,7 +164,7 @@ The plugin manages MCP authentication internally — credentials are not sent in
 ## Calling MCP tools without the plugin
 
 **Read this only if you are actually stuck.** The plugin bridges the executor's tools as
-your own (`ad4m_signup`, `ad4m_login_email`, `ad4m_verify_email_code`, the `instance_*`
+your own (the `instance_*`
 surface, …), and `openclaw ad4m-setup` performs the capability handshake
 (`request_capability` → `generate_jwt`) and writes the token for you. Reaching for an
 external MCP client is a last resort for exactly two situations: an executor
@@ -205,8 +192,8 @@ started with `AD4M_LOG_SECRETS=1`.
 - The same applies to the JWT you get back — capture it straight to a `chmod 600` file, don't echo it to verify.
 - Write the resulting JWT into `plugins.entries.ad4m.config.token` — check your config tool's own file-reading support first; if it only accepts a literal argument, name that as a limitation too.
 
-**Authenticated calls need the header, not just the endpoint.** `signup` and
-`login_email` are unauthenticated, so the plain call above works for them. Everything
+**Authenticated calls need the header, not just the endpoint.** `request_capability` is
+unauthenticated, so the plain call above works for it. Everything
 perspective-scoped (`add_model`, `list_perspectives`, `describe_perspective`, …) runs as
 *whoever the call is authenticated as* — a bare call carries no identity and fails with
 misleading errors like `Perspective not found` on a perspective you just created. Pass

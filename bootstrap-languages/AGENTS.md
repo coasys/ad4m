@@ -41,6 +41,9 @@ and a service URL that is not https (only `local` may use loopback http); `deno 
 
 `local/` holds the plain-JS languages of the `local` universe: `languages.mjs` computes their
 addresses, `scripts/build-universe-seeds.mjs local` writes `seeds/local.json` from them.
+`local/agent-language.js` serves the identity interface by `httpFetch` to the `storeUrl` setting,
+like `centralized-agent-language`; after you change it, rerun the seed script (its address changes)
+and `node --test local/tests/*.test.mjs`.
 
 The seed's `fileStorageLanguage` is `centralized-file-storage` (`fileStorageLanguage` in
 `cli/seed_proto.json`); `generate-bootstrap` writes its published address into the seed, and clients

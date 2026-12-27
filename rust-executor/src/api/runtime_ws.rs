@@ -16,7 +16,9 @@ use crate::runtime_service::notification_access::{
 };
 use crate::runtime_service::RuntimeService;
 use crate::types::domain::{ComputeLogEntry, ImportResult};
-use crate::types::{LanguageMeta, PerspectiveExpression, RequestContext, RuntimeInfo, SentMessage};
+use crate::types::{
+    LanguageMeta, PerspectiveExpression, RequestContext, RuntimeInfo, SentMessage, RUNTIME_FEATURES,
+};
 use crate::types::{Notification, NotificationView};
 
 use super::guards::Guard;
@@ -32,13 +34,16 @@ use super::ws_handler::{HandlerMap, NoParams, ParamExt, WsRpcError};
 async fn get_runtime_info(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     // The universe descriptor does not need an agent: a fresh executor reports it too, so a
     // client can key its tokens and caches on the seed hash before `agent.generate`.
+    // Read before the agent lock: the descriptor takes the runtime service's lock.
+    let universe = crate::runtime_service::universe_info();
     let info = AgentService::with_global_instance(|agent_service| {
         Ok::<RuntimeInfo, WsRpcError>(RuntimeInfo {
             is_initialized: agent_service.is_initialized(),
             is_unlocked: agent_service.is_unlocked(),
             ad4m_executor_version: AD4M_VERSION.clone(),
             ad4m_executor_commit: AD4M_COMMIT.clone(),
-            universe: crate::runtime_service::universe_info(),
+            features: RUNTIME_FEATURES.iter().map(|f| f.to_string()).collect(),
+            universe,
         })
     })?;
     Ok(serde_json::to_value(info)?)
@@ -915,7 +920,7 @@ async fn unyt_hot_agent_pubkey(
 /// The funds-moving and wallet-removing calls (A1): registered `.local_only()`, and here the
 /// tokenless loopback operator (an executor without an admin credential, where any local
 /// process or web page is the operator) is refused too. Only the admin credential may.
-fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
+pub(crate) fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
     match ctx.session.operator_source() {
         Some(crate::agent::session::OperatorSource::Credential) => Ok(()),
         _ => Err(WsRpcError::forbidden(
@@ -943,7 +948,7 @@ async fn unyt_send_hot(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
             "'recipient' is not a Holochain agent key (uhCAk…)",
         ));
     }
-    let hash = crate::unyt_service::send_hot(&body.recipient, &body.amount, None)
+    let hash = crate::hosting_payout::send_one(body.recipient, body.amount)
         .await
         .map_err(unyt_err)?;
     Ok(Value::String(hash))
@@ -976,7 +981,7 @@ async fn unyt_commit(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             "'proposal' is not an action hash (uhCkk…)",
         ));
     }
-    let hash = crate::unyt_service::commit_to_proposal(&body.proposal)
+    let hash = crate::hosting_payout::commit_one(body.proposal)
         .await
         .map_err(|e| {
             if e.to_string().contains("waits for this wallet") {

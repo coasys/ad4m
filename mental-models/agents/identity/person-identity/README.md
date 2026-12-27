@@ -8,6 +8,7 @@ A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person
 
 ## Parts
 - [Store data](store-data/README.md): what the identity store holds for the devices besides key logs.
+- [Admission](admission.md): how the identity store admits a new log: the email vouch token or a proof of work.
 - [Joining](joining.md): how a device claims an offer, by link or device string, and binds.
 - [Bots](bots.md): device keys with the bot mark.
 - [Client flows](client-flows/README.md): the steps that an app runs, through its executor or through the identity store.

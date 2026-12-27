@@ -241,6 +241,7 @@ fn params(method: &str, fx: &Fixture) -> Value {
             json!({ "didUrl": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" })
         }
         "identity.joinStatus" => json!({ "offerId": "leak-offer" }),
+        "host.joinStatus" => json!({ "joinHandle": "leak-join" }),
         "identity.keyOwner" => json!({ "key": "z6MkLeak" }),
         "identity.offers" => json!({ "request": {
             "req": {
@@ -319,11 +320,9 @@ async fn no_read_method_or_event_carries_a_seeded_secret() {
     let admin = Some(Secret::new(admin_credential.clone()));
     let main_did = AgentService::with_global_instance(|a| a.did.clone()).expect("main DID");
 
-    let password = format!("leak-password-{}", id());
     let user_email = format!("leak-user-{}@example.org", id());
-    let user_did = crate::user_management::create_user(&user_email, &password).unwrap();
-    let user_token =
-        crate::user_management::login_user(&user_email, &password, "leak test").unwrap();
+    let user_did = crate::test_utils::create_test_user(&user_email);
+    let user_token = crate::user_management::generate_user_jwt(&user_email, "leak test").unwrap();
 
     let operator = context(&admin_credential, &admin);
     let user = context(&user_token, &admin);
@@ -473,7 +472,6 @@ async fn no_read_method_or_event_carries_a_seeded_secret() {
         ("user's app token's signature", signature(&user_app_token)),
         ("user token", user_token.clone()),
         ("user token's signature", signature(&user_token)),
-        ("user password", password.clone()),
         ("webhook credential", webhook_credential.clone()),
         ("provider API key", provider_key.clone()),
     ]);

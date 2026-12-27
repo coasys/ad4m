@@ -10,6 +10,7 @@ import * as chai from "chai";
 import chaiAsPromised from "chai-as-promised";
 import { baseUrl, gracefulShutdown, pollUntil, runHcLocalServices, startExecutor } from "../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "../helpers/ports.js";
+import { TenantFactory } from "../helpers/tenants";
 
 const expect = chai.expect;
 chai.use(chaiAsPromised);
@@ -72,7 +73,8 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
     let hostKey: string;
     let payerKey: string;
     let user: Ad4mClient;
-    const email = "hosted@example.com";
+    let userDid: string;
+    let tenants: TenantFactory;
 
     /** Signs the provision of `agentKey` and returns it; the progenitor is the host's key. */
     function provisionFor(agentKey: string, name: string): Record<string, unknown> {
@@ -107,7 +109,9 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
         const signer = execFileSync(adBinary(), ["unyt", "testnet-signer", "--key-file", signerKeyFile], { encoding: "utf8" }).trim();
         expect(signer).to.match(/^uhCAk/);
 
+        tenants = await TenantFactory.start("unyt-billing");
         const env = {
+            ...tenants.executorEnv(),
             AD4M_UNYT_TRUSTED_SIGNERS: signer,
             AD4M_UNYT_BOOTSTRAP_URL: services.bootstrapUrl!,
             AD4M_UNYT_RELAY_URL: services.relayUrl ?? services.bootstrapUrl!,
@@ -131,6 +135,7 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
         await gracefulShutdown(hostProcess, "host executor");
         await gracefulShutdown(payerProcess, "payer executor");
         await gracefulShutdown(services?.process, "local services");
+        await tenants?.stop();
         await new Promise<void>((resolve) => (authServer ? authServer.close(() => resolve()) : resolve()));
         deregisterPorts(ports);
     });
@@ -180,10 +185,9 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
     describe("hosting", () => {
         before(async () => {
             expect(await host.runtime.setMultiUserEnabled(true)).to.equal(true);
-            const created = await host.agent.createUser(email, "password123");
-            expect(created.success, created.error).to.equal(true);
-            const token = await host.agent.loginUser(email, "password123");
-            user = new Ad4mClient(baseUrl(hostApiPort), token);
+            const tenant = await tenants.mint({ admin: host, port: hostApiPort }, "hosted");
+            user = tenant.client;
+            userDid = tenant.did;
         });
 
         it("writes for a hosted user while hosting is free", async () => {
@@ -296,7 +300,7 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
             // The user's public view reports "unlimited" while hosting is free.
             // Operator statistics retain the actual numeric stored balance.
             const unchargedCredits = async () => Number(
-                (await host.runtime.listUsers()).find((account) => account.email === email)!.remainingCredits,
+                (await host.runtime.listUsers()).find((account) => account.did === userDid)!.remainingCredits,
             );
             const before = await unchargedCredits();
             try {
