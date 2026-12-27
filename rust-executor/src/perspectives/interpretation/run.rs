@@ -3116,7 +3116,8 @@ mod tests {
 /// A parsed empty answer (`[]`, or instances and flow proposals both empty)
 /// on a pass that had transcript items is one sampling miss. These tests
 /// drive that pass through the real runner and a scripted llama-server,
-/// the same stub the thinking-off retry uses.
+/// the same stub the thinking-off retry uses. The same stub also proves
+/// that a pass whose every class is `never` makes no model call at all.
 #[cfg(test)]
 mod empty_answer_retry_tests {
     use super::run_interpretation_with_strategy_and_model;
@@ -3868,5 +3869,122 @@ mod empty_answer_retry_tests {
         first.assert_async().await;
         second.assert_async().await;
         third.assert_async().await;
+    }
+
+    /// Which public entry point a pass takes: the single-shot strategy or
+    /// the tool-calling harness. Each has its own call to
+    /// `finish_without_offered_kinds`.
+    #[derive(Clone, Copy, Debug)]
+    enum EntryPoint {
+        SingleShot,
+        Harness,
+    }
+
+    /// A pass over a perspective whose only class is `never`, with an
+    /// auto-processor cursor naming the turn. The llama-server must see no
+    /// request, nothing is written, and the cursor still names the turn.
+    async fn every_class_never_pass(entry: EntryPoint) {
+        let mut upstream = mockito::Server::new_async().await;
+        let model_calls = upstream
+            .mock("POST", "/v1/chat/completions")
+            .with_body(reply(RECORD, "stop"))
+            .expect(0)
+            .create_async()
+            .await;
+
+        let (mut perspective, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        install_llama(&upstream.url()).await;
+        perspective
+            .add_link(
+                crate::types::Link {
+                    source: shapes[0].shape_uri.clone(),
+                    predicate: Some(crate::perspectives::shacl_parser::ADOPTION_PREDICATE.into()),
+                    target: "literal:string:never".into(),
+                },
+                crate::types::LinkStatus::Local,
+                None,
+                &ctx,
+            )
+            .await
+            .expect("write the adoption rule");
+        let processor = format!("all-never-{entry:?}");
+        let cursor = InterpretationRunCursor {
+            processor: processor_node(&processor),
+            sources: vec!["turn-never".into()],
+        };
+        let turns = said("Please write the spec by Friday");
+        let outcome = match entry {
+            EntryPoint::SingleShot => {
+                run_interpretation_with_strategy_and_model(
+                    &mut perspective,
+                    &shapes,
+                    &turns,
+                    "ad4m://all-never/",
+                    &ctx,
+                    &DedupStrategy::default(),
+                    None,
+                    None,
+                    Some(&cursor),
+                    false,
+                    None,
+                    None,
+                )
+                .await
+            }
+            EntryPoint::Harness => {
+                super::run_interpretation_with_harness_and_model(
+                    &mut perspective,
+                    &shapes,
+                    &turns,
+                    "ad4m://all-never/",
+                    &ctx,
+                    None,
+                    None,
+                    Some(&cursor),
+                    4,
+                    None,
+                    None,
+                    true,
+                    None,
+                    None,
+                    &[],
+                )
+                .await
+            }
+        }
+        .expect("a pass with nothing to offer succeeds");
+
+        assert!(
+            outcome.bases.is_empty(),
+            "{entry:?}: no base is written, got {outcome:?}"
+        );
+        let titles = graph_titles_lower(&perspective, &shapes).await;
+        assert!(
+            titles.is_empty(),
+            "{entry:?}: no record is stored, got {titles:?}"
+        );
+        let processed = load_processed_source_ids(
+            &perspective,
+            &processor,
+            chrono::Utc::now().timestamp_millis(),
+            None,
+        )
+        .await
+        .expect("cursor");
+        assert!(
+            processed.contains("turn-never"),
+            "{entry:?}: the turn is consumed, got {processed:?}"
+        );
+        model_calls.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn single_shot_pass_with_every_class_never_skips_the_model_and_consumes_the_turns() {
+        every_class_never_pass(EntryPoint::SingleShot).await;
+    }
+
+    #[tokio::test]
+    async fn harness_pass_with_every_class_never_skips_the_model_and_consumes_the_turns() {
+        every_class_never_pass(EntryPoint::Harness).await;
     }
 }
