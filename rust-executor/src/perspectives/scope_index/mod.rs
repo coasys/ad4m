@@ -309,6 +309,9 @@ pub struct ScopeIndex {
     /// Whether the store was given type rules since it opened. Until then a write of links
     /// cannot bring the type index up to date.
     has_rules: AtomicBool,
+    /// The scopes whose private part a read declined for passing its limit, so each is logged
+    /// once ([`Self::first_over_private_limit`]).
+    over_private_limit: std::sync::Mutex<std::collections::HashSet<ScopeId>>,
     /// The rebuilds of this store's type index and scope index that ran.
     #[cfg(test)]
     pub(crate) rebuilds: std::sync::atomic::AtomicUsize,
@@ -342,11 +345,21 @@ impl ScopeIndex {
             compactor: Arc::new(Compactor::default()),
             ready: AtomicBool::new(ready),
             has_rules: AtomicBool::new(false),
+            over_private_limit: Default::default(),
             #[cfg(test)]
             rebuilds: Default::default(),
             #[cfg(test)]
             stop_before_refresh: Default::default(),
         })
+    }
+
+    /// Whether this is the first time a read declined because the private part of `scope` is
+    /// past its limit, so the caller logs it once.
+    pub(crate) fn first_over_private_limit(&self, scope: &Scope) -> bool {
+        self.over_private_limit
+            .lock()
+            .map(|mut logged| logged.insert(scope.id()))
+            .unwrap_or(false)
     }
 
     /// Whether the index agrees with the store's quads (see the field).

@@ -33,7 +33,7 @@
 //! the links that are not admitted or the private store alone, and a read during a write or a
 //! rule change. The readers of the lists are in [`super::candidates`].
 
-use super::candidates::{concrete_classes, is_indexed, Guard, Reader, Target, MAX_SCAN};
+use super::candidates::{concrete_classes, is_indexed, Check, Guard, Reader, Target, MAX_SCAN};
 use super::type_index::{TypeRules, ALL_GRAPH, RDF_TYPE, SINCE_PREFIX};
 use super::{EvalStop, SparqlStore, ONT_TIMESTAMP, RDF_REIFIES, XSD_INTEGER};
 use crate::types::prefixes;
@@ -55,6 +55,10 @@ pub(crate) type Hook = Box<dyn FnOnce(&SparqlStore) + Send>;
 /// The queries the index answered.
 #[cfg(test)]
 pub(crate) static ANSWERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The reads of the index that started, one per try of a query.
+#[cfg(test)]
+pub(crate) static INDEX_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 /// While set, no query is answered from the index, so a test can run the plain path on a store
 /// whose index could answer.
 #[cfg(test)]
@@ -104,26 +108,51 @@ pub(super) fn answer(
     else {
         return Ok(None);
     };
-    // The guard is opened before the index is read, and checked after the query ran: a write
-    // that the reads or the query could see changes the generation or the rules by then.
-    let guard = Guard::open(store);
     let select = |pattern: GraphPattern| Query::Select {
         dataset: None,
         pattern,
         base_iri: base_iri.clone(),
     };
-    let read = if let Some(page) = Page::of(guard.rules(), &pattern) {
-        read_page(store, stop, &guard, &page, &pattern, &select, &mut run)?
-    } else if let Some(count) = Count::of(guard.rules(), &pattern) {
-        read_count(store, &guard, &count, &pattern, &select, &mut run)?
-    } else {
-        None
-    };
-    #[cfg(test)]
-    if read.is_some() {
-        ANSWERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // The guard is opened before the index is read, and checked after the query ran: a write
+    // to the dataset that the reads or the query could see changes the generation by then, and
+    // the index is read again, up to `MAX_INDEX_READS` times. Rules installed meanwhile end the
+    // reads at once.
+    for _ in 0..MAX_INDEX_READS {
+        #[cfg(test)]
+        INDEX_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = Guard::open(store);
+        let read = if let Some(page) = Page::of(guard.rules(), &pattern) {
+            read_page(store, stop, &guard, &page, &pattern, &select, &mut run)?
+        } else if let Some(count) = Count::of(guard.rules(), &pattern) {
+            read_count(store, &guard, &count, &pattern, &select, &mut run)?
+        } else {
+            Read::Declined
+        };
+        match read {
+            Read::Served(json) => {
+                #[cfg(test)]
+                ANSWERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(Some(json));
+            }
+            Read::Declined => return Ok(None),
+            Read::Written => {}
+        }
     }
-    Ok(read)
+    Ok(None)
+}
+
+/// How many times a query reads the index while writes to its dataset land during the reads;
+/// then it runs on the plain path.
+pub(crate) const MAX_INDEX_READS: usize = 3;
+
+/// The outcome of one read of the index.
+enum Read {
+    /// The rows of the query.
+    Served(String),
+    /// The index cannot answer the query, or the rules changed: the plain path runs.
+    Declined,
+    /// A write to the dataset landed during the read: the index may be read again.
+    Written,
 }
 
 /// A cheap test on the text, so that other queries are not parsed twice: a page has a `LIMIT`,
@@ -791,9 +820,9 @@ fn read_page(
     pattern: &GraphPattern,
     select: &dyn Fn(GraphPattern) -> Query,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
-) -> Result<Option<String>, Error> {
+) -> Result<Read, Error> {
     let Some(reader) = Reader::open(store) else {
-        return Ok(None);
+        return Ok(Read::Declined);
     };
     #[cfg(test)]
     fire(&BEFORE_READS, store);
@@ -805,23 +834,25 @@ fn read_page(
             return Err(err);
         }
         let Some(window) = reader.window(stop, &page.targets, page.newest_first, need)? else {
-            return Ok(None);
+            return Ok(Read::Declined);
         };
         let restricted = select(inject(pattern, &values(&page.candidate, &window.names)));
         let rendered = run(restricted)?;
         #[cfg(test)]
         fire(&AFTER_READS, store);
         // A write during the reads or the query, or rules installed (even ones replaced and
-        // installed again), means the candidates may not be the query's: the plain path runs.
-        if !guard.holds(store)? {
-            return Ok(None);
+        // installed again), means the candidates may not be the query's.
+        match guard.check(store)? {
+            Check::Holds => {}
+            Check::Written => return Ok(Read::Written),
+            Check::Changed => return Ok(Read::Declined),
         }
         // Every other row sorts after the candidates, so a full page is the page of the query.
         if window.complete || rendered.rows >= page.limit {
-            return Ok(Some(rendered.json));
+            return Ok(Read::Served(rendered.json));
         }
         if need >= ceiling {
-            return Ok(None);
+            return Ok(Read::Declined);
         }
         need = need.saturating_mul(4).min(ceiling);
     }
@@ -834,20 +865,22 @@ fn read_count(
     pattern: &GraphPattern,
     select: &dyn Fn(GraphPattern) -> Query,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
-) -> Result<Option<String>, Error> {
+) -> Result<Read, Error> {
     let Some(reader) = Reader::open(store) else {
-        return Ok(None);
+        return Ok(Read::Declined);
     };
     #[cfg(test)]
     fire(&BEFORE_READS, store);
     let Some(total) = reader.count(&count.targets)? else {
-        return Ok(None);
+        return Ok(Read::Declined);
     };
     #[cfg(test)]
     fire(&AFTER_READS, store);
-    if !guard.holds(store)? {
-        return Ok(None);
+    match guard.check(store)? {
+        Check::Holds => {}
+        Check::Written => return Ok(Read::Written),
+        Check::Changed => return Ok(Read::Declined),
     }
     let query = select(with_count(pattern, &count.aggregate, total));
-    Ok(Some(run(query)?.json))
+    Ok(Read::Served(run(query)?.json))
 }

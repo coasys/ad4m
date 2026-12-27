@@ -2158,6 +2158,11 @@ pub struct SparqlStore {
     /// ([`Self::additions_since`]).
     link_counts: Arc<tokio::sync::Mutex<Option<CountedLinks>>>,
     write_log: Arc<Mutex<WriteLog>>,
+    /// The writes of this store alone, shared across its clones: unlike [`Self::writes`] a
+    /// private store does not share it with the shared store, so a reader of one dataset can
+    /// leave out the writes to the private stores of other agents
+    /// ([`Self::settled_dataset_generation`]).
+    own_writes: Arc<std::sync::atomic::AtomicU64>,
     /// Test-only: every read query's text, in order, shared across clones, so a test can
     /// assert which store queries a pipeline ran (see [`SparqlStore::queries_run`]).
     #[cfg(test)]
@@ -3206,6 +3211,7 @@ impl SparqlStore {
                 .map(|p| p.writes.clone())
                 .unwrap_or_else(|| Arc::new(tokio::sync::watch::Sender::new(0))),
             link_counts: Default::default(),
+            own_writes: Default::default(),
             write_log: peer
                 .as_ref()
                 .map(|p| p.write_log.clone())
@@ -3832,13 +3838,30 @@ impl SparqlStore {
         *self.writes.borrow()
     }
 
-    /// The write generation when no write is in flight, or `None` while one
-    /// holds the writer lock. A write is visible to readers once it commits
-    /// and raises the generation only after that, still under the lock: a
-    /// generation read here counts every write a reader could have seen.
-    pub(crate) fn settled_write_generation(&self) -> Result<Option<u64>, Error> {
+    /// The write generation of this handle's dataset: the shared store's writes and those of the
+    /// viewer's private store, when the handle has a viewer with one. A write to the private
+    /// store of another agent is not in it: no read of this dataset can see that write. The
+    /// generation counts every write a reader of the dataset could have seen when no write is
+    /// in flight ([`Self::settled_dataset_generation`]).
+    pub(crate) fn dataset_generation(&self) -> u64 {
+        let own = self.own_writes.load(std::sync::atomic::Ordering::SeqCst);
+        own + self.viewer_store().map_or(0, |private| {
+            private.own_writes.load(std::sync::atomic::Ordering::SeqCst)
+        })
+    }
+
+    /// The private store of this handle's viewer, whether or not it holds a link yet.
+    fn viewer_store(&self) -> Option<SparqlStore> {
+        self.private.get(self.viewer.as_deref()?)
+    }
+
+    /// [`Self::dataset_generation`] when no write to the dataset is in flight, or `None` while
+    /// one holds a writer lock of its stores. A write is visible to readers once it commits and
+    /// raises its store's count only after that, still under the lock: a generation read here
+    /// counts every write a reader of the dataset could have seen.
+    pub(crate) fn settled_dataset_generation(&self) -> Result<Option<u64>, Error> {
         let mut stores = vec![self.clone()];
-        stores.extend(self.private.all());
+        stores.extend(self.viewer_store());
         let mut held = Vec::new();
         for store in &stores {
             match store.writer.try_lock() {
@@ -3849,7 +3872,7 @@ impl SparqlStore {
                 }
             }
         }
-        let generation = self.write_generation();
+        let generation = self.dataset_generation();
         drop(held);
         Ok(Some(generation))
     }
@@ -3874,6 +3897,8 @@ impl SparqlStore {
         let mut log = self.write_log.lock().unwrap_or_else(|e| e.into_inner());
         let generation = self.write_generation().wrapping_add(1);
         log.record(generation, delta);
+        self.own_writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.writes.send_modify(|g| *g = generation);
     }
 
@@ -6295,12 +6320,110 @@ mod tests {
     #[test]
     fn no_generation_is_settled_while_a_write_holds_the_lock() {
         let svc = new_service();
-        let before = svc.write_generation();
+        let before = svc.dataset_generation();
         {
             let _in_flight = svc.writer.lock().unwrap();
-            assert_eq!(svc.settled_write_generation().unwrap(), None);
+            assert_eq!(svc.settled_dataset_generation().unwrap(), None);
         }
-        assert_eq!(svc.settled_write_generation().unwrap(), Some(before));
+        assert_eq!(svc.settled_dataset_generation().unwrap(), Some(before));
+    }
+
+    /// The generation of a handle's dataset moves with the writes of the shared store and of the
+    /// viewer's private store, and with no write of another agent's private store, whose writer
+    /// lock does not unsettle it either.
+    #[test]
+    fn the_dataset_generation_leaves_out_the_private_stores_of_other_agents() {
+        let svc = new_service();
+        let (a, b) = (TestSigner::generate(), TestSigner::generate());
+        let link = |signer: &TestSigner, ts: &str, status: LinkStatus| {
+            let mut link = make_link_with_ts(signer, "ad4m://n", "ad4m://p", "ad4m://t", ts);
+            link.status = Some(status);
+            link
+        };
+        let write = |signer: &TestSigner, ts: &str, status: LinkStatus| {
+            svc.view_for(&signer.did)
+                .add_link(&link(signer, ts, status))
+                .unwrap();
+        };
+        write(&a, "2026-01-01T00:00:01Z", LinkStatus::Local);
+        write(&b, "2026-01-01T00:00:02Z", LinkStatus::Local);
+        let of_a = svc.view_for(&a.did);
+        let (of_a_before, plain_before) = (of_a.dataset_generation(), svc.dataset_generation());
+
+        write(&b, "2026-01-01T00:00:03Z", LinkStatus::Local);
+        assert_eq!(
+            of_a.dataset_generation(),
+            of_a_before,
+            "another agent's private write"
+        );
+        assert_eq!(svc.dataset_generation(), plain_before);
+        {
+            let other = svc.view_private_of(&b.did).unwrap();
+            let _in_flight = other.writer.lock().unwrap();
+            assert_eq!(
+                of_a.settled_dataset_generation().unwrap(),
+                Some(of_a_before),
+                "another agent's private write in flight"
+            );
+        }
+        {
+            let own = svc.view_private_of(&a.did).unwrap();
+            let _in_flight = own.writer.lock().unwrap();
+            assert_eq!(of_a.settled_dataset_generation().unwrap(), None);
+        }
+
+        write(&a, "2026-01-01T00:00:04Z", LinkStatus::Local);
+        let after_own = of_a.dataset_generation();
+        assert!(after_own > of_a_before, "the viewer's private write");
+        assert_eq!(svc.dataset_generation(), plain_before);
+        write(&b, "2026-01-01T00:00:05Z", LinkStatus::Shared);
+        assert!(of_a.dataset_generation() > after_own, "a shared write");
+        assert!(svc.dataset_generation() > plain_before, "a shared write");
+    }
+
+    /// A read that declines because a private part is past its limit is recorded once for the
+    /// scope of the private store.
+    #[test]
+    fn a_private_part_past_its_limit_is_recorded_once_per_scope() {
+        use crate::perspectives::scope_index::test_support::{flag_link, message_rules};
+        use crate::perspectives::scope_index::Scope;
+        let svc = new_service();
+        svc.set_type_rules(message_rules()).unwrap();
+        let a = TestSigner::generate();
+        let flags: Vec<LinkExpression> = (0..=candidates::MAX_PRIVATE as u64)
+            .map(|i| {
+                let mut flag = flag_link(&a, &format!("si://p/{i}"), 1_000 + i);
+                flag.status = Some(LinkStatus::Local);
+                flag
+            })
+            .collect();
+        svc.view_for(&a.did).apply_diff(&[], &flags, true).unwrap();
+        let view = svc.view_for(&a.did);
+        let private = svc.view_private_of(&a.did).unwrap();
+        let class = Scope::Class {
+            class: "Message".into(),
+        };
+        let members = candidates::Target::Members {
+            class: "Message".into(),
+            parent: None,
+        };
+        let read = || {
+            candidates::Reader::open(&view)
+                .unwrap()
+                .window(&EvalStop::none(), &[members.clone()], true, 5)
+                .unwrap()
+        };
+        assert!(read().is_none(), "the private part is past the limit");
+        assert!(
+            !private.scope_index.first_over_private_limit(&class),
+            "the first decline recorded the scope"
+        );
+        assert!(read().is_none());
+        let other = Scope::Class {
+            class: "Other".into(),
+        };
+        assert!(private.scope_index.first_over_private_limit(&other));
+        assert!(!private.scope_index.first_over_private_limit(&other));
     }
 
     /// `apply_diff` removes before it adds, so a link removed and re-added

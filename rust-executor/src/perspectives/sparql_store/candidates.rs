@@ -39,7 +39,7 @@ pub(crate) const MAX_SCAN: usize = 20_000;
 const MAX_TIE_READ: usize = 10_000;
 
 /// The most names a private part holds.
-const MAX_PRIVATE: usize = 10_000;
+pub(crate) const MAX_PRIVATE: usize = 10_000;
 
 /// The most names a count of several lists reads.
 const MAX_COUNT_SCAN: usize = 100_000;
@@ -88,17 +88,30 @@ pub(crate) struct Window {
     pub complete: bool,
 }
 
-/// What a read of the index checks again after it has read: no write landed, no rules were
-/// installed, and the indexes still agree with the quads.
+/// What a read of the index checks again after it has read: no write to the dataset landed, no
+/// rules were installed, and the indexes still agree with the quads. The dataset is the one the
+/// reader reads ([`SparqlStore::dataset_generation`]): a write to the private store of another
+/// agent does not move it.
 pub(crate) struct Guard {
     generation: u64,
     rules: Arc<TypeRules>,
 }
 
+/// What [`Guard::check`] found.
+pub(crate) enum Check {
+    /// What the read saw still holds.
+    Holds,
+    /// A write to the dataset landed or is in flight: the read can be made again.
+    Written,
+    /// Rules were installed (even ones replaced and installed again), or an index no longer
+    /// agrees with its store: the read is not repeated.
+    Changed,
+}
+
 impl Guard {
     pub(crate) fn open(store: &SparqlStore) -> Self {
         Guard {
-            generation: store.write_generation(),
+            generation: store.dataset_generation(),
             rules: store.type_rules(),
         }
     }
@@ -111,13 +124,22 @@ impl Guard {
     /// Whether what a read saw since [`Guard::open`] still holds. Every index write raises the
     /// generation before the writer lock is released, and installing rules rebuilds under that
     /// lock and then swaps them.
-    pub(crate) fn holds(&self, store: &SparqlStore) -> Result<bool, Error> {
-        Ok(store.settled_write_generation()? == Some(self.generation)
-            && Arc::ptr_eq(&self.rules, &store.type_rules())
-            && store.scope_index.is_ready()
-            && store
+    pub(crate) fn check(&self, store: &SparqlStore) -> Result<Check, Error> {
+        if !Arc::ptr_eq(&self.rules, &store.type_rules())
+            || !store.scope_index.is_ready()
+            || store
                 .view_private()
-                .is_none_or(|private| private.scope_index.is_ready()))
+                .is_some_and(|private| !private.scope_index.is_ready())
+        {
+            return Ok(Check::Changed);
+        }
+        Ok(
+            if store.settled_dataset_generation()? == Some(self.generation) {
+                Check::Holds
+            } else {
+                Check::Written
+            },
+        )
     }
 }
 
@@ -281,6 +303,18 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The answer of a private part past [`MAX_PRIVATE`]: the read declines, and the first
+    /// decline of each scope of a private store is logged.
+    fn over_private_limit(private: &SparqlStore, target: &Target) -> Option<Vec<(String, u64)>> {
+        let scope = target.scope();
+        if private.scope_index.first_over_private_limit(&scope) {
+            log::warn!(
+                "Scope index: the private part of {scope:?} holds more than {MAX_PRIVATE} names; queries of this scope by the viewer read the store, not the index"
+            );
+        }
+        None
+    }
+
     /// The names of `target` that the dataset holds through its private store, each with its time
     /// in the dataset (see the module documentation). Empty without a private store. `None` when
     /// the part is past [`MAX_PRIVATE`].
@@ -295,7 +329,7 @@ impl<'a> Reader<'a> {
                 for item in reader.entries(&target.scope(), false) {
                     out.push(item?);
                     if out.len() > MAX_PRIVATE {
-                        return Ok(None);
+                        return Ok(Self::over_private_limit(private, target));
                     }
                 }
                 Ok(Some(out))
@@ -308,7 +342,7 @@ impl<'a> Reader<'a> {
                 for item in reader.entries(&class_scope, false) {
                     names.insert(item?.0);
                     if names.len() > MAX_PRIVATE {
-                        return Ok(None);
+                        return Ok(Self::over_private_limit(private, target));
                     }
                 }
                 if let Some((x, r)) = parent {
@@ -324,7 +358,7 @@ impl<'a> Reader<'a> {
                         if let Term::NamedNode(m) = quad?.object {
                             names.insert(m.into_string());
                             if names.len() > MAX_PRIVATE {
-                                return Ok(None);
+                                return Ok(Self::over_private_limit(private, target));
                             }
                         }
                     }

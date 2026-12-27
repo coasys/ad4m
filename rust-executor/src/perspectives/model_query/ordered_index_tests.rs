@@ -32,9 +32,11 @@ use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::LinkExpression;
 
-/// The flag value of class `Channel`.
+mod guard;
 mod since;
+mod split;
 
+/// The flag value of class `Channel`.
 const CHANNEL: &str = "si://Channel";
 /// The queries the index answered on this thread so far.
 fn pages_served() -> usize {
@@ -826,9 +828,17 @@ fn other_rules() -> TypeRules {
     }
 }
 
-/// Run the newest 3 of a world while `hook` fires at `at`; the answer is the plain path's (the
-/// guard saw the change), and it holds `expect`.
-async fn changed_during_the_reads(world: &World, begin: Option<Hook>, end: Hook, expect: &[&str]) {
+/// Run the newest 3 of a world while the hooks fire during the first read of the index (`begin`
+/// before the entries are read, `end` after the query ran). The guard saw the change; the page
+/// holds `expect` (the plain path's answer), and the index answered `served` pages: 1 when a
+/// write made it read again, 0 when the query went to the plain path.
+async fn changed_during_the_reads(
+    world: &World,
+    begin: Option<Hook>,
+    end: Hook,
+    served: usize,
+    expect: &[&str],
+) {
     *BEFORE_READS.lock().unwrap() = begin;
     *AFTER_READS.lock().unwrap() = Some(end);
     let before = pages_served();
@@ -838,14 +848,14 @@ async fn changed_during_the_reads(world: &World, begin: Option<Hook>, end: Hook,
             &query(json!({"limit": 3, "order": {"timestamp": "DESC"}})),
         )
         .await;
-    assert_eq!(pages_served(), before, "the plain path answered");
+    assert_eq!(pages_served() - before, served, "the pages the index gave");
     assert_eq!(ids(&page), expect);
 }
 
 /// A member written while the page's entries were read is caught by the guard after them: the
-/// query goes to the plain path, which sees it.
+/// index is read again, and the second read sees it.
 #[tokio::test]
-async fn a_write_committed_during_the_reads_goes_to_sparql() {
+async fn a_write_committed_during_the_reads_reads_the_index_again() {
     let world = small_world(5);
     let s = TestSigner::generate();
     let late = flag_link(&s, "si://m/late", T0 + 10);
@@ -855,15 +865,16 @@ async fn a_write_committed_during_the_reads_goes_to_sparql() {
         Box::new(move |store| {
             store.add_link(&late).unwrap();
         }),
+        1,
         &["si://m/late", "si://m/4", "si://m/3"],
     )
     .await;
 }
 
 /// A member written and removed again during the reads leaves the index as it was, but the
-/// reads may hold it: any write during the reads sends the query to the plain path.
+/// reads may hold it: any write during the reads makes the index read again.
 #[tokio::test]
-async fn a_member_written_and_removed_during_the_reads_goes_to_sparql() {
+async fn a_member_written_and_removed_during_the_reads_reads_the_index_again() {
     let world = small_world(5);
     let s = TestSigner::generate();
     let late = flag_link(&s, "si://m/late", T0 + 10);
@@ -883,6 +894,7 @@ async fn a_member_written_and_removed_during_the_reads_goes_to_sparql() {
                 5
             );
         }),
+        1,
         &["si://m/4", "si://m/3", "si://m/2"],
     )
     .await;
@@ -920,6 +932,7 @@ async fn a_rule_replaced_and_restored_during_the_reads_goes_to_sparql() {
             store.set_type_rules(other_rules()).unwrap();
             store.set_type_rules(rules).unwrap();
         }),
+        0,
         &["si://m/4", "si://m/3", "si://m/2"],
     )
     .await;
@@ -927,9 +940,9 @@ async fn a_rule_replaced_and_restored_during_the_reads_goes_to_sparql() {
 
 /// A clear that raised the write generation but had not emptied the index when the page read it,
 /// and that ended before the last check: the reads hold entries of links the store no longer
-/// has, so the query goes to the plain path.
+/// has, so the index is read again, and the second read finds it empty.
 #[tokio::test]
-async fn a_clear_that_ends_during_the_reads_goes_to_sparql() {
+async fn a_clear_that_ends_during_the_reads_reads_the_index_again() {
     let world = small_world(5);
     changed_during_the_reads(
         &world,
@@ -939,6 +952,7 @@ async fn a_clear_that_ends_during_the_reads_goes_to_sparql() {
         Box::new(|store| {
             store.finish_clear().unwrap();
         }),
+        1,
         &[],
     )
     .await;
