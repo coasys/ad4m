@@ -16,9 +16,15 @@
 //!         online_agents (elect_author)  ◄── is_online ◄────┘
 //! ```
 //!
+//! The main agent has no `users` row, so no `last_seen`: its activity is the
+//! in-memory [`MAIN_AGENT_LAST_ACTIVE`] `note_main_agent_activity` records,
+//! read through the same [`is_online`] window by `online_agents`.
+//!
 //! An active user's `last_seen` is at most `throttle + request gap` old, so
 //! they stay online as long as they send a request at least every
 //! `MANAGED_USER_ONLINE_WINDOW_S - LAST_SEEN_WRITE_THROTTLE_S` seconds.
+
+use std::sync::atomic::{AtomicI64, Ordering};
 
 /// Seconds after their last recorded activity at which a managed user counts
 /// as offline. The policy value; everything else here derives from it.
@@ -55,6 +61,28 @@ pub fn is_online(last_seen: Option<i64>, now: i64) -> bool {
         return false;
     };
     ls.min(now) >= now.saturating_sub(MANAGED_USER_ONLINE_WINDOW_S)
+}
+
+/// The main agent's last activity, the counterpart of `users.last_seen` for a
+/// managed user: the newest `now` [`note_main_agent_activity_at`] recorded.
+/// In memory only — after a restart the main agent is offline until its next
+/// request, as `hosted_status` is empty then too. `i64::MIN` marks "never".
+static MAIN_AGENT_LAST_ACTIVE: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// Record the main agent's activity at `now` — the write side the request
+/// paths share, and the hook a test sets the stored time through instead of
+/// sleeping a window.
+pub fn note_main_agent_activity_at(now: i64) {
+    MAIN_AGENT_LAST_ACTIVE.store(now, Ordering::Relaxed);
+}
+
+/// The main agent's last recorded activity, `None` when nothing recorded one
+/// since boot. [`is_online`] reads it like a managed user's `last_seen`.
+pub fn main_agent_last_active() -> Option<i64> {
+    match MAIN_AGENT_LAST_ACTIVE.load(Ordering::Relaxed) {
+        i64::MIN => None,
+        seen => Some(seen),
+    }
 }
 
 #[cfg(test)]

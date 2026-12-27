@@ -7941,6 +7941,77 @@ mod tests {
         );
     }
 
+    /// The status the main agent announced does not keep it online forever:
+    /// its roster entry lives by the same activity window a managed user's
+    /// does, and a request — not a new announcement — restores it.
+    #[tokio::test]
+    async fn online_agents_drops_a_stale_main_agent_until_it_is_active_again() {
+        use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+        use crate::presence::{note_main_agent_activity_at, MANAGED_USER_ONLINE_WINDOW_S};
+
+        let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&[]).await;
+        let main_did = did_for_context(&AgentContext::main_agent()).unwrap();
+        let user_did = crate::test_utils::create_test_user("hosted@main-stale");
+        Ad4mDb::with_global_instance(|db| db.update_user_last_seen("hosted@main-stale"))
+            .expect("the hosted user is online");
+
+        let url = format!("neighbourhood://{}", Uuid::new_v4());
+        perspective
+            .persisted
+            .update(|h| {
+                h.shared_url = Some(url.clone());
+                h.owners = Some(vec![main_did.clone(), user_did.clone()]);
+            })
+            .await;
+
+        let status = PerspectiveExpression::signed(
+            crate::types::domain::Perspective {
+                links: vec![DecoratedLinkExpression::from((
+                    LinkExpression::from(
+                        create_signed_expression(
+                            Link {
+                                source: main_did.clone(),
+                                predicate: Some("ad4m://session/in-call".to_string()),
+                                target: "room-1".to_string(),
+                            },
+                            &AgentContext::main_agent(),
+                        )
+                        .unwrap(),
+                    ),
+                    LinkStatus::Shared,
+                ))],
+            },
+            &AgentContext::main_agent(),
+        )
+        .expect("the main agent signs its status");
+        hosted_status::record(&url, &status);
+
+        // Its last request is older than the online window — the client is
+        // gone, the status it announced is not.
+        let now = chrono::Utc::now().timestamp();
+        note_main_agent_activity_at(now - MANAGED_USER_ONLINE_WINDOW_S - 5);
+
+        let agents = perspective.online_agents().await.expect("a roster");
+        assert!(
+            !agents.iter().any(|a| a.did == main_did),
+            "a main agent last active more than {MANAGED_USER_ONLINE_WINDOW_S}s ago must not be listed: {agents:?}"
+        );
+        assert!(
+            agents.iter().any(|a| a.did == user_did),
+            "the online hosted user is listed"
+        );
+
+        // A request revives the entry without a new announcement: the status
+        // it announced is still the one shown.
+        note_main_agent_activity_at(now);
+        let agents = perspective.online_agents().await.expect("a roster");
+        let listed = agents
+            .iter()
+            .find(|a| a.did == main_did)
+            .expect("the main agent is missing after new activity");
+        assert_eq!(listed.status.proof.signature, status.proof.signature);
+    }
+
     /// Membership gates the main agent's roster entry: a status it announced
     /// does not list it in a neighbourhood it is not a member of.
     #[tokio::test]
