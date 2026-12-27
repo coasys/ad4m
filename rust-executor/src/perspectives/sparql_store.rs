@@ -10747,18 +10747,11 @@ mod tests {
                     if svc.writer.try_lock().is_ok() {
                         free.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
-                    let _ = go_tx.send(());
-                    // The write has the gap until the next chunk to finish.
-                    if !mid.load(std::sync::atomic::Ordering::SeqCst) {
-                        let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_secs(3);
-                        while std::time::Instant::now() < deadline {
-                            if done_rx.try_recv().is_ok() {
-                                mid.store(true, std::sync::atomic::Ordering::SeqCst);
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
+                    // The write must end inside the first gap: a later callback, the
+                    // one after the last chunk above all, proves nothing.
+                    if !mid.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        go_tx.send(())?;
+                        done_rx.recv_timeout(std::time::Duration::from_secs(10))?;
                     }
                     Ok(())
                 }));
@@ -11189,6 +11182,58 @@ mod tests {
         drop(writing);
         installing.join().unwrap();
         assert_eq!(*svc.type_rules(), new);
+    }
+
+    /// On a stored (RocksDB) store, a link write stops after it read the old
+    /// rules and before it commits, and an install starts there. The subject
+    /// conforms to a class only the new rules have, so only the install can
+    /// give it the row: it must see the write.
+    #[test]
+    fn an_install_sees_the_link_write_that_read_the_old_rules() {
+        let signer = TestSigner::generate();
+        let dir = tempfile::tempdir().unwrap();
+        let svc = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
+        let rules = |classes| TypeRules {
+            classes,
+            ..Default::default()
+        };
+        let other = type_index::ClassRule {
+            class: "t://Other".into(),
+            flags: vec![("t://flag".into(), "t://other".into())],
+            required: vec![],
+            single: vec![],
+        };
+        svc.set_type_rules(rules(vec![other.clone()])).unwrap();
+
+        let (read_tx, read_rx) = std::sync::mpsc::channel::<()>();
+        let (commit_tx, commit_rx) = std::sync::mpsc::channel::<()>();
+        let writing = {
+            let svc = svc.clone();
+            std::thread::spawn(move || {
+                IN_INDEX_COMMIT.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move |_: &SparqlStore| {
+                        read_tx.send(()).unwrap();
+                        commit_rx.recv().unwrap();
+                    }));
+                });
+                svc.add_link(&make_link(&signer, "t://s", "t://flag", "t://post"))
+                    .unwrap();
+            })
+        };
+        read_rx.recv().unwrap();
+        let installing = {
+            let svc = svc.clone();
+            std::thread::spawn(move || svc.set_type_rules(rules(vec![other, post_rule(&[])])))
+        };
+        // Time for an install that does not wait to scan without the write.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        commit_tx.send(()).unwrap();
+        writing.join().unwrap();
+        installing.join().unwrap().unwrap();
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "t://s"),
+            vec!["t://Post"]
+        );
     }
 
     /// An import that lands between the chunks of a scoped rebuild marks every
