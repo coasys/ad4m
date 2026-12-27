@@ -3386,9 +3386,14 @@ impl SparqlStore {
 
     /// Narrow the dirt to the classes the rebuild in flight recomputes. `Classes` replaces
     /// whatever was marked: the diff names every class whose rows can be stale — a wider
-    /// mark was provisional, set before the diff was computed.
-    fn mark_classes_dirty(&self, classes: BTreeSet<String>) {
+    /// mark was provisional, set before the diff was computed. A mark newer than `generation`
+    /// is not: an import or a shape write set it for rows this rebuild does not know, so it
+    /// stays.
+    fn mark_classes_dirty(&self, classes: BTreeSet<String>, generation: u64) {
         let mut state = self.type_epoch.lock().unwrap();
+        if state.generation != generation {
+            return;
+        }
         state.dirt = if classes.is_empty() {
             TypeDirt::Clean
         } else {
@@ -3435,7 +3440,7 @@ impl SparqlStore {
         if self.type_epoch.lock().unwrap().generation != generation {
             return Ok(());
         }
-        self.install_rules_locked(rules)?;
+        self.install_rules_locked(rules, generation)?;
         let mut state = self.type_epoch.lock().unwrap();
         if state.generation == generation {
             state.dirt = TypeDirt::Clean;
@@ -3460,17 +3465,30 @@ impl SparqlStore {
             .type_install
             .lock()
             .map_err(|_| anyhow!("SPARQL store type install lock poisoned"))?;
-        let held = self.install_rules_locked(rules)?;
+        let generation = self.type_epoch.lock().unwrap().generation;
+        let held = self.install_rules_locked(rules, generation)?;
         let mut state = self.type_epoch.lock().unwrap();
-        state.dirt = TypeDirt::Clean;
-        state.version += 1;
+        if state.generation == generation {
+            state.dirt = TypeDirt::Clean;
+            state.version += 1;
+        }
         Ok(held)
     }
 
     /// The caller holds [`SparqlStore::type_install`], which serializes the
     /// installs now that the writer lock is released between a scoped
-    /// rebuild's chunk commits.
-    fn install_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
+    /// rebuild's chunk commits. `generation` is the type epoch the rules
+    /// answer to.
+    fn install_rules_locked(&self, rules: TypeRules, generation: u64) -> Result<usize, Error> {
+        // Held until the rules are published and the dirt is marked. A link
+        // write reads the rules and commits under this lock, so one that read
+        // the old rules has committed before the candidate scan; an import
+        // marks its debt and commits under it, so it is either seen here or
+        // moves the generation later.
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let rebuild_owed = self
             .rebuild_all_owed
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -3503,11 +3521,13 @@ impl SparqlStore {
                 // install of a stored store is the same shape again: every class's rows are
                 // stale or absent, and the whole rebuild cleans the graphs — the pending set
                 // `pending` was taken is covered by it.
-                let _writer = self
-                    .writer
-                    .lock()
-                    .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-                type_index::rebuild_committed(&self.store, &rules)?
+                let held = type_index::rebuild_committed(&self.store, &rules)?;
+                // Paid, and only here: a scoped install does not pay it. Cleared while the
+                // writer is held, so the debt of an import that commits next stays.
+                self.rebuild_all_owed
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                drop(writer);
+                held
             } else {
                 // A shape change: only the types the diff reaches are rebuilt, in chunks, and
                 // only they are marked dirty while it runs — a reader of any other class keeps
@@ -3535,7 +3555,8 @@ impl SparqlStore {
                 // The scoped rebuild's own writer hold is not a link write in flight:
                 // the marker covers the mark and the rebuild both.
                 let _active = SetWhileHeld::new(&self.type_rebuild_active);
-                self.mark_classes_dirty(dirty);
+                self.mark_classes_dirty(dirty, generation);
+                drop(writer);
                 #[cfg(test)]
                 TYPE_DIRT_MARK.with(|mark| {
                     if let Some(observe) = mark.borrow().as_ref() {
@@ -3575,12 +3596,6 @@ impl SparqlStore {
                 return Err(e);
             }
         };
-        // Only a full rebuild pays an owed one: a scoped install that
-        // succeeded while the mark landed leaves it for the next install.
-        if full {
-            self.rebuild_all_owed
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        }
         self.note_write(WriteDelta::Other);
         Ok(held)
     }
@@ -10716,7 +10731,10 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let writer_svc = svc.clone();
         let write = make_link(&signer, "t://w", "t://flag", "t://post");
+        // The write starts at the first boundary, so its end is inside a gap.
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let writing = std::thread::spawn(move || {
+            go_rx.recv().unwrap();
             writer_svc.add_link(&write).unwrap();
             let _ = done_tx.send(());
         });
@@ -10729,6 +10747,7 @@ mod tests {
                     if svc.writer.try_lock().is_ok() {
                         free.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
+                    let _ = go_tx.send(());
                     // The write has the gap until the next chunk to finish.
                     if !mid.load(std::sync::atomic::Ordering::SeqCst) {
                         let deadline =
@@ -11138,6 +11157,78 @@ mod tests {
         assert_eq!(post("t://s4"), vec!["t://Post"]);
         assert_eq!(post("t://s5"), Vec::<String>::new());
         assert_eq!(post("t://s2"), vec!["t://Post"]);
+    }
+
+    /// A link write that read the old rules has committed before an install
+    /// publishes the new ones: the install waits for the writer, so its
+    /// candidate scan sees that write's subject.
+    #[test]
+    fn an_install_publishes_its_rules_only_when_no_link_write_is_in_flight() {
+        let old = TypeRules {
+            classes: vec![post_rule(&["t://text"])],
+            ..Default::default()
+        };
+        let new = TypeRules {
+            classes: vec![post_rule(&["t://text", "t://image"])],
+            ..Default::default()
+        };
+        let svc = new_service();
+        svc.set_type_rules(old.clone()).unwrap();
+        let writing = svc.writer.lock().unwrap();
+        let installing = {
+            let (svc, new) = (svc.clone(), new.clone());
+            std::thread::spawn(move || svc.set_type_rules(new).unwrap())
+        };
+        // The install holds `type_install` from its start: once it is taken,
+        // the install has nothing left to wait for but the writer.
+        while svc.type_install.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(*svc.type_rules(), old, "published beside a link write");
+        drop(writing);
+        installing.join().unwrap();
+        assert_eq!(*svc.type_rules(), new);
+    }
+
+    /// An import that lands between the chunks of a scoped rebuild marks every
+    /// class dirty and owes a full rebuild. The scoped install clears neither.
+    #[test]
+    fn an_import_between_chunks_keeps_its_mark_and_its_debt() {
+        let rules = |required: &[&str]| TypeRules {
+            classes: vec![post_rule(required)],
+            ..Default::default()
+        };
+        let svc = six_posts(rules(&["t://text"]));
+        let importing = svc.clone();
+        type_index::BETWEEN_CHUNKS.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_| {
+                importing.invalidate_types();
+                importing
+                    .rebuild_all_owed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }));
+        });
+        let _unarm_chunks = UnarmChunks;
+        svc.set_type_rules(rules(&["t://text", "t://image"]))
+            .unwrap();
+        assert!(
+            svc.class_dirty("t://Unrelated"),
+            "the import's mark is gone"
+        );
+        assert!(svc.type_index_owed(), "the import's debt is gone");
+    }
+
+    /// A mark newer than the install's generation is not narrowed to the
+    /// install's classes.
+    #[test]
+    fn a_scoped_mark_does_not_narrow_a_newer_one() {
+        let svc = new_service();
+        let generation = svc.invalidate_types();
+        svc.invalidate_types();
+        svc.mark_classes_dirty(BTreeSet::from(["t://Post".to_string()]), generation);
+        assert!(svc.class_dirty("t://Unrelated"));
     }
 
     /// Six members of `t://Post`, their index built under `rules`, and chunks
