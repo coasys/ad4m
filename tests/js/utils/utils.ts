@@ -7,6 +7,7 @@ import { fileURLToPath } from 'url';
 import { dirname } from 'path';
 import { configureSharedStores } from './sharedStores';
 import { attachExecutorLogFd, openExecutorLog } from '../helpers/sfu/executor-log';
+import { rawCall } from '../helpers/rawRpc';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -697,7 +698,7 @@ export async function gracefulShutdown(proc: ChildProcess | null | undefined, la
 }
 
 /**
- * Gracefully quit an executor by calling the REST runtime quit endpoint,
+ * Gracefully quit an executor by calling the `runtime.quit` WS-RPC method,
  * then falling back to gracefulShutdown (SIGTERM → SIGKILL) if needed.
  */
 export async function quitExecutor(
@@ -708,30 +709,19 @@ export async function quitExecutor(
 ): Promise<void> {
     if (executorProcess.exitCode !== null) return;
 
-    // The REST runtime quit endpoint returns before scheduling process exit.
-    // If the connection drops while the executor is exiting, that's expected.
+    // `runtime.quit` answers before the executor exits. A connection that drops while it
+    // exits is expected; a refused credential or an unknown method is not, so it is logged.
+    // `rawCall` closes its socket on every path.
     try {
-        const headers: Record<string, string> = {
-            'Content-Type': 'application/json',
-        };
-        if (adminCredential !== undefined) {
-            headers['Authorization'] = `Bearer ${adminCredential}`;
+        const reply = await rawCall(apiPort, 'runtime.quit', {}, { token: adminCredential, timeoutMs: 3000 });
+        if (reply.error) {
+            console.warn(`quitExecutor: runtime.quit on port ${apiPort} failed: ${JSON.stringify(reply.error)}`);
         }
-
-        await Promise.race([
-            fetch(`http://127.0.0.1:${apiPort}/api/v1/runtime/quit`, {
-                method: 'POST',
-                headers,
-            }).then(async (res) => {
-                if (!res.ok) {
-                    throw new Error(await res.text());
-                }
-                return res;
-            }),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('runtime quit timeout')), 3000)),
-        ]);
-    } catch (_e) {
-        // Expected: connection dropped or timed out while the executor is exiting.
+    } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        if (!/socket closed before the reply|ECONNRESET|ECONNREFUSED/.test(message)) {
+            console.warn(`quitExecutor: runtime.quit on port ${apiPort} failed: ${message}`);
+        }
     }
 
     // Wait for natural exit after runtime quit

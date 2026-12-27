@@ -225,6 +225,9 @@ pub enum OfferKind {
     Device,
     Node,
     Bot,
+    /// A key that only proves the person is here; serialised `"sign-in"`.
+    #[serde(rename = "sign-in")]
+    SignIn,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -269,6 +272,9 @@ pub struct Claim {
     pub hint: Option<String>,
     /// The device key over signing_bytes("coasys:claim", ClaimBody).
     pub co_sig: String,
+    /// On the device-string path: opens the string's `commit`, base58btc of 32 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<String>,
 }
 
 /// What the holder sees for a claim; `s` is gone.
@@ -282,6 +288,8 @@ pub struct ClaimView {
     pub hint: Option<String>,
     pub co_sig: String,
     pub claimed_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -449,7 +457,7 @@ pub struct SealedRecord {
     pub recovery_attestation: Option<RecoveryAttestation>,
     pub nonce: String,
     pub ciphertext: String,
-    /// The writer's key id: a device key without the bot mark, or the current master.
+    /// The writer's key id: a device key without the bot or the sign-in mark, or the current master.
     pub signer: String,
     /// That key over the envelope (`coasys:private-record`).
     pub sig: String,

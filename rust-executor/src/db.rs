@@ -1,4 +1,3 @@
-use crate::rt::time::{SystemTime, UNIX_EPOCH};
 use crate::secret::Secret;
 use crate::types::{
     AIPromptExamples, AITask, AiCapability, DateTime, Expression, ExpressionProof, Link,
@@ -9,24 +8,22 @@ use crate::types::{
     EntanglementProof, ImportResult, LinkStatus, ModelInput, NotificationInput,
     PerspectiveExpression, PerspectiveHandle, PerspectiveState, SentMessage,
 };
-use crate::utils::constant_time_eq;
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod ai_sessions;
 mod commit_batches;
 mod endpoints;
 pub(crate) mod grants;
+mod hosting;
 mod identity;
 mod model_migration;
 mod payment_intents;
@@ -36,6 +33,7 @@ mod unyt_settlements;
 pub use commit_batches::{commit_batches, split_off_commit_batch};
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
+pub use hosting::{InviteRow, Promotion, TenantInsert, TenantRow};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use identity::set_operator_record_if_empty_in;
 #[cfg(test)]
@@ -53,6 +51,44 @@ struct LinkSchema {
     author: String,
     timestamp: String,
     status: String,
+}
+
+/// What [`Ad4mDb::leave_perspective_owner`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerLeave {
+    /// The perspective is gone or the agent does not own it: nothing changed.
+    NotOwner,
+    /// The agent was taken out of the owners; others remain.
+    Left,
+    /// The agent is the only owner: the owners are unchanged, and the caller deletes the
+    /// perspective.
+    Last,
+}
+
+/// The flow-bookkeeping rows of `perspective` on `conn`.
+fn delete_flow_rows(conn: &Connection, perspective: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM flow_replica_state WHERE perspective = ?1",
+        [perspective],
+    )?;
+    conn.execute(
+        "DELETE FROM flow_fired_mark WHERE perspective = ?1",
+        [perspective],
+    )?;
+    Ok(())
+}
+
+/// Every row of perspective `uuid`: the links, the pending diffs, the flow bookkeeping and,
+/// last, the handle.
+fn delete_perspective_rows(conn: &Connection, uuid: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM link WHERE perspective = ?1", [uuid])?;
+    conn.execute(
+        "DELETE FROM perspective_diff WHERE perspective = ?1",
+        [uuid],
+    )?;
+    delete_flow_rows(conn, uuid)?;
+    conn.execute("DELETE FROM perspective_handle WHERE uuid = ?1", [uuid])?;
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -202,6 +238,15 @@ fn model_from_row(row: &rusqlite::Row) -> rusqlite::Result<Model> {
         remote_model: row.get(4)?,
         native_tools: row.get(5)?,
     })
+}
+
+/// A transaction on `conn` that takes the write lock when it begins. The executor's database
+/// file is written by other connections too (the key-log cache's), and a deferred transaction
+/// that reads first and writes later fails at once with `database is locked` when another
+/// connection is about to commit: SQLite does not wait for a lock it could deadlock on. An
+/// immediate transaction waits for the other writer up to the busy timeout.
+pub(crate) fn begin_write(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
 }
 
 lazy_static! {
@@ -458,45 +503,8 @@ impl Ad4mDb {
         Self::create_grants_table(&conn)?;
         // The operator record and the identities local agents speak for: see identity::.
         Self::create_identity_tables(&conn)?;
-
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS email_verifications (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                email TEXT NOT NULL,
-                code_hash TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL,
-                verified BOOLEAN DEFAULT 0,
-                verification_type TEXT NOT NULL,
-                UNIQUE(email, verification_type)
-             )",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_email_verifications_email ON email_verifications(email)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_email_verifications_expires ON email_verifications(expires_at)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS email_rate_limits (
-                email TEXT PRIMARY KEY,
-                last_sent_at INTEGER NOT NULL
-             )",
-            [],
-        )?;
-
-        // Add failed_attempts column to email_verifications table if it doesn't exist
-        // This column tracks failed verification attempts to prevent brute force attacks
-        let _ = conn.execute(
-            "ALTER TABLE email_verifications ADD COLUMN failed_attempts INTEGER DEFAULT 0",
-            [],
-        );
+        // The tenants, invites and AI-run counts of a host: see hosting::.
+        hosting::create_hosting_tables(&conn)?;
 
         // Add owner_did column to existing perspective_handle table if it doesn't exist
         let _ = conn.execute(
@@ -594,6 +602,9 @@ impl Ad4mDb {
                 completed_at TEXT
             )",
         )?;
+        // The host payout a send belongs to (its log id); NULL for every other send. It is
+        // proof that this executor sent the payout, so a backup does not carry it.
+        alter_add_column("ALTER TABLE pending_sends ADD COLUMN payout_id TEXT")?;
         // Dedup before creating unique index to handle legacy duplicate rows
         conn.execute_batch(
             "DELETE FROM pending_sends WHERE id NOT IN (SELECT MIN(id) FROM pending_sends WHERE proposal_action_hash IS NOT NULL GROUP BY proposal_action_hash) AND proposal_action_hash IS NOT NULL",
@@ -1074,7 +1085,7 @@ impl Ad4mDb {
             [],
             |row| row.get(0),
         )?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
         if has_user_email {
             tx.execute(
                 "UPDATE notifications SET owner_did = (SELECT NULLIF(did, '') FROM users WHERE email = user_email)
@@ -1538,38 +1549,52 @@ impl Ad4mDb {
         Ok(owners)
     }
 
+    /// Deletes the perspective `uuid` with its links, pending diffs and flow bookkeeping, all or
+    /// nothing: a failed delete leaves the handle row too, so a caller that looks for the handle
+    /// finds the perspective is not gone.
     pub fn remove_perspective(&self, uuid: &str) -> Ad4mDbResult<()> {
-        // Delete the perspective handle itself
-        self.conn
-            .execute("DELETE FROM perspective_handle WHERE uuid = ?1", [uuid])?;
-
-        // Delete all links associated with this perspective
-        self.conn
-            .execute("DELETE FROM link WHERE perspective = ?1", [uuid])?;
-
-        // Delete all pending diffs associated with this perspective
-        self.conn.execute(
-            "DELETE FROM perspective_diff WHERE perspective = ?1",
-            [uuid],
-        )?;
-
-        self.remove_flow_replica_rows(uuid)?;
-
+        let tx = begin_write(&self.conn)?;
+        delete_perspective_rows(&tx, uuid)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Takes `did` out of the owners of perspective `uuid`, deciding and writing in one
+    /// transaction on the owners as they are now. The last owner is not taken out: the caller
+    /// deletes the perspective, and a delete that fails leaves the owner for the retry to find.
+    pub fn leave_perspective_owner(&self, uuid: &str, did: &str) -> Ad4mDbResult<OwnerLeave> {
+        let tx = begin_write(&self.conn)?;
+        let owners_json: Option<String> = tx
+            .query_row(
+                "SELECT owners FROM perspective_handle WHERE uuid = ?1",
+                [uuid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(owners_json) = owners_json else {
+            return Ok(OwnerLeave::NotOwner);
+        };
+        let mut owners: Vec<String> = serde_json::from_str(&owners_json).unwrap_or_default();
+        if !owners.iter().any(|o| o == did) {
+            return Ok(OwnerLeave::NotOwner);
+        }
+        if owners.iter().all(|o| o == did) {
+            return Ok(OwnerLeave::Last);
+        }
+        owners.retain(|o| o != did);
+        tx.execute(
+            "UPDATE perspective_handle SET owners = ?2 WHERE uuid = ?1",
+            params![uuid, serde_json::to_string(&owners)?],
+        )?;
+        tx.commit()?;
+        Ok(OwnerLeave::Left)
     }
 
     /// Every flow-bookkeeping row of `perspective`, for every agent. Part of
     /// [`remove_perspective`](Self::remove_perspective); exposed for the flow
     /// service's own `remove_perspective`.
     pub fn remove_flow_replica_rows(&self, perspective: &str) -> Ad4mDbResult<()> {
-        self.conn.execute(
-            "DELETE FROM flow_replica_state WHERE perspective = ?1",
-            [perspective],
-        )?;
-        self.conn.execute(
-            "DELETE FROM flow_fired_mark WHERE perspective = ?1",
-            [perspective],
-        )?;
+        delete_flow_rows(&self.conn, perspective)?;
         Ok(())
     }
 
@@ -1653,7 +1678,7 @@ impl Ad4mDb {
         fired: &[String],
         at: &str,
     ) -> Ad4mDbResult<(Option<FlowReplicaStateRow>, Vec<String>)> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
         let before = tx
             .query_row(
                 FLOW_REPLICA_ROW_SQL,
@@ -2970,7 +2995,7 @@ impl Ad4mDb {
             || data.contains_key("unyt_settlements")
             || data.contains_key("payment_requests");
         if restores_billing {
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = begin_write(&self.conn)?;
             self.import_billing(data, &mut result)?;
             tx.commit()?;
         }
@@ -3694,6 +3719,16 @@ impl Ad4mDb {
         Ok(())
     }
 
+    /// Re-keys the account of the agent `old_did` to `new_did`, keeping its email, password,
+    /// credits, free access and wallet (a tenant's rejoin gives its account a new key). `false`
+    /// when no account has the key `old_did`.
+    pub fn rekey_user(&self, old_did: &str, new_did: &str) -> Ad4mDbResult<bool> {
+        Ok(self.conn.execute(
+            "UPDATE users SET did = ?2 WHERE did = ?1",
+            params![old_did, new_did],
+        )? > 0)
+    }
+
     pub fn update_user_last_seen(&self, email: &str) -> Ad4mDbResult<()> {
         let timestamp = chrono::Utc::now().timestamp();
         self.conn.execute(
@@ -3894,7 +3929,7 @@ impl Ad4mDb {
         summary: Option<&str>,
     ) -> Ad4mDbResult<(i64, f64)> {
         Self::validate_credit_amount(amount)?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
 
         // Deduct credits, clamped to 0 (never negative).
         // Any user with credits > 0 is charged; the balance floors at 0.
@@ -4071,7 +4106,7 @@ impl Ad4mDb {
     // Host rates management functions
 
     pub fn set_host_rates(&self, rates: &[(String, f64)]) -> Ad4mDbResult<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
         tx.execute("DELETE FROM host_rates", [])?;
         let mut stmt =
             tx.prepare("INSERT INTO host_rates (description, price_in_hot) VALUES (?1, ?2)")?;
@@ -4204,10 +4239,11 @@ impl Ad4mDb {
         recipient: &str,
         amount_hot: &str,
         proposal_hash: &str,
+        payout_id: Option<&str>,
     ) -> Ad4mDbResult<i64> {
         let rows = self.conn.execute(
-            "INSERT OR IGNORE INTO pending_sends (recipient, amount_hot, proposal_action_hash) VALUES (?1, ?2, ?3)",
-            params![recipient, amount_hot, proposal_hash],
+            "INSERT OR IGNORE INTO pending_sends (recipient, amount_hot, proposal_action_hash, payout_id) VALUES (?1, ?2, ?3, ?4)",
+            params![recipient, amount_hot, proposal_hash, payout_id],
         )?;
         if rows > 0 {
             Ok(self.conn.last_insert_rowid())
@@ -4262,6 +4298,18 @@ impl Ad4mDb {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(sends)
+    }
+
+    /// The proposal hash of the host payout `payout_id`, whatever became of it.
+    pub fn get_payout_send(&self, payout_id: &str) -> Ad4mDbResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT proposal_action_hash FROM pending_sends WHERE payout_id = ?1",
+                params![payout_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Get all sends (for transaction history display)
@@ -4338,7 +4386,7 @@ impl Ad4mDb {
     /// Delete `remove` and upsert `write` in one transaction: a failure part-way
     /// leaves no half-written settings.
     pub fn replace_settings(&self, remove: &[&str], write: &[(&str, &str)]) -> Ad4mDbResult<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
         for key in remove {
             Self::delete_setting_on(&tx, key)?;
         }
@@ -4373,303 +4421,6 @@ impl Ad4mDb {
             if enabled { "true" } else { "false" },
         )
     }
-
-    // Email verification functions
-
-    /// Generates a 6-digit verification code, stores its SHA-256 hash, and returns the plaintext code
-    pub fn create_verification_code(
-        &self,
-        email: &str,
-        verification_type: &str,
-    ) -> Ad4mDbResult<String> {
-        // Generate random 6-digit code
-        let code = rand::thread_rng().gen_range(100000..1000000).to_string();
-
-        // Hash the code
-        let mut hasher = Sha256::new();
-        hasher.update(code.as_bytes());
-        let code_hash = format!("{:x}", hasher.finalize());
-
-        // Get current timestamp
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let expires_at = now + (15 * 60); // 15 minutes
-
-        // Delete any existing verification for this email+type combination
-        self.conn.execute(
-            "DELETE FROM email_verifications WHERE email = ?1 AND verification_type = ?2",
-            params![email, verification_type],
-        )?;
-
-        // Insert new verification (initialize failed_attempts to 0)
-        self.conn.execute(
-            "INSERT INTO email_verifications (email, code_hash, created_at, expires_at, verified, verification_type, failed_attempts)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, 0)",
-            params![email, code_hash, now, expires_at, verification_type],
-        )?;
-
-        Ok(code)
-    }
-
-    /// Verifies a code against the stored hash for a given email and verification type
-    /// Returns Ok(true) on success, Ok(false) on failure, or Err if code is invalidated due to too many attempts
-    pub fn verify_code(
-        &self,
-        email: &str,
-        code: &str,
-        verification_type: &str,
-    ) -> Ad4mDbResult<bool> {
-        // Maximum allowed failed attempts before invalidating the code
-        const MAX_FAILED_ATTEMPTS: i32 = 5;
-
-        // Hash the provided code
-        let mut hasher = Sha256::new();
-        hasher.update(code.as_bytes());
-        let code_hash = format!("{:x}", hasher.finalize());
-
-        // Get current timestamp
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        // Query for matching verification that hasn't expired, including failed_attempts
-        // Use COALESCE to handle NULL values for existing rows created before the migration
-        let result: Result<(String, i64, i32), _> = self.conn.query_row(
-            "SELECT code_hash, expires_at, COALESCE(failed_attempts, 0) FROM email_verifications
-             WHERE email = ?1 AND verification_type = ?2 AND verified = 0",
-            params![email, verification_type],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        );
-
-        match result {
-            Ok((stored_hash, expires_at, failed_attempts)) => {
-                // Check if code has been invalidated due to too many failed attempts
-                if failed_attempts >= MAX_FAILED_ATTEMPTS {
-                    // Delete the invalidated code
-                    self.conn.execute(
-                        "DELETE FROM email_verifications WHERE email = ?1 AND verification_type = ?2",
-                        params![email, verification_type],
-                    )?;
-                    return Err(anyhow!(
-                        "Verification code has been invalidated due to too many failed attempts. Please request a new code."
-                    ));
-                }
-
-                // Check if expired
-                if now > expires_at {
-                    // Clean up expired code
-                    self.conn.execute(
-                        "DELETE FROM email_verifications WHERE email = ?1 AND verification_type = ?2",
-                        params![email, verification_type],
-                    )?;
-                    return Ok(false);
-                }
-
-                // Constant-time comparison to prevent timing attacks
-                if constant_time_eq(&stored_hash, &code_hash) {
-                    // Mark as verified and delete
-                    self.conn.execute(
-                        "DELETE FROM email_verifications WHERE email = ?1 AND verification_type = ?2",
-                        params![email, verification_type],
-                    )?;
-                    Ok(true)
-                } else {
-                    // Increment failed attempts counter
-                    let new_failed_attempts = failed_attempts + 1;
-                    self.conn.execute(
-                        "UPDATE email_verifications SET failed_attempts = ?1 WHERE email = ?2 AND verification_type = ?3",
-                        params![new_failed_attempts, email, verification_type],
-                    )?;
-
-                    // If we've reached the max attempts, invalidate the code
-                    if new_failed_attempts >= MAX_FAILED_ATTEMPTS {
-                        self.conn.execute(
-                            "DELETE FROM email_verifications WHERE email = ?1 AND verification_type = ?2",
-                            params![email, verification_type],
-                        )?;
-                        return Err(anyhow!(
-                            "Verification code has been invalidated due to too many failed attempts. Please request a new code."
-                        ));
-                    }
-
-                    Ok(false)
-                }
-            }
-            Err(_) => Ok(false),
-        }
-    }
-
-    /// Removes all expired verification codes
-    pub fn cleanup_expired_codes(&self) -> Ad4mDbResult<()> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        self.conn.execute(
-            "DELETE FROM email_verifications WHERE expires_at < ?1",
-            params![now],
-        )?;
-
-        Ok(())
-    }
-
-    /// Deletes a specific verification code for an email and type
-    /// Used for cleanup when email sending fails or SMTP is unconfigured
-    pub fn delete_verification_code(
-        &self,
-        email: &str,
-        verification_type: &str,
-    ) -> Ad4mDbResult<()> {
-        self.conn.execute(
-            "DELETE FROM email_verifications WHERE email = ?1 AND verification_type = ?2",
-            params![email, verification_type],
-        )?;
-
-        Ok(())
-    }
-
-    /// Check if a verification code exists for the given email (for any verification type)
-    /// Returns true if an active (non-expired, non-verified) code exists
-    pub fn has_verification_code(&self, email: &str) -> Ad4mDbResult<bool> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        let result: Result<i32, _> = self.conn.query_row(
-            "SELECT COUNT(*) FROM email_verifications
-             WHERE email = ?1 AND verified = 0 AND expires_at > ?2",
-            params![email, now],
-            |row| row.get(0),
-        );
-
-        match result {
-            Ok(count) => Ok(count > 0),
-            Err(_) => Ok(false),
-        }
-    }
-
-    /// Checks if an email is rate-limited (returns error if rate-limited)
-    pub fn check_rate_limit(&self, email: &str) -> Ad4mDbResult<()> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        let result: Result<i64, _> = self.conn.query_row(
-            "SELECT last_sent_at FROM email_rate_limits WHERE email = ?1",
-            params![email],
-            |row| row.get(0),
-        );
-
-        match result {
-            Ok(last_sent_at) => {
-                let seconds_since_last = now - last_sent_at;
-                if seconds_since_last < 60 {
-                    return Err(anyhow!(
-                        "Please wait {} seconds before requesting another verification code",
-                        60 - seconds_since_last
-                    ));
-                }
-                Ok(())
-            }
-            Err(_) => Ok(()), // No rate limit entry exists yet
-        }
-    }
-
-    /// Updates the rate limit timestamp for an email
-    pub fn update_rate_limit(&self, email: &str) -> Ad4mDbResult<()> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        self.conn.execute(
-            "INSERT INTO email_rate_limits (email, last_sent_at) VALUES (?1, ?2)
-             ON CONFLICT(email) DO UPDATE SET last_sent_at = excluded.last_sent_at",
-            params![email, now],
-        )?;
-
-        Ok(())
-    }
-
-    /// Atomically checks and updates the rate limit for an email
-    /// This prevents TOCTOU race conditions where concurrent requests could bypass rate limiting
-    /// by checking before any of them update the timestamp.
-    ///
-    /// Returns an error if the email is rate-limited (within 60 seconds of last request),
-    /// otherwise updates the timestamp and returns Ok(()).
-    pub fn check_and_update_rate_limit(&self, email: &str) -> Ad4mDbResult<()> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        // Use a transaction to make check-and-update atomic
-        let tx = self.conn.unchecked_transaction()?;
-
-        // Check if rate limited
-        let result: Result<i64, _> = tx.query_row(
-            "SELECT last_sent_at FROM email_rate_limits WHERE email = ?1",
-            params![email],
-            |row| row.get(0),
-        );
-
-        match result {
-            Ok(last_sent_at) => {
-                let seconds_since_last = now - last_sent_at;
-                if seconds_since_last < 60 {
-                    // Rate limited - rollback transaction and return error
-                    tx.rollback()?;
-                    return Err(anyhow!(
-                        "Please wait {} seconds before requesting another verification code",
-                        60 - seconds_since_last
-                    ));
-                }
-            }
-            Err(_) => {
-                // No rate limit entry exists yet, will be created below
-            }
-        }
-
-        // Update the rate limit timestamp
-        tx.execute(
-            "INSERT INTO email_rate_limits (email, last_sent_at) VALUES (?1, ?2)
-             ON CONFLICT(email) DO UPDATE SET last_sent_at = excluded.last_sent_at",
-            params![email, now],
-        )?;
-
-        // Commit the transaction
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Test helper: Set expiry time for a verification code (for testing expiration)
-    pub fn set_verification_code_expiry(
-        &self,
-        email: &str,
-        verification_type: &str,
-        expires_at: i64,
-    ) -> Ad4mDbResult<()> {
-        let rows_affected = self.conn.execute(
-            "UPDATE email_verifications SET expires_at = ?1 WHERE email = ?2 AND verification_type = ?3",
-            params![expires_at, email, verification_type],
-        )?;
-
-        if rows_affected == 0 {
-            return Err(anyhow!(
-                "No verification code found for email {} and type {}",
-                email,
-                verification_type
-            ));
-        }
-
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -4697,6 +4448,26 @@ mod tests {
             timestamp: Utc::now().to_rfc3339(),
             status: Some(status),
         }
+    }
+
+    #[test]
+    fn a_payout_send_is_found_by_its_id_only_and_never_from_a_backup() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        db.create_pending_send("uhCAkA", "1", "direct", None)
+            .unwrap();
+        db.create_pending_send("uhCAkA", "1", "payout", Some("p1"))
+            .unwrap();
+        db.complete_pending_send("payout").unwrap();
+        let copy = Ad4mDb::new(":memory:").unwrap();
+        let mut backup = db.export_all_to_json().unwrap();
+        for send in backup["pending_sends"].as_array_mut().unwrap() {
+            send["payout_id"] = "p1".into();
+        }
+        copy.import_from_json(backup, None).unwrap();
+        assert_eq!(copy.get_all_sends().unwrap().len(), 2);
+        assert_eq!(copy.get_payout_send("p1").unwrap(), None);
+        assert_eq!(db.get_payout_send("p1").unwrap().as_deref(), Some("payout"));
+        assert_eq!(db.get_payout_send("p2").unwrap(), None);
     }
 
     #[test]

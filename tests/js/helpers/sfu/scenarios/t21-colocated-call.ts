@@ -54,6 +54,7 @@ import {
   baseUrl, executorBinary, gracefulShutdown, pollUntil, runHcLocalServices, sleep, startExecutor,
 } from "../../../utils/utils.js";
 import { deregisterPorts, getFreePorts, registerPorts } from "../../ports.js";
+import { TenantFactory } from "../../tenants.js";
 
 const require_ = createRequire(import.meta.url);
 let wrtc: any;
@@ -188,20 +189,26 @@ async function startEnvironment(diffSyncHash: string, runDir: string): Promise<{
   registerPorts(ports);
   const procs: ChildProcess[] = [];
   let services: ChildProcess | null = null;
+  // The users join a node by a key of their own: a node has no email sign-up.
+  let tenants: TenantFactory | null = null;
   const stop = async () => {
     for (const proc of procs) await gracefulShutdown(proc, "t21 executor");
     await gracefulShutdown(services, "t21 local services");
     deregisterPorts(ports);
+    await tenants?.stop();
   };
 
   try {
     const local = await runHcLocalServices();
     services = local.process;
+    tenants = await TenantFactory.start("t21");
     const nodes: { port: number; admin: Ad4mClient }[] = [];
     for (const n of [0, 1]) {
       const [port, hcAdmin, hcApp] = ports.slice(n * 3, n * 3 + 3);
       procs.push(await startExecutor(
-        path.join(TST_TMP, "agents", `t21-node${n + 1}`), BOOTSTRAP_SEED,
+        path.join(TST_TMP, "agents", `t21-node${n + 1}`),
+        // The factory's seed: a host reads the people's logs through the centralized agent language.
+        tenants.seedPath,
         // Multi-user mode needs an admin credential.
         port, hcAdmin, hcApp,
         false,              // languageLanguageOnly
@@ -214,7 +221,7 @@ async function startEnvironment(diffSyncHash: string, runDir: string): Promise<{
         false,              // dynamicClassTools
         true,               // runHolochain
         true,               // sharedStores
-        {},                 // env
+        tenants.executorEnv(), // env
         [],                 // initArgs
         undefined,          // stdinFirstLine
         t21ExecutorLogPath(runDir, n),
@@ -226,14 +233,9 @@ async function startEnvironment(diffSyncHash: string, runDir: string): Promise<{
     }
 
     const user = async (node: { port: number; admin: Ad4mClient }, name: string) => {
-      const email = `t21-${name}@example.com`;
-      const created = await node.admin.agent.createUser(email, "password");
-      if (!created.success) throw new Error(`T21: creating ${name} failed: ${created.error}`);
-      await node.admin.runtime.setUserFreeAccess(created.did, true);
-      const token = await node.admin.agent.loginUser(email, "password");
-      const client = new Ad4mClient(baseUrl(node.port), token);
-      const did = (await client.agent.status()).did!;
-      return { client, user: { name, port: node.port, token, did } as CallUser };
+      const tenant = await tenants!.mint(node, `t21-${name}`);
+      await node.admin.runtime.setUserFreeAccess(tenant.did, true);
+      return { client: tenant.client, user: { name, port: node.port, token: tenant.token, did: tenant.did } as CallUser };
     };
     const alice = await user(nodes[0], "alice");
     const bob = await user(nodes[0], "bob");

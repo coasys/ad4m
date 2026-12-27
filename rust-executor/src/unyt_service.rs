@@ -1237,7 +1237,18 @@ pub fn space_override_snapshot(dna_hash: &str) -> Option<(JoiningConfig, Option<
         return None;
     }
     let config = joining_config();
-    let material = bound_auth_material_for(dna_hash, &config.auth_server_url);
+    let no_auth = config.auth_server_url.trim().is_empty();
+    // An auth-free Unyt network is a development/local state; elsewhere there is no
+    // override at all (fail closed, like reinstall_reason), so the cell cannot reach a
+    // bootstrap that authenticates nothing.
+    if no_auth && !crate::runtime_service::selected_universe().accepts_unyt_no_auth() {
+        return None;
+    }
+    let material = if no_auth {
+        None
+    } else {
+        bound_auth_material_for(dna_hash, &config.auth_server_url)
+    };
     Some((config, material))
 }
 
@@ -1350,7 +1361,20 @@ async fn setup_bootstrap_auth_with(effects: &dyn BootstrapAuthEffects) -> Result
     // Capture from the conductor, not the last best-effort DB value, before binding material.
     let dna_hash = effects.capture_dna_hash().await?;
     let config = joining_config();
+    // No auth URL (a test network whose bootstrap needs no hc-auth, e.g. the development
+    // universe's bootstrap.ad4m.dev): no material; the space override leaves
+    // `base64_auth_material` out. The restart below still applies the override's URLs.
+    let no_auth = config.auth_server_url.trim().is_empty();
+    // authenticate_provision stores no empty auth URL outside development/local; refuse
+    // to consume one here too, so staging and production never join auth-free.
+    if no_auth && !crate::runtime_service::selected_universe().accepts_unyt_no_auth() {
+        return Err(anyhow!(
+            "the stored provision has no Unyt auth server URL, and the {} universe joins only authenticated Unyt networks",
+            crate::runtime_service::selected_universe()
+        ));
+    }
     let material = match bound_auth_material_for(&dna_hash, &config.auth_server_url) {
+        _ if no_auth => String::new(),
         Some(material) => material,
         None => {
             let mut last_error = None;
@@ -1666,6 +1690,12 @@ pub async fn get_ledger_for_cell(cell: holochain::prelude::CellId) -> Result<Jso
     call_zome_on_cell("get_ledger", None, false, Some(cell)).await
 }
 
+/// The network's global definition in force now, asked of `cell`. It holds the transfer fees.
+pub async fn global_definition_of(cell: holochain::prelude::CellId) -> Result<JsonValue, AnyError> {
+    let payload = Some(encode_payload(&())?);
+    call_zome_on_cell("get_current_global_definition", payload, false, Some(cell)).await
+}
+
 /// The symbol of HoloFuel in the network's global units.
 pub const HF_UNIT_SYMBOL: &str = "HF";
 
@@ -1698,6 +1728,17 @@ pub fn hf_unit_index(units: &JsonValue) -> Option<String> {
         let index = unit.get("index")?.as_u64()?;
         u8::try_from(index).ok().map(|i| i.to_string())
     })
+}
+
+/// The HF unit index of the live alliance cell's network, for reading a balance out of a
+/// `get_ledger` unit map.
+pub async fn live_hf_unit_index() -> Result<String, AnyError> {
+    hf_unit_index_of(&live_alliance_cell().await?).await
+}
+
+/// The HoloFuel unit index of the network `cell` is on.
+pub async fn hf_unit_index_of(cell: &holochain::prelude::CellId) -> Result<String, AnyError> {
+    resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await
 }
 
 /// The settings key of the cached HF unit index for the network with `dna_hash`.
@@ -1934,6 +1975,19 @@ pub async fn send_hot(
     amount_hot: &str,
     note: Option<&str>,
 ) -> Result<String, AnyError> {
+    send_hot_on(None, recipient_agent_key, amount_hot, note, None).await
+}
+
+/// [`send_hot`] on `cell` only: refused before anything is written when the wallet runs on
+/// another cell by then. `None` takes the cell that runs. `payout_id` is recorded with the
+/// proposal, so an interrupted host payout finds its own.
+pub async fn send_hot_on(
+    cell: Option<holochain::prelude::CellId>,
+    recipient_agent_key: &str,
+    amount_hot: &str,
+    note: Option<&str>,
+    payout_id: Option<&str>,
+) -> Result<String, AnyError> {
     if !is_positive_decimal_amount(amount_hot) {
         return Err(deno_core::anyhow::anyhow!(
             "amount must be a positive decimal number"
@@ -1942,26 +1996,39 @@ pub async fn send_hot(
     let recipient_agent_key = recipient_agent_key.to_string();
     let amount_hot = amount_hot.to_string();
     let note = note.map(str::to_string);
+    let payout_id = payout_id.map(str::to_string);
     service_owned(async move {
-        send_hot_inner(&recipient_agent_key, &amount_hot, note.as_deref()).await
+        send_hot_inner(
+            cell,
+            &recipient_agent_key,
+            &amount_hot,
+            note.as_deref(),
+            payout_id.as_deref(),
+        )
+        .await
     })
     .await
 }
 
 async fn send_hot_inner(
+    cell: Option<holochain::prelude::CellId>,
     recipient_agent_key: &str,
     amount_hot: &str,
     note: Option<&str>,
+    payout_id: Option<&str>,
 ) -> Result<String, AnyError> {
     // Negate the amount: negative = "I send to counterparty"
     let neg_amount = format!("-{}", amount_hot.trim_start_matches('-'));
     ensure_installed().await?;
-    let cell = live_alliance_cell().await?;
+    let cell = match cell {
+        Some(cell) => cell,
+        None => live_alliance_cell().await?,
+    };
     let proposal_hash = create_proposal(cell, &neg_amount, recipient_agent_key, note).await?;
 
     // Track in DB so the poller can auto-accept when commitment arrives
     crate::db_backend::db_backend()
-        .create_pending_send(recipient_agent_key, amount_hot, &proposal_hash)
+        .create_pending_send(recipient_agent_key, amount_hot, &proposal_hash, payout_id)
         .map_err(|e| anyhow::anyhow!("Failed to track pending send in DB: {}", e))?;
 
     info!(
@@ -3349,6 +3416,39 @@ mod tests {
         assert_eq!(fake.created_for.lock().unwrap().len(), 1);
         assert_eq!(*fake.restarts.lock().unwrap(), 1);
         assert!(bound_auth_material("uhC0kFRESH").is_some());
+    }
+
+    /// A joining config without an auth URL (the development universe: bootstrap.ad4m.dev needs
+    /// no hc-auth): setup asks no auth server, stores no material, still restarts once so the
+    /// override's URLs apply, and the space override carries no auth material.
+    #[tokio::test]
+    async fn no_auth_url_makes_no_material_and_still_restarts() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        auth_test_db();
+        let mut config = JoiningConfig::mainnet();
+        config.joining_server_signer = "uhCAkTestSigner".into();
+        config.bootstrap_url = "http://bootstrap.ad4m.dev:4433".into();
+        config.relay_url = "http://bootstrap.ad4m.dev:4433".into();
+        config.auth_server_url = String::new();
+        store_test_joining_config(&config);
+        crate::db_backend::db_backend()
+            .set_setting("unyt_dna_hash", MAINNET_DNA_HASH)
+            .unwrap();
+        let fake = FakeAuth::default();
+        setup_bootstrap_auth_with(&fake).await.unwrap();
+        assert!(fake.created_for.lock().unwrap().is_empty());
+        assert_eq!(*fake.restarts.lock().unwrap(), 1);
+        let (joining, material) = space_override_snapshot(MAINNET_DNA_HASH).unwrap();
+        assert_eq!(joining.bootstrap_url, "http://bootstrap.ad4m.dev:4433");
+        assert_eq!(material, None);
+        // Applied once: a second setup does not restart again.
+        let again = FakeAuth::default();
+        setup_bootstrap_auth_with(&again).await.unwrap();
+        assert_eq!(*again.restarts.lock().unwrap(), 0);
+        crate::db_backend::db_backend()
+            .delete_setting(crate::unyt_join::PROVISION_SETTING)
+            .unwrap();
+        forget_bootstrap_auth();
     }
 
     #[tokio::test]
@@ -5871,7 +5971,7 @@ mod tests {
         with_db(|db| db.create_payment_request("did:key:zPayer", "5", proposal)).unwrap();
         assert!(accept_with_hook(proposal, || {}).await);
         let send = "uhCkkproposal-send-pending";
-        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", send)).unwrap();
+        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", send, None)).unwrap();
         assert!(accept_with_hook(send, || {}).await);
     }
 
@@ -5887,10 +5987,10 @@ mod tests {
             db.create_payment_request("did:key:zPayer", "5", rejected)
                 .unwrap();
             db.reject_payment_request(rejected).unwrap();
-            db.create_pending_send("uhCAkrecipient", "1", completed_send)
+            db.create_pending_send("uhCAkrecipient", "1", completed_send, None)
                 .unwrap();
             db.complete_pending_send(completed_send).unwrap();
-            db.create_pending_send("uhCAkrecipient", "1", rejected_send)
+            db.create_pending_send("uhCAkrecipient", "1", rejected_send, None)
                 .unwrap();
             db.reject_pending_send(rejected_send).unwrap();
         });
@@ -5900,7 +6000,7 @@ mod tests {
         assert!(!auto_accept_commitment("uhCkkc", None, |_| async { Ok(String::new()) }).await);
         // Rejected between the read and the dispatch.
         let late = "uhCkkproposal-rejected-late";
-        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", late)).unwrap();
+        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", late, None)).unwrap();
         let dispatched = accept_with_hook(late, move || {
             with_db(|db| db.reject_pending_send(late)).unwrap();
         })

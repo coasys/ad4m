@@ -1,0 +1,150 @@
+# The Coasys web app, built from this commit and, when it deploys, published to the Netlify
+# site of its universe. The job `build` runs the repository's code and holds no secret; the job
+# `deploy` holds the Netlify secrets and runs no repository code. Three callers:
+# - a push to `dev` runs it here, on the development universe, and deploys (dev.coasys.app);
+# - build-apps.yml calls it for a release (`staging`, `production`; deploys) and for a pull
+#   request (`development`; builds only).
+name: Web
+
+on:
+  push:
+    branches: [dev]
+  workflow_call:
+    inputs:
+      channel:
+        description: The universe to seal and deploy to. development, staging or production.
+        type: string
+        required: true
+      deploy:
+        description: Deploy to the Netlify site of the channel.
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+# A direct run (a push to dev) has no inputs. In a called workflow `github.event_name` is the
+# caller's, so `inputs.channel` is what tells a direct run from a call.
+env:
+  CHANNEL: ${{ inputs.channel || 'development' }}
+  DEPLOY: ${{ inputs.channel == '' || inputs.deploy }}
+
+# No concurrency group: in a shared group a re-run of an older dev push could cancel or replace
+# the run of the newest commit. Each run goes on its own, and the dev-head check in `deploy`
+# keeps every run but the newest commit's from deploying.
+
+jobs:
+  build:
+    runs-on: ${{ !(inputs.channel == '' || inputs.deploy) && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          clean: true
+          persist-credentials: ${{ runner.environment != 'self-hosted' }}
+
+      - uses: ./.github/actions/setup-we-runner
+        if: runner.environment == 'self-hosted'
+
+      - uses: actions/setup-node@v4
+        if: runner.environment == 'self-hosted'
+        with:
+          node-version: 24
+
+      # Release sealing is unchanged; pull requests and dev use development to match CircleCI's
+      # source build.
+      - uses: ./.github/actions/seal-universe
+        with:
+          channel: ${{ env.CHANNEL }}
+          production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
+          production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
+
+      - uses: ./.github/actions/setup-build-we
+
+      - name: Build the Coasys web app
+        env:
+          # Developer features everywhere but production.
+          WE_DEV_FEATURES: ${{ env.CHANNEL != 'production' }}
+        run: scripts/build-we.sh web
+
+      - name: Keep the build for the deploy job
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist-${{ env.CHANNEL }}
+          path: we/apps/we-web/dist
+          retention-days: 1
+          if-no-files-found: error
+          # "Re-run all jobs" uploads this name again in the same run.
+          overwrite: true
+          include-hidden-files: true
+
+      - name: Clean persistent checkout
+        if: ${{ always() && runner.environment == 'self-hosted' }}
+        shell: bash
+        run: git clean -ffdx
+
+  # No checkout and no repository code: the Netlify token never shares a job with code from the
+  # repository or its dependencies.
+  deploy:
+    needs: build
+    if: inputs.channel == '' || inputs.deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist-${{ env.CHANNEL }}
+          path: dist
+
+      # Each universe has its own Netlify site, so each can carry its own custom domain:
+      # NETLIFY_DEV_SITE_ID (dev.coasys.app), NETLIFY_STAGING_SITE_ID (staging.coasys.app) and
+      # NETLIFY_SITE_ID (production). Same check as the action `require-secrets`, which needs a
+      # checkout.
+      - name: Require the Netlify secrets
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+          NETLIFY_STAGING_SITE_ID: ${{ secrets.NETLIFY_STAGING_SITE_ID }}
+          NETLIFY_DEV_SITE_ID: ${{ secrets.NETLIFY_DEV_SITE_ID }}
+          NAMES: NETLIFY_AUTH_TOKEN ${{ env.CHANNEL == 'production' && 'NETLIFY_SITE_ID' || env.CHANNEL == 'staging' && 'NETLIFY_STAGING_SITE_ID' || 'NETLIFY_DEV_SITE_ID' }}
+        run: |
+          missing=0
+          for name in $NAMES; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::The repository secret $name is not set. A repository admin has to add it before this job can release."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      # A re-run of an older push to dev must not put its older commit on the site.
+      - name: Check that dev has not moved on
+        id: head
+        if: inputs.channel == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          head="$(gh api "repos/$REPO/branches/dev" --jq .commit.sha)"
+          if [ "$head" != "$SHA" ]; then
+            echo "::notice::dev is at $head, not at $SHA. This run does not deploy."
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Deployed from a folder of its own: inside WE's workspace the Netlify CLI asks which
+      # package is meant. The redirects travel in the build output.
+      - name: Deploy to Netlify
+        if: steps.head.outputs.stale != 'true'
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          # Safe only because the require step above demands the channel's own secret: an
+          # empty id would otherwise fall through to the next site in the chain.
+          NETLIFY_SITE_ID: ${{ env.CHANNEL == 'production' && secrets.NETLIFY_SITE_ID || env.CHANNEL == 'staging' && secrets.NETLIFY_STAGING_SITE_ID || secrets.NETLIFY_DEV_SITE_ID }}
+        run: |
+          case "$CHANNEL" in
+            production | staging | development) ;;
+            *) echo "::error::unknown channel '$CHANNEL'"; exit 1 ;;
+          esac
+          npx --yes netlify-cli@27.25.0 deploy --dir=dist --no-build --prod

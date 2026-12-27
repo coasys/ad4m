@@ -83,6 +83,8 @@ pub const CUSTODY_METHODS: &[&str] = &[
     "identity.requests",
     "identity.postRequest",
     "identity.deleteRequest",
+    // The first run's email check reads the universe's identity services from it: a read.
+    "runtime.info",
 ];
 
 /// Dispatch's one check for a custody session (in place of the method's guard): the method is
@@ -183,6 +185,8 @@ mod tests {
         // A restore from the 12 words finds the identity whose `m0` they derive through the
         // key index before it claims as a keeper (`ad4m-identity-client` `flows/restore.rs`).
         assert!(admit_call("identity.keyOwner", &custody).is_ok());
+        // The first run's email check reads `universe.identityServices` (`ad4m-custody` `platform.rs`).
+        assert!(admit_call("runtime.info", &custody).is_ok());
 
         let remote = custody.on_network();
         let refused = admit_call("identity.inboxSealed", &remote).unwrap_err();

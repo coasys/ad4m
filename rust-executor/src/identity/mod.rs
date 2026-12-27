@@ -11,6 +11,7 @@
 pub mod backend;
 pub mod cache;
 pub mod claim;
+pub mod connect;
 pub mod custody;
 pub mod device;
 pub mod head;
@@ -303,6 +304,7 @@ pub fn init(db_path: &Path, settings: &IdentitySettings) -> Result<(), CacheErro
         challenges: Default::default(),
         inbox: Default::default(),
         audiences,
+        connect: connect::Connect::default(),
         main_identity: Default::default(),
     };
     let service = Arc::new(service);
@@ -614,8 +616,14 @@ pub async fn read_logs_of(people: &[&str]) -> Result<(), String> {
 /// answer for is pending ([`cache::KeyMap::hold`]), so its link is `CantCheck`, however long
 /// the prepare took.
 pub async fn prepare_link_signers(links: &[LinkExpression]) -> cache::PendingHold {
+    prepare_signers(&signers_to_prepare(links)).await
+}
+
+/// [`prepare_link_signers`] for `(did:key, anchor)` pairs the caller already selected (the
+/// signers of a telepresence signal and its links).
+pub async fn prepare_signers(signers: &[(String, Option<u64>)]) -> cache::PendingHold {
     match current_resolver() {
-        Some(resolver) => resolver.prepare(&signers_to_prepare(links)).await,
+        Some(resolver) => resolver.prepare(signers).await,
         None => cache::PendingHold::none(),
     }
 }

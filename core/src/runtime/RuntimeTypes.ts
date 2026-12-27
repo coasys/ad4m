@@ -13,6 +13,9 @@ export class RuntimeInfo {
     ad4mExecutorCommit: string | null;
     isInitialized: Boolean;
     isUnlocked: Boolean;
+    /** Optional executor features a client can test for, e.g. `hostingAutoPayout`
+     * (the `hosting.payout*` RPCs). */
+    features: string[];
     /** The universe this executor runs on: its name, the hash of the bootstrap seed it
      * uses, and the service URLs in use. */
     universe: UniverseDescriptor;
@@ -104,13 +107,6 @@ export class UserStatistics {
     remainingCredits: string;
     freeAccess: boolean;
     hotWalletAddress?: string;
-}
-
-export class VerificationRequestResult {
-    success: boolean;
-    message: string;
-    requiresPassword: boolean;
-    isExistingUser: boolean;
 }
 
 export class HostingUserInfo {

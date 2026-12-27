@@ -779,6 +779,7 @@ async fn make_link_and_revoke_through_the_custody_service() {
         can_keep,
         own_name,
         bot: false,
+        browser: false,
     } = matched
     else {
         panic!("no match: {matched:?}")

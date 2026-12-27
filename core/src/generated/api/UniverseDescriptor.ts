@@ -40,6 +40,23 @@ linkServer: string,
  */
 bootstrapStoreGateway: string, 
 /**
+ * The base URL (no path) of the universe's identity services, when it has them: the email
+ * check a new identity needs (`{identityServices}/api/vouch`). The local universe has none.
+ */
+identityServices?: string | null, 
+/**
  * The Unyt signers this universe's `unytJoin` accepts.
  */
-unytTrustedSigners: Array<string>, };
+unytTrustedSigners: Array<string>, 
+/**
+ * The seed's Unyt bootstrap URL for a non-MainNet signer, when the universe sets one.
+ */
+unytBootstrapUrl?: string | null, 
+/**
+ * The seed's Unyt relay URL for a non-MainNet signer, when the universe sets one.
+ */
+unytRelayUrl?: string | null, 
+/**
+ * The seed's Unyt auth server URL for a non-MainNet signer, when the universe sets one.
+ */
+unytAuthUrl?: string | null, };

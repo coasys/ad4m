@@ -6,8 +6,9 @@
 # Docker-isolated pod (multi-user AD4M executor + deterministic mock LLM + real
 # OpenClaw), points OpenClaw at the executor's MCP server and the mock model, then
 # runs one OpenClaw agent turn where the assistant — instructed in natural
-# language — creates its own ADAM agent identity (signup -> login -> report DID).
-# We then independently verify that identity exists on the executor, and tear the
+# language — reports its ADAM agent identity (the executor's operator, whose admin
+# credential is OpenClaw's MCP bearer token: a multi-user executor has no email
+# sign-up). We then independently verify that identity on the executor, and tear the
 # whole pod down. Nothing touches the host OS: private bridge network, no host
 # mounts, loopback-only ports, cap-drop + no-new-privileges + resource limits,
 # Holochain off.
@@ -21,8 +22,6 @@ source "$(dirname "$0")/lib.sh"
 EXE=a2wt-exec
 MOCK=a2wt-mockllm
 OC=a2wt-openclaw
-EMAIL="a2-openclaw@test.com"
-UPASS="a2pass123"
 MCP_PORT=14001
 
 need_image "$OC_IMG"
@@ -33,7 +32,7 @@ echo "[a2] start AD4M executor (multi-user, MCP, Holochain off, hardened)"
 start_executor "$EXE" "$MCP_PORT"
 
 echo "[a2] start mock LLM (scripts the onboarding tool sequence)"
-SCRIPT='[{"tool_calls":[{"name":"ad4m__signup","arguments":{"email":"'"$EMAIL"'","password":"'"$UPASS"'"}}]},{"tool_calls":[{"name":"ad4m__login_email","arguments":{"email":"'"$EMAIL"'","password":"'"$UPASS"'"}}]},{"tool_calls":[{"name":"ad4m__get_my_did","arguments":{}}]},{"text":"ADAM identity created and verified."}]'
+SCRIPT='[{"tool_calls":[{"name":"ad4m__get_my_did","arguments":{}}]},{"text":"ADAM identity verified."}]'
 docker run -d --name "$MOCK" --network "$NET" -e MOCK_LLM_LOG=1 -e MOCK_LLM_SCRIPT="$SCRIPT" "$MOCK_IMG" >/dev/null
 
 echo "[a2] start OpenClaw (idle, hardened) + configure"
@@ -54,10 +53,10 @@ echo "[a2] OpenClaw configured: $(docker exec "$OC" openclaw mcp probe ad4m 2>&1
 
 echo "[a2] run the assistant onboarding turn"
 TURN=$(docker exec "$OC" openclaw agent --local --json --timeout 150 --session-key agent:main:a2 \
-  --message "Create my ADAM identity: sign up, log in, and report my DID." 2>/dev/null || true)
-echo "[a2] tools executed: $(echo "$TURN" | grep -oE '"ad4m__(signup|login_email|get_my_did)"' | sort -u | tr '\n' ' ')"
+  --message "Check my ADAM identity and report my DID." 2>/dev/null || true)
+echo "[a2] tools executed: $(echo "$TURN" | grep -oE '"ad4m__get_my_did"' | sort -u | tr '\n' ' ')"
 
 echo "[a2] verify the created identity exists on the executor"
-"$TSX" "$AGENTS/openclaw/verify-user.ts" "$EMAIL" "$UPASS" "http://127.0.0.1:$MCP_PORT"
+A2_ADMIN="$ADMIN" "$TSX" "$AGENTS/openclaw/verify-user.ts" "http://127.0.0.1:$MCP_PORT"
 
-echo "[a2] PASS — OpenClaw assistant provisioned + verified an ADAM agent on a pre-existing multi-user executor"
+echo "[a2] PASS — OpenClaw assistant reported + verified an ADAM agent on a pre-existing multi-user executor"

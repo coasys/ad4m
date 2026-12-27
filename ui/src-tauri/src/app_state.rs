@@ -1,8 +1,5 @@
-use crate::encryption::{decrypt_password, encrypt_password};
 use dirs::home_dir;
-use rust_executor::config_file::{
-    ExecutorConfigFile, MultiUserSettings, SmtpSettings, TlsSettings,
-};
+use rust_executor::config_file::{ExecutorConfigFile, MultiUserSettings, TlsSettings};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::fmt;
@@ -21,180 +18,6 @@ pub struct AgentConfigDir {
 
 /// The shared shape of `tls_config`; the TLS port defaults to main port + 1.
 pub type TlsConfig = TlsSettings;
-
-#[derive(Clone)]
-pub struct SmtpConfig {
-    pub enabled: bool,
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub password: String, // Plain password in memory, encrypted on disk
-    pub from_address: String,
-}
-
-impl fmt::Debug for SmtpConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SmtpConfig")
-            .field("enabled", &self.enabled)
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("username", &self.username)
-            .field("password", &"<redacted>")
-            .field("from_address", &self.from_address)
-            .finish()
-    }
-}
-
-impl SmtpConfig {
-    /// Create a new SmtpConfig with plain password
-    pub fn new(
-        enabled: bool,
-        host: String,
-        port: u16,
-        username: String,
-        password: String,
-        from_address: String,
-    ) -> Self {
-        SmtpConfig {
-            enabled,
-            host,
-            port,
-            username,
-            password,
-            from_address,
-        }
-    }
-
-    /// The shared SMTP settings; the password travels separately.
-    pub fn settings(&self) -> SmtpSettings {
-        SmtpSettings {
-            enabled: self.enabled,
-            host: self.host.clone(),
-            port: self.port,
-            username: self.username.clone(),
-            from_address: self.from_address.clone(),
-            password_file: None,
-        }
-    }
-
-    /// Get the plain password
-    #[allow(dead_code)]
-    pub fn get_password(&self) -> &str {
-        &self.password
-    }
-
-    /// Set the plain password
-    #[allow(dead_code)]
-    pub fn set_password(&mut self, password: String) {
-        self.password = password;
-    }
-}
-
-impl Serialize for SmtpConfig {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        use serde::ser::SerializeStruct;
-
-        // Always encrypt password on save to ensure it's encrypted
-        let encrypted = encrypt_password(&self.password)
-            .map_err(|e| serde::ser::Error::custom(format!("Failed to encrypt password: {}", e)))?;
-
-        let mut state = serializer.serialize_struct("SmtpConfig", 6)?;
-        state.serialize_field("enabled", &self.enabled)?;
-        state.serialize_field("host", &self.host)?;
-        state.serialize_field("port", &self.port)?;
-        state.serialize_field("username", &self.username)?;
-        state.serialize_field("password", &encrypted)?;
-        state.serialize_field("from_address", &self.from_address)?;
-        state.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for SmtpConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct SmtpConfigHelper {
-            enabled: Option<bool>, // Optional for backward compatibility
-            host: String,
-            port: u16,
-            username: String,
-            password: String, // This will be the encrypted password
-            from_address: String,
-        }
-
-        let helper = SmtpConfigHelper::deserialize(deserializer)?;
-
-        // Try to decrypt the password.
-        // If decryption fails, assume it's plain text (backwards compatibility).
-        let plain_password = match decrypt_password(&helper.password) {
-            Ok(decrypted) => decrypted,
-            Err(e) => {
-                // If decryption fails, assume it's plain text (for backwards compatibility)
-                // This allows migration from unencrypted to encrypted storage.
-                log::warn!(
-                    "SMTP password decryption failed for user '{}' on host '{}': {}. \
-                     Treating as plaintext for backwards compatibility migration.",
-                    helper.username,
-                    helper.host,
-                    e
-                );
-                helper.password
-            }
-        };
-
-        Ok(SmtpConfig {
-            enabled: helper.enabled.unwrap_or(true), // Default to enabled for existing configs
-            host: helper.host,
-            port: helper.port,
-            username: helper.username,
-            password: plain_password,
-            from_address: helper.from_address,
-        })
-    }
-}
-
-/// DTO for SMTP config sent to frontend (plain password, no encryption)
-/// This is separate from SmtpConfig to avoid encrypting passwords when sending to UI
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SmtpConfigDto {
-    pub enabled: bool,
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub password: String, // Plain password for UI display/editing
-    pub from_address: String,
-}
-
-impl From<&SmtpConfig> for SmtpConfigDto {
-    fn from(config: &SmtpConfig) -> Self {
-        SmtpConfigDto {
-            enabled: config.enabled,
-            host: config.host.clone(),
-            port: config.port,
-            username: config.username.clone(),
-            password: config.password.clone(), // Plain password
-            from_address: config.from_address.clone(),
-        }
-    }
-}
-
-impl From<SmtpConfigDto> for SmtpConfig {
-    fn from(dto: SmtpConfigDto) -> Self {
-        SmtpConfig::new(
-            dto.enabled,
-            dto.host,
-            dto.port,
-            dto.username,
-            dto.password, // Plain password will be encrypted on save
-            dto.from_address,
-        )
-    }
-}
 
 #[derive(Clone)]
 pub struct HostRegistration {
@@ -262,10 +85,10 @@ impl<'de> Deserialize<'de> for HostRegistration {
     }
 }
 
-/// The shared `multi_user_config` shape, with the launcher's SMTP config
-/// (password keyring-encrypted on disk) in place of the config file's
-/// `password_file`.
-pub type MultiUserConfig = MultiUserSettings<SmtpConfig>;
+/// The shared `multi_user_config` shape. A `smtp_config` key that an older
+/// launcher wrote to `launcher-state.json` is not known and is ignored; the
+/// next save drops it.
+pub type MultiUserConfig = MultiUserSettings;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LauncherState {
@@ -334,38 +157,25 @@ impl LauncherState {
     }
 
     /// The executor settings this state describes, for the selected agent's
-    /// `app_path` on `port`, plus the plain SMTP password. The deprecated
-    /// top-level `tls_config` counts only when there is no
-    /// `multi_user_config`. The plain port binds to loopback unless TLS is on
-    /// (with TLS the executor keeps it on loopback anyway).
-    pub fn executor_config(
-        &self,
-        app_path: String,
-        port: u16,
-    ) -> (ExecutorConfigFile, Option<String>) {
-        let (multi_user_config, smtp_password) = match &self.multi_user_config {
-            Some(multi_user) => (
-                MultiUserSettings {
-                    enabled: multi_user.enabled,
-                    smtp_config: multi_user.smtp_config.as_ref().map(SmtpConfig::settings),
-                    tls_config: multi_user.tls_config.clone(),
-                },
-                multi_user.smtp_config.as_ref().map(|s| s.password.clone()),
-            ),
-            None => (
-                MultiUserSettings {
-                    enabled: false,
-                    smtp_config: None,
-                    tls_config: self.tls_config.clone(),
-                },
-                None,
-            ),
+    /// `app_path` on `port`. The deprecated top-level `tls_config` counts only
+    /// when there is no `multi_user_config`. The plain port binds to loopback
+    /// unless TLS is on (with TLS the executor keeps it on loopback anyway).
+    pub fn executor_config(&self, app_path: String, port: u16) -> ExecutorConfigFile {
+        let multi_user_config = match &self.multi_user_config {
+            Some(multi_user) => MultiUserSettings {
+                enabled: multi_user.enabled,
+                tls_config: multi_user.tls_config.clone(),
+            },
+            None => MultiUserSettings {
+                enabled: false,
+                tls_config: self.tls_config.clone(),
+            },
         };
         let tls_enabled = multi_user_config
             .tls_config
             .as_ref()
             .map_or(false, |tls| tls.enabled);
-        let file = ExecutorConfigFile {
+        ExecutorConfigFile {
             app_data_path: Some(app_path),
             port: Some(port),
             localhost: Some(!tls_enabled),
@@ -375,8 +185,7 @@ impl LauncherState {
             mcp_enabled: self.mcp_enabled,
             mcp_port: self.mcp_port,
             ..Default::default()
-        };
-        (file, smtp_password)
+        }
     }
 
     pub fn add_agent(&mut self, agent: AgentConfigDir) {
@@ -402,11 +211,11 @@ mod tests {
     use super::*;
     use rust_executor::config_file::ExecutorSecrets;
 
-    /// The shape `launcher-state.json` has on a running team node today:
-    /// `smtp_config` from before its `enabled` key, the deprecated top-level
-    /// `tls_config` beside `multi_user_config.tls_config`, no
-    /// `host_registration`. Values are made up; `__ENCRYPTED__` is replaced
-    /// by the test key's ciphertext of "smtp-secret".
+    /// The shape `launcher-state.json` has on a running team node: the
+    /// `smtp_config` an older launcher wrote (the executor sends no email
+    /// any more, so it is ignored), the deprecated top-level `tls_config`
+    /// beside `multi_user_config.tls_config`, no `host_registration`. Values
+    /// are made up.
     const LAUNCHER_STATE: &str = r#"{
         "agent_list": [
             {"name": "Main Net", "path": "/home/op/.ad4m", "bootstrap": null},
@@ -425,7 +234,7 @@ mod tests {
             "enabled": true,
             "smtp_config": {
                 "host": "smtp.example.org", "port": 465, "username": "ad4m@example.org",
-                "password": "__ENCRYPTED__", "from_address": "ad4m@example.org"
+                "password": "bm9uY2VjaXBoZXJ0ZXh0", "from_address": "ad4m@example.org"
             },
             "tls_config": {
                 "enabled": true, "cert_file_path": "/etc/ssl/node.pem",
@@ -437,21 +246,14 @@ mod tests {
     }"#;
 
     fn fixture() -> String {
-        LAUNCHER_STATE.replace(
-            "__ENCRYPTED__",
-            &encrypt_password("smtp-secret").expect("test key encrypts"),
-        )
+        LAUNCHER_STATE.to_string()
     }
 
     #[test]
     fn todays_launcher_state_still_loads_and_round_trips() {
         let state: LauncherState = serde_json::from_str(&fixture()).expect("fixture parses");
         let multi_user = state.multi_user_config.as_ref().unwrap();
-        let smtp = multi_user.smtp_config.as_ref().unwrap();
         assert!(multi_user.enabled);
-        assert!(smtp.enabled, "a missing smtp enabled key means enabled");
-        assert_eq!(smtp.password, "smtp-secret");
-        assert_eq!(smtp.host, "smtp.example.org");
         let tls = multi_user.tls_config.as_ref().unwrap();
         assert_eq!(
             (tls.cert_file_path.as_str(), tls.tls_port),
@@ -467,23 +269,19 @@ mod tests {
         );
         assert_eq!(state.agent_list.len(), 2);
 
-        // Written back, every key the file had keeps its value (the password
-        // is re-encrypted with a fresh nonce, so it is compared decrypted).
+        // Written back, every key the file had keeps its value, except the
+        // `smtp_config` the launcher no longer knows.
         let written: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-        let mut original: serde_json::Value = serde_json::from_str(&fixture()).unwrap();
-        let written_password = written["multi_user_config"]["smtp_config"]["password"]
-            .as_str()
-            .unwrap();
-        assert_eq!(decrypt_password(written_password).unwrap(), "smtp-secret");
-        original["multi_user_config"]["smtp_config"]["password"] = written_password.into();
+        let original: serde_json::Value = serde_json::from_str(&fixture()).unwrap();
         for (key, value) in original.as_object().unwrap() {
             if key == "multi_user_config" {
                 for (inner, value) in value.as_object().unwrap() {
                     if inner == "smtp_config" {
-                        for (field, value) in value.as_object().unwrap() {
-                            assert_eq!(&written[key][inner][field], value, "{key}.{inner}.{field}");
-                        }
+                        assert!(
+                            written[key].get(inner).is_none(),
+                            "the dropped smtp_config was written back"
+                        );
                     } else {
                         assert_eq!(&written[key][inner], value, "{key}.{inner}");
                     }
@@ -493,21 +291,13 @@ mod tests {
             }
         }
         let reloaded: LauncherState = serde_json::from_value(written).unwrap();
-        assert_eq!(
-            reloaded
-                .multi_user_config
-                .unwrap()
-                .smtp_config
-                .unwrap()
-                .password,
-            "smtp-secret"
-        );
+        assert!(reloaded.multi_user_config.unwrap().enabled);
     }
 
     /// A later launcher may add keys to `tls_config` or `multi_user_config`.
     /// After a rollback this version must still read the file: a failed
     /// parse makes `load()` fall back to the default state, and the next
-    /// save overwrites SMTP, TLS, MCP and host registration.
+    /// save overwrites TLS, MCP and host registration.
     #[test]
     fn launcher_state_with_keys_from_a_later_version_still_loads() {
         let mut json: serde_json::Value = serde_json::from_str(&fixture()).unwrap();
@@ -520,17 +310,15 @@ mod tests {
             multi_user.tls_config.unwrap().cert_file_path,
             "/etc/ssl/node.pem"
         );
-        assert_eq!(multi_user.smtp_config.unwrap().password, "smtp-secret");
     }
 
     #[test]
     fn launcher_state_maps_to_the_executor_config_the_launcher_starts() {
         let state: LauncherState = serde_json::from_str(&fixture()).unwrap();
-        let (file, smtp_password) = state.executor_config("/home/op/.ad4m".into(), 12005);
+        let file = state.executor_config("/home/op/.ad4m".into(), 12005);
         let config = file
             .to_ad4m_config(&ExecutorSecrets {
                 admin_credential: Some("uuid".into()),
-                smtp_password,
                 unlock_passphrase: None,
             })
             .unwrap();
@@ -539,11 +327,6 @@ mod tests {
             (tls.cert_file_path.as_str(), tls.tls_port),
             ("/etc/ssl/node.pem", 12100),
             "multi_user_config.tls_config wins over the deprecated key"
-        );
-        let smtp = config.smtp_config.as_ref().unwrap();
-        assert_eq!(
-            (smtp.host.as_str(), smtp.password.as_str()),
-            ("smtp.example.org", "smtp-secret")
         );
         assert_eq!(config.enable_multi_user, Some(true));
         assert_eq!(config.localhost, Some(false));
@@ -565,19 +348,13 @@ mod tests {
         let mut legacy = state.clone();
         legacy.multi_user_config = None;
         legacy.tls_config.as_mut().unwrap().tls_port = None;
-        let (file, smtp_password) = legacy.executor_config("/home/op/.ad4m".into(), 12005);
-        let config = file
-            .to_ad4m_config(&ExecutorSecrets {
-                smtp_password,
-                ..Default::default()
-            })
-            .unwrap();
+        let file = legacy.executor_config("/home/op/.ad4m".into(), 12005);
+        let config = file.to_ad4m_config(&ExecutorSecrets::default()).unwrap();
         let tls = config.tls.unwrap();
         assert_eq!(
             (tls.cert_file_path.as_str(), tls.tls_port),
             ("/etc/ssl/legacy.pem", 12006)
         );
-        assert!(config.smtp_config.is_none());
         assert_ne!(config.enable_multi_user, Some(true));
     }
 }

@@ -10,6 +10,17 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
+- **Users are tenants.** A node has no email sign-up. `users.ts` (`provisionPeers`,
+  `provisionClusterPeers`) mints each peer through `TenantFactory` (`helpers/tenants.ts`): the
+  peer joins the node with an identity of its own (`host.join`) and signs in with its device
+  key (`user.loginWithKey`). The node must start with `tenants.executorEnv()`: the cascade
+  cluster starts its own factory (`cluster.tenants`) and stops it at shutdown, and the
+  multi-machine tools do the same. A peer has one identity and one DID per node. A mint
+  starts and stops the person's executor: about 2.5 s a tenant with four minting at once, so
+  a scenario sets its timeout for `nodes x peers` of them (S2's 160 take over 5 minutes).
+  A host that starts through `startExecutor` (T21) takes the factory's `seedPath`, whose agent
+  language is the centralized one: with another seed `host.join` cannot read the identity's
+  log (`store-unreachable`).
 - **T21 executor logs.** T21 starts its own two executors. Each one's stdout
   and stderr go to `executor-node1.log` and `executor-node2.log` in the
   scenario run directory `ctx.tmpDirBase` (`<tmpdir>/ad4m-sfu-test-t21-*`,
