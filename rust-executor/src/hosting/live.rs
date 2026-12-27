@@ -151,6 +151,10 @@ impl HostEnv for LiveEnv {
         crate::user_management::is_multi_user_enabled()
     }
 
+    fn entitlement_gate(&self) -> Option<&super::entitlement_gate::EntitlementGate> {
+        super::entitlement_gate::installed()
+    }
+
     async fn log_known(&self, did_scid: &str) -> Result<(), HostRefusal> {
         let service = crate::identity::service().map_err(|_| HostRefusal::StoreUnreachable)?;
         match service
@@ -934,6 +938,7 @@ mod tests {
             .encode(),
             invite_secret: None,
             join_handle: None,
+            entitlement: None,
         };
         let limiter = RateLimiter::new(1000, 3600);
 

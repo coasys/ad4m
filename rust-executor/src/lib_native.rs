@@ -494,6 +494,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     if let Err(message) = config
         .check_admin_credential()
         .and_then(|()| config.check_public_service_urls())
+        .and_then(|()| crate::hosting::entitlement_gate::install(&config))
     {
         error!("{}", message);
         panic!("{}", message);

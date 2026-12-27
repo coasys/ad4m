@@ -3,10 +3,12 @@
 //!
 //! | File | What |
 //! |---|---|
+//! | `entitlement.rs` | `verify_entitlement`: checks the Coasys entitlement token (a JWS signed by the platform); `entitlement-v1.json` is a copy of the platform's fixture |
+//! | `entitlement_gate.rs` | The entitlement gate of `host.join`: `check`, `EntitlementGate` (pool: the joiner presents a token; fleet: the executor fetches its own), `FleetEntitlement` and its refresher; off unless `entitlementJwks` is configured |
 //! | `export.rs` | `ExportFile`, `export_owned` and `import_into`: links move with their proofs as stored |
 //! | `live.rs` | `LiveEnv`: the real wallet, users table and identity service |
 //! | `policy.rs` | `HostPolicy` (sign-up setting, cap, label, pinned fields) in the `settings` row `host_policy`; `seed_from_config` |
-//! | `tenants.rs` | `TenantRecord`, its states, the gate and `join`, activation, expiry and the revocation sweep, `leave`, `remove_tenant`, `admit_claimed_guest`, `admit_call` (the Held rule), invites |
+//! | `tenants.rs` | `TenantRecord`, its states, the gate and `join`, activation, expiry and the revocation sweep, `leave`, `remove_tenant`, `admit_claimed_guest`, `admit_call` (the Held rule, and the refusal after a pool tenant's entitlement `exp`), `renew` (`host.renew`), invites |
 //! | `meter.rs` | `host.usage` (AR-05 4.6): spaces, private perspectives, storage (re-measured every 15 minutes), AI runs counted per tenant per day, spend |
 //! | `transfer.rs` | The chunked carriage of an export and of an import: gzip, 1 MiB chunks, one at a time per person, 4 exports an hour, 15 minutes to expiry |
 //! | `types.rs` | `HostRefusal`, the event payloads and the policy types: the part the web executor's stub includes by path |
@@ -14,6 +16,8 @@
 //! Every effect outside the tenants table goes through [`HostEnv`], so the gate and the
 //! states run in unit tests without a wallet, a keyring or a store.
 
+pub mod entitlement;
+pub mod entitlement_gate;
 pub mod export;
 pub mod live;
 pub mod meter;
@@ -111,6 +115,10 @@ pub trait HostEnv: Send + Sync {
     fn now(&self) -> u64;
     /// Whether multi-user mode is on.
     fn multi_user(&self) -> bool;
+    /// The entitlement gate of `host.join`, when this host is configured to ask for one.
+    fn entitlement_gate(&self) -> Option<&entitlement_gate::EntitlementGate> {
+        None
+    }
     /// The store's log of `did_scid`: `unknown-identity` for none, `store-unreachable` when
     /// it does not answer.
     async fn log_known(&self, did_scid: &str) -> Result<(), HostRefusal>;

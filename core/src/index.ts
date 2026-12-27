@@ -46,6 +46,7 @@ export * from "./agent/AgentClient";
 export * from "./ai/AIClient"
 export * from "./identity/IdentityClient"
 export * from "./host/HostClient"
+export * from "./host/keepEntitlementFresh"
 export * from "./data/DataClient"
 export * from "./ai/Tasks"
 export * from "./runtime/RuntimeTypes"

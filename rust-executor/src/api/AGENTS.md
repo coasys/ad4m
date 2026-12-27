@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-272 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+273 methods: Cap 89, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -297,6 +297,7 @@ the guard checked:
 | `host.listInvites` | `Operator` |
 | `host.policy` | `Operator` |
 | `host.removeTenant` | `Operator` |
+| `host.renew` | `Cap(runtime.hosting:UPDATE)` |
 | `host.revokeInvite` | `Operator` |
 | `host.setPolicy` | `Operator` |
 | `host.tenants` | `Operator` |

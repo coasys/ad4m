@@ -143,6 +143,33 @@ pub struct JoinRequest {
     #[serde(default)]
     #[ts(optional)]
     pub join_handle: Option<String>,
+    /// The platform's entitlement token for the person's account (`GET /v1/entitlement`). A host
+    /// that is configured with the platform's keys and no billing service refuses a join
+    /// without a valid one (`entitlement-required`); a host that asks the platform itself, or
+    /// asks for none, ignores it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub entitlement: Option<String>,
+}
+
+/// `host.renew`'s params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RenewRequest {
+    /// The platform's entitlement token for the tenant's account (`GET /v1/entitlement`).
+    pub entitlement: String,
+}
+
+/// `host.renew`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RenewResult {
+    /// The `exp` (unix seconds) the host now keeps for the tenant; none when this host keeps no
+    /// entitlement of its tenants (no gate, or a fleet gate).
+    #[ts(type = "number | null")]
+    pub exp: Option<u64>,
 }
 
 /// `host.join`'s answer.
@@ -230,9 +257,29 @@ pub fn live_tenant_of_device(device_did: &str) -> Result<Option<Tenant>, HostRef
 /// Whether a call by the managed agent `device_did` is admitted (AR-05 4.5.7, R64): a `Held`
 /// tenant's session may only read, export (`data.export*`), see its usage, leave and join (its
 /// own promotion); every other call answers `not-admitted`. A tenant that is leaving (its record says so, so a
-/// restart keeps it) may only read (AR-05 4.9.2 step 1). `read` is whether the method is an idempotent read. Every other
+/// restart keeps it) may only read (AR-05 4.9.2 step 1). On a pool host a tenant whose entitlement
+/// `exp` has passed is limited the same way, and may also call `host.renew`; its refusal is
+/// `entitlement-invalid: expired`. `read` is whether the method is an idempotent read. Every other
 /// agent, and a tenant in any other state, is admitted here.
 pub fn admit_call(device_did: &str, method: &str, read: bool) -> Result<(), HostRefusal> {
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    admit_call_at(
+        device_did,
+        method,
+        read,
+        now,
+        super::entitlement_gate::pool_gate_installed(),
+    )
+}
+
+/// [`admit_call`] at `now`, with `pool` saying whether this host runs a pool gate.
+pub(crate) fn admit_call_at(
+    device_did: &str,
+    method: &str,
+    read: bool,
+    now: u64,
+    pool: bool,
+) -> Result<(), HostRefusal> {
     if read {
         return Ok(());
     }
@@ -243,6 +290,15 @@ pub fn admit_call(device_did: &str, method: &str, read: bool) -> Result<(), Host
     match live_tenant_of_device(device_did)? {
         Some(t) if t.state.is_leaving() || is_leaving(&t.row.id) => Err(HostRefusal::NotAdmitted),
         Some(t) if t.state == TenantState::Held && !held_may => Err(HostRefusal::NotAdmitted),
+        Some(t) if pool && !held_may && method != "host.renew" => {
+            match db_backend()
+                .tenant_entitlement_exp(&t.row.id)
+                .map_err(db_err)?
+            {
+                Some(exp) if exp <= now => Err(HostRefusal::EntitlementInvalid("expired".into())),
+                _ => Ok(()),
+            }
+        }
         _ => Ok(()),
     }
 }
@@ -704,7 +760,8 @@ fn activate_and_bind(
 }
 
 /// `host.join` (AR-05 4.5.3): the gate in order, then the record, the key, the person and the
-/// claim. `peer` is the caller's network address.
+/// claim. `peer` is the caller's network address. A pool host keeps the `exp` of the admitted
+/// entitlement on the tenant, once the join has made or found its record.
 pub async fn join(
     env: &dyn HostEnv,
     limiter: &RateLimiter,
@@ -712,11 +769,55 @@ pub async fn join(
     request: JoinRequest,
     caller_device: Option<&str>,
 ) -> Result<JoinResult, HostRefusal> {
+    let mut exp = None;
+    let result = join_admitting(env, limiter, peer, request, caller_device, &mut exp).await?;
+    if let Some(exp) = exp {
+        db_backend()
+            .set_tenant_entitlement_exp(&result.tenant_id, exp)
+            .map_err(db_err)?;
+    }
+    Ok(result)
+}
+
+/// `host.renew`: the tenant `tenant` presents a fresh entitlement. A pool host checks it as
+/// `host.join` does (the tenant's own `didScid`, the same standing rules) and keeps its `exp`;
+/// a refused token leaves the old one. A host with no pool gate keeps no `exp`: it answers
+/// none and changes nothing.
+pub fn renew(
+    env: &dyn HostEnv,
+    tenant: &TenantRow,
+    entitlement: &str,
+) -> Result<RenewResult, HostRefusal> {
+    let Some(gate) = env.entitlement_gate().filter(|g| g.is_pool()) else {
+        return Ok(RenewResult { exp: None });
+    };
+    let exp = gate.admit_with_exp(Some(entitlement), &tenant.did_scid, env.now())?;
+    if let Some(exp) = exp {
+        db_backend()
+            .set_tenant_entitlement_exp(&tenant.id, exp)
+            .map_err(db_err)?;
+    }
+    Ok(RenewResult { exp })
+}
+
+async fn join_admitting(
+    env: &dyn HostEnv,
+    limiter: &RateLimiter,
+    peer: &str,
+    request: JoinRequest,
+    caller_device: Option<&str>,
+    entitlement_exp: &mut Option<u64>,
+) -> Result<JoinResult, HostRefusal> {
     // 1 multi-user mode, 2 rate limit, 3 a key log at the store.
     if !env.multi_user() {
         return Err(HostRefusal::NotAHost);
     }
     limiter.check(peer, env.now())?;
+    // The entitlement is checked offline, before the store is asked or any record changes.
+    if let Some(gate) = env.entitlement_gate() {
+        *entitlement_exp =
+            gate.admit_with_exp(request.entitlement.as_deref(), &request.did_scid, env.now())?;
+    }
     identity_gate(env, &request.did_scid).await?;
     let now = env.now();
 

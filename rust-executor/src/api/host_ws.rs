@@ -10,7 +10,9 @@ use crate::agent::capabilities::*;
 use crate::hosting::live::LiveEnv;
 use crate::hosting::meter::{self, TenantUsage};
 use crate::hosting::policy::{self, HostPolicyPatch, HostPolicyView, SignupPolicy};
-use crate::hosting::tenants::{self, HostJoinStatus, JoinRequest, JoinResult, Tenant};
+use crate::hosting::tenants::{
+    self, HostJoinStatus, JoinRequest, JoinResult, RenewRequest, RenewResult, Tenant,
+};
 use crate::hosting::{HostEnv, HostRefusal, LeaveResult};
 use crate::types::RequestContext;
 
@@ -208,6 +210,12 @@ async fn leave(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError
     value(result)
 }
 
+async fn renew(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: RenewRequest = params(raw)?;
+    let t = session_tenant(&ctx)?;
+    value(tenants::renew(&LiveEnv, &t.row, &p.entitlement)?)
+}
+
 async fn get_policy(_raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     value(policy::view()?)
 }
@@ -282,6 +290,8 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::Cap(RUNTIME_HOSTING_READ_CAPABILITY.clone()));
     map.method::<HostLeaveParams, LeaveResult>("host.leave", leave)
         .long()
+        .guard(Guard::Cap(RUNTIME_HOSTING_UPDATE_CAPABILITY.clone()));
+    map.method::<RenewRequest, RenewResult>("host.renew", renew)
         .guard(Guard::Cap(RUNTIME_HOSTING_UPDATE_CAPABILITY.clone()));
     map.method::<NoParams, HostPolicyView>("host.policy", get_policy)
         .read()

@@ -471,6 +471,8 @@ macro_rules! ad4m_db_methods {
                 spend: Option<(&str, u64)>
             ) -> Ad4mDbResult<Promotion>;
             fn remove_tenant_row(&self, id: &str) -> Ad4mDbResult<bool>;
+            fn set_tenant_entitlement_exp(&self, tenant_id: &str, exp: u64) -> Ad4mDbResult<()>;
+            fn tenant_entitlement_exp(&self, tenant_id: &str) -> Ad4mDbResult<Option<u64>>;
             fn abandon_tenant(
                 &self,
                 attempt: &TenantRow,

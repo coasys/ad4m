@@ -1,0 +1,469 @@
+{
+  "description": "Shared test cases of the Coasys entitlement token v1. The keys are throwaway test keys. A verifier takes `keys` as its JWK Set, `now` as its clock and `skewSeconds` as its skew limit, and must accept each `valid` token with the stated claims and refuse each `invalid` token with the stated error kind. Regenerate with `pnpm --filter @coasys/entitlement fixture`.",
+  "now": 1800000000,
+  "skewSeconds": 60,
+  "keys": {
+    "keys": [
+      {
+        "crv": "Ed25519",
+        "x": "xy9QpBz53U349bNVIn9s4KjJlWgoUcIMOIkAbh2i8xs",
+        "kty": "OKP",
+        "kid": "test-1"
+      },
+      {
+        "crv": "Ed25519",
+        "x": "L-qDhTYJN4MsmTBZbIUKfKAZbE7VC1FwMWR81FSvN08",
+        "kty": "OKP",
+        "kid": "test-2"
+      }
+    ]
+  },
+  "valid": [
+    {
+      "name": "basic",
+      "description": "A pro account, signed by key test-1.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.gTOR9yI7ju0IBRc98V83dxL3GShMRdTF7G93CTOcvOGba9U9ERQZSP6dm8nFNHd3gyVTOS8dR1yyuunlsDIOAw",
+      "claims": {
+        "v": 1,
+        "sub": "did:scid:fixture-test-user",
+        "accountId": "acc_fixture_1",
+        "plan": "pro",
+        "executorTier": "standard",
+        "status": "active",
+        "limits": {
+          "maxSpaces": 20,
+          "storageBytes": 10737418240,
+          "aiCreditsPerPeriod": 5000000
+        },
+        "balanceEpoch": 17,
+        "iat": 1799999940,
+        "exp": 1800000540
+      }
+    },
+    {
+      "name": "second-key",
+      "description": "Signed by key test-2. The verifier picks the key by kid.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTIifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzIiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.bSzdgL4KumOq_KRVGH6YyhWQOHjkznAzWPUPK1oFnhYbEpQKYK703S22F2y6JgwY1L7akn4-5bJaR8_21N_SCA",
+      "claims": {
+        "v": 1,
+        "sub": "did:scid:fixture-test-user",
+        "accountId": "acc_fixture_2",
+        "plan": "pro",
+        "executorTier": "standard",
+        "status": "active",
+        "limits": {
+          "maxSpaces": 20,
+          "storageBytes": 10737418240,
+          "aiCreditsPerPeriod": 5000000
+        },
+        "balanceEpoch": 17,
+        "iat": 1799999940,
+        "exp": 1800000540
+      }
+    },
+    {
+      "name": "zero-limits",
+      "description": "A free plan: every limit is 0. This is valid.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoiZnJlZSIsImV4ZWN1dG9yVGllciI6ImZyZWUiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjowLCJzdG9yYWdlQnl0ZXMiOjAsImFpQ3JlZGl0c1BlclBlcmlvZCI6MH0sImJhbGFuY2VFcG9jaCI6MCwiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.bi05VpK0xSWqDVdvqN7EbwJOf5e5C6iAaCqndhzn5z7h-ItGuE-2EalXY9geicPCRl_ojWUwHDNsT6TP2prbCA",
+      "claims": {
+        "v": 1,
+        "sub": "did:scid:fixture-test-user",
+        "accountId": "acc_fixture_1",
+        "plan": "free",
+        "executorTier": "free",
+        "status": "active",
+        "limits": {
+          "maxSpaces": 0,
+          "storageBytes": 0,
+          "aiCreditsPerPeriod": 0
+        },
+        "balanceEpoch": 0,
+        "iat": 1799999940,
+        "exp": 1800000540
+      }
+    },
+    {
+      "name": "past-due",
+      "description": "Status past_due is a valid status. The verifier does not block it.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJwYXN0X2R1ZSIsImxpbWl0cyI6eyJtYXhTcGFjZXMiOjIwLCJzdG9yYWdlQnl0ZXMiOjEwNzM3NDE4MjQwLCJhaUNyZWRpdHNQZXJQZXJpb2QiOjUwMDAwMDB9LCJiYWxhbmNlRXBvY2giOjE3LCJpYXQiOjE3OTk5OTk5NDAsImV4cCI6MTgwMDAwMDU0MH0.1AKRG7g5-rYJvpMR3T0LafBjJHnip1PqO69hEaFVkr7egqMV-sp3SwOmA6vuqu6dAGluj6irAalrg5V6UEtRBQ",
+      "claims": {
+        "v": 1,
+        "sub": "did:scid:fixture-test-user",
+        "accountId": "acc_fixture_1",
+        "plan": "pro",
+        "executorTier": "standard",
+        "status": "past_due",
+        "limits": {
+          "maxSpaces": 20,
+          "storageBytes": 10737418240,
+          "aiCreditsPerPeriod": 5000000
+        },
+        "balanceEpoch": 17,
+        "iat": 1799999940,
+        "exp": 1800000540
+      }
+    },
+    {
+      "name": "held",
+      "description": "Status held is valid.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJoZWxkIiwibGltaXRzIjp7Im1heFNwYWNlcyI6MjAsInN0b3JhZ2VCeXRlcyI6MTA3Mzc0MTgyNDAsImFpQ3JlZGl0c1BlclBlcmlvZCI6NTAwMDAwMH0sImJhbGFuY2VFcG9jaCI6MTcsImlhdCI6MTc5OTk5OTk0MCwiZXhwIjoxODAwMDAwNTQwfQ.-YnMeFOCiWt_aA6PQzwh7_6Me59yMW6vGEPzQMR6XJN_6yAjcKT_c46cWcTCFWGEW0Cy7_4_5xJMVi473CgVBA",
+      "claims": {
+        "v": 1,
+        "sub": "did:scid:fixture-test-user",
+        "accountId": "acc_fixture_1",
+        "plan": "pro",
+        "executorTier": "standard",
+        "status": "held",
+        "limits": {
+          "maxSpaces": 20,
+          "storageBytes": 10737418240,
+          "aiCreditsPerPeriod": 5000000
+        },
+        "balanceEpoch": 17,
+        "iat": 1799999940,
+        "exp": 1800000540
+      }
+    },
+    {
+      "name": "closed",
+      "description": "Status closed is valid. What to do with it is the caller's rule.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJjbG9zZWQiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.F7a4VYWgpy4fmtFH4fIaedm0Hc669v59jnz7X3MBu2Vd69e73ay4OYKYK3V2sxrch54YVnES9VOab7DOZc4BCw",
+      "claims": {
+        "v": 1,
+        "sub": "did:scid:fixture-test-user",
+        "accountId": "acc_fixture_1",
+        "plan": "pro",
+        "executorTier": "standard",
+        "status": "closed",
+        "limits": {
+          "maxSpaces": 20,
+          "storageBytes": 10737418240,
+          "aiCreditsPerPeriod": 5000000
+        },
+        "balanceEpoch": 17,
+        "iat": 1799999940,
+        "exp": 1800000540
+      }
+    },
+    {
+      "name": "skew-edge",
+      "description": "iat is exactly now + skew. This passes.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxODAwMDAwMDYwLCJleHAiOjE4MDAwMDA2NjB9.TlMySYNoTcCRVYVT0h9dQPQl1Y7rPCKdk2d3JkQIIQQ8tKKYUdyV62FbKQ30_PFFDzXDdLnbs53RzHtos08TBw",
+      "claims": {
+        "v": 1,
+        "sub": "did:scid:fixture-test-user",
+        "accountId": "acc_fixture_1",
+        "plan": "pro",
+        "executorTier": "standard",
+        "status": "active",
+        "limits": {
+          "maxSpaces": 20,
+          "storageBytes": 10737418240,
+          "aiCreditsPerPeriod": 5000000
+        },
+        "balanceEpoch": 17,
+        "iat": 1800000060,
+        "exp": 1800000660
+      }
+    },
+    {
+      "name": "last-second",
+      "description": "exp is now + 1. The token is still valid.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDAwMDF9.xw2T7UCQ3pMDGMBiaztg1neDbbK9JqHkU-mYafEkzpESrFMobISYFBGtzvKF6YKPG0SvZ0KUKAW41mow-zm4AA",
+      "claims": {
+        "v": 1,
+        "sub": "did:scid:fixture-test-user",
+        "accountId": "acc_fixture_1",
+        "plan": "pro",
+        "executorTier": "standard",
+        "status": "active",
+        "limits": {
+          "maxSpaces": 20,
+          "storageBytes": 10737418240,
+          "aiCreditsPerPeriod": 5000000
+        },
+        "balanceEpoch": 17,
+        "iat": 1799999940,
+        "exp": 1800000001
+      }
+    },
+    {
+      "name": "large-numbers",
+      "description": "Numbers up to the largest safe integer pass.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoxMDAwMDAwLCJzdG9yYWdlQnl0ZXMiOjkwMDcxOTkyNTQ3NDA5OTEsImFpQ3JlZGl0c1BlclBlcmlvZCI6OTAwNzE5OTI1NDc0MDk5MX0sImJhbGFuY2VFcG9jaCI6OTAwNzE5OTI1NDc0MDk5MSwiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.EEDGGs0kCf7BB-i1XOjEKWvnZTrbqwAisD1t7UB897WQAAcXB4hEzLHeRhgLv0e7PaGArvlNJ4XsP3sfKtWKDg",
+      "claims": {
+        "v": 1,
+        "sub": "did:scid:fixture-test-user",
+        "accountId": "acc_fixture_1",
+        "plan": "pro",
+        "executorTier": "standard",
+        "status": "active",
+        "limits": {
+          "maxSpaces": 1000000,
+          "storageBytes": 9007199254740991,
+          "aiCreditsPerPeriod": 9007199254740991
+        },
+        "balanceEpoch": 9007199254740991,
+        "iat": 1799999940,
+        "exp": 1800000540
+      }
+    },
+    {
+      "name": "unknown-extra-claim",
+      "description": "A claim that the verifier does not know is ignored.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDAsImZ1dHVyZSI6IngifQ.D-cvPsZIHv_cksy67-w8mo3f8YmJEhPqYUZH2iIVu5uU74BTDGbbjLKpQZ6axYXygO3s6ZpaiA7qMtDxggEfDw",
+      "claims": {
+        "v": 1,
+        "sub": "did:scid:fixture-test-user",
+        "accountId": "acc_fixture_1",
+        "plan": "pro",
+        "executorTier": "standard",
+        "status": "active",
+        "limits": {
+          "maxSpaces": 20,
+          "storageBytes": 10737418240,
+          "aiCreditsPerPeriod": 5000000
+        },
+        "balanceEpoch": 17,
+        "iat": 1799999940,
+        "exp": 1800000540
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "empty",
+      "description": "The empty text.",
+      "token": "",
+      "error": "malformed"
+    },
+    {
+      "name": "two-segments",
+      "description": "Only two segments.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9",
+      "error": "malformed"
+    },
+    {
+      "name": "four-segments",
+      "description": "Four segments.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.gTOR9yI7ju0IBRc98V83dxL3GShMRdTF7G93CTOcvOGba9U9ERQZSP6dm8nFNHd3gyVTOS8dR1yyuunlsDIOAw.gTOR9yI7ju0IBRc98V83dxL3GShMRdTF7G93CTOcvOGba9U9ERQZSP6dm8nFNHd3gyVTOS8dR1yyuunlsDIOAw",
+      "error": "malformed"
+    },
+    {
+      "name": "not-base64url",
+      "description": "A segment with a character outside base64url.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9!.gTOR9yI7ju0IBRc98V83dxL3GShMRdTF7G93CTOcvOGba9U9ERQZSP6dm8nFNHd3gyVTOS8dR1yyuunlsDIOAw",
+      "error": "malformed"
+    },
+    {
+      "name": "header-not-json",
+      "description": "The header is not JSON.",
+      "token": "bm9wZQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.gTOR9yI7ju0IBRc98V83dxL3GShMRdTF7G93CTOcvOGba9U9ERQZSP6dm8nFNHd3gyVTOS8dR1yyuunlsDIOAw",
+      "error": "malformed"
+    },
+    {
+      "name": "alg-none",
+      "description": "alg is none.",
+      "token": "eyJhbGciOiJub25lIiwidHlwIjoiY29hc3lzLWVudGl0bGVtZW50K2p3dCIsImtpZCI6InRlc3QtMSJ9.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.AA",
+      "error": "wrong-header"
+    },
+    {
+      "name": "alg-hs256",
+      "description": "alg is HS256.",
+      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.gTOR9yI7ju0IBRc98V83dxL3GShMRdTF7G93CTOcvOGba9U9ERQZSP6dm8nFNHd3gyVTOS8dR1yyuunlsDIOAw",
+      "error": "wrong-header"
+    },
+    {
+      "name": "typ-missing",
+      "description": "The header has no typ.",
+      "token": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3QtMSJ9.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.oe5WYtOc7PzVp6rBoF2JgXhghxsHUfwY5uxrpb-z3Y5Gs1T0dCkiO0rUg4bphx7YNZQ_6gs3GM363EyF0kd7DA",
+      "error": "wrong-header"
+    },
+    {
+      "name": "typ-access-token",
+      "description": "typ is at+jwt, the type of an access token.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImF0K2p3dCIsImtpZCI6InRlc3QtMSJ9.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.CuGC3s8npykji1hrwGexwOoExn_Gv4pWzkF0gvHm8erv4FxK6fHSo67HYmxBYSabdKv8J4fbZ8O_yWDcQx-sDw",
+      "error": "wrong-header"
+    },
+    {
+      "name": "kid-missing",
+      "description": "The header has no kid.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.-Q5kaludfsVuFGGsGl-szE-M2doaQdbLnwVXMdAbFQLv9KaXmlWXmOZESnSgSRrQO_ei9ozK9JgOSg0cgZCcCA",
+      "error": "wrong-header"
+    },
+    {
+      "name": "unknown-kid",
+      "description": "Signed by a key that is not in the set.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTkifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.rhegKvdmysNM5NLx6-2dSzKQeuSKta7ZgOONjdRzheZY0rPvm0HpKGrm1yVTFhsA6tylw68Wz2fZFdCup2EFCQ",
+      "error": "unknown-key"
+    },
+    {
+      "name": "wrong-key-same-kid",
+      "description": "Signed by another key under the kid test-1.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.5CP_V030b_AOMb5qoiH10hWU6r-babXIPhKQ-c6w_C6llnqqH_014kUbPdk7_b-Gg1PIPVrJe30TD5Z_dlZhBg",
+      "error": "bad-signature"
+    },
+    {
+      "name": "signature-changed",
+      "description": "The last bytes of the signature are changed.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.gTOR9yI7ju0IBRc98V83dxL3GShMRdTF7G93CTOcvOGba9U9ERQZSP6dm8nFNHd3gyVTOS8dR1yyuunlsDIOAA",
+      "error": "bad-signature"
+    },
+    {
+      "name": "payload-changed",
+      "description": "The payload says plan enterprise. The signature is of the old payload.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoiZW50ZXJwcmlzZSIsImV4ZWN1dG9yVGllciI6InN0YW5kYXJkIiwic3RhdHVzIjoiYWN0aXZlIiwibGltaXRzIjp7Im1heFNwYWNlcyI6MjAsInN0b3JhZ2VCeXRlcyI6MTA3Mzc0MTgyNDAsImFpQ3JlZGl0c1BlclBlcmlvZCI6NTAwMDAwMH0sImJhbGFuY2VFcG9jaCI6MTcsImlhdCI6MTc5OTk5OTk0MCwiZXhwIjoxODAwMDAwNTQwfQ.gTOR9yI7ju0IBRc98V83dxL3GShMRdTF7G93CTOcvOGba9U9ERQZSP6dm8nFNHd3gyVTOS8dR1yyuunlsDIOAw",
+      "error": "bad-signature"
+    },
+    {
+      "name": "kid-swapped",
+      "description": "Signed by key test-1, but the header says test-2.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTIifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.I09hEnvddpW7t5DqDAH9zSa_dhG07Rn4jnnd9daq0AObKxtOPiYxbXZdw55X8MsssfQ99vms92u1iHS2C3DMBQ",
+      "error": "bad-signature"
+    },
+    {
+      "name": "payload-not-json",
+      "description": "The signed payload is not JSON.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.bm90IGpzb24.8kWCkxkP-l9iz0uiNJt6TAD6SBbdxMF1cHoXqRQ6JmChsl3wVemS-vzqGkuey7dO2xvTqSwdf9xSnguJplzQDQ",
+      "error": "malformed"
+    },
+    {
+      "name": "payload-array",
+      "description": "The signed payload is a JSON array.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.WzEsMl0.V0uOuIgdtNXOLse5XOMOezzVU-9pjjWOciyncUZVfm44z3qutxZlt3p1GihxFvMu3mvUl7Ho294X7FKHGTDsBw",
+      "error": "malformed"
+    },
+    {
+      "name": "version-2",
+      "description": "v is 2.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoyLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.3et6BWUBAC8D4-oGwlsj4UVXJ9iZ_mBZnLI58gmIEHk0sIOG1iFGoPeEg1aHNlmHuh2BSGpsha8YcbqqAgrbDw",
+      "error": "unknown-version"
+    },
+    {
+      "name": "version-missing",
+      "description": "There is no v.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.Pu7vNDtx3N2l_VoRS8uVis0d8uFt0ZmmVuplZhDT6_dYzg_Xu_4OEvP_p2Ajj4fXyo2hXd3zIvCbPWimFsmQAQ",
+      "error": "unknown-version"
+    },
+    {
+      "name": "version-text",
+      "description": "v is the text \"1\".",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoiMSIsInN1YiI6ImRpZDpzY2lkOmZpeHR1cmUtdGVzdC11c2VyIiwiYWNjb3VudElkIjoiYWNjX2ZpeHR1cmVfMSIsInBsYW4iOiJwcm8iLCJleGVjdXRvclRpZXIiOiJzdGFuZGFyZCIsInN0YXR1cyI6ImFjdGl2ZSIsImxpbWl0cyI6eyJtYXhTcGFjZXMiOjIwLCJzdG9yYWdlQnl0ZXMiOjEwNzM3NDE4MjQwLCJhaUNyZWRpdHNQZXJQZXJpb2QiOjUwMDAwMDB9LCJiYWxhbmNlRXBvY2giOjE3LCJpYXQiOjE3OTk5OTk5NDAsImV4cCI6MTgwMDAwMDU0MH0.iSYFuxV7GjJeB38gv00Oi5cVEu7Qbq5fuV__7u2fjh6YJC2U_UHURcwZTqGI1Z0H05r5ZcZ_iIJl7ctIFpO4AQ",
+      "error": "unknown-version"
+    },
+    {
+      "name": "sub-missing",
+      "description": "There is no sub.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJhY2NvdW50SWQiOiJhY2NfZml4dHVyZV8xIiwicGxhbiI6InBybyIsImV4ZWN1dG9yVGllciI6InN0YW5kYXJkIiwic3RhdHVzIjoiYWN0aXZlIiwibGltaXRzIjp7Im1heFNwYWNlcyI6MjAsInN0b3JhZ2VCeXRlcyI6MTA3Mzc0MTgyNDAsImFpQ3JlZGl0c1BlclBlcmlvZCI6NTAwMDAwMH0sImJhbGFuY2VFcG9jaCI6MTcsImlhdCI6MTc5OTk5OTk0MCwiZXhwIjoxODAwMDAwNTQwfQ.DsyEQ8jVYNyP2sATJ3PuGgYDkpWrZmw-Z4AX0enRa9y8LLmgsm0FPsWYE3xldJlEX0m8oBpjXlnKbnmgY6WTBg",
+      "error": "malformed"
+    },
+    {
+      "name": "accountId-empty",
+      "description": "accountId is empty.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6IiIsInBsYW4iOiJwcm8iLCJleGVjdXRvclRpZXIiOiJzdGFuZGFyZCIsInN0YXR1cyI6ImFjdGl2ZSIsImxpbWl0cyI6eyJtYXhTcGFjZXMiOjIwLCJzdG9yYWdlQnl0ZXMiOjEwNzM3NDE4MjQwLCJhaUNyZWRpdHNQZXJQZXJpb2QiOjUwMDAwMDB9LCJiYWxhbmNlRXBvY2giOjE3LCJpYXQiOjE3OTk5OTk5NDAsImV4cCI6MTgwMDAwMDU0MH0.dIBNhhAyq90wyzhS-h-es-YkWEutgoTpL3CEpoIMWpH2sfEH4UTpkCM_hGGMcnJun_wTFF5vL22u3QKOe4KgAg",
+      "error": "malformed"
+    },
+    {
+      "name": "plan-number",
+      "description": "plan is a number.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjozLCJleGVjdXRvclRpZXIiOiJzdGFuZGFyZCIsInN0YXR1cyI6ImFjdGl2ZSIsImxpbWl0cyI6eyJtYXhTcGFjZXMiOjIwLCJzdG9yYWdlQnl0ZXMiOjEwNzM3NDE4MjQwLCJhaUNyZWRpdHNQZXJQZXJpb2QiOjUwMDAwMDB9LCJiYWxhbmNlRXBvY2giOjE3LCJpYXQiOjE3OTk5OTk5NDAsImV4cCI6MTgwMDAwMDU0MH0.E7kzRnLeGmJZKfo-4aoPooc1DWX9IUllRNxR7Z9UPRXXTh9ojK4d-Gfr3GgDcZ63wjq8EfKYqN4i6lCpQhJhCg",
+      "error": "malformed"
+    },
+    {
+      "name": "executorTier-missing",
+      "description": "There is no executorTier.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwic3RhdHVzIjoiYWN0aXZlIiwibGltaXRzIjp7Im1heFNwYWNlcyI6MjAsInN0b3JhZ2VCeXRlcyI6MTA3Mzc0MTgyNDAsImFpQ3JlZGl0c1BlclBlcmlvZCI6NTAwMDAwMH0sImJhbGFuY2VFcG9jaCI6MTcsImlhdCI6MTc5OTk5OTk0MCwiZXhwIjoxODAwMDAwNTQwfQ.xR2_1jELxFhZ2Ezt0bHoyrvgbOZNNljaLR6V7UxtiWJqQshW626cxIyEgudrGv-AmSbTbHZoxb3aJ83nyf2oCA",
+      "error": "malformed"
+    },
+    {
+      "name": "balanceEpoch-fraction",
+      "description": "balanceEpoch is 1.5.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxLjUsImlhdCI6MTc5OTk5OTk0MCwiZXhwIjoxODAwMDAwNTQwfQ.oQMF04kb8HwGzw7Al2onVIE1AR_zxR9S1NCOuJj39PhO0rnlyUFPge8xv8sxZowsomyIu3Y_NoveiX1pIDeADg",
+      "error": "malformed"
+    },
+    {
+      "name": "balanceEpoch-negative",
+      "description": "balanceEpoch is -1.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjotMSwiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.yQz-rYU87XIULD2xsnXbdPI_NTqUBWTQa6h6n9Nr1tW89F4ce67UFi1LwVRyVQE5cDVoaPBSx85v9VgNyIglCg",
+      "error": "malformed"
+    },
+    {
+      "name": "balanceEpoch-text",
+      "description": "balanceEpoch is the text \"17\".",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoiMTciLCJpYXQiOjE3OTk5OTk5NDAsImV4cCI6MTgwMDAwMDU0MH0.hY7OB24zqgYT_lMc2acaSpUBuVw8t0X91RdysMUBW8rRTgdyEA-helsJ_cFqvZRMdGa0tWHap5sXdWFRbzBtDw",
+      "error": "malformed"
+    },
+    {
+      "name": "limits-missing",
+      "description": "There is no limits.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJiYWxhbmNlRXBvY2giOjE3LCJpYXQiOjE3OTk5OTk5NDAsImV4cCI6MTgwMDAwMDU0MH0.PU1lKK7nCIIC8zcCsx-_6gkTblIciX-Ti0NgnthC-Ng4IcK4OIK4eYqhgw_9Wfvj7F8bHc6J0G1L5k4xmqDgBw",
+      "error": "malformed"
+    },
+    {
+      "name": "limits-array",
+      "description": "limits is an array.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOlsxLDIsM10sImJhbGFuY2VFcG9jaCI6MTcsImlhdCI6MTc5OTk5OTk0MCwiZXhwIjoxODAwMDAwNTQwfQ.TAZdzsoiaszwjIf1xeS7R4zOymUL8a_ye4V08_NddYBkgTOawX1koZd7ba7hSAbE0KnWfWIWSV9A6ix4y4ljCg",
+      "error": "malformed"
+    },
+    {
+      "name": "limit-missing",
+      "description": "limits has no storageBytes.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoxLCJhaUNyZWRpdHNQZXJQZXJpb2QiOjF9LCJiYWxhbmNlRXBvY2giOjE3LCJpYXQiOjE3OTk5OTk5NDAsImV4cCI6MTgwMDAwMDU0MH0.ix4cCXubNlCJDow-VzQdJ-UgtNf3Fc3AoI0cy9ogi66kJjzz7clATx2Jsj2sKj16qQOd1zSafecrlT5U85YsAw",
+      "error": "malformed"
+    },
+    {
+      "name": "limit-negative",
+      "description": "maxSpaces is -1.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjotMSwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.yuKdVXvK4QT-PxhmYY_u_NoDlAPqWZvhiFdxUVp7NOAVKAI7tTx3A_I3FHJak2E-rKkmcs3S40q0Q779aGx2CA",
+      "error": "malformed"
+    },
+    {
+      "name": "limit-fraction",
+      "description": "aiCreditsPerPeriod is 0.5.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjowLjV9LCJiYWxhbmNlRXBvY2giOjE3LCJpYXQiOjE3OTk5OTk5NDAsImV4cCI6MTgwMDAwMDU0MH0.2TpnNAYeTf7-TBOFx11_y7fwa6ogfszQGNLPc6FGwAq_f-DJ3jfEhafZ5FLPrz3zkGj7K3EIvlHRodiUXmF4BA",
+      "error": "malformed"
+    },
+    {
+      "name": "iat-missing",
+      "description": "There is no iat.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiZXhwIjoxODAwMDAwNTQwfQ.RSEwgopT_QHvk-e_ov6WoOOHFj-ugKW2IOzYTyNFjdq5un3OaRBRUWLd6bd9uiGaojK-RdTWKIaM2g3GMAajBQ",
+      "error": "malformed"
+    },
+    {
+      "name": "exp-missing",
+      "description": "There is no exp.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwfQ.axOLCYr3UBh_J3n6SBUqFGfUb6xCVmWznewIPAnw6Q8egcoFQYYKm7mwKzfM-7hAOU0l01pPoc2PyR1_NrFlCw",
+      "error": "malformed"
+    },
+    {
+      "name": "exp-before-iat",
+      "description": "exp is before iat.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE3OTk5OTk5OTl9.YsvoyHKDDlaBhOoGWJwO69ktJao-D4OIjovoK2nf1WiBBvUobIGHmXuTU1FOisuzw4-JSCqlMq4f45CifQrDCg",
+      "error": "malformed"
+    },
+    {
+      "name": "status-unknown",
+      "description": "status is \"suspended\".",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJzdXNwZW5kZWQiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5OTQwLCJleHAiOjE4MDAwMDA1NDB9.KTWroya2fiXo8FM2C9Ii2oFSDVG0xubhWTjvZ-l7XOzreC6BIuRpLreFnYcHY0yJdep0MWF_W88BPhqVdvZ-AA",
+      "error": "unknown-status"
+    },
+    {
+      "name": "expired-at-exp",
+      "description": "now is exactly exp. The token is invalid at exp.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk5NDAwLCJleHAiOjE4MDAwMDAwMDB9.u46uYnS_M4DMghciTkZ0X_bYcyD7NbM9c-ria-PN9wT62iXMmrMSmw4wfY0CdnAwUnXjOTkcj5Jn4zBlGCQtAA",
+      "error": "expired"
+    },
+    {
+      "name": "expired-long-ago",
+      "description": "The token expired an hour ago.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxNzk5OTk1ODAwLCJleHAiOjE3OTk5OTY0MDB9.RDduuhLR5HbGul_KSVItLzYktqg7SRL-LQPKiUIq4vHHvxyxup2iKwHBgnXkpvhMTL-j91MuAtKLT8-kojUICQ",
+      "error": "expired"
+    },
+    {
+      "name": "not-yet-valid",
+      "description": "iat is now + skew + 1.",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNvYXN5cy1lbnRpdGxlbWVudCtqd3QiLCJraWQiOiJ0ZXN0LTEifQ.eyJ2IjoxLCJzdWIiOiJkaWQ6c2NpZDpmaXh0dXJlLXRlc3QtdXNlciIsImFjY291bnRJZCI6ImFjY19maXh0dXJlXzEiLCJwbGFuIjoicHJvIiwiZXhlY3V0b3JUaWVyIjoic3RhbmRhcmQiLCJzdGF0dXMiOiJhY3RpdmUiLCJsaW1pdHMiOnsibWF4U3BhY2VzIjoyMCwic3RvcmFnZUJ5dGVzIjoxMDczNzQxODI0MCwiYWlDcmVkaXRzUGVyUGVyaW9kIjo1MDAwMDAwfSwiYmFsYW5jZUVwb2NoIjoxNywiaWF0IjoxODAwMDAwMDYxLCJleHAiOjE4MDAwMDA3MDB9.ZzOWrZRJjPxD8F9cQvefir1JfPXtKgjlrU90qc3qnnbJYttz1al1Z2oVthfRB91xJk9nMNjMZJ5Ti5X6P6sIAQ",
+      "error": "not-yet-valid"
+    }
+  ]
+}

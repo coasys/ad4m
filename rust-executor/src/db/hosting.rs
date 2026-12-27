@@ -91,6 +91,10 @@ pub(crate) fn create_hosting_tables(conn: &Connection) -> rusqlite::Result<()> {
             day TEXT NOT NULL,
             runs INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (tenant_id, day)
+         );
+         CREATE TABLE IF NOT EXISTS tenant_entitlements (
+            tenant_id TEXT PRIMARY KEY,
+            exp INTEGER NOT NULL
          );",
     )
 }
@@ -542,6 +546,31 @@ impl Ad4mDb {
         )? == 1)
     }
 
+    /// Stores the `exp` (unix seconds) of the entitlement the host admitted for `tenant_id`.
+    /// A later call replaces the earlier value.
+    pub fn set_tenant_entitlement_exp(&self, tenant_id: &str, exp: u64) -> Ad4mDbResult<()> {
+        self.conn.execute(
+            "INSERT INTO tenant_entitlements (tenant_id, exp) VALUES (?1, ?2)
+             ON CONFLICT(tenant_id) DO UPDATE SET exp = excluded.exp",
+            params![tenant_id, exp as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The stored entitlement `exp` of `tenant_id`; none when the host admitted it with no
+    /// entitlement (no gate, or a fleet gate).
+    pub fn tenant_entitlement_exp(&self, tenant_id: &str) -> Ad4mDbResult<Option<u64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT exp FROM tenant_entitlements WHERE tenant_id = ?1",
+                [tenant_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|exp| exp.max(0) as u64))
+    }
+
     /// Counts one AI run of `tenant_id` on `day` (`YYYY-MM-DD`, UTC).
     pub fn count_ai_run(&self, tenant_id: &str, day: &str) -> Ad4mDbResult<()> {
         self.conn.execute(
@@ -638,7 +667,7 @@ impl Ad4mDb {
     #[cfg(test)]
     pub fn clear_hosting_for_test(&self) -> Ad4mDbResult<()> {
         self.conn.execute_batch(
-            "DELETE FROM tenants; DELETE FROM host_invites; DELETE FROM tenant_ai_runs;",
+            "DELETE FROM tenants; DELETE FROM host_invites; DELETE FROM tenant_ai_runs; DELETE FROM tenant_entitlements;",
         )?;
         Ok(())
     }

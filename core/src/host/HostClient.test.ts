@@ -29,6 +29,7 @@ describe("HostClient", () => {
                     offer: "coasys:offer:1:x",
                     inviteSecret: "secret",
                     joinHandle: "handle-1",
+                    entitlement: null,
                 },
             },
         ]);
@@ -42,6 +43,15 @@ describe("HostClient", () => {
 
         expect((calls[0].params as any).joinHandle).toBeNull();
         expect((calls[0].params as any).inviteSecret).toBeNull();
+    });
+
+    it("sends the entitlement token of the account with a join", async () => {
+        const { api, calls } = recorder("http://localhost:12000");
+        const host = new HostClient("http://localhost:12000", "token", api);
+
+        await host.join("did:scid:coasys:1:abc", "coasys:offer:1:x", undefined, undefined, "a.b.c");
+
+        expect((calls[0].params as any).entitlement).toBe("a.b.c");
     });
 
     it.each([

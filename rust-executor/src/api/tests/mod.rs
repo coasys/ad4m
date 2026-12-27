@@ -13,6 +13,8 @@ pub mod connection_tests;
 #[cfg(test)]
 pub mod data_export_scope_tests;
 #[cfg(test)]
+pub mod entitlement_expiry_tests;
+#[cfg(test)]
 pub mod error_tests;
 #[cfg(test)]
 pub mod executor_operation_tests;
