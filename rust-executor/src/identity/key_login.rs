@@ -3701,7 +3701,8 @@ mod tests {
         // A restart: the agent file is there, the wallet locked.
         crate::agent::AgentService::with_mutable_global_instance(|service| {
             service.lock("ready".into())
-        });
+        })
+        .unwrap();
         crate::agent::AgentService::init_global_instance(path);
         crate::agent::unmark_agent_ready_for_test();
         crate::load_agent_and_end_revoked_key_grants(None).await;

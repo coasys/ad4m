@@ -1927,6 +1927,11 @@ jobs:
               | tee "$PERF_RESULTS_DIR/raw/rust.log" \
               | node ../scripts/perf/libtest-timer.mjs "$PERF_RESULTS_DIR/raw/rust.libtest.json"
           no_output_timeout: 60m
+      # The model suites mint key tenants, which read the agent language that this step builds
+      # and publishes (scripts/centralized-agent-language-hash), as in integration-tests-model.
+      - run:
+          name: Prepare the local test languages
+          command: cd ./tests/js && pnpm run prepare-test-local
       - run:
           name: JS LLM-E2E (auto-processor + interpretation suites)
           command: |
@@ -2393,6 +2398,11 @@ jobs:
     steps:
       - setup_integration_test_environment:
           build_binaries: true
+      # The test mints key tenants (TenantFactory), which read the agent language that this step
+      # builds and publishes (scripts/centralized-agent-language-hash).
+      - run:
+          name: Prepare the local test languages
+          command: cd ./tests/js && pnpm run prepare-test-local
       - run:
           name: Run the Unyt billing end-to-end test
           command: |
