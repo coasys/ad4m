@@ -253,12 +253,14 @@ describe("a login that a reset left behind", () => {
                 return new Promise<TransportResponse>((resolve) => verifies.push(resolve));
             },
         };
-        /** Waits for the n-th verify; a login that ends before it fails the test instead of hanging it. */
+        /** Waits for the n-th verify; fails the test, not hangs it, if the login ends first or 5 s pass. */
         const verify = async (n: number, login: Promise<unknown>) => {
             let ended = false;
             login.then(() => (ended = true), () => (ended = true));
+            const deadline = Date.now() + 5_000;
             while (verifies.length < n) {
                 assert.ok(!ended, `the login ended before verify ${n}`);
+                assert.ok(Date.now() < deadline, `no verify ${n} after 5 s, saw ${verifies.length}`);
                 await new Promise((r) => setImmediate(r));
             }
         };
