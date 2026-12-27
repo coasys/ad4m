@@ -532,24 +532,28 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
 
                     // Both sides need to see the peer's status. Polling avoids
                     // racing propagation (fixed sleep here was Holochain-tuned).
+                    // The roster's one member is the remote agent: the link
+                    // language never reports its own node, and this suite's
+                    // clients are loopback operators, which do not count as
+                    // the main agent's activity on their own executor — so
+                    // each node's own agent is not listed for its caller.
                     let aliceOnline = await aliceNH!.onlineAgents()
                     let bobOnline = await bobNH!.onlineAgents()
+                    const bobOnAlice = () => aliceOnline.find(a => a.did === bobDID)
+                    const aliceOnBob = () => bobOnline.find(a => a.did === aliceDID)
                     await pollUntil(async () => {
                         aliceOnline = await aliceNH!.onlineAgents()
                         bobOnline = await bobNH!.onlineAgents()
-                        return aliceOnline.length >= 1 && bobOnline.length >= 1 &&
-                            (aliceOnline[0]?.status?.data?.links?.length ?? 0) >= 1 &&
-                            (bobOnline[0]?.status?.data?.links?.length ?? 0) >= 1
+                        return (bobOnAlice()?.status?.data?.links?.length ?? 0) >= 1 &&
+                            (aliceOnBob()?.status?.data?.links?.length ?? 0) >= 1
                     }, { label: "alice + bob see each other's online status" })
 
-                    expect(aliceOnline.length).to.be.equal(1)
-                    expect(aliceOnline[0].did).to.be.equal(bobDID)
-                    console.log(aliceOnline[0].status);
-                    expect(aliceOnline[0].status.data.links).to.deep.equal(testPerspective.links)
+                    expect(aliceOnline.map(a => a.did)).to.have.members([bobDID!])
+                    console.log(bobOnAlice()!.status);
+                    expect(bobOnAlice()!.status.data.links).to.deep.equal(testPerspective.links)
 
-                    expect(bobOnline.length).to.be.equal(1)
-                    expect(bobOnline[0].did).to.be.equal(aliceDID)
-                    expect(bobOnline[0].status.data.links).to.deep.equal(testPerspective.links)
+                    expect(bobOnline.map(a => a.did)).to.have.members([aliceDID!])
+                    expect(aliceOnBob()!.status.data.links).to.deep.equal(testPerspective.links)
 
 
                     await aliceNH!.setOnlineStatusU(PerspectiveUnsignedInput.fromLink(new Link({
@@ -559,18 +563,17 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
 
                     // Poll until bob sees alice's UPDATED status (source == "test://source").
                     let bobOnline2 = await bobNH!.onlineAgents()
+                    const aliceOnBob2 = () => bobOnline2.find(a => a.did === aliceDID)
                     await pollUntil(async () => {
                         bobOnline2 = await bobNH!.onlineAgents()
-                        return bobOnline2.length >= 1 &&
-                            bobOnline2[0]?.status?.data?.links?.[0]?.data?.source === "test://source"
+                        return aliceOnBob2()?.status?.data?.links?.[0]?.data?.source === "test://source"
                     }, { label: "bob sees alice's updated online status" })
 
-                    expect(bobOnline2.length).to.be.equal(1)
-                    expect(bobOnline2[0].did).to.be.equal(aliceDID)
-                    expect(bobOnline2[0].status.data.links[0].data.source).to.equal("test://source")
-                    expect(bobOnline2[0].status.data.links[0].data.target).to.equal("test://target")
-                    expect(bobOnline2[0].status.data.links[0].proof.valid).to.be.true
-                    expect(bobOnline2[0].status.data.links[0].verdict).to.deep.equal({ kind: "valid" })
+                    expect(bobOnline2.map(a => a.did)).to.have.members([aliceDID!])
+                    expect(aliceOnBob2()!.status.data.links[0].data.source).to.equal("test://source")
+                    expect(aliceOnBob2()!.status.data.links[0].data.target).to.equal("test://target")
+                    expect(aliceOnBob2()!.status.data.links[0].proof.valid).to.be.true
+                    expect(aliceOnBob2()!.status.data.links[0].verdict).to.deep.equal({ kind: "valid" })
                     // TODO: Signature check for the whole perspective is broken
                     // Got to fix that and add back this assertion
                     //expect(bobOnline2[0].status.proof.valid).to.be.true
