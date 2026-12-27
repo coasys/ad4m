@@ -486,6 +486,33 @@ fn a_pid_keeps_its_sequence_out_of_its_timestamp() {
     );
 }
 
+/// An item named twice counts at its last position, on a first save and on a later one, also
+/// when the stored entries hold a loop.
+#[test]
+fn an_item_named_twice_counts_at_its_last_position() {
+    let names = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let members: Vec<(String, String)> = [("a", 1), ("b", 2), ("c", 3)]
+        .iter()
+        .map(|(t, n)| (t.to_string(), format!("2026-09-01T00:00:00.00{n}Z")))
+        .collect();
+
+    let first = s().generate_full(&names(&["a", "b", "c", "a"]), PRED, "did:x", 1_000);
+    assert_eq!(s().reconstruct(&members, &first), names(&["b", "c", "a"]));
+
+    let looped = vec![
+        entry("a", LIST_HEAD, &make_pid(1_000, 0, "did:x")),
+        entry("c", "b", &make_pid(1_000, 1, "did:x")),
+        entry("b", "c", &make_pid(1_000, 2, "did:x")),
+    ];
+    let desired = names(&["b", "c", "a", "c"]);
+    let mut all = looped.clone();
+    all.extend(
+        s().diff(&looped, &members, &desired, PRED, "did:x", 2_000)
+            .add,
+    );
+    assert_eq!(s().reconstruct(&members, &all), names(&["b", "a", "c"]));
+}
+
 #[test]
 fn diff_of_an_unchanged_array_writes_nothing() {
     let ordering = s().generate_full(&["a".into(), "b".into(), "c".into()], PRED, "did:x", 1_000);

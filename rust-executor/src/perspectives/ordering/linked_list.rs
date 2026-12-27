@@ -76,6 +76,21 @@ fn latest_per_item(ordering: &[OrderingEntry]) -> Vec<&OrderingEntry> {
     out
 }
 
+/// `items` with each item once, at its last position. A caller may name an item twice, and
+/// the last position is the one that counts. Written as given, the two entries of one item
+/// can close a loop with the items between them.
+fn last_occurrences(items: &[String]) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out: Vec<String> = items
+        .iter()
+        .rev()
+        .filter(|item| seen.insert(item.as_str()))
+        .cloned()
+        .collect();
+    out.reverse();
+    out
+}
+
 impl OrderingStrategy for LinkedListStrategy {
     fn reconstruct(
         &self,
@@ -154,6 +169,7 @@ impl OrderingStrategy for LinkedListStrategy {
         agent_did: &str,
         now_ms: u64,
     ) -> Vec<OrderingEntry> {
+        let items = last_occurrences(items);
         let mut entries = Vec::with_capacity(items.len());
         let mut previous = LIST_HEAD.to_string();
         for (i, item) in items.iter().enumerate() {
@@ -178,6 +194,7 @@ impl OrderingStrategy for LinkedListStrategy {
         agent_did: &str,
         now_ms: u64,
     ) -> OrderingDiff {
+        let desired_items = last_occurrences(desired_items);
         // What the order *would* be after this save if no new entry were
         // written: the existing entries, read against the membership the save
         // is establishing. Items being added have no link timestamp yet, so
