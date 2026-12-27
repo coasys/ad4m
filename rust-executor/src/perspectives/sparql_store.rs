@@ -2047,11 +2047,24 @@ pub struct SparqlStore {
     /// takes the full rebuild, and that covers every set.
     type_pending: Arc<std::sync::Mutex<type_index::RulesDiff>>,
     /// Raised for the span of the scoped type-index rebuild ([`install_rules_locked`]'s
-    /// `rebuild_classes` call): the one writer hold that is not a link write, which
-    /// `settled_write_generation` answers with. Kept apart from [`TypeDirt::Classes`]:
+    /// `rebuild_classes` call): while it runs, what [`Self::type_index_owed`] reports is
+    /// what that rebuild is already paying, so [`Self::type_rebuild_in_flight`] tells an
+    /// unchanged registration's refresh to skip. Kept apart from [`TypeDirt::Classes`]:
     /// that dirt stays marked after a failed rebuild, and a link write holding the lock
     /// while it is left must still unsettle the generation.
     type_rebuild_active: Arc<std::sync::atomic::AtomicBool>,
+    /// Raised by `rebuild_classes` for exactly its per-chunk writer holds:
+    /// that hold is not a link write in flight, so
+    /// [`Self::settled_write_generation`] answers with it — while a link write
+    /// holding `writer` in the gap between chunks is a write in flight, `None`.
+    type_rebuild_writer: Arc<std::sync::atomic::AtomicBool>,
+    /// Serializes the type-rules installs ([`Self::set_type_rules`] and
+    /// [`Self::publish_types`] → [`Self::install_rules_locked`]): the writer
+    /// lock no longer spans a scoped rebuild — it is released between chunk
+    /// commits so a link write lands there — so two installs take this lock
+    /// instead and never interleave their rebuilds. A waiter does not hold
+    /// `writer` while it waits.
+    type_install: Arc<Mutex<()>>,
     /// The RocksDB directory; `None` for an in-memory store.
     store_dir: Option<Arc<std::path::Path>>,
     type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
@@ -3024,6 +3037,8 @@ impl SparqlStore {
             rebuild_all_owed: Default::default(),
             type_pending: Default::default(),
             type_rebuild_active: Default::default(),
+            type_rebuild_writer: Default::default(),
+            type_install: Default::default(),
             store_dir,
             type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
             _open: Arc::new(crate::metrics::OpenStore::open()),
@@ -3370,7 +3385,8 @@ impl SparqlStore {
     }
 
     /// Narrow the dirt to the classes the rebuild in flight recomputes. `Classes` replaces
-    /// whatever was marked: the diff names every class whose rows can be stale.
+    /// whatever was marked: the diff names every class whose rows can be stale — a wider
+    /// mark was provisional, set before the diff was computed.
     fn mark_classes_dirty(&self, classes: BTreeSet<String>) {
         let mut state = self.type_epoch.lock().unwrap();
         state.dirt = if classes.is_empty() {
@@ -3412,10 +3428,10 @@ impl SparqlStore {
         rules: Result<TypeRules, Error>,
     ) -> Result<(), Error> {
         let rules = rules?;
-        let _writer = self
-            .writer
+        let _install = self
+            .type_install
             .lock()
-            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            .map_err(|_| anyhow!("SPARQL store type install lock poisoned"))?;
         if self.type_epoch.lock().unwrap().generation != generation {
             return Ok(());
         }
@@ -3440,10 +3456,10 @@ impl SparqlStore {
     /// wrote: every one for a first install or the rebuild after a bulk import, only the
     /// diff's new rows for a shape change.
     pub fn set_type_rules(&self, rules: TypeRules) -> Result<usize, Error> {
-        let _writer = self
-            .writer
+        let _install = self
+            .type_install
             .lock()
-            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            .map_err(|_| anyhow!("SPARQL store type install lock poisoned"))?;
         let held = self.install_rules_locked(rules)?;
         let mut state = self.type_epoch.lock().unwrap();
         state.dirt = TypeDirt::Clean;
@@ -3451,6 +3467,9 @@ impl SparqlStore {
         Ok(held)
     }
 
+    /// The caller holds [`SparqlStore::type_install`], which serializes the
+    /// installs now that the writer lock is released between a scoped
+    /// rebuild's chunk commits.
     fn install_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
         let rebuild_owed = self
             .rebuild_all_owed
@@ -3467,6 +3486,11 @@ impl SparqlStore {
         }
         let started = Instant::now();
         let full = rebuild_owed || *old == TypeRules::default();
+        // The index answers to these rules from here: a link write that lands
+        // between the rebuild's chunk commits refreshes its subjects under
+        // them, so no row the rebuild already committed flips back to the old
+        // rules' answer.
+        *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules.clone());
         // One line per rebuild, either path: which ran, its reach, how long, how it ended.
         let mut scope = format!("{} classes", rules.classes.len());
         let result = (|| -> Result<usize, Error> {
@@ -3479,6 +3503,10 @@ impl SparqlStore {
                 // install of a stored store is the same shape again: every class's rows are
                 // stale or absent, and the whole rebuild cleans the graphs — the pending set
                 // `pending` was taken is covered by it.
+                let _writer = self
+                    .writer
+                    .lock()
+                    .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
                 type_index::rebuild_committed(&self.store, &rules)?
             } else {
                 // A shape change: only the types the diff reaches are rebuilt, in chunks, and
@@ -3512,7 +3540,14 @@ impl SparqlStore {
                         observe(self);
                     }
                 });
-                let held = type_index::rebuild_classes(&self.store, &old, &rules, &diff)?;
+                let held = type_index::rebuild_classes(
+                    &self.store,
+                    &self.writer,
+                    &self.type_rebuild_writer,
+                    &old,
+                    &rules,
+                    &diff,
+                )?;
                 *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) =
                     type_index::RulesDiff::default();
                 held
@@ -3534,7 +3569,6 @@ impl SparqlStore {
         };
         self.rebuild_all_owed
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
         self.note_write(WriteDelta::Other);
         Ok(held)
     }
@@ -3551,19 +3585,21 @@ impl SparqlStore {
     /// and raises the generation only after that, still under the lock: a
     /// generation read here counts every write a reader could have seen.
     ///
-    /// A writer hold that is the scoped type-index rebuild — [`SetWhileHeld`] raises
-    /// [`SparqlStore::type_rebuild_active`] for exactly that call's span, and for
-    /// nothing else — keeps the generation settled: it writes derived graphs and
-    /// cannot interleave with a link write, so index readers keep their path for the
-    /// whole rebuild. Leftover [`TypeDirt::Classes`] dirt does not settle it: after a
-    /// failed rebuild a link write holds the lock, and its reads must not be trusted
-    /// as settled.
+    /// A writer hold that is a chunk of the scoped type-index rebuild —
+    /// [`SetWhileHeld`] raises [`SparqlStore::type_rebuild_writer`] for exactly
+    /// that hold, and for nothing else — keeps the generation settled: it
+    /// writes derived graphs, and a link write cannot share the hold, so index
+    /// readers keep their path for the whole rebuild. Between chunks the lock
+    /// is free — `try_lock` above — or a link write's: that hold is a write in
+    /// flight and unsettles it. Leftover [`TypeDirt::Classes`] dirt does not
+    /// settle it either: after a failed rebuild a link write holds the lock,
+    /// and its reads must not be trusted as settled.
     pub(crate) fn settled_write_generation(&self) -> Result<Option<u64>, Error> {
         match self.writer.try_lock() {
             Ok(_writer) => Ok(Some(self.write_generation())),
             Err(std::sync::TryLockError::WouldBlock) => Ok(
                 if self
-                    .type_rebuild_active
+                    .type_rebuild_writer
                     .load(std::sync::atomic::Ordering::Acquire)
                 {
                     Some(self.write_generation())
@@ -10227,11 +10263,14 @@ mod tests {
             classes: vec![post_rule(&["t://text", "t://image"])],
             ..Default::default()
         };
-        assert!(svc.set_type_rules(changed).is_err());
+        assert!(svc.set_type_rules(changed.clone()).is_err());
         assert!(svc.types_dirty());
         assert!(svc.class_dirty("t://Post"));
-        // The attempt's rules were not installed.
-        assert_eq!(*svc.type_rules(), rules);
+        // The attempt's rules were installed — the index answers to them from
+        // the install's start, so writes during and after the rebuild derive
+        // under them; what the failure owes is the rebuild itself, kept as
+        // the dirt and the pending diff.
+        assert_eq!(*svc.type_rules(), changed);
 
         // A retry of the installed rules owes the failed diff its rebuild: it
         // does not take the equal-rules shortcut.
@@ -10671,14 +10710,16 @@ mod tests {
                         free.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     // The write has the gap until the next chunk to finish.
-                    let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_secs(3);
-                    while done_rx.try_recv().is_err() && std::time::Instant::now() < deadline
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    if done_rx.try_recv().is_ok() {
-                        mid.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if !mid.load(std::sync::atomic::Ordering::SeqCst) {
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_secs(3);
+                        while std::time::Instant::now() < deadline {
+                            if done_rx.try_recv().is_ok() {
+                                mid.store(true, std::sync::atomic::Ordering::SeqCst);
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
                     }
                     Ok(())
                 }));

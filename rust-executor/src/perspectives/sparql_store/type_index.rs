@@ -58,6 +58,7 @@ use anyhow::Error;
 use oxigraph::model::*;
 use oxigraph::store::{Store, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Mutex;
 
 /// Membership evidence from `Shared` links only.
 pub const SHARED_GRAPH: &str = "ad4m://derived/shared";
@@ -384,8 +385,9 @@ thread_local! {
     /// handful of subjects. `None` keeps the real size.
     pub(crate) static REBUILD_CHUNK_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
-    /// Fires in [`rebuild_classes`] after each chunk's transaction commits —
-    /// between two chunks of a rebuild in flight. `Err` aborts the rebuild
+    /// Fires in [`rebuild_classes`] after each chunk's transaction commits,
+    /// once the writer lock is released — between two chunks of a rebuild in
+    /// flight, where a link write can land. `Err` aborts the rebuild
     /// there: the committed chunks stay, and the caller keeps its dirt and
     /// pending diff.
     pub(crate) static BETWEEN_CHUNKS: std::cell::RefCell<
@@ -874,17 +876,22 @@ fn derive_partial(
 /// [`rebuild`] and [`rebuild_committed`] clear the derived graphs and compute every subject
 /// again — the answer to "everything may have changed" that a bulk import is — while here the
 /// diff says exactly which classes' membership moved, so the other classes' rows stay and,
-/// just as important, stay *readable*: the caller holds the writer lock and marks only the
-/// diff's classes dirty, so a query on an unchanged class keeps the index path while the
-/// changed ones' reads test the links.
+/// just as important, stay *readable*: the caller marks only the diff's classes dirty, so a
+/// query on an unchanged class keeps the index path while the changed ones' reads test the
+/// links.
 ///
 /// Chunked like `rebuild_committed`: candidate subjects are derived in parallel and written
-/// in one small transaction per chunk. A raw read of the derived graphs — a `querySparql`
-/// that names them — can cross a partial set of the changed classes' rows, the same window
-/// the import rebuild gives; the dirt keeps a model query or `subjectClassesOf` on those
-/// classes on the links meanwhile. The changed abstracts' `rdfs:subClassOf` rows are
-/// rewritten whole — few, and not per-subject rows — in the first chunk's transaction, so
-/// a rebuild of at most [`REBUILD_CHUNK`] subjects is one transaction.
+/// in one small transaction per chunk. A chunk's reads and its commit stay under `writer` —
+/// a link write cannot land between what [`derive_partial`] read and the rows that read
+/// fed — and `writer` is released between chunks, so a link write waits behind one chunk's
+/// work, not the whole rebuild; `rebuild_writer` is raised for exactly the holds this
+/// function takes so the store can tell them from a link write's. A raw read of the derived
+/// graphs — a `querySparql` that names them — can cross a partial set of the changed
+/// classes' rows, the same window the import rebuild gives; the dirt keeps a model query or
+/// `subjectClassesOf` on those classes on the links meanwhile. The changed abstracts'
+/// `rdfs:subClassOf` rows are rewritten whole — few, and not per-subject rows — in the first
+/// chunk's transaction, so a rebuild of at most [`REBUILD_CHUNK`] subjects is one
+/// transaction.
 ///
 /// A failure between chunk commits leaves the changed classes' rows mixed: the subjects of
 /// the committed chunks hold the new rows, the rest still hold the old ones. The caller keeps
@@ -892,6 +899,8 @@ fn derive_partial(
 /// before the index is trusted again.
 pub fn rebuild_classes(
     store: &Store,
+    writer: &Mutex<()>,
+    rebuild_writer: &std::sync::atomic::AtomicBool,
     old: &TypeRules,
     rules: &TypeRules,
     diff: &RulesDiff,
@@ -936,6 +945,15 @@ pub fn rebuild_classes(
     let mut held = 0;
     let mut first = true;
     for chunk in subjects.chunks(chunk_size) {
+        // The chunk's reads and its commit stay inside one writer hold: a link
+        // write between them could land after the reads and before the commit
+        // they feed, writing rows the commit then overwrites or misses. The
+        // hold ends with the commit so the write waits behind this chunk, not
+        // the rebuild.
+        let _writer = writer
+            .lock()
+            .map_err(|_| Error::msg("SPARQL store writer lock poisoned"))?;
+        let _held = super::SetWhileHeld::new(rebuild_writer);
         #[cfg(not(target_arch = "wasm32"))]
         let parts: Vec<_> = {
             let ctx = &ctx;
@@ -989,6 +1007,11 @@ pub fn rebuild_classes(
                 .count();
         }
         tx.commit()?;
+        drop(_held);
+        drop(_writer);
+        // The lock just released is not fair: yield so a waiting link write
+        // takes it before the next chunk asks.
+        std::thread::yield_now();
         #[cfg(test)]
         BETWEEN_CHUNKS.with(|hook| match hook.borrow_mut().as_mut() {
             Some(hook) => hook(store),
@@ -997,6 +1020,10 @@ pub fn rebuild_classes(
     }
     if first && !diff.abstracts.is_empty() {
         // No subject to visit: the rewrite still runs, in a transaction of its own.
+        let _writer = writer
+            .lock()
+            .map_err(|_| Error::msg("SPARQL store writer lock poisoned"))?;
+        let _held = super::SetWhileHeld::new(rebuild_writer);
         let mut tx = store.start_transaction()?;
         rewrite_abstract_rows(&mut tx, rules, diff)?;
         tx.commit()?;
