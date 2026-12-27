@@ -102,10 +102,11 @@ pub trait OrderingStrategy: Send + Sync {
     /// caller wanting add-if-missing has to check membership itself.
     ///
     /// That single entry is not a complete move. The neighbour that followed
-    /// the item still points at it, and the two entries cycle, so a walk
-    /// from the head reaches nothing. A caller moving an item that already
-    /// has an entry has to diff the whole order and write every entry that
-    /// changes.
+    /// the item still points at it, and the entries then close a loop with
+    /// the tail of the old chain. The reader breaks the loop, but to its own
+    /// order, not to the one a move to the end means: a caller moving an item
+    /// that already has an entry has to diff the whole order and write every
+    /// entry that changes.
     fn generate_append(
         &self,
         item_uri: &str,

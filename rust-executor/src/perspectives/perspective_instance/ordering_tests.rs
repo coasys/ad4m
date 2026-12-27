@@ -339,6 +339,79 @@ async fn collection_setter_beats_an_ordering_entry_stamped_ahead_of_the_clock() 
     assert_valid_order(&perspective, parent, &["we://b", "we://a"]).await;
 }
 
+/// Two agents moving already-placed members at the same time can merge
+/// into entries whose winners loop, and a loop is never reachable from
+/// the head. The planted entries cycle `a→c→b→a`; `a` carries the lowest
+/// (pid, item), so it opens the broken run and the read is `[a, b, c]`
+/// (the members' link timestamps read `[b, c, a]`, so a tail fallback
+/// would show). A setter restating that read has to leave a plain chain:
+/// `a`'s pointer leapt forward, so it is restated onto the head.
+#[tokio::test]
+async fn a_stored_cycle_reads_one_order_and_the_next_save_repairs_it() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/cycle";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let signer = TestSigner::generate();
+    let base_at = chrono::Utc::now();
+    for (child, offset_ms) in [("we://a", 2i64), ("we://b", 0), ("we://c", 1)] {
+        let at = base_at + chrono::Duration::milliseconds(offset_ms);
+        store_counted_link(&perspective, &signer, parent, "we://children", child, at);
+    }
+    for (item, after, pid_ms) in [
+        ("we://a", "we://c", 1_001u64),
+        ("we://c", "we://b", 1_002u64),
+        ("we://b", "we://a", 1_003u64),
+    ] {
+        let planted = crate::perspectives::ordering::OrderingEntry {
+            predicate: "we://children".to_string(),
+            item: item.to_string(),
+            pid: crate::perspectives::ordering::make_pid(pid_ms, 0, "did:test"),
+            after: Some(after.to_string()),
+            position: None,
+        };
+        let target = crate::perspectives::ordering::encode_ordering_entry(&planted)
+            .expect("encode planted entry");
+        perspective
+            .add_link(
+                Link {
+                    source: parent.to_string(),
+                    predicate: Some(
+                        crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                    ),
+                    target,
+                },
+                LinkStatus::Shared,
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect("plant ordering entry");
+    }
+
+    assert_eq!(
+        read_ordered_children(&perspective, parent).await,
+        vec!["we://a", "we://b", "we://c"],
+        "the loop breaks at `a`, its lowest (pid, item) entry",
+    );
+
+    perspective
+        .update_subject_raw(
+            SubjectClassOption {
+                class_name: Some("Parent".to_string()),
+                query: None,
+            },
+            parent.to_string(),
+            serde_json::json!({ "children": ["we://a", "we://b", "we://c"] }),
+            None,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .expect("collectionSetter restate");
+
+    assert_valid_order(&perspective, parent, &["we://a", "we://b", "we://c"]).await;
+}
+
 /// A raw member has no ordering entry. `add*` after it must put that
 /// member on the chain from the head, then the new members, or the new
 /// entries hang off an address the head cannot reach and a read falls
