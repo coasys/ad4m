@@ -1002,6 +1002,9 @@ jobs:
       - restore_binaries
       - run:
           name: Publish the executor on this host
+          # zstd -19 prints nothing while it packs, and on a busy host that takes longer than
+          # CircleCI's default limit of 10 minutes without output.
+          no_output_timeout: 30m
           command: |
             set -euo pipefail
             root="${EXECUTOR_PUBLISH_DIR:-/mnt/hdd/executor-artifacts}"
