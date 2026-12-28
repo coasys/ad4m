@@ -1,7 +1,7 @@
 import {ApiClient, CallOptions } from '../apiClient'
 import { Perspective, PerspectiveExpression } from "../perspectives/Perspective"
 import { RuntimeInfo, SentMessage, NotificationInput, NotificationUpdate, Notification, ImportResult, UserStatistics } from "./RuntimeTypes"
-import type { HostRate, LogFilter, PayoutConfig, PayoutLogEntry, PayoutLogParams, PayoutStatus, SetPayoutConfigParams, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
+import type { HostRate, LogFilter, PayoutConfig, PayoutExpected, PayoutLogEntry, PayoutLogParams, PayoutStatus, SetPayoutConfigParams, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
 import { LanguageMeta } from "../language/LanguageMeta"
 import type { JsonValue } from "../generated/api/serde_json/JsonValue"
 import type { SfuStatus } from "../generated/api/SfuStatus"
@@ -302,9 +302,12 @@ export class RuntimeClient {
         return this.#apiClient.call('hosting.payoutLog', params)
     }
 
-    /** Pays out now, ignoring the threshold and the cap. Needs the admin credential. */
-    async hostingPayoutNow(): Promise<PayoutLogEntry> {
-        return this.#apiClient.call('hosting.payoutNow', {})
+    /** Pays out now, ignoring the threshold and the cap. `expected` is what the operator
+     *  approved — the `address` and `keepBalance` a `hostingPayoutConfig()` read showed:
+     *  a payout config that no longer matches them is refused (409, `data.kind`
+     *  `payout-config-changed`) instead of paying. Needs the admin credential. */
+    async hostingPayoutNow(expected?: PayoutExpected): Promise<PayoutLogEntry> {
+        return this.#apiClient.call('hosting.payoutNow', expected === undefined ? {} : { expected })
     }
 
     /** Returns the proposal hash of the transfer. */

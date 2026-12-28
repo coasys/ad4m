@@ -360,16 +360,38 @@ async fn get_payout_log(params: Value, _ctx: Arc<RequestContext>) -> Result<Valu
     Ok(serde_json::to_value(page)?)
 }
 
-async fn payout_now(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn payout_now(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     super::runtime_ws::require_admin_credential(&ctx)?;
+    let body: payout::PayoutNowParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let expected = body
+        .expected
+        .map(payout::PayoutExpected::checked)
+        .transpose()
+        .map_err(WsRpcError::bad_request)?;
     let config = payout::load_config(&DbStore).map_err(WsRpcError::internal)?;
     if config.address.is_none() {
         return Err(WsRpcError::bad_request("Set a payout address first."));
     }
-    let entry = payout::pay_now(config)
+    let entry = payout::pay_now(config, expected)
         .await
-        .map_err(WsRpcError::internal)?;
+        .map_err(pay_now_err)?;
     Ok(serde_json::to_value(entry)?)
+}
+
+/// A stale `expected` is a 409 whose `data` names both sides: a client reads `data.kind`,
+/// never the message. Every other outcome is the plain 500 the call always answered.
+fn pay_now_err(e: payout::PayNowError) -> WsRpcError {
+    match e {
+        payout::PayNowError::ExpectedMismatch { expected, actual } => {
+            WsRpcError::conflict(payout::SETTINGS_CHANGED).with_data(serde_json::json!({
+                "kind": "payout-config-changed",
+                "expected": expected,
+                "actual": actual,
+            }))
+        }
+        payout::PayNowError::Failed(message) => WsRpcError::internal(message),
+    }
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
@@ -418,7 +440,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     )
     .read()
     .guard(Guard::Operator);
-    map.method::<NoParams, payout::PayoutLogEntry>("hosting.payoutNow", payout_now)
+    map.method::<payout::PayoutNowParams, payout::PayoutLogEntry>("hosting.payoutNow", payout_now)
         .long()
         .local_only()
         .guard(Guard::Operator);
@@ -1257,5 +1279,80 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, 400);
         assert_eq!(err.message, plain);
+    }
+
+    /// `expected` is optional, but checked when present: a partial or malformed one is a
+    /// bad request, never an unchecked payout. A well-formed call gets past the params:
+    /// what fails it here is the executor (no configured address, no wallet), not the
+    /// request.
+    #[tokio::test]
+    async fn payout_now_checks_expected() {
+        let call = |params: Value| {
+            let ctx = Arc::new(RequestContext::operator_for_test());
+            async move {
+                crate::api::ws_handler::build_handler_map()
+                    .dispatch("hosting.payoutNow", params, ctx)
+                    .await
+            }
+        };
+        for params in [
+            json!({"expected": null}),
+            json!({"expected": "x"}),
+            json!({"expected": {}}),
+            json!({"expected": {"keepBalance": "0.5"}}), // `address` is required too
+            json!({"expected": {"address": "uhCAkA"}}),  // so is `keepBalance`
+            json!({"expected": {"address": "uhCAkA", "keepBalance": "0.5", "minAmount": "9"}}),
+            json!({"expectd": {"address": "uhCAkA", "keepBalance": "0.5"}}),
+        ] {
+            let e = call(params.clone()).await.expect_err("a bad request");
+            assert_eq!(e.code, 400, "{params}: {}", e.message);
+            assert!(
+                e.message.contains("Invalid params"),
+                "{params}: {}",
+                e.message
+            );
+        }
+        // A reserve that is not a decimal is a bad request, not an unchecked payout.
+        let e = call(json!({"expected": {"address": "uhCAkA", "keepBalance": "abc"}}))
+            .await
+            .expect_err("a bad request");
+        assert_eq!(e.code, 400);
+        for params in [
+            json!({}),
+            json!({"expected": {"address": "uhCAkA", "keepBalance": "0.5"}}),
+        ] {
+            let e = call(params.clone())
+                .await
+                .expect_err("the executor refuses first");
+            assert!(
+                !e.message.contains("Invalid params"),
+                "{params}: {}",
+                e.message
+            );
+        }
+    }
+
+    /// The refusal a stale `expected` earns is typed, not a message to match: a 409 whose
+    /// `data` names the approved values and the config the executor holds now.
+    #[test]
+    fn an_expected_mismatch_is_a_typed_409() {
+        let expected = payout::PayoutExpected {
+            address: "uhCAkA".into(),
+            keep_balance: "0.5".into(),
+        };
+        let actual = payout::PayoutConfig::default();
+        let e = pay_now_err(payout::PayNowError::ExpectedMismatch {
+            expected: expected.clone(),
+            actual: actual.clone(),
+        });
+        assert_eq!(e.code, 409);
+        let data = e.data.expect("the refusal carries data");
+        assert_eq!(data["kind"], "payout-config-changed");
+        assert_eq!(data["expected"]["address"], expected.address);
+        assert_eq!(data["expected"]["keepBalance"], expected.keep_balance);
+        assert_eq!(data["actual"]["keepBalance"], actual.keep_balance);
+        assert!(pay_now_err(payout::PayNowError::Failed("x".into()))
+            .data
+            .is_none());
     }
 }

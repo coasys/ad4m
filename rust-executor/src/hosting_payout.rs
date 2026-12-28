@@ -269,6 +269,53 @@ pub struct SetPayoutConfigParams {
     pub max_amount: Option<String>,
 }
 
+/// `hosting.payoutNow` params: `expected` binds the payout to what the operator approved.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct PayoutNowParams {
+    /// The `PayoutConfig` values the operator saw: absent or a full object — `null` is a bad
+    /// request, not "no check".
+    #[serde(default, deserialize_with = "payout_expected")]
+    #[ts(optional)]
+    pub expected: Option<PayoutExpected>,
+}
+
+/// `expected`: absent or complete; an explicit `null` never reads as "no check".
+fn payout_expected<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<PayoutExpected>, D::Error> {
+    PayoutExpected::deserialize(d).map(Some)
+}
+
+/// The payout settings the operator approved: where the payout goes and how much stays.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct PayoutExpected {
+    /// The `PayoutConfig::address` the operator saw.
+    pub address: String,
+    /// The `PayoutConfig::keep_balance` the operator saw, compared as an amount.
+    pub keep_balance: String,
+}
+
+impl PayoutExpected {
+    /// `keepBalance` must be a decimal, as every amount in the config: a bad one is a bad
+    /// request, not a mismatch.
+    pub fn checked(self) -> Result<Self, String> {
+        check_amount("expected.keepBalance", &self.keep_balance)?;
+        Ok(self)
+    }
+
+    /// Whether `config` still holds the approved address and reserve. The reserve compares
+    /// as an amount (`Hf::parse`): another spelling of the same number matches, one the
+    /// parser cannot read does not.
+    pub fn matches(&self, config: &PayoutConfig) -> bool {
+        config.address.as_deref() == Some(self.address.trim())
+            && Hf::parse(&config.keep_balance) == Hf::parse(&self.keep_balance)
+    }
+}
+
 pub fn parse_time(s: &str) -> Option<NaiveTime> {
     NaiveTime::parse_from_str(s.trim(), "%H:%M").ok()
 }
@@ -879,38 +926,91 @@ fn record(state: &mut PayoutState, entry: &PayoutLogEntry, now: DateTime<Utc>) {
     }
 }
 
+/// The refusal a settings change earns, approved (`expected`) or in-flight (`asked`).
+pub const SETTINGS_CHANGED: &str = "The payout settings changed. Check them and pay out again.";
+
 /// What the owner saw when asking for a manual payout.
 pub struct Asked {
     pub config: PayoutConfig,
     pub network: Network,
+    /// The settings the operator approved (`hosting.payoutNow`'s `expected`). `None` for a
+    /// caller that named none: `config` is the anchor then, as it always was.
+    pub expected: Option<PayoutExpected>,
 }
 
-/// Runs one manual payout under [`PAYOUT_LOCK`]. A change of the address, the reserve or the
-/// wallet since the owner `asked`, while this waited for the lock, refuses the payout.
+/// Why `hosting.payoutNow` did not pay.
+#[derive(Debug)]
+pub enum PayNowError {
+    /// The `expected` the call carried differs from the config under the lock: refused
+    /// before anything was sent, with both sides kept for the reply's `data`.
+    ExpectedMismatch {
+        expected: PayoutExpected,
+        actual: PayoutConfig,
+    },
+    /// Every other refusal or failure, as a message — what the call always answered.
+    Failed(String),
+}
+
+/// Runs one manual payout under [`PAYOUT_LOCK`]. A changed wallet since the owner `asked`,
+/// while this waited for the lock, refuses the payout, and — without `expected` — a change
+/// of the address or the reserve does too. With one, `expected` is the anchor instead: the
+/// payout runs only while the config under the lock still holds the address and the
+/// reserve the operator approved.
 pub async fn run_manual_payout(
     store: &dyn Store,
     wallet: &dyn Wallet,
     asked: Asked,
     now: DateTime<Utc>,
-) -> Result<PayoutLogEntry, String> {
+) -> Result<PayoutLogEntry, PayNowError> {
     let _guard = PAYOUT_LOCK.lock().await;
-    recover(store, wallet, now)?;
-    let config = load_config(store)?;
-    if config.address != asked.config.address || config.keep_balance != asked.config.keep_balance {
-        return Err("The payout settings changed. Check them and pay out again.".into());
+    recover(store, wallet, now).map_err(PayNowError::Failed)?;
+    let config = load_config(store).map_err(PayNowError::Failed)?;
+    match &asked.expected {
+        // The approved address and reserve are the anchor: the config under the lock must
+        // still hold them.
+        Some(expected) => {
+            if !expected.matches(&config) {
+                return Err(PayNowError::ExpectedMismatch {
+                    expected: expected.clone(),
+                    actual: config,
+                });
+            }
+        }
+        // No anchor named: the config at the call is, as it always was.
+        None => {
+            if config.address != asked.config.address
+                || config.keep_balance != asked.config.keep_balance
+            {
+                return Err(PayNowError::Failed(SETTINGS_CHANGED.into()));
+            }
+        }
     }
     let run = Run::Manual(asked.network);
-    run_payout_locked(store, wallet, run, now).await
+    run_payout_locked(store, wallet, run, now)
+        .await
+        .map_err(PayNowError::Failed)
 }
 
 /// `hosting.payoutNow`: one manual payout. It runs in its own task, so it holds the lock to its
-/// end when the caller goes away.
-pub async fn pay_now(config: PayoutConfig) -> Result<PayoutLogEntry, String> {
-    let network = Some(running_wallet().await.map_err(|e| e.to_string())?);
-    let asked = Asked { config, network };
+/// end when the caller goes away. `expected` is the address and the reserve the operator
+/// approved; a config that no longer holds them is refused before anything is sent.
+pub async fn pay_now(
+    config: PayoutConfig,
+    expected: Option<PayoutExpected>,
+) -> Result<PayoutLogEntry, PayNowError> {
+    let network = Some(
+        running_wallet()
+            .await
+            .map_err(|e| PayNowError::Failed(e.to_string()))?,
+    );
+    let asked = Asked {
+        config,
+        network,
+        expected,
+    };
     tokio::spawn(async move { run_manual_payout(&DbStore, &UnytWallet, asked, Utc::now()).await })
         .await
-        .map_err(|e| format!("the payout task ended: {e}"))?
+        .map_err(|e| PayNowError::Failed(format!("the payout task ended: {e}")))?
 }
 
 async fn running_wallet() -> Result<holochain::prelude::CellId, deno_core::anyhow::Error> {

@@ -245,3 +245,5 @@ export type { PayoutLogParams } from "./PayoutLogParams";
 export type { PayoutOutcome } from "./PayoutOutcome";
 export type { PayoutTrigger } from "./PayoutTrigger";
 export type { PayoutInFlight } from "./PayoutInFlight";
+export type { PayoutExpected } from "./PayoutExpected";
+export type { PayoutNowParams } from "./PayoutNowParams";

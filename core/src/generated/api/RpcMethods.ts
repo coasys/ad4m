@@ -160,6 +160,7 @@ import type { OverlayView } from "./OverlayView";
 import type { PayoutConfig } from "./PayoutConfig";
 import type { PayoutLogEntry } from "./PayoutLogEntry";
 import type { PayoutLogParams } from "./PayoutLogParams";
+import type { PayoutNowParams } from "./PayoutNowParams";
 import type { PayoutStatus } from "./PayoutStatus";
 import type { PermitCapabilityRequest } from "./PermitCapabilityRequest";
 import type { PerspectiveAddAutoProcessorParams } from "./PerspectiveAddAutoProcessorParams";
@@ -398,7 +399,7 @@ export interface RpcMethods {
   "hosting.info": { params: Record<string, never>; result: HostingInfoResult };
   "hosting.payoutConfig": { params: Record<string, never>; result: PayoutConfig };
   "hosting.payoutLog": { params: PayoutLogParams; result: Array<PayoutLogEntry> };
-  "hosting.payoutNow": { params: Record<string, never>; result: PayoutLogEntry };
+  "hosting.payoutNow": { params: PayoutNowParams; result: PayoutLogEntry };
   "hosting.payoutStatus": { params: Record<string, never>; result: PayoutStatus };
   "hosting.requestPayment": { params: RequestPaymentRequest; result: HostingRequestPaymentResult };
   "hosting.setHotWallet": { params: SetHotWalletAddressRequest; result: boolean };

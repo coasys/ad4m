@@ -113,10 +113,11 @@ async fn manual(
     store: &dyn Store,
     wallet: &dyn Wallet,
     now: DateTime<Utc>,
-) -> Result<PayoutLogEntry, String> {
+) -> Result<PayoutLogEntry, PayNowError> {
     let asked = Asked {
-        config: load_config(store)?,
-        network: wallet.funds().await?.network,
+        config: load_config(store).map_err(PayNowError::Failed)?,
+        network: wallet.funds().await.map_err(PayNowError::Failed)?.network,
+        expected: None,
     };
     run_manual_payout(store, wallet, asked, now).await
 }
@@ -906,6 +907,7 @@ async fn a_manual_payout_with_old_settings_is_refused() {
     let asked = Asked {
         config: load_config(&store).unwrap(),
         network: None,
+        expected: None,
     };
     let change = SetPayoutConfigParams {
         address: Some("uhCAkOther".into()),
@@ -916,6 +918,106 @@ async fn a_manual_payout_with_old_settings_is_refused() {
         .await
         .is_err());
     assert!(wallet.sent().is_empty());
+}
+
+/// `expected` names the address and the reserve the operator approved. A config that no
+/// longer holds them refuses the payout before anything is sent: the refusal is typed
+/// ([`PayNowError::ExpectedMismatch`]), and config, state and log stay as an ordinary
+/// refusal leaves them.
+#[tokio::test]
+async fn a_manual_payout_with_stale_expected_is_refused() {
+    let now = at("2026-12-18T10:00:00Z");
+    for expected in [
+        // The address moved.
+        PayoutExpected {
+            address: "uhCAkSeen".into(),
+            keep_balance: "0.5".into(),
+        },
+        // Only the reserve did.
+        PayoutExpected {
+            address: ADDR.into(),
+            keep_balance: "2".into(),
+        },
+    ] {
+        let store = MemStore::default();
+        armed(&store, now);
+        let config = load_config(&store).unwrap();
+        let state = load_state(&store).unwrap();
+        let wallet = FakeWallet::with_balance("10");
+        let asked = Asked {
+            config: config.clone(),
+            network: None,
+            expected: Some(expected),
+        };
+        let e = run_manual_payout(&store, &wallet, asked, now)
+            .await
+            .expect_err("a stale expected is refused");
+        assert!(
+            matches!(e, PayNowError::ExpectedMismatch { ref actual, .. } if *actual == config),
+            "{e:?}"
+        );
+        assert!(wallet.sent().is_empty());
+        assert!(load_log(&store).unwrap().is_empty());
+        assert_eq!(load_config(&store).unwrap(), config);
+        assert_eq!(load_state(&store).unwrap(), state);
+    }
+}
+
+/// The reserve compares as an amount, not as text: `0.50` is the `0.5` the config holds, so
+/// the call pays. `expected` is also the stronger anchor — with one, a config that changed
+/// while the call waited still pays when it holds the approved values (`asked.config` is
+/// only the anchor of a call that names no `expected`).
+#[tokio::test]
+async fn a_manual_payout_with_matching_expected_pays() {
+    let now = at("2026-12-18T10:00:00Z");
+    let store = MemStore::default();
+    armed(&store, now);
+    let wallet = FakeWallet::with_balance("10");
+    let asked = Asked {
+        config: PayoutConfig {
+            // What the call loaded before it waited: no longer the truth, and no anchor.
+            keep_balance: "2".into(),
+            ..load_config(&store).unwrap()
+        },
+        network: None,
+        expected: Some(PayoutExpected {
+            address: ADDR.into(),
+            keep_balance: "0.50".into(),
+        }),
+    };
+    let e = run_manual_payout(&store, &wallet, asked, now)
+        .await
+        .unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Sent);
+    assert_eq!(wallet.sent().len(), 1);
+}
+
+/// `expected.keepBalance` reads with the decimal parser every amount in the config does: a
+/// value it cannot read is not "the same number", so it mismatches instead of paying.
+#[test]
+fn expected_matches_as_amounts() {
+    let config = PayoutConfig {
+        address: Some(ADDR.into()),
+        keep_balance: "0.5".into(),
+        ..Default::default()
+    };
+    let expected = |address: &str, keep_balance: &str| PayoutExpected {
+        address: address.into(),
+        keep_balance: keep_balance.into(),
+    };
+    for keep_balance in ["0.5", "0.50", ".5", " 0.5 "] {
+        assert!(
+            expected(ADDR, keep_balance).matches(&config),
+            "{keep_balance}"
+        );
+    }
+    for keep_balance in ["0.50001", "2", "abc", ""] {
+        assert!(
+            !expected(ADDR, keep_balance).matches(&config),
+            "{keep_balance}"
+        );
+    }
+    assert!(!expected("uhCAkOther", "0.5").matches(&config));
 }
 
 #[test]
@@ -991,6 +1093,7 @@ async fn a_manual_payout_asked_on_another_wallet_is_refused() {
     let asked = Asked {
         config,
         network: None,
+        expected: None,
     };
     let running = PAYOUT_LOCK.lock().await;
     let payout = run_manual_payout(&store, &wallet, asked, now);
