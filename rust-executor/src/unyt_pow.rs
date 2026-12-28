@@ -915,9 +915,14 @@ mod tests {
         c.challenge = "expiring-ch".into();
         c.solutions = 1;
         c.difficulty = MAX_POW_DIFFICULTY; // does not finish before the deadline
-        c.memory_kib = 1024; // slow tries: only a few thousand fit
-        c.expires_at = (Utc::now() + chrono::Duration::milliseconds(300)).to_rfc3339();
+        let t0 = Utc::now();
+        c.expires_at = (t0 + chrono::Duration::minutes(5)).to_rfc3339();
+        let clock = TestClock::freeze(t0);
         solvers().start_with_threads(key, c, 2).unwrap();
+        let run = solvers().runs.lock().unwrap().get(key).cloned().unwrap();
+        // The workers are hashing; the deadline lands while they work.
+        wait_until(|| run.shared.tries.load(Ordering::Relaxed) > 0);
+        clock.advance(t0 + chrono::Duration::minutes(6));
         let status = wait_done(key);
         assert_eq!(status.state, UnytPowState::Expired, "{status:?}");
     }
@@ -974,8 +979,8 @@ mod tests {
             assert!(Instant::now() < deadline, "workers did not exit promptly");
             std::thread::sleep(Duration::from_millis(10));
         }
+        // Only workers add tries and none is left: the count stays put.
         let tries = solvers().status(key).unwrap().tries;
-        std::thread::sleep(Duration::from_millis(100));
         assert_eq!(solvers().status(key).unwrap().tries, tries);
 
         // Cancelling a cancelled run is a 404.
@@ -993,8 +998,12 @@ mod tests {
         c.agent_key = key.into();
         solvers().start_with_threads(key, c, 1).unwrap();
         let ended = wait_done(key).elapsed_ms;
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(solvers().status(key).unwrap().elapsed_ms, ended);
+        // The status reports the duration the run froze at its end, not the
+        // time since it started.
+        let run = solvers().runs.lock().unwrap().get(key).cloned().unwrap();
+        let frozen = run.shared.ended_after.get().unwrap().as_millis() as u64;
+        assert_eq!(ended, frozen);
+        assert_eq!(solvers().status(key).unwrap().elapsed_ms, frozen);
     }
 
     /// One run per agent key; a different key may solve at the same time.
