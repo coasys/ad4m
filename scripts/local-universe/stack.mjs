@@ -529,7 +529,9 @@ export async function startLinkServer(ctx) {
   }
   ensureNativeModule(server, 'better-sqlite3', 'link-server');
   const port = ctx.ports['link-server'];
-  const started = spawnService({ command: process.execPath, args: linkServerArgs({ entry, port, dir }), cwd: dir, log: logOf(ctx, 'link-server') });
+  // No operator interface: the command line sets none, and settings the shell exports are dropped.
+  const operator = { OPERATOR_PORT: undefined, OPERATOR_HOST: undefined, OPERATOR_TOKEN_FILE: undefined, OPERATOR_ORIGINS: undefined };
+  const started = spawnService({ command: process.execPath, args: linkServerArgs({ entry, port, dir }), cwd: dir, env: operator, log: logOf(ctx, 'link-server') });
   return launch(ctx, 'link-server', { port, started, health: `${url(port)}/health` });
 }
 

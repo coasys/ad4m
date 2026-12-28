@@ -28,7 +28,8 @@ The seed lists two known link languages, in this order:
 
 1. `server-link-language.js`: the build of `bootstrap-languages/server-link-language` for the `local`
    universe. It syncs a space through the link server of the universe (`linkServer` in `universes.json`,
-   `http://127.0.0.1:3456`), so two executors on the universe share a space. Its meta declares the template
+   `http://127.0.0.1:3456`), so two executors on the universe share a space when they also share the
+   neighbourhood and language stores ("Shared mode" below; the launcher sets it for its executors). Its meta declares the template
    parameters `SERVER_URL` and `UID`. WE offers a template with `SERVER_URL` first, and fills `SERVER_URL` from
    `runtime.info`.
 2. `link-language.js`: the plain-JS link language. It keeps links in one executor. It needs no link server,
@@ -38,8 +39,8 @@ The seed's language-language `BOOTSTRAP` table carries both, so a fresh executor
 
 `server-link-language.js` is a build output, not a hand-written file. `server-link-language.sources.json`
 records the SHA-256 of the build and of the files it is built from (`SERVER_LINK_SOURCES` in
-`languages.mjs`: `server-link-language`'s `index.ts`, `esbuild.ts`, `package.json` and `src/`, and
-`ad4m-ldk/js`'s `package.json` and `src/`). The seed script refuses to write or check the `local` seed
+`languages.mjs`: `server-link-language`'s `index.ts`, `esbuild.ts`, `package.json` and `src/`,
+`bootstrap-languages/universe-build.ts`, and `ad4m-ldk/js`'s `package.json` and `src/`). The seed script refuses to write or check the `local` seed
 when either hash differs, and when the bundle does not name the seed's link server. CI runs that check
 on every pull request (`deploy-scripts`). Rebuild it after you change one of those files or `linkServer`:
 

@@ -23,7 +23,7 @@ import { parseArgs as parseNodeArgs } from 'node:util';
 import { parsePortMove, skippedServices } from './args.mjs';
 import { freePort, until } from './processes.mjs';
 import { rpcCall } from './rpc.mjs';
-import { Custody, codeFor, findProgram, localCaptcha, readLinkServerRooms, readLog, scidOf, startExecutor, startUniverse, statusOf } from './stack.mjs';
+import { Custody, codeFor, findProgram, localCaptcha, readLinkServerRooms, readLog, readState, scidOf, startExecutor, startUniverse, statusOf } from './stack.mjs';
 
 const { values } = parseNodeArgs({
   options: {
@@ -52,15 +52,15 @@ async function freePorts(moved) {
     ports[name] ??= await freePort(taken);
   }
   const executorPort = await freePort(taken);
-  return { ports, executorPort, syncPorts: [await freePort(taken), await freePort(taken)] };
+  return { ports, executorPort };
 }
 
 const startEmail = (services, body) =>
   fetch(`${services['identity-services-worker'].url}/api/vouch/email/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
-/** The services are healthy and every started service shows `running`. */
+/** The services are healthy and every started service, the executors of the phases included, shows `running`. */
 async function checkHealth(universe) {
-  const health = await statusOf(universe.state);
+  const health = await statusOf(readState(universe.ctx.stateDir));
   const unhealthy = health.filter((s) => s.state !== 'running');
   if (unhealthy.length) throw new Error(`unhealthy: ${unhealthy.map((s) => `${s.name} (${s.state})`).join(', ')}`);
   return health.map((s) => `${s.name} ${s.url} ${s.state}`);
@@ -94,10 +94,12 @@ const SYNC_TIMEOUT = 90_000;
  * The two executors read the neighbourhood and the language from the universe's `shared` folder (see `writeLanguageSettings`),
  * which stands in for the stores two machines would reach.
  */
-async function syncPhase(universe, syncPorts) {
+async function syncPhase(universe) {
   const { ctx } = universe;
-  const a = await startExecutor(ctx, { name: 'executor-a', port: syncPorts[0], multiUser: false, holochain: false });
-  const b = await startExecutor(ctx, { name: 'executor-b', port: syncPorts[1], multiUser: false, holochain: false });
+  // Ports picked now, with the universe up: a port that a service holds is not free.
+  const taken = new Set();
+  const a = await startExecutor(ctx, { name: 'executor-a', port: await freePort(taken), multiUser: false, holochain: false });
+  const b = await startExecutor(ctx, { name: 'executor-b', port: await freePort(taken), multiUser: false, holochain: false });
   const call = (executor, method, params) => rpcCall(executor.url, executor.adminCredential, method, params, { timeout: 120_000 });
   const linksOf = (executor, uuid, source) => call(executor, 'perspective.queryLinks', { uuid, source });
   const waitForLink = (executor, uuid, link, what) =>
@@ -173,7 +175,6 @@ for (const mode of modes) {
       throw new Error('No ad4m-custody found. Set AD4M_CUSTODY or AD4M_TARGET_DIR, or build it: cargo build -p ad4m-custody.');
     }
     const planned = await freePorts(ports);
-    const { syncPorts } = planned;
     universe = await startUniverse({
       stateDir,
       captcha: mode,
@@ -185,7 +186,7 @@ for (const mode of modes) {
     });
     const outcome = mode === 'local' ? await captchaPhase(universe) : {};
     if (withIdentity) outcome.identity = await identityPhase(universe, mode);
-    if (!skip.includes('link-server')) outcome.sync = await syncPhase(universe, syncPorts);
+    if (!skip.includes('link-server')) outcome.sync = await syncPhase(universe);
     results.push({ captcha: mode, ...outcome, services: await checkHealth(universe) });
   } catch (error) {
     failure = error;

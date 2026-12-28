@@ -117,8 +117,9 @@ export function readLocalLanguages(dir = LOCAL_DIR) {
 export function localLanguageFields(dir = LOCAL_DIR) {
     const { addresses, bundles } = readLocalLanguages(dir);
     return {
-        // The server link language first: it syncs through the local link server, so two executors
-        // share a space. The plain-JS one keeps its links in one executor.
+        // The server link language first: it syncs through the local link server, so two executors that
+        // also share the neighbourhood and language stores (`storagePath`, see README) share a space. The
+        // plain-JS one keeps its links in one executor.
         knownLinkLanguages: [addresses.serverLinkLanguage, addresses.linkLanguage],
         directMessageLanguage: "",
         agentLanguage: addresses.agentLanguage,
