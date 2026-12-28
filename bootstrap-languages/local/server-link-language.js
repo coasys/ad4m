@@ -541,6 +541,7 @@ function wsUrl(config) {
 // src/auth.ts
 var _session = null;
 var _authInFlight = null;
+var _generation = 0;
 function parseJwtExpiryMs(token) {
   const parts = token.split(".");
   if (parts.length !== 3)
@@ -561,6 +562,7 @@ async function authenticate() {
   const config = getConfig();
   const agent = getAgent();
   const did = agent.did();
+  const generation = _generation;
   const challenge = await requestChallenge(config, did);
   if (typeof challenge !== "string" || !CHALLENGE_FORMAT.test(challenge)) {
     throw new Error("the link server's challenge is not 32 bytes of hex; not signing it");
@@ -568,7 +570,8 @@ async function authenticate() {
   const signature = agent.signStringHex(challenge);
   const token = await verifyChallenge(config, did, challenge, signature);
   const session = { token, expiresAt: parseJwtExpiryMs(token) };
-  _session = session;
+  if (generation === _generation)
+    _session = session;
   return session;
 }
 async function getValidToken(skewMs = 3e4) {
@@ -579,16 +582,19 @@ async function getValidToken(skewMs = 3e4) {
     const session2 = await _authInFlight;
     return session2.token;
   }
-  _authInFlight = authenticate().finally(() => {
-    _authInFlight = null;
+  const login = authenticate().finally(() => {
+    if (_authInFlight === login)
+      _authInFlight = null;
   });
-  const session = await _authInFlight;
+  _authInFlight = login;
+  const session = await login;
   return session.token;
 }
 function invalidateSession() {
   _session = null;
 }
 function resetAuth() {
+  _generation++;
   _session = null;
   _authInFlight = null;
 }
@@ -3795,17 +3801,29 @@ async function sealBatch(diff, roomKey, keyVersion) {
     removed: await Promise.all(diff.removals.map(wireLinkHash))
   };
 }
+var isText = (value) => typeof value === "string";
+var isOptionalText = (value) => value === void 0 || value === null || isText(value);
+var LINK_STATUSES = [void 0, null, "SHARED", "LOCAL", "shared", "local"];
+function isLinkExpression(raw) {
+  const link = raw;
+  if (!link || typeof link !== "object" || !isText(link.author) || !link.author || !isText(link.timestamp))
+    return false;
+  const { data, proof } = link;
+  if (!data || typeof data !== "object" || Array.isArray(data) || !proof || typeof proof !== "object" || Array.isArray(proof))
+    return false;
+  const anchor = proof.anchor ?? 0;
+  return isOptionalText(data.source) && isOptionalText(data.target) && isOptionalText(data.predicate) && isText(proof.key) && isText(proof.signature) && Number.isSafeInteger(anchor) && anchor >= 0 && LINK_STATUSES.includes(link.status);
+}
 function batchLink(raw) {
-  const parsed = raw;
-  if (!parsed || typeof parsed !== "object" || !parsed.author || typeof parsed.timestamp !== "string" || !parsed.proof || typeof parsed.proof !== "object" || !parsed.data || typeof parsed.data !== "object") {
-    throw new Error("openBatch: a link in the batch is not {author, timestamp, proof, data}");
+  if (!isLinkExpression(raw)) {
+    throw new Error("openBatch: an item of the batch is not a link expression {author, timestamp, proof, data}");
   }
   return {
-    author: parsed.author,
-    timestamp: parsed.timestamp,
-    proof: parsed.proof,
-    ...statusField(parsed.status),
-    data: parsed.data
+    author: raw.author,
+    timestamp: raw.timestamp,
+    proof: raw.proof,
+    ...statusField(raw.status),
+    data: raw.data
   };
 }
 async function openBatch(batch, ring) {
@@ -4843,7 +4861,7 @@ var language = defineLanguage({
       getMyDid: () => myDid
     });
     try {
-      await authenticate();
+      await getValidToken();
       roomRole = await readRoomRole();
       await setupKeyRingCoalesced();
       await rotateIfAdminWithoutKey();
