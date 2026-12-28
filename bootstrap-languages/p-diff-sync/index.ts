@@ -21,7 +21,7 @@ import {
     languageSettings,
 } from "@coasys/ad4m-ldk";
 import { getOnlineAgents, singleFlight } from "./online-agents.ts";
-import { electionKey, isScribe as isLowestKey } from "./election.ts";
+import { refreshedKey, isScribe as isLowestKey } from "./election.ts";
 
 // =============================================================================
 // Module-level state
@@ -78,15 +78,16 @@ async function ensureDidLink(): Promise<void> {
     }
 }
 
-/** Reads the key the cell names for this agent; keeps the last key when the call fails. */
+/**
+ * Reads the key the cell names for this agent; keeps the last key when the call fails. `sync()`
+ * calls it once: `get_online_status` is one of the costlier zome calls of a tick.
+ */
 async function refreshKey(): Promise<void> {
-    try {
-        const status: any = await holochainCall(dnaRole, zomeName, "get_online_status", null);
-        myKey = electionKey(status?.did, myDid);
-    } catch (_) {
-        // The cell has no DID link yet (ensureDidLink has not run): the main agent's DID stands.
-        myKey = electionKey(myKey, myDid);
-    }
+    myKey = await refreshedKey(
+        () => holochainCall(dnaRole, zomeName, "get_online_status", null) as Promise<any>,
+        myKey,
+        myDid,
+    );
 }
 
 async function acquireRevision(): Promise<void> {
@@ -108,7 +109,6 @@ async function gossip(): Promise<void> {
     gossipRound++;
     const release = await syncMutex.acquire();
     try {
-        await refreshKey();
         try {
             const syncResult: any = await holochainCall(dnaRole, zomeName, "sync", myKey);
             if (syncResult) {

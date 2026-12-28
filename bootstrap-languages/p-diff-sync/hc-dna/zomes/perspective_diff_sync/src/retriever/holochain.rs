@@ -106,10 +106,17 @@ impl PerspectiveDiffRetreiver for HolochainRetreiver {
         pending: Vec<Hash>,
         timestamp: DateTime<Utc>,
     ) -> SocialContextResult<()> {
+        // Carry the status pointer. Before the first head exists the chain is short, so one
+        // scan finds a status set before it.
+        let status = match Self::current_revision()? {
+            Some(previous) => previous.status,
+            None => newest_private_record(6)?.map(|record| record.action_address().to_owned()),
+        };
         let hash_ref = LocalHashReference {
             hash,
             timestamp,
             pending,
+            status,
         };
         create_entry(EntryTypes::LocalHashReference(hash_ref.clone()))?;
         Ok(())

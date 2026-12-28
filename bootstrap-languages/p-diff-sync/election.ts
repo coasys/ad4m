@@ -23,3 +23,20 @@ export function isScribe(myKey: string, peerKeys: Iterable<string>): boolean {
     const all = [...new Set([...peerKeys, myKey])].sort();
     return all[0] === myKey;
 }
+
+/**
+ * The key after reading the cell's `get_online_status`: the DID it names, or `previous` (else
+ * `myDid`) when the read fails, as before the cell names a DID.
+ */
+export async function refreshedKey(
+    readStatus: () => Promise<{ did?: string | null } | null | undefined>,
+    previous: string,
+    myDid: string,
+): Promise<string> {
+    try {
+        const status = await readStatus();
+        return electionKey(status?.did, myDid);
+    } catch (_) {
+        return electionKey(previous, myDid);
+    }
+}

@@ -10,4 +10,5 @@ pub mod test_convergence;
 pub mod test_growth;
 pub mod test_render;
 pub mod test_revisions;
+pub mod test_status_lookup;
 pub mod test_telepresence;
