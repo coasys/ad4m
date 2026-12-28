@@ -29,12 +29,15 @@ fn no_relay() -> ApiError {
 
 impl Store {
     /// `POST /v1/turn`: the relay entries of the identity that signed `incoming`.
-    pub fn turn_grant(&self, incoming: &Incoming<'_>) -> Result<TurnGrant, ApiError> {
+    pub async fn turn_grant(&self, incoming: &Incoming<'_>) -> Result<TurnGrant, ApiError> {
         let urls = &self.settings.turn_urls;
         let secret = self.settings.turn_secret.as_ref().ok_or_else(no_relay)?;
         if urls.is_empty() {
             return Err(no_relay());
         }
+        // The vouching keys first, outside the database lock: after a restart the store knows the
+        // service's key only once it fetched it, and an unknown key must not read as "not vouched".
+        let vouch_keys = self.vouch_keys().await?;
         let mut conn = self.db.lock()?;
         let tx = SignedTx::begin(&mut conn)?;
         let now = self.now();
@@ -60,7 +63,7 @@ impl Store {
         limits::take_turn(&tx, &self.settings, scid, now)?;
         let did = did_of(scid);
         let vouched = vouch::stored_note(&tx, scid)?
-            .is_some_and(|note| vouch::note_vouches(&note, &did, &self.vouch_keys_known()));
+            .is_some_and(|note| vouch::note_vouches(&note, &did, &vouch_keys));
         let grant = if vouched {
             let (username, credential, expires_at) = turn_credential(
                 secret.0.as_bytes(),

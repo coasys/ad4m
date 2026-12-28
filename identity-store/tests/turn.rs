@@ -102,6 +102,17 @@ async fn an_identity_without_a_vouch_note_gets_an_empty_list_that_holds_for_a_wh
     assert_eq!(got.expires_at, t.now() + UNVOUCHED_ASK_AGAIN.as_secs());
 }
 
+/// A store that learns the vouching key from the service (no `VOUCH_KEYS`) fetches it after a
+/// restart before it decides, so a vouched identity still gets its relay on the first request.
+#[tokio::test]
+async fn a_restarted_store_fetches_the_vouching_key_before_it_decides() {
+    let (t, server) = world().await;
+    let alice = vouched(&t, &server, "alice").await;
+    let t = t.restarted_with(turn_settings(&server.url()));
+    let got = grant(&ask(&t, &alice, "d1", &alice.device_key(1)).await);
+    assert_eq!(got.ice_servers.len(), 1);
+}
+
 /// A note that does not verify under the keys the store trusts now is no vouch.
 #[tokio::test]
 async fn a_note_of_a_voucher_the_store_no_longer_trusts_gets_an_empty_list() {

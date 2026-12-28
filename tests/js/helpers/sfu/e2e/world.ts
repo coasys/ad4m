@@ -195,7 +195,9 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
         const old = executor!;
         await gracefulShutdown(old, `${spec.id} executor`);
         // The same arguments, without the init that would wipe its data.
-        executor = await spawnExecutor(old.spawnargs.slice(1), port, { env: spec.executorEnv });
+        executor = await spawnExecutor(old.spawnargs.slice(1), port, {
+          env: { ...spec.executorEnv, ...tenants?.executorEnv() },
+        });
         await admin.agent.unlock("passphrase", true);
       },
       stop,

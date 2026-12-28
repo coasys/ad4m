@@ -532,7 +532,9 @@ async fn post_request(
 }
 
 async fn turn(State(store): Shared, method: Method, uri: Uri, headers: HeaderMap) -> Answer {
-    ok(store.turn_grant(&incoming(&headers, &method, &uri, &[]))?)
+    ok(store
+        .turn_grant(&incoming(&headers, &method, &uri, &[]))
+        .await?)
 }
 
 async fn list_requests(
