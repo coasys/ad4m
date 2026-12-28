@@ -1690,6 +1690,12 @@ pub async fn get_ledger_for_cell(cell: holochain::prelude::CellId) -> Result<Jso
     call_zome_on_cell("get_ledger", None, false, Some(cell)).await
 }
 
+/// The network's global definition in force now, asked of `cell`. It holds the transfer fees.
+pub async fn global_definition_of(cell: holochain::prelude::CellId) -> Result<JsonValue, AnyError> {
+    let payload = Some(encode_payload(&())?);
+    call_zome_on_cell("get_current_global_definition", payload, false, Some(cell)).await
+}
+
 /// The symbol of HoloFuel in the network's global units.
 pub const HF_UNIT_SYMBOL: &str = "HF";
 
@@ -1722,6 +1728,17 @@ pub fn hf_unit_index(units: &JsonValue) -> Option<String> {
         let index = unit.get("index")?.as_u64()?;
         u8::try_from(index).ok().map(|i| i.to_string())
     })
+}
+
+/// The HF unit index of the live alliance cell's network, for reading a balance out of a
+/// `get_ledger` unit map.
+pub async fn live_hf_unit_index() -> Result<String, AnyError> {
+    hf_unit_index_of(&live_alliance_cell().await?).await
+}
+
+/// The HoloFuel unit index of the network `cell` is on.
+pub async fn hf_unit_index_of(cell: &holochain::prelude::CellId) -> Result<String, AnyError> {
+    resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await
 }
 
 /// The settings key of the cached HF unit index for the network with `dna_hash`.
@@ -1958,6 +1975,19 @@ pub async fn send_hot(
     amount_hot: &str,
     note: Option<&str>,
 ) -> Result<String, AnyError> {
+    send_hot_on(None, recipient_agent_key, amount_hot, note, None).await
+}
+
+/// [`send_hot`] on `cell` only: refused before anything is written when the wallet runs on
+/// another cell by then. `None` takes the cell that runs. `payout_id` is recorded with the
+/// proposal, so an interrupted host payout finds its own.
+pub async fn send_hot_on(
+    cell: Option<holochain::prelude::CellId>,
+    recipient_agent_key: &str,
+    amount_hot: &str,
+    note: Option<&str>,
+    payout_id: Option<&str>,
+) -> Result<String, AnyError> {
     if !is_positive_decimal_amount(amount_hot) {
         return Err(deno_core::anyhow::anyhow!(
             "amount must be a positive decimal number"
@@ -1966,26 +1996,39 @@ pub async fn send_hot(
     let recipient_agent_key = recipient_agent_key.to_string();
     let amount_hot = amount_hot.to_string();
     let note = note.map(str::to_string);
+    let payout_id = payout_id.map(str::to_string);
     service_owned(async move {
-        send_hot_inner(&recipient_agent_key, &amount_hot, note.as_deref()).await
+        send_hot_inner(
+            cell,
+            &recipient_agent_key,
+            &amount_hot,
+            note.as_deref(),
+            payout_id.as_deref(),
+        )
+        .await
     })
     .await
 }
 
 async fn send_hot_inner(
+    cell: Option<holochain::prelude::CellId>,
     recipient_agent_key: &str,
     amount_hot: &str,
     note: Option<&str>,
+    payout_id: Option<&str>,
 ) -> Result<String, AnyError> {
     // Negate the amount: negative = "I send to counterparty"
     let neg_amount = format!("-{}", amount_hot.trim_start_matches('-'));
     ensure_installed().await?;
-    let cell = live_alliance_cell().await?;
+    let cell = match cell {
+        Some(cell) => cell,
+        None => live_alliance_cell().await?,
+    };
     let proposal_hash = create_proposal(cell, &neg_amount, recipient_agent_key, note).await?;
 
     // Track in DB so the poller can auto-accept when commitment arrives
     crate::db_backend::db_backend()
-        .create_pending_send(recipient_agent_key, amount_hot, &proposal_hash)
+        .create_pending_send(recipient_agent_key, amount_hot, &proposal_hash, payout_id)
         .map_err(|e| anyhow::anyhow!("Failed to track pending send in DB: {}", e))?;
 
     info!(
@@ -5928,7 +5971,7 @@ mod tests {
         with_db(|db| db.create_payment_request("did:key:zPayer", "5", proposal)).unwrap();
         assert!(accept_with_hook(proposal, || {}).await);
         let send = "uhCkkproposal-send-pending";
-        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", send)).unwrap();
+        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", send, None)).unwrap();
         assert!(accept_with_hook(send, || {}).await);
     }
 
@@ -5944,10 +5987,10 @@ mod tests {
             db.create_payment_request("did:key:zPayer", "5", rejected)
                 .unwrap();
             db.reject_payment_request(rejected).unwrap();
-            db.create_pending_send("uhCAkrecipient", "1", completed_send)
+            db.create_pending_send("uhCAkrecipient", "1", completed_send, None)
                 .unwrap();
             db.complete_pending_send(completed_send).unwrap();
-            db.create_pending_send("uhCAkrecipient", "1", rejected_send)
+            db.create_pending_send("uhCAkrecipient", "1", rejected_send, None)
                 .unwrap();
             db.reject_pending_send(rejected_send).unwrap();
         });
@@ -5957,7 +6000,7 @@ mod tests {
         assert!(!auto_accept_commitment("uhCkkc", None, |_| async { Ok(String::new()) }).await);
         // Rejected between the read and the dispatch.
         let late = "uhCkkproposal-rejected-late";
-        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", late)).unwrap();
+        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", late, None)).unwrap();
         let dispatched = accept_with_hook(late, move || {
             with_db(|db| db.reject_pending_send(late)).unwrap();
         })

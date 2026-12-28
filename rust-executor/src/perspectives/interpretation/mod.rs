@@ -18,7 +18,8 @@
 //!      handles (`P1`) for ids (`existing_budget`); the steps below read the
 //!      full set.
 //!   3. Ask the configured LLM (`AIService::prompt` on the task registered by
-//!      `ensure_interpretation_task`), retrying the parse a few times because local
+//!      `ensure_interpretation_task`), retrying the parse a few times (each retry
+//!      names the parse error to the model) because local
 //!      models emit half-valid JSON (`retry_interpretation_parse` +
 //!      `parse_interpretation_response` -> `ProposedInstance`s). A parsed answer
 //!      with nothing in it, on a pass that had transcript items, is asked once
