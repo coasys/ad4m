@@ -4046,10 +4046,10 @@ async function commit(diff) {
   const version2 = keyRing2 ? latestKeyVersion(keyRing2) : 0;
   const key = keyRing2?.get(version2);
   if (!key) {
-    _commitNeedsKey = true;
+    noteKeylessCommit();
     throw new Error("commit: no room key to encrypt with yet");
   }
-  _commitNeedsKey = false;
+  clearKeylessCommit();
   seeRoomKeyVersion(version2);
   const sealed = await sealBatch(diff, key, version2);
   const post = () => withToken((token) => commitDiff(config, token, sealed));
@@ -4132,7 +4132,10 @@ async function pull() {
     console.warn(
       `[server-link-language] the room's head is below this member's cursor ${cursorSequence()}: the server lost entries; rendering the room again`
     );
-    await inOrder(async () => resetCursor());
+    await inOrder(async () => {
+      resetCursor();
+      _roomKeyVersion = null;
+    });
   }
   const { refreshKeyRing } = deps();
   if (refreshKeyRing && hasHeldEntries()) {
@@ -4153,6 +4156,12 @@ function seeHead(sequence) {
 var _lastPullAt = null;
 var _roomKeyVersion = null;
 var _commitNeedsKey = false;
+function noteKeylessCommit() {
+  _commitNeedsKey = true;
+}
+function clearKeylessCommit() {
+  _commitNeedsKey = false;
+}
 function seeRoomKeyVersion(version2) {
   if (Number.isSafeInteger(version2) && version2 > (_roomKeyVersion ?? 0))
     _roomKeyVersion = version2;
@@ -4706,6 +4715,7 @@ async function setupKeyRing() {
       return;
     }
     keyRingStatus = "ready";
+    clearKeylessCommit();
     const versions = openKeyVersions();
     logKeyRingRefresh(
       before,
@@ -4715,6 +4725,8 @@ async function setupKeyRing() {
     if (gen !== lifecycleGen)
       return;
     ({ status: keyRingStatus, ring: keyRing } = afterFailedKeyRead(keyRingStatus, keyRing));
+    if (keyRingStatus === "ready")
+      clearKeylessCommit();
     console.error(
       keyRingStatus === "ready" ? "[server-link-language] key ring refresh failed \u2014 keeping the key ring already loaded:" : "[server-link-language] failed to acquire/decrypt E2E key ring \u2014 commits wait until this resolves:",
       err
@@ -4929,12 +4941,14 @@ var language = defineLanguage({
         await setupKeyRingCoalesced();
       }
       if (keyRingStatus === "error") {
+        noteKeylessCommit();
         throw new Error(
           "server-link-language: cannot commit yet \u2014 this room's E2E key ring could not be acquired/decrypted. Retry once connectivity/auth recovers."
         );
       }
       await rotateIfAdminWithoutKey();
       if (keyRingStatus !== "ready") {
+        noteKeylessCommit();
         throw new Error(
           "server-link-language: cannot commit yet \u2014 this agent holds no room key it can open. The admin rotates one in, or a member holding one grants it when it is next online."
         );
