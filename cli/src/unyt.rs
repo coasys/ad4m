@@ -7,6 +7,7 @@
 //!
 //! Ported from the launcher's `ui/src/components/Hosting.tsx` and `Wallet.tsx`.
 
+use ad4m_client::ws_rpc::WsRpcClient;
 use ad4m_client::Ad4mClient;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Subcommand;
@@ -895,14 +896,24 @@ impl IndexClient {
         json_or_error(res, "me").await
     }
 
-    /// `POST /hosts/:id/request-membrane-proof {agent_key}`. Refuses an answer without the
+    /// `POST /hosts/:id/request-membrane-proof {agent_key}` — `pow` adds the
+    /// index's proof-of-work body `{challenge, nonces}`. Refuses an answer without the
     /// alliance role's proof (an index before the roles-shape fix answers `{membrane_proofs:{}}`).
-    pub async fn request_proof(&self, s: &HostSession, agent_key: &str) -> Result<Value> {
+    pub async fn request_proof(
+        &self,
+        s: &HostSession,
+        agent_key: &str,
+        pow: Option<&Value>,
+    ) -> Result<Value> {
+        let mut payload = json!({ "agent_key": agent_key });
+        if let Some(pow) = pow {
+            payload["pow"] = pow.clone();
+        }
         let res = self
             .http
             .post(self.url(&format!("/hosts/{}/request-membrane-proof", s.host_id)))
             .bearer_auth(&s.auth_token)
-            .json(&json!({ "agent_key": agent_key }))
+            .json(&payload)
             .send()
             .await?;
         let body = json_or_error(res, "request-membrane-proof").await?;
@@ -1029,13 +1040,18 @@ fn accept_beta_terms(terms: &BetaTerms, accept_flag: bool) -> Result<()> {
     Ok(())
 }
 
-async fn proof_for_key(
+async fn proof_for_key<P, PF>(
     index: &IndexClient,
     session: &HostSession,
     session_file: &Path,
     key: &str,
+    pow: P,
     progress: &(dyn Fn(&str) + Send + Sync),
-) -> Result<Value> {
+) -> Result<Value>
+where
+    P: FnMut(Value) -> PF,
+    PF: Future<Output = Result<Value>>,
+{
     let path = proof_path(session_file, session, key);
     match std::fs::read(&path) {
         Ok(bytes) => {
@@ -1067,7 +1083,8 @@ async fn proof_for_key(
         )
     })?;
     progress("Requesting a provision from the hosting index for this agent key...");
-    let provision = index.request_proof(session, key).await?;
+    let mut pow = pow;
+    let provision = request_provision(index, session, key, &mut pow, progress).await?;
     let saved = SavedProof {
         index: session.index.clone(),
         host_id: session.host_id.clone(),
@@ -1088,6 +1105,25 @@ async fn proof_for_key(
         path.display()
     ));
     Ok(provision)
+}
+
+/// `request-membrane-proof` with the proof of work the index may demand. A
+/// `pow_required`, `pow_expired` or `pow_unknown_challenge` refusal fetches a
+/// challenge and lets `pow` solve it — at most two challenges in all, so a
+/// puzzle that keeps dying cannot loop. A `pow_busy` refusal sends the same
+/// proof again after `Retry-After`, bounded. Every other refusal names its code.
+async fn request_provision<P, PF>(
+    index: &IndexClient,
+    session: &HostSession,
+    key: &str,
+    _pow: &mut P,
+    _progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<Value>
+where
+    P: FnMut(Value) -> PF,
+    PF: Future<Output = Result<Value>>,
+{
+    index.request_proof(session, key, None).await
 }
 
 /// CLI recovery for [`ProvisionNotSaved`]: print the only copy to stdout.
@@ -1121,13 +1157,15 @@ async fn require_verified(
 }
 
 /// Save the proof before handing it to the executor; installation failure keeps it for retry.
-/// `progress` receives each step as a line (the CLI prints to stderr, the TUI
-/// shows it in its status line). A proof that cannot be cached fails with a
+/// `pow` solves a challenge the index demands a proof of work for; `progress`
+/// receives each step as a line (the CLI prints to stderr, the TUI shows it in
+/// its status line). A proof that cannot be cached fails with a
 /// [`ProvisionNotSaved`] carrying the provision.
-pub async fn join_with<A, AF, J, JF>(
+pub async fn join_with<A, AF, J, JF, P, PF>(
     session_file: &Path,
     agent_key: A,
     join: J,
+    pow: P,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Value>
 where
@@ -1135,13 +1173,16 @@ where
     AF: Future<Output = Result<String>>,
     J: FnOnce(Value) -> JF,
     JF: Future<Output = Result<Value>>,
+    P: FnMut(Value) -> PF,
+    PF: Future<Output = Result<Value>>,
 {
     let session = load_session(session_file)?;
     let index = IndexClient::new(&session.index)?;
     require_verified(&index, &session, progress).await?;
     progress("Reading the executor Unyt agent key...");
     let key = agent_key().await?;
-    let provision = proof_for_key(&index, &session, session_file, &key, progress).await?;
+    let provision =
+        proof_for_key(&index, &session, session_file, &key, pow, progress).await?;
     progress("Submitting the provision to the executor for verification and installation...");
     join(provision).await
 }
@@ -1281,6 +1322,152 @@ async fn watch_pow(client: &Ad4mClient, agent_key: Option<&str>) -> Result<Value
     }
 }
 
+/// `runtime.unytPowStatus` for the executor's stored Unyt key (`null` when no run).
+async fn executor_pow_status(ws: &WsRpcClient) -> Result<Value> {
+    ws.call_value("runtime.unytPowStatus", json!({}))
+        .await
+        .context("the executor's proof-of-work status could not be read")
+}
+
+/// `runtime.unytPowStart` for `challenge`. A refusal says the solver runs on the
+/// executor machine and needs the admin credential.
+async fn executor_pow_start(ws: &WsRpcClient, challenge: Value) -> Result<Value> {
+    ws.call_value("runtime.unytPowStart", json!({ "challenge": challenge }))
+        .await
+        .map_err(|e| {
+            match e.downcast_ref::<ad4m_client::ws_rpc::RpcCallError>() {
+                Some(rpc) if rpc.code == 403 => e.context(
+                    "the executor refused the proof-of-work solve: it runs on the executor machine and needs the admin credential (--admin-credential <credential>)",
+                ),
+                _ => e.context("the executor's proof-of-work solve could not be started"),
+            }
+        })
+}
+
+/// The join's `pow`: run the executor's solve of `challenge` to its proof. A
+/// run already going or solved for this same challenge is used as it stands; a
+/// running one for another challenge is an error, not a second run.
+pub(crate) async fn executor_pow_solve(
+    ws: &WsRpcClient,
+    challenge: &Value,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<Value> {
+    executor_pow_solve_with(
+        || executor_pow_status(ws),
+        |c| executor_pow_start(ws, c),
+        challenge,
+        progress,
+    )
+    .await
+}
+
+/// [`executor_pow_solve`] with the two executor calls injected (tests).
+async fn executor_pow_solve_with<St, StF, P, PF>(
+    get_status: St,
+    start: P,
+    challenge: &Value,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<Value>
+where
+    St: Fn() -> StF,
+    StF: Future<Output = Result<Value>>,
+    P: FnOnce(Value) -> PF,
+    PF: Future<Output = Result<Value>>,
+{
+    let want = challenge.get("challenge").and_then(Value::as_str);
+    let run_for = |status: &Value| {
+        status.get("challenge").and_then(Value::as_str) == want
+            && status.get("challenge").is_some()
+    };
+    let mut status = get_status().await?;
+    if status.get("state").and_then(Value::as_str) == Some("running") && !run_for(&status) {
+        bail!(
+            "the executor is already solving a different pow challenge (`ad4m unyt pow-status` shows it, `ad4m unyt pow-cancel` stops it); run the join again once it ends"
+        );
+    }
+    // Null, a terminal run (it is replaced by a start) and a run for another
+    // challenge all take a start; only a running or solved run for this
+    // challenge is reused.
+    if !(run_for(&status)
+        && matches!(
+            status.get("state").and_then(Value::as_str),
+            Some("running" | "solved")
+        ))
+    {
+        progress("Starting the executor's proof-of-work solve on its worker threads...");
+        status = match start(challenge.clone()).await {
+            Ok(s) => s,
+            Err(e) => {
+                // A parallel start registered a run between the status read
+                // and this one: adopt it when it is this challenge's.
+                if e.downcast_ref::<ad4m_client::ws_rpc::RpcCallError>()
+                    .is_some_and(|r| r.code == 409)
+                {
+                    let now = get_status().await?;
+                    if run_for(&now) {
+                        now
+                    } else {
+                        return Err(e);
+                    }
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+    }
+    let mut announced = false;
+    loop {
+        let state = status.get("state").and_then(Value::as_str);
+        match state {
+            Some("solved") if run_for(&status) => {
+                return status
+                    .get("proof")
+                    .filter(|p| !p.is_null())
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow!("the executor's pow run solved without a proof")
+                    });
+            }
+            Some("running") if run_for(&status) => {
+                if !announced {
+                    progress(
+                        "Solving the index's proof of work on the executor — it can take minutes. Interrupting leaves the run going there: `ad4m unyt pow-status` shows it, `ad4m unyt join` uses the solved proof, `ad4m unyt pow-cancel` stops it.",
+                    );
+                    announced = true;
+                } else {
+                    progress(&format!(
+                        "solving the index's proof of work: {}/{} nonces, {} tries, {:.1}s",
+                        status["solutionsFound"],
+                        status["solutionsTotal"],
+                        status["tries"],
+                        status["elapsedMs"].as_f64().unwrap_or(0.0) / 1000.0
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                status = get_status().await?;
+            }
+            Some("running") => {
+                bail!("the executor's pow run changed to another challenge while this join waited")
+            }
+            Some("solved") => {
+                bail!("the executor's pow run for this challenge was replaced by another challenge's")
+            }
+            Some("cancelled") => bail!("the executor's proof-of-work run was cancelled"),
+            Some("expired") => {
+                bail!("the pow challenge expired before the executor finished solving it")
+            }
+            Some("failed") => bail!(
+                "the executor's proof-of-work run failed: {}",
+                status
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+            ),
+            _ => bail!("unexpected proof-of-work status: {status}"),
+        }
+    }
+}
+
 pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<()> {
     let path = session_path();
     let need_client = || {
@@ -1409,15 +1596,24 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
         }
         UnytFunctions::RequestProof { out } => {
             let s = load_session(&path)?;
-            let key: String = need_client()?
-                .ws()
-                .call("runtime.unytAgentKey", json!({}))
-                .await?;
+            let c = need_client()?;
+            let key: String = c.ws().call("runtime.unytAgentKey", json!({})).await?;
             let index = IndexClient::new(&s.index)?;
             require_verified(&index, &s, &eprint_progress).await?;
-            let provision = proof_for_key(&index, &s, &path, &key, &eprint_progress)
-                .await
-                .map_err(print_unsaved_provision)?;
+            let ws = c.ws().clone();
+            let provision = proof_for_key(
+                &index,
+                &s,
+                &path,
+                &key,
+                move |challenge: Value| {
+                    let ws = ws.clone();
+                    async move { executor_pow_solve(&ws, &challenge, &eprint_progress).await }
+                },
+                &eprint_progress,
+            )
+            .await
+            .map_err(print_unsaved_provision)?;
             let text = serde_json::to_string_pretty(&provision)?;
             if let Some(out) = out {
                 export_no_clobber(&out, &provision)?;
@@ -1429,6 +1625,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             replace,
         } => {
             let c = need_client()?;
+            let ws = c.ws().clone();
             let result = if let Some(file) = provision_file {
                 let provision: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
                 c.ws()
@@ -1452,6 +1649,12 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                                 json!({ "provision": provision, "replace": replace }),
                             )
                             .await
+                    },
+                    move |challenge: Value| {
+                        let ws = ws.clone();
+                        async move {
+                            executor_pow_solve(&ws, &challenge, &eprint_progress).await
+                        }
                     },
                     &eprint_progress,
                 )
@@ -2199,7 +2402,7 @@ mod tests {
         let s = session(&server);
         let got = IndexClient::new(&server.url())
             .unwrap()
-            .request_proof(&s, "uhCAkMe")
+            .request_proof(&s, "uhCAkMe", None)
             .await
             .unwrap();
         m.assert_async().await;
@@ -2217,7 +2420,7 @@ mod tests {
         let s = session(&server);
         let err = IndexClient::new(&server.url())
             .unwrap()
-            .request_proof(&s, "uhCAkMe")
+            .request_proof(&s, "uhCAkMe", None)
             .await
             .unwrap_err()
             .to_string();
@@ -2236,7 +2439,7 @@ mod tests {
         let s = session(&server);
         let err = IndexClient::new(&server.url())
             .unwrap()
-            .request_proof(&s, "uhCAkMe")
+            .request_proof(&s, "uhCAkMe", None)
             .await
             .unwrap_err()
             .to_string();
@@ -2270,6 +2473,7 @@ mod tests {
                 *seen2.lock().unwrap() = Some(p);
                 Ok(json!({ "dnaHash": "uhC0k" }))
             },
+            pow_must_not_run(),
             &|_| {},
         )
         .await
@@ -2284,6 +2488,7 @@ mod tests {
             &dir.path().join("missing.json"),
             || async { panic!("must not contact the executor") },
             |_| async { panic!("must not install") },
+            pow_must_not_run(),
             &|_| {},
         )
         .await
@@ -2336,6 +2541,7 @@ mod tests {
             &path,
             || async { panic!("must not request a key") },
             |_| async { panic!("must not install") },
+            pow_must_not_run(),
             &|_| {},
         )
         .await
@@ -2378,6 +2584,7 @@ mod tests {
                 assert_eq!(saved.provision, provision());
                 bail!("executor unavailable")
             },
+            pow_must_not_run(),
             &|_| {},
         )
         .await
@@ -2390,6 +2597,7 @@ mod tests {
                 assert_eq!(p, provision());
                 Ok(json!({"installed":true}))
             },
+            pow_must_not_run(),
             &|_| {},
         )
         .await
@@ -2431,7 +2639,7 @@ mod tests {
         .unwrap();
         let index = IndexClient::new(&s.index).unwrap();
         assert_eq!(
-            proof_for_key(&index, &s, &path, "key-b", &|_| {})
+            proof_for_key(&index, &s, &path, "key-b", pow_must_not_run(), &|_| {})
                 .await
                 .unwrap(),
             provision()
@@ -2449,7 +2657,7 @@ mod tests {
             proof_path(&path, &other, "key-b"),
         )
         .unwrap();
-        let err = proof_for_key(&index, &other, &path, "key-b", &|_| {})
+        let err = proof_for_key(&index, &other, &path, "key-b", pow_must_not_run(), &|_| {})
             .await
             .unwrap_err()
             .to_string();
@@ -2544,6 +2752,7 @@ mod tests {
             &path,
             || async { Ok("uhCAkMe".into()) },
             |_| async { panic!("must not install an uncached proof") },
+            pow_must_not_run(),
             &|m| lines.lock().unwrap().push(m.to_string()),
         )
         .await
@@ -3315,5 +3524,819 @@ mod tests {
         ] {
             given.preflight().unwrap();
         }
+    }
+
+    // ── The proof of work in the join ─────────────────────────────────────
+
+    /// A `pow` callback for joins that must not solve — calling it fails the join.
+    fn pow_must_not_run() -> impl FnMut(Value) -> std::future::Ready<Result<Value>> {
+        |_| std::future::ready(Err(anyhow!("the pow solver must not run")))
+    }
+
+    /// A `pow` callback that records each challenge it gets and solves it to
+    /// `{challenge: <id>, nonces: [7, 8]}`.
+    fn recording_pow(
+        asked: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) -> impl FnMut(Value) -> std::future::Ready<Result<Value>> {
+        move |challenge: Value| {
+            asked.lock().unwrap().push(challenge.clone());
+            let id = challenge["challenge"].clone();
+            std::future::ready(Ok(json!({ "challenge": id, "nonces": [7, 8] })))
+        }
+    }
+
+    /// A `pow-challenge` answer (`required: true`) the index issues for `key`.
+    fn required_pow_challenge(s: &HostSession, key: &str, id: &str) -> String {
+        json!({
+            "required": true,
+            "algorithm": "argon2id-v1",
+            "challenge": id,
+            "subject": format!("index-account:{}", s.host_id),
+            "agent_key": key,
+            "difficulty": 4,
+            "solutions": 2,
+            "memory_kib": 8,
+            "passes": 1,
+            "expires_at": "2999-01-01T00:00:00Z",
+        })
+        .to_string()
+    }
+
+    fn challenge_json(id: &str) -> Value {
+        json!({
+            "algorithm": "argon2id-v1",
+            "challenge": id,
+            "subject": "index-account:h1",
+            "agent_key": "uhCAkMe",
+            "difficulty": 4,
+            "solutions": 2,
+            "memory_kib": 8,
+            "passes": 1,
+            "expires_at": "2999-01-01T00:00:00Z",
+        })
+    }
+
+    /// A `unytPowStatus` body: the run `unytPowStart` reports.
+    fn pow_run_status(id: &str, state: &str) -> Value {
+        json!({
+            "state": state,
+            "agentKey": "uhCAkMe",
+            "challenge": id,
+            "solutionsFound": 1,
+            "solutionsTotal": 2,
+            "tries": 50,
+            "threads": 1,
+            "startedAt": "2999-01-01T00:00:00Z",
+            "elapsedMs": 100,
+        })
+    }
+
+    fn pow_solved_status(id: &str) -> Value {
+        let mut status = pow_run_status(id, "solved");
+        status["solutionsFound"] = json!(2);
+        status["proof"] = json!({ "challenge": id, "nonces": [7, 8] });
+        status
+    }
+
+    /// `executor_pow_solve_with`'s status call: pops one canned answer per call —
+    /// an exhausted queue fails instead of hanging a poll loop.
+    fn canned_statuses(
+        statuses: Vec<Result<Value>>,
+    ) -> impl Fn() -> std::future::Ready<Result<Value>> {
+        let statuses = std::sync::Mutex::new(std::collections::VecDeque::from(statuses));
+        move || {
+            let next = statuses.lock().unwrap().pop_front().expect("a canned status");
+            std::future::ready(next)
+        }
+    }
+
+    #[tokio::test]
+    async fn join_solves_the_index_pow_and_sends_it_with_the_proof_request() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        // The bare request is refused; the one carrying the proof gets the provision.
+        let bare = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkMe" })))
+            .with_status(403)
+            .with_body(r#"{"error":"A proof of work is required.","code":"pow_required"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let challenge = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkMe" })))
+            .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-1"))
+            .expect(1)
+            .create_async()
+            .await;
+        let with_pow = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "agent_key": "uhCAkMe",
+                "pow": { "challenge": "ch-1", "nonces": [7, 8] }
+            })))
+            .with_body(provision().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let out = join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |p| async move {
+                assert_eq!(p, provision());
+                Ok(json!({"installed": true}))
+            },
+            recording_pow(asked.clone()),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, json!({"installed": true}));
+        bare.assert_async().await;
+        challenge.assert_async().await;
+        with_pow.assert_async().await;
+        // The solver got the challenge body, not the index's `required` envelope.
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["challenge"], "ch-1");
+        assert!(asked[0].get("required").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_join_on_an_index_without_pow_never_asks_for_one() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkMe" })))
+            .with_body(provision().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let challenge = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .expect(0)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |_| async { Ok(json!({"installed": true})) },
+            pow_must_not_run(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        challenge.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_busy_index_gets_the_same_proof_again_after_retry_after() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkMe" })))
+            .with_status(403)
+            .with_body(r#"{"error":"A proof of work is required.","code":"pow_required"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-1"))
+            .expect(1)
+            .create_async()
+            .await;
+        let pow_body = mockito::Matcher::PartialJson(json!({
+            "pow": { "challenge": "ch-1" }
+        }));
+        // `busy` is created before `ok`: the first matching call hits it, the
+        // resend falls through to `ok`.
+        let busy = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(pow_body.clone())
+            .with_status(503)
+            .with_header("retry-after", "0")
+            .with_body(r#"{"error":"Proof of work verification in progress","code":"pow_busy"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let ok = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(pow_body)
+            .with_body(provision().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |_| async { Ok(json!({"installed": true})) },
+            recording_pow(asked.clone()),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        busy.assert_async().await;
+        ok.assert_async().await;
+        // The resend used the same one solve.
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stay_busy_index_stops_the_join_after_bounded_resends() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkMe" })))
+            .with_status(403)
+            .with_body(r#"{"error":"A proof of work is required.","code":"pow_required"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-1"))
+            .expect(1)
+            .create_async()
+            .await;
+        let busy = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "pow": { "challenge": "ch-1" }
+            })))
+            .with_status(503)
+            .with_header("retry-after", "0")
+            .with_body(r#"{"error":"Proof of work verification in progress","code":"pow_busy"}"#)
+            .expect(5) // the first send plus four resends, then the join stops
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let err = join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |_| async { panic!("must not install") },
+            recording_pow(std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))),
+            &|_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        busy.assert_async().await;
+        assert!(err.contains("pow_busy"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_dead_challenge_buys_one_fresh_solve() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkMe" })))
+            .with_status(403)
+            .with_body(r#"{"error":"A proof of work is required.","code":"pow_required"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        // Two challenges: the second pow-challenge call gets the later mock.
+        let ch1 = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-1"))
+            .expect(1)
+            .create_async()
+            .await;
+        let ch2 = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-2"))
+            .expect(1)
+            .create_async()
+            .await;
+        let expired = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "pow": { "challenge": "ch-1" }
+            })))
+            .with_status(400)
+            .with_body(r#"{"error":"Proof of work challenge expired","code":"pow_expired"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let ok = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "pow": { "challenge": "ch-2" }
+            })))
+            .with_body(provision().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |_| async { Ok(json!({"installed": true})) },
+            recording_pow(asked.clone()),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        ch1.assert_async().await;
+        ch2.assert_async().await;
+        expired.assert_async().await;
+        ok.assert_async().await;
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0]["challenge"], "ch-1");
+        assert_eq!(asked[1]["challenge"], "ch-2");
+    }
+
+    #[tokio::test]
+    async fn a_second_dead_challenge_stops_the_join() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkMe" })))
+            .with_status(403)
+            .with_body(r#"{"error":"A proof of work is required.","code":"pow_required"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let ch1 = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-1"))
+            .expect(1)
+            .create_async()
+            .await;
+        let ch2 = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-2"))
+            .expect(1)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "pow": { "challenge": "ch-1" }
+            })))
+            .with_status(400)
+            .with_body(r#"{"error":"Proof of work challenge expired","code":"pow_expired"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let dead2 = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "pow": { "challenge": "ch-2" }
+            })))
+            .with_status(400)
+            .with_body(r#"{"error":"Unknown proof of work challenge","code":"pow_unknown_challenge"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let err = join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |_| async { panic!("must not install") },
+            recording_pow(asked.clone()),
+            &|_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        ch1.assert_async().await;
+        ch2.assert_async().await;
+        dead2.assert_async().await;
+        assert!(err.contains("pow_unknown_challenge"), "{err}");
+        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_pow_required_that_outlives_the_proof_stops_after_two_challenges() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        for body in [
+            json!({ "agent_key": "uhCAkMe" }),
+            json!({ "agent_key": "uhCAkMe", "pow": { "challenge": "ch-1" } }),
+            json!({ "agent_key": "uhCAkMe", "pow": { "challenge": "ch-2" } }),
+        ] {
+            server
+                .mock("POST", "/hosts/h1/request-membrane-proof")
+                .match_body(mockito::Matcher::Json(body))
+                .with_status(403)
+                .with_body(r#"{"error":"A proof of work is required.","code":"pow_required"}"#)
+                .expect(1)
+                .create_async()
+                .await;
+        }
+        let ch1 = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-1"))
+            .expect(1)
+            .create_async()
+            .await;
+        let ch2 = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-2"))
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let err = join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |_| async { panic!("must not install") },
+            recording_pow(asked.clone()),
+            &|_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        ch1.assert_async().await;
+        ch2.assert_async().await;
+        assert!(err.contains("pow_required"), "{err}");
+        // Two solves, no third: a puzzle that keeps dying is not looped.
+        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn unrecoverable_pow_refusals_name_their_code() {
+        for (status, code) in [
+            (409, "pow_used"),
+            (400, "pow_invalid"),
+            (400, "pow_too_many_tries"),
+            (400, "pow_wrong_binding"),
+            (400, "pow_malformed"),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let s = session(&server);
+            server
+                .mock("GET", "/hosts/me")
+                .with_body(r#"{"emailVerified":true}"#)
+                .create_async()
+                .await;
+            server
+                .mock("POST", "/hosts/h1/request-membrane-proof")
+                .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkMe" })))
+                .with_status(403)
+                .with_body(r#"{"error":"A proof of work is required.","code":"pow_required"}"#)
+                .expect(1)
+                .create_async()
+                .await;
+            server
+                .mock("POST", "/hosts/h1/pow-challenge")
+                .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-1"))
+                .expect(1)
+                .create_async()
+                .await;
+            let refused = server
+                .mock("POST", "/hosts/h1/request-membrane-proof")
+                .match_body(mockito::Matcher::PartialJson(json!({
+                    "pow": { "challenge": "ch-1" }
+                })))
+                .with_status(status)
+                .with_body(format!(r#"{{"error":"refused","code":"{code}"}}"#))
+                .expect(1)
+                .create_async()
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("session.json");
+            save_session(&path, &s).unwrap();
+            let err = join_with(
+                &path,
+                || async { Ok("uhCAkMe".to_string()) },
+                |_| async { panic!("must not install") },
+                recording_pow(std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))),
+                &|_| {},
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            refused.assert_async().await;
+            assert!(err.contains(code), "{code}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pow_challenge_for_another_key_is_not_solved() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkMe" })))
+            .with_status(403)
+            .with_body(r#"{"error":"A proof of work is required.","code":"pow_required"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let challenge = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_body(required_pow_challenge(&s, "uhCAkOTHER", "ch-1"))
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let err = join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |_| async { panic!("must not install") },
+            recording_pow(asked.clone()),
+            &|_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        challenge.assert_async().await;
+        assert!(err.contains("uhCAkOTHER"), "{err}");
+        assert!(asked.lock().unwrap().is_empty(), "no solve of a foreign key");
+    }
+
+    #[tokio::test]
+    async fn request_proof_sends_the_pow_body_when_given() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        let m = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::Json(json!({
+                "agent_key": "uhCAkMe",
+                "pow": { "challenge": "ch-1", "nonces": [7, 8] }
+            })))
+            .with_body(provision().to_string())
+            .create_async()
+            .await;
+        let got = IndexClient::new(&server.url())
+            .unwrap()
+            .request_proof(
+                &s,
+                "uhCAkMe",
+                Some(&json!({ "challenge": "ch-1", "nonces": [7, 8] })),
+            )
+            .await
+            .unwrap();
+        m.assert_async().await;
+        assert_eq!(got, provision());
+    }
+
+    #[tokio::test]
+    async fn pow_challenge_on_an_index_without_the_route_is_not_required() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        let m = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_status(404)
+            .with_body("Cannot POST /hosts/h1/pow-challenge")
+            .create_async()
+            .await;
+        let challenge = IndexClient::new(&server.url())
+            .unwrap()
+            .pow_challenge(&s, "uhCAkKEY")
+            .await
+            .unwrap();
+        m.assert_async().await;
+        assert_eq!(challenge, None);
+    }
+
+    #[tokio::test]
+    async fn pow_challenge_a_missing_host_is_still_an_error() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_status(404)
+            .with_body(r#"{"error":"Host not found"}"#)
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .pow_challenge(&s, "uhCAkKEY")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Host not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_solved_run_for_this_challenge_gives_its_proof() {
+        let proof = executor_pow_solve_with(
+            canned_statuses(vec![Ok(pow_solved_status("ch-1"))]),
+            |_| std::future::ready(Err(anyhow!("unytPowStart must not run"))),
+            &challenge_json("ch-1"),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(proof, json!({ "challenge": "ch-1", "nonces": [7, 8] }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_for_this_challenge_is_polled_to_its_proof() {
+        let progress = std::sync::Mutex::new(Vec::<String>::new());
+        let proof = executor_pow_solve_with(
+            canned_statuses(vec![
+                Ok(pow_run_status("ch-1", "running")),
+                Ok(pow_solved_status("ch-1")),
+            ]),
+            |_| std::future::ready(Err(anyhow!("unytPowStart must not run"))),
+            &challenge_json("ch-1"),
+            &|m| progress.lock().unwrap().push(m.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proof["nonces"], json!([7, 8]));
+        // The wait line names the commands that watch or stop the run.
+        let progress = progress.into_inner().unwrap();
+        assert!(progress.iter().any(|l| l.contains("pow-status")), "{progress:?}");
+        assert!(progress.iter().any(|l| l.contains("pow-cancel")), "{progress:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_run_starts_a_solve_of_this_challenge() {
+        let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let started2 = started.clone();
+        let proof = executor_pow_solve_with(
+            canned_statuses(vec![Ok(Value::Null), Ok(pow_solved_status("ch-1"))]),
+            move |c: Value| {
+                started2.lock().unwrap().push(c);
+                std::future::ready(Ok(pow_run_status("ch-1", "running")))
+            },
+            &challenge_json("ch-1"),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(proof["challenge"], "ch-1");
+        assert_eq!(started.lock().unwrap().as_slice(), &[challenge_json("ch-1")]);
+    }
+
+    #[tokio::test]
+    async fn a_run_for_another_challenge_blocks_the_solve() {
+        let err = executor_pow_solve_with(
+            canned_statuses(vec![Ok(pow_run_status("other", "running"))]),
+            |_| std::future::ready(Err(anyhow!("unytPowStart must not run"))),
+            &challenge_json("ch-1"),
+            &|_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("a different pow challenge"), "{err}");
+        assert!(err.contains("pow-cancel"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_conflict_adopts_the_run_that_appeared() {
+        let proof = executor_pow_solve_with(
+            canned_statuses(vec![
+                Ok(Value::Null),
+                Ok(pow_run_status("ch-1", "running")),
+                Ok(pow_solved_status("ch-1")),
+            ]),
+            |_| {
+                std::future::ready(Err(anyhow::Error::new(
+                    ad4m_client::ws_rpc::RpcCallError {
+                        code: 409,
+                        message: "a pow run is already in progress".into(),
+                        data: None,
+                    },
+                )))
+            },
+            &challenge_json("ch-1"),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(proof["challenge"], "ch-1");
+    }
+
+    #[tokio::test]
+    async fn a_start_conflict_for_another_challenge_surfaces() {
+        let err = executor_pow_solve_with(
+            canned_statuses(vec![
+                Ok(Value::Null),
+                Ok(pow_run_status("other", "running")),
+            ]),
+            |_| {
+                std::future::ready(Err(anyhow::Error::new(
+                    ad4m_client::ws_rpc::RpcCallError {
+                        code: 409,
+                        message: "a pow run is already in progress".into(),
+                        data: None,
+                    },
+                )))
+            },
+            &challenge_json("ch-1"),
+            &|_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("already in progress"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_terminal_run_stops_the_join() {
+        for (state, needle) in [
+            ("cancelled", "cancelled"),
+            ("expired", "expired"),
+            ("failed", "proof-of-work run failed"),
+        ] {
+            let err = executor_pow_solve_with(
+                canned_statuses(vec![Ok(pow_run_status("ch-1", state))]),
+                move |_| {
+                    std::future::ready(Ok(pow_run_status("ch-1", state)))
+                },
+                &challenge_json("ch-1"),
+                &|_| {},
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(needle), "{state}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_carries_its_error() {
+        let mut failed = pow_run_status("ch-1", "failed");
+        failed["error"] = json!("out of threads");
+        let err = executor_pow_solve_with(
+            canned_statuses(vec![Ok(Value::Null)]),
+            move |_| std::future::ready(Ok(failed.clone())),
+            &challenge_json("ch-1"),
+            &|_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("out of threads"), "{err}");
     }
 }

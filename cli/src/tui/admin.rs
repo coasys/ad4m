@@ -525,6 +525,16 @@ async fn perform(
                     )
                     .await
                 },
+                |challenge: Value| {
+                    let ws = ws.clone();
+                    let sender = sender.clone();
+                    async move {
+                        let progress = move |message: &str| {
+                            let _ = sender.send(ActionResult::Progress(message.to_string()));
+                        };
+                        unyt::executor_pow_solve(ws.as_ref(), &challenge, &progress).await
+                    }
+                },
                 &|message: &str| {
                     let _ = sender.send(ActionResult::Progress(message.to_string()));
                 },
