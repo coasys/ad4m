@@ -89,8 +89,8 @@ pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
         ClientError::Rpc(e) if e.code == 409 && e.message.starts_with("key-taken") => {
             Some(Refused {
                 message: format!(
-                    "The identity store refused {did}: this device's key is already in a key log, \
-                     so publishing it again cannot work."
+                    "The identity service refused {did}: this device's key already belongs to another \
+                     identity, so publishing it again won't work."
                 ),
                 key_taken: true,
             })
@@ -98,25 +98,25 @@ pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
         ClientError::Rpc(e) if e.code == 409 && e.message.starts_with("conflict") => {
             Some(Refused {
                 message: format!(
-                    "The identity store holds a different log for {did}, so publishing this one \
-                     cannot work."
+                    "The identity service holds a different version of {did}, so publishing this one \
+                     won't work."
                 ),
                 key_taken: false,
             })
         }
         ClientError::Rpc(e) if e.code == 400 || e.code == 403 => Some(Refused {
             message: format!(
-                "The identity store refused {did}. {}",
+                "The identity service refused {did}. {}",
                 crate::rpc::refusal_sentence(e)
             ),
             key_taken: false,
         }),
         ClientError::Fold(why) => Some(Refused {
-            message: format!("The identity kept here for {did} does not check out ({why})."),
+            message: format!("The identity kept here for {did} doesn't check out ({why})."),
             key_taken: false,
         }),
         ClientError::Protocol(why) => Some(Refused {
-            message: format!("{did} cannot be published: {why}"),
+            message: format!("{did} can't be published: {why}"),
             key_taken: false,
         }),
         _ => None,
