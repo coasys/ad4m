@@ -6,18 +6,18 @@
 //! | step | who | what |
 //! |---|---|---|
 //! | 1 | computer | shows its device string as a QR code ([`crate::device::device_string`]) |
-//! | 2 | phone | [`BrowserLink::open`]: an offer bound to that key, and the sealed ticket |
+//! | 2 | phone | [`DeviceLink::open`]: an offer bound to that key, and the sealed ticket |
 //! | 3 | computer | opens the ticket, claims the offer, shows the match code |
-//! | 4 | phone | [`BrowserLink::check_claim`], then the person types the code the computer shows |
-//! | 5 | phone | [`BrowserLink::approve`]: the `add`, only for the right code |
+//! | 4 | phone | [`DeviceLink::check_claim`], then the person types the code the computer shows |
+//! | 5 | phone | [`DeviceLink::approve`]: the `add`, only for the right code |
 //!
 //! The phone never shows the code and no function here returns it: a person who scanned a
 //! forwarded QR code has no code to type, where a "do they match?" screen invites a yes.
-//! One [`BrowserLink`] takes one [`BrowserLink::approve`], right or wrong, before
-//! [`BROWSER_LINK_TTL_S`] has passed. It lives in memory only: after a reload the person scans
+//! One [`DeviceLink`] takes one [`DeviceLink::approve`], right or wrong, before
+//! [`DEVICE_LINK_TTL_S`] has passed. It lives in memory only: after a reload the person scans
 //! again.
 //!
-//! The code hashes the offer id, which [`BrowserLink::open`] draws after the scan, the device
+//! The code hashes the offer id, which [`DeviceLink::open`] draws after the scan, the device
 //! string's `r`, which the store never sees, and the claim's `reveal`, which the string committed
 //! to ([`link::CodeChain`]). So the asking browser cannot know the code before the phone scanned,
 //! and has nothing left to vary after; the store cannot compute it; and one who swapped the QR
@@ -28,7 +28,7 @@
 //! logins, never a native one (the host's rule, not part of the key's name).
 //!
 //! An app's key goes in without a mark: it acts as the person everywhere. So the page says which of
-//! the two it expects ([`BrowserLink::open`]), and the device string has to say the same. It reads
+//! the two it expects ([`DeviceLink::open`]), and the device string has to say the same. It reads
 //! the string's word first ([`shown_by`]) and asks the person with the words for that kind, before
 //! it opens anything. An app's claim always says that it could keep the master key (its custody
 //! service has a key for it): that is reported and never answered. Nothing here sends the master key.
@@ -48,7 +48,7 @@ use crate::{Event, KeyId};
 
 /// How long the phone takes an answer after the scan. An offer may live [`link::OFFER_TTL_S`];
 /// this link needs one claim and one typed code, both within reach of one person.
-pub const BROWSER_LINK_TTL_S: u64 = 180;
+pub const DEVICE_LINK_TTL_S: u64 = 180;
 /// How far the asking browser's clock may run ahead of the phone's when its string's `exp` is
 /// checked against [`link::OFFER_TTL_S`].
 const CLOCK_SKEW_S: u64 = 60;
@@ -88,7 +88,7 @@ pub fn shown_by(text: &str) -> Result<ShownBy, Failure> {
 }
 
 /// One link in progress on the phone.
-pub struct BrowserLink {
+pub struct DeviceLink {
     /// What the person was asked about, and what the match code covers.
     expects: ShownBy,
     offer: Offer,
@@ -97,7 +97,7 @@ pub struct BrowserLink {
     ended: bool,
 }
 
-impl BrowserLink {
+impl DeviceLink {
     /// The person scanned `text` (a device string or a device link): an offer bound to that
     /// device's key, signed by the log's current master key, and its ticket sealed to the
     /// device. `store_url` is the store's address, `store` its `did:key`.
@@ -115,7 +115,7 @@ impl BrowserLink {
         expects: ShownBy,
         now: u64,
         rng: &mut R,
-    ) -> Result<(BrowserLink, Requests), Failure> {
+    ) -> Result<(DeviceLink, Requests), Failure> {
         let device = DeviceString::parse_link(text)?;
         if device.kind != expects {
             let (reason, detail) = match expects {
@@ -155,7 +155,7 @@ impl BrowserLink {
             offer_id: bs58::encode(id).into_string(),
             kind: expects.offer_kind(),
             commit: link::offer_commit(&s),
-            expires: now + BROWSER_LINK_TTL_S,
+            expires: now + DEVICE_LINK_TTL_S,
             device_key: Some(device.sign.clone()),
         };
         let signed_offer = link::sign_offer(offer.clone(), by.clone(), &signer)?;
@@ -184,7 +184,7 @@ impl BrowserLink {
         let inbox_body = canonical_json(&json!({
             "sealed": sealed.map_err(malformed)?,
             "bind": { "scid": offer.scid, "offerId": offer.offer_id, "sign": device.sign },
-            "ttl": BROWSER_LINK_TTL_S,
+            "ttl": DEVICE_LINK_TTL_S,
         }))
         .map_err(malformed)?;
         let inbox_header = sign_store_request(
@@ -198,7 +198,7 @@ impl BrowserLink {
             rng,
         )?;
         Ok((
-            BrowserLink {
+            DeviceLink {
                 expects,
                 offer,
                 r: Zeroizing::new(device.r),

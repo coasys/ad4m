@@ -365,7 +365,7 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
         /** The phone's page scans `qr`: the link, its offer and ticket at the store. */
         async function scan(qr: string) {
             const { events, head } = await page();
-            const link = site.BrowserLink.open(master, events, qr, store.url, head.store, now(), "sign-in");
+            const link = site.DeviceLink.open(master, events, qr, store.url, head.store, now(), "sign-in");
             const { signedOffer, inboxPath, inboxBody, inboxHeader } = link.requests();
             const offered = await send("POST", `/v1/offers/${scid()}`, JSON.stringify(signedOffer));
             expect(offered.status, JSON.stringify(offered.body)).to.be.below(300);
@@ -446,7 +446,7 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
         it("adds nothing for a forwarded code, a wrong code or an expired one", async () => {
             const { events } = await page();
             const attacker = await Computer.create();
-            expect(reasonOf(() => site.BrowserLink.open(master, events, attacker.qr(now() - 1), store.url, "did:key:z", now(), "sign-in")))
+            expect(reasonOf(() => site.DeviceLink.open(master, events, attacker.qr(now() - 1), store.url, "did:key:z", now(), "sign-in")))
                 .to.equal("Expired");
             const link = await scan(attacker.qr());
             const code = await attacker.claim();

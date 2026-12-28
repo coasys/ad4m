@@ -1,4 +1,4 @@
-//! "Link this browser" and "link this app" (`browser_link` and `device`): the phone's page holds the derived master
+//! "Link this browser" and "link this app" (`device_link` and `device`): the phone's page holds the derived master
 //! key, the computer's page a signing key it only signs bytes with. Each attack has its test.
 //! Runs native and on wasm32.
 #![cfg(all(feature = "build", feature = "words"))]
@@ -8,11 +8,11 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use std::cell::RefCell;
 
-use ad4m_identity_core::browser_link::{
-    shown_by, sign_revoke, BrowserLink, Requests, BROWSER_LINK_TTL_S,
-};
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::device::{self, EncKey};
+use ad4m_identity_core::device_link::{
+    shown_by, sign_revoke, DeviceLink, Requests, DEVICE_LINK_TTL_S,
+};
 use ad4m_identity_core::holder::{self, MasterKey};
 use ad4m_identity_core::inbox::{check_payload, sign_payload, Accept, InboxBody};
 use ad4m_identity_core::link::{
@@ -115,7 +115,7 @@ fn open(
     master: &MasterKey,
     events: &[Value],
     text: &str,
-) -> Result<(BrowserLink, Requests), holder::Failure> {
+) -> Result<(DeviceLink, Requests), holder::Failure> {
     open_as(master, events, text, ShownBy::SignIn)
 }
 
@@ -124,8 +124,8 @@ fn open_as(
     events: &[Value],
     text: &str,
     expects: ShownBy,
-) -> Result<(BrowserLink, Requests), holder::Failure> {
-    BrowserLink::open(
+) -> Result<(DeviceLink, Requests), holder::Failure> {
+    DeviceLink::open(
         master, events, text, STORE_URL, STORE, expects, NOW, &mut OsRng,
     )
 }
@@ -209,7 +209,7 @@ fn the_typed_code_adds_the_browsers_own_key_and_a_revoke_ends_it() {
     assert_eq!(offer.kind, OfferKind::SignIn);
     assert_eq!(offer.device_key, Some(computer.key.key()));
     assert_eq!(link.offer_id(), offer.offer_id);
-    assert_eq!(link.expires(), NOW + BROWSER_LINK_TTL_S);
+    assert_eq!(link.expires(), NOW + DEVICE_LINK_TTL_S);
 
     let (view, code) = computer.claim(&requests, &events, false);
     let claimant = link.check_claim(&view, NOW + 10).unwrap();
@@ -312,7 +312,7 @@ fn an_expired_string_or_link_is_refused() {
 
     let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300)).unwrap();
     let (view, code) = computer.claim(&requests, &events, false);
-    let late = link.approve(&master, &events, &view, &code, NOW + BROWSER_LINK_TTL_S);
+    let late = link.approve(&master, &events, &view, &code, NOW + DEVICE_LINK_TTL_S);
     assert_eq!(late.unwrap_err().reason, "Expired");
 }
 
@@ -429,7 +429,7 @@ fn a_swapped_qr_code_gives_no_code_to_search_for() {
     let (second, _) = computer.claim(&two.1, &attackers_log, false);
     let key = computer.key.key();
     // With the first step the attacker computes the code of the offer it was for...
-    let guess = |offer: &BrowserLink, reveal: &ClaimView| {
+    let guess = |offer: &DeviceLink, reveal: &ClaimView| {
         let scid = fold_json(&attackers_log).unwrap().id().clone();
         let reveal = reveal.reveal.as_deref().unwrap();
         device::match_code(&scid, offer.offer_id(), &key, &computer.r, reveal)
@@ -483,7 +483,7 @@ fn only_the_current_master_opens_and_approves() {
     let refused = link.approve(&stranger, &events, &view, &code, NOW + 1);
     assert_eq!(refused.unwrap_err().reason, "NotMaster");
     // A device string read at another store, and a link with the string outside the fragment.
-    let elsewhere = BrowserLink::open(
+    let elsewhere = DeviceLink::open(
         &master,
         &events,
         &string,
@@ -543,7 +543,7 @@ fn the_typed_code_adds_an_apps_key_as_a_device_and_a_revoke_ends_it() {
     assert_eq!(offer.kind, OfferKind::Device);
     assert_eq!(offer.device_key, Some(app.computer.key.key()));
     // As short as for a browser, not the ten minutes an offer may live.
-    assert_eq!(link.expires(), NOW + BROWSER_LINK_TTL_S);
+    assert_eq!(link.expires(), NOW + DEVICE_LINK_TTL_S);
 
     let (view, code) = app.claim(&requests, &events);
     let claimant = link.check_claim(&view, NOW + 10).unwrap();
@@ -610,7 +610,7 @@ fn an_app_gets_one_try_in_time_and_only_for_its_own_claim() {
     let scan = || open_as(&master, &events, &app.string(NOW + 300), ShownBy::Device);
     let (mut link, requests) = scan().unwrap();
     let (view, code) = app.claim(&requests, &events);
-    let reason = |link: &mut BrowserLink, view: &ClaimView, typed: &str, now| {
+    let reason = |link: &mut DeviceLink, view: &ClaimView, typed: &str, now| {
         link.approve(&master, &events, view, typed, now)
             .unwrap_err()
             .reason
@@ -620,7 +620,7 @@ fn an_app_gets_one_try_in_time_and_only_for_its_own_claim() {
 
     let (mut link, requests) = scan().unwrap();
     let (view, code) = app.claim(&requests, &events);
-    let late = NOW + BROWSER_LINK_TTL_S;
+    let late = NOW + DEVICE_LINK_TTL_S;
     assert_eq!(reason(&mut link, &view, &code, late), "Expired");
     let expired = open_as(&master, &events, &app.string(NOW), ShownBy::Device);
     assert_eq!(expired.err().unwrap().reason, "Expired");

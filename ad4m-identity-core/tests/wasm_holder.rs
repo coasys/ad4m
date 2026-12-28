@@ -179,7 +179,7 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
     // The page reads the kind first, as the serde name. Another kind opens nothing, and a word
     // that is not a kind is malformed.
     assert_eq!(device_string_kind(&string).unwrap(), "sign-in");
-    let wrong_kind = BrowserLinkJs::open(
+    let wrong_kind = DeviceLinkJs::open(
         held.clone(),
         js(&events),
         &string,
@@ -189,7 +189,7 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
         "device",
     );
     assert_eq!(rust(&wrong_kind.err().unwrap())["reason"], "NotAnApp");
-    let not_a_kind = BrowserLinkJs::open(
+    let not_a_kind = DeviceLinkJs::open(
         held.clone(),
         js(&events),
         &string,
@@ -200,7 +200,7 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
     );
     assert_eq!(rust(&not_a_kind.err().unwrap())["code"], "malformed");
 
-    let mut phone = BrowserLinkJs::open(
+    let mut phone = DeviceLinkJs::open(
         held.clone(),
         js(&events),
         &device_link(&string).unwrap(),

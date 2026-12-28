@@ -57,7 +57,7 @@ const codes = new identity.CodeChain();
 assert.equal(codes.revealFor("offer"), codes.revealFor("offer"));
 const deviceText = identity.deviceString(deviceKey, enc.multikey(), identity.newR(), codes.commit, 1_800_000_300, undefined, "https://store.example");
 assert.ok(identity.deviceLink(deviceText).includes("#coasys:device:1:"));
-const link = identity.BrowserLink.open(held, created.events, identity.deviceLink(deviceText), "https://store.example", "did:key:z6MkStore", 1_800_000_000, "sign-in");
+const link = identity.DeviceLink.open(held, created.events, identity.deviceLink(deviceText), "https://store.example", "did:key:z6MkStore", 1_800_000_000, "sign-in");
 const requests = link.requests();
 assert.equal(requests.signedOffer.offer.deviceKey, deviceKey);
 assert.equal(requests.signedOffer.offer.kind, "sign-in");
@@ -66,7 +66,7 @@ assert.equal(requests.signedOffer.offer.offerId, link.offerId);
 // The page reads the kind first; a browser's code opens no link for an app.
 assert.equal(identity.deviceStringKind(deviceText), "sign-in");
 assert.throws(
-  () => identity.BrowserLink.open(held, created.events, deviceText, "https://store.example", "did:key:z6MkStore", 1_800_000_000, "device"),
+  () => identity.DeviceLink.open(held, created.events, deviceText, "https://store.example", "did:key:z6MkStore", 1_800_000_000, "device"),
   (e) => e.reason === "NotAnApp",
 );
 assert.throws(() => identity.checkClaim(requests.signedOffer, {}));

@@ -58,7 +58,7 @@ const proof = signedStatement(statement, await sign(statementBytes(statement)));
 The phone's page (`master` is the current derived master key, `store` the store's `did:key`):
 
 ```ts
-const link = BrowserLink.open(master, events, scannedText, storeUrl, store, now, "sign-in"); // 2; a browser's code only
+const link = DeviceLink.open(master, events, scannedText, storeUrl, store, now, "sign-in"); // 2; a browser's code only
 const { signedOffer, inboxPath, inboxBody, inboxHeader } = link.requests();
 // POST /v1/offers/{scid} signedOffer; then PUT inboxPath inboxBody, X-Coasys-Request: inboxHeader.
 // Poll GET /v1/offers/{scid} (signStoreRequest) until link.offerId is `claimed`:
@@ -74,7 +74,7 @@ The same page links an app. Its key acts as the person everywhere, so read the k
 ```ts
 const kind = deviceStringKind(scannedText);   // "sign-in": a browser, "device": an app. Nothing is sent
 // Ask the person about this kind, and go on only after their yes.
-const link = BrowserLink.open(master, events, scannedText, storeUrl, store, now, kind);
+const link = DeviceLink.open(master, events, scannedText, storeUrl, store, now, kind);
 ```
 
 `open` throws `NotASignIn` or `NotAnApp` for a code of the other kind. `checkClaim` answers `canKeepMaster: true` for an app: it
@@ -233,7 +233,7 @@ still checks: it shows the log up to `info.time`, and cannot show that the log g
 
 See `pkg/identity.d.ts`: `newMaster`, `masterWords`, `masterEntropyFromWords`, `createLog`,
 `currentMaster`, `openNodeOffer`, `signStoreRequest` (the `X-Coasys-Request` header value for the store, signed by the
-master at the log's head), `checkClaim`, `signAdd`, `signWebLogin`, `BrowserLink`, `deviceStringKind`, `signRevoke`, the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `listDevices`, `WordsRotation`, `settleRotation`, `sendMaster`, `keyLogFile`, `verifyKeyLogFile`, `KelChain` / `KelHandle` (replay
+master at the log's head), `checkClaim`, `signAdd`, `signWebLogin`, `DeviceLink`, `deviceStringKind`, `signRevoke`, the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `listDevices`, `WordsRotation`, `settleRotation`, `sendMaster`, `keyLogFile`, `verifyKeyLogFile`, `KelChain` / `KelHandle` (replay
 and read a log), `ed25519Multikey`. A failure throws `{ code, reason, detail }`. A signing step
 throws `NotMaster` unless `master` is the log's current master key at its head.
 

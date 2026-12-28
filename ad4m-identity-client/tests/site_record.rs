@@ -10,9 +10,9 @@ use ad4m_identity_client::{
     Clock, ExecutorRpc, HttpClient, HttpError, HttpRequest, HttpResponse, MemoryVault, OsRandom,
     SoftEncKey, StoreEndpoint, SystemClock, ViaExecutor, ViaStore,
 };
-use ad4m_identity_core::browser_link::sign_revoke;
 use ad4m_identity_core::build::{self, Signer};
 use ad4m_identity_core::device::{self, EncKey};
+use ad4m_identity_core::device_link::sign_revoke;
 use ad4m_identity_core::holder::{self, Failure, MasterKey};
 use ad4m_identity_core::record::{
     held_master, DeviceEntry, DeviceKind, HoldsMaster, Place, PrivateRecord, Seen,
