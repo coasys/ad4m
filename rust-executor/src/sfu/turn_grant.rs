@@ -164,6 +164,26 @@ fn into_ice_servers(grant: TurnGrant) -> Vec<IceServer> {
         .collect()
 }
 
+/// The warning at start for an executor that holds a relay secret in `sfu_ice_servers` and also
+/// has an identity store: `sfu_ice_servers` wins, so every member gets a relay login from the
+/// executor and the store's check of the vouched identity never runs. None otherwise.
+pub fn relay_secret_warning(
+    store_url: Option<&str>,
+    ice_servers: &[super::ice_servers::IceServerSetting],
+) -> Option<String> {
+    let store = store_url?;
+    ice_servers
+        .iter()
+        .any(|server| server.secret.is_some())
+        .then(|| {
+            format!(
+            "sfu: sfu_ice_servers holds a relay secret, so this executor gives every member a TURN \
+             login and the identity store at {store} never checks that the identity is vouched. \
+             Remove the secret entries from sfu_ice_servers to use the store's relay logins."
+        )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +229,27 @@ mod tests {
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn a_relay_secret_beside_an_identity_store_warns_at_start() {
+        let setting = |secret: Option<&str>| super::super::ice_servers::IceServerSetting {
+            urls: vec![URLS[0].into()],
+            username: None,
+            credential: None,
+            secret: secret.map(Into::into),
+        };
+        let store = Some("https://store.example");
+        let warning = relay_secret_warning(store, &[setting(None), setting(Some("s3cret"))])
+            .expect("a warning");
+        assert!(warning.contains("https://store.example"), "{warning}");
+        assert!(
+            !warning.contains("s3cret"),
+            "the warning never quotes the secret"
+        );
+        assert_eq!(relay_secret_warning(None, &[setting(Some("s3cret"))]), None);
+        assert_eq!(relay_secret_warning(store, &[setting(None)]), None);
+        assert_eq!(relay_secret_warning(store, &[]), None);
     }
 
     #[tokio::test]
