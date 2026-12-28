@@ -14,7 +14,10 @@ globalThis.Buffer = Buffer;
 // (identity/membrane.rs). The language does not build it, so the bootstrap
 // languages stay as they are. A write whose identity store refused the pass does
 // not go out: the answer is the `401` a service gives, `membrane-required` and the
-// store's reason. A write to the gateway carries the operator credential
+// store's reason. A write to the link server goes out without the header instead,
+// because the server lets a member in without a pass; when it answers
+// `membrane-required`, the answer carries the store's reason in place of `missing`.
+// A write to the gateway carries the operator credential
 // (`Authorization: Bearer`, from `AD4M_GATEWAY_TOKEN`) instead when that is set.
 // Other requests go through unchanged.
 {
@@ -39,12 +42,18 @@ globalThis.Buffer = Buffer;
         const bytes = await bodyBytes(request, init);
         if (bytes === null) return plainFetch(input, init);
         const url = request ? request.url : String(input);
-        const { header, authorization, refused } = await globalThis.__ad4mMembrane(method, url, bytes);
-        if (refused) {
-            return new Response(JSON.stringify({ error: "membrane-required", reason: refused }), {
+        const { header, authorization, refused, bare } = await globalThis.__ad4mMembrane(method, url, bytes);
+        const membraneRequired = (reason) =>
+            new Response(JSON.stringify({ error: "membrane-required", reason }), {
                 status: 401,
                 headers: { "content-type": "application/json" },
             });
+        if (refused) return membraneRequired(refused);
+        if (bare) {
+            const answer = await plainFetch(input, init);
+            if (answer.status !== 401) return answer;
+            const body = await answer.clone().json().catch(() => null);
+            return body && body.error === "membrane-required" ? membraneRequired(bare) : answer;
         }
         if (!header && !authorization) return plainFetch(input, init);
         const headers = new Headers((init && init.headers) || (request && request.headers) || undefined);

@@ -10,6 +10,9 @@
  *   reaches the client as `membrane-required` with the store's reason `not-vouched`.
  * The local universe's own languages use the host's key-value store, not the gateway, so the suite
  * publishes a small language that posts to the gateway the way a bootstrap language does.
+ * - Agent B is a member of A's room (the suite adds it to the room's ACL): it signs in without a
+ *   pass, because the link server asks for one only of a newcomer. As a newcomer to another room of
+ *   A, B is refused by the server, with the store's reason `not-vouched`.
  * - A write to the gateway or the link server without the header is refused with `missing`.
  *
  * Needs the wrangler of `bootstrap-store-gateway` (`pnpm --filter bootstrap-store-gateway install`),
@@ -50,6 +53,7 @@ describe("The membrane of the infra services", () => {
     let clientA: Ad4mClient;
     let clientB: Ad4mClient;
     let didA = "";
+    let neighbourhoodA = "";
     let seed: any;
     const services: any[] = [];
     const ports: number[] = [];
@@ -181,13 +185,29 @@ export async function expressionGet(address) {
 
     /** The `owner_scid` of the room rows of the link server, read from its SQLite file. */
     function rooms(): Array<{ id: string; owner_scid: string | null }> {
+        return linkServerDb((db) => db.prepare("SELECT id, owner_scid FROM rooms").all());
+    }
+
+    /** Runs `use` on the link server's SQLite file. */
+    function linkServerDb<T>(use: (db: any) => T, readonly = true): T {
         const Database = createRequire(path.join(REPO_ROOT, "link-server", "package.json"))("better-sqlite3");
-        const db = new Database(path.join(ctx.stateDir, "link-server", "data.sqlite"), { readonly: true, fileMustExist: true });
+        const db = new Database(path.join(ctx.stateDir, "link-server", "data.sqlite"), { readonly, fileMustExist: true });
         try {
-            return db.prepare("SELECT id, owner_scid FROM rooms").all();
+            return use(db);
         } finally {
             db.close();
         }
+    }
+
+    /** True when `did` has signed in to `room` at the link server (it holds a session there). */
+    const signedIn = (room: string, did: string): boolean =>
+        linkServerDb((db) => db.prepare("SELECT 1 FROM sessions WHERE room_id = ? AND did = ?").get(room, did) !== undefined);
+
+    /** Publishes a neighbourhood of `client` with a new copy of the server link language. */
+    async function publishNeighbourhood(client: Ad4mClient, uid: string): Promise<string> {
+        const language = await publishLanguage(client, uid);
+        const perspective = await client.perspective.add(uid);
+        return client.neighbourhood.publishFromPerspective(perspective.uuid, language.address, new Perspective([]));
     }
 
     it("lets a vouched agent store an expression at the gateway, which then serves it", async () => {
@@ -200,14 +220,41 @@ export async function expressionGet(address) {
     });
 
     it("lets a vouched agent publish a neighbourhood, and the room at the link server is owned by its identity", async () => {
-        const language = await publishLanguage(clientA, "membrane-neighbourhood");
-        const perspective = await clientA.perspective.add("membrane space");
-        const url = await clientA.neighbourhood.publishFromPerspective(perspective.uuid, language.address, new Perspective([]));
-        expect(url).to.match(/^neighbourhood:\/\//);
+        neighbourhoodA = await publishNeighbourhood(clientA, "membrane-neighbourhood");
+        expect(neighbourhoodA).to.match(/^neighbourhood:\/\//);
         await pollUntil(async () => rooms().some((room) => room.owner_scid === didA), {
             timeoutMs: 60000,
             label: "a room of the link server owned by the vouched identity",
         });
+    });
+
+    it("lets a member who is not vouched sign in to a room without a pass", async () => {
+        const room = rooms().find((r) => r.owner_scid === didA)!.id;
+        const didB = (await clientB.agent.me()).did;
+        linkServerDb((db) => db.prepare("INSERT INTO acl (room_id, did, added_at) VALUES (?, ?, ?)").run(room, didB, new Date().toISOString()), false);
+        await clientB.neighbourhood.joinFromUrl(neighbourhoodA);
+        await pollUntil(async () => signedIn(room, didB), {
+            timeoutMs: 60000,
+            label: "the unvouched member signed in to the room",
+        });
+    });
+
+    it("refuses a newcomer who is not vouched at the link server, with the store's reason", async () => {
+        const before = new Set(rooms().map((r) => r.id));
+        const url = await publishNeighbourhood(clientA, "membrane-newcomer");
+        await pollUntil(async () => rooms().some((r) => !before.has(r.id) && r.owner_scid === didA), {
+            timeoutMs: 60000,
+            label: "A's second room",
+        });
+        const room = rooms().find((r) => !before.has(r.id))!.id;
+        const didB = (await clientB.agent.me()).did;
+        const log = path.join(ctx.stateDir, "logs", "executor-b.log");
+        await clientB.neighbourhood.joinFromUrl(url);
+        await pollUntil(async () => /membrane-required.{0,20}not-vouched/.test(fs.readFileSync(log, "utf8")), {
+            timeoutMs: 60000,
+            label: "the link server's refusal with the store's reason in B's log",
+        });
+        expect(signedIn(room, didB), "the newcomer holds no session").to.equal(false);
     });
 
     it("refuses an unvouched agent with membrane-required and the store's reason", async () => {
