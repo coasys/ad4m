@@ -107,12 +107,12 @@ test('a profile that lacks a field, or names a plain-http service, is refused', 
   assert.strictEqual(buildSeed('development', dev, languages).holochainBootstrap, dev.holochainBootstrap)
 })
 
-test("identityServices is each deployed universe's own https base URL, absent in local, and a plain-http one is refused", () => {
+test("identityServices is each deployed universe's own https base URL, the loopback one in local, and a plain-http one is refused", () => {
   assert.deepStrictEqual(
     ['development', 'staging', 'production'].map((n) => committed[n].identityServices),
     ['https://dev.coasys.id', 'https://staging.coasys.id', 'https://coasys.id'],
   )
-  assert.strictEqual(committed.local.identityServices, undefined)
+  assert.strictEqual(committed.local.identityServices, 'http://127.0.0.1:8082')
   const dev = manifest.universes.development
   const languages = languagesOf('development')
   assert.strictEqual(buildSeed('development', dev, languages).identityServices, 'https://dev.coasys.id')

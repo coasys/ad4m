@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, localCaptcha } from './stack.mjs';
+
+test('captchaMode: the default is the self-hosted captcha', () => {
+  assert.equal(captchaMode(undefined), 'local');
+  assert.equal(captchaMode(true), 'local');
+  assert.equal(captchaMode(false), 'off');
+  for (const mode of CAPTCHA_MODES) assert.equal(captchaMode(mode), mode);
+  assert.throws(() => captchaMode('recaptcha'), /captcha/i);
+});
+
+test('every service has a place in the start order once', () => {
+  assert.equal(new Set(SERVICE_ORDER).size, SERVICE_ORDER.length);
+  assert.ok(SERVICE_ORDER.includes('mail'));
+});
+
+test('localCaptcha binds the token request to the nonce and the did', async () => {
+  const http = await import('node:http');
+  let received;
+  const server = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (c) => (body += c));
+    request.on('end', () => {
+      received = { url: request.url, body: JSON.parse(body) };
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ token: 'tok', expiresAt: 1 }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { token, nonce } = await localCaptcha(`http://127.0.0.1:${server.address().port}`, 'did:key:z6Mk');
+    const { createHash } = await import('node:crypto');
+    assert.equal(token, 'tok');
+    assert.equal(received.url, '/api/captcha/local/token');
+    assert.equal(received.body.binding, createHash('sha256').update(`coasys:captcha:v1\n${nonce}\ndid:key:z6Mk`).digest('base64url'));
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('startGateway retries once with the newest compatibility date its wrangler knows', async () => {
+  const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { freePort, stopGroup } = await import('./processes.mjs');
+  const { startGateway } = await import('./stack.mjs');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'local-universe-gateway-'));
+  const checkout = path.join(dir, 'identity-services');
+  const calls = path.join(dir, 'calls');
+  mkdirSync(path.join(checkout, 'node_modules', '.bin'), { recursive: true });
+  // A wrangler that refuses the date of wrangler.toml, and serves when it is given a date.
+  const wrangler = path.join(checkout, 'node_modules', '.bin', 'wrangler');
+  writeFileSync(
+    wrangler,
+    `#!${process.execPath}\n` +
+      `const args = process.argv.slice(2);\n` +
+      `require('node:fs').appendFileSync(${JSON.stringify(calls)}, args.join(' ') + '\\n');\n` +
+      `if (!args.includes('--compatibility-date')) { console.log('This Worker requires compatibility date "2026-12-01", but the newest date supported by this server binary is "2026-11-26".'); process.exit(1); }\n` +
+      `require('node:http').createServer((q, r) => r.end('ok')).listen(Number(args[args.indexOf('--port') + 1]), '127.0.0.1');\n`,
+  );
+  chmodSync(wrangler, 0o755);
+  const port = await freePort();
+  const lines = [];
+  const ctx = { root: dir, stateDir: path.join(dir, 'state'), checkouts: { 'identity-services': checkout }, ports: { gateway: port }, running: {}, skip: new Set(), log: (line) => lines.push(line) };
+  let service;
+  try {
+    service = await startGateway(ctx);
+    assert.equal(service.port, port);
+    const started = readFileSync(calls, 'utf8').trim().split('\n');
+    assert.equal(started.length, 2);
+    assert.ok(!started[0].includes('--compatibility-date'));
+    assert.ok(started[1].endsWith('--compatibility-date 2026-11-26'));
+    assert.ok(lines.some((line) => line.includes('2026-11-26')));
+  } finally {
+    if (service) await stopGroup(service.pgid);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

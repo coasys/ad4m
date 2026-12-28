@@ -11,7 +11,7 @@ These are the bootstrap languages of the `local` universe: `seeds/local.json` ho
 addresses and the language-language bundle (`languages.mjs` computes them, and
 `node scripts/build-universe-seeds.mjs local` at the repository root writes the seed; change a
 language here and rerun it). `ad4m-executor init --universe local` uses that seed with no file.
-The seed names only loopback services.
+The seed names only loopback services; `pnpm local up` starts them (`scripts/local-universe/README.md`).
 
 The language-language bundle in the seed is `language-language.js` with the other languages'
 `meta-<address>` and `bundle-<address>` entries in its `BOOTSTRAP` table, so a fresh executor

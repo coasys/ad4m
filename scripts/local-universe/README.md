@@ -1,0 +1,151 @@
+# Local universe launcher
+
+`pnpm local <command>` starts every service of the `local` universe on loopback, with temporary
+data. An executor started with `--universe local` then needs no service of any other universe.
+The default needs no network at all.
+
+It is a Node ESM script (Node 22 or later, built-ins only). It is not an `ad4m` CLI command.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `pnpm local up [flags]` | Starts the services, waits until each is healthy, prints a table. A second `up` refuses while one runs. |
+| `pnpm local down` | Stops every service (TERM, then KILL), then checks that each port is free. |
+| `pnpm local status [--json]` | Shows each service with its URL, state and log file. Exit code 1 when one is not running. |
+| `pnpm local mail [--limit n] [--to address] [--json]` | Shows the newest mails and their 6-digit codes. |
+| `pnpm local reset [--yes]` | Deletes the state folder. Asks first. Refuses while the universe runs. |
+
+`up` flags:
+
+| Flag | Meaning |
+|---|---|
+| `--holochain` | Also start the Holochain bootstrap and relay server (`kitsune2-bootstrap-srv`, or `AD4M_KITSUNE2_BOOTSTRAP_SRV`). |
+| `--executor` | Also start one multi-user executor. Its admin credential is in `<state>/secrets.json`. |
+| `--executor-port n` | Port of that executor (default: a free port). |
+| `--no-captcha` | `CAPTCHA=off`: the identity services ask for no captcha. |
+| `--turnstile` | Cloudflare Turnstile test keys. Needs the network and a browser. |
+| `--identity-services path` | The identity-services checkout (default `../identity-services`). |
+| `--hosting-index path` | The hosting-index checkout (default `../adam-executor-index`). |
+| `--no-hosting-index`, `--no-link-server`, `--no-gateway` | Do not start that service. |
+| `--port name=n` | Move `store`, `mail`, `captcha-page` or `services-worker`. The store's new URL goes into the env file. The other ports are fixed by `universes.json`. |
+
+## Services
+
+The ports of the first block come from `universes.json` (`local`). They are not repeated in the code.
+
+| Service | Address | Started with |
+|---|---|---|
+| identity store | `127.0.0.1:8080` | `identity-store` binary (built by `cargo build -p identity-store` when missing) |
+| hosting index | `127.0.0.1:8081` | `node dist/index.js` of the hosting-index checkout |
+| identity site and `/api` | `127.0.0.1:8082` | built identity site (`vite build`), served by the launcher; `/api/*` goes to the Worker |
+| link server | `127.0.0.1:3456` | `link-server/dist/index.js` (`pnpm --filter @coasys/link-server build`) |
+| Holochain bootstrap and relay | `127.0.0.1:4433` | only with `--holochain` |
+| bootstrap store gateway | `127.0.0.1:8787` | `wrangler dev --local` on `bootstrap-store-gateway` |
+| web app | `127.0.0.1:5173` | not started (it belongs to WE) |
+
+Launcher services (not in `universes.json`):
+
+| Service | Address | What |
+|---|---|---|
+| mail | `127.0.0.1:8025` | The mail catcher: an HTML list and `GET /messages` (JSON). |
+| identity services Worker | a free port | `wrangler dev --local` in the identity-services checkout. Only the site and the captcha page talk to it. |
+| captcha page | `127.0.0.1:8083` | A proxy to the Worker that keeps the `Host` header. The self-hosted captcha's widget page works only on that host. |
+
+An executor: none starts by default. `up` prints the command to start one:
+
+```sh
+source <state>/env && ad4m-executor run --universe local --enable-multi-user true --admin-credential <credential>
+```
+
+## State folder
+
+`~/.ad4m-local-universe/` (override with `AD4M_LOCAL_STATE`). It holds the databases, the logs
+(`<state>/logs/<service>.log`), `universe.json` (what runs), `env` (what an executor needs) and
+`secrets.json`. The secrets are made on the first `up`, kept at mode 600 and never printed. The
+launcher writes no `.dev.vars` into the identity-services checkout: it passes the Worker's
+settings with `--env-file <state>/identity-services/worker.vars` (mode 600).
+
+## Sibling checkouts
+
+The identity services and the hosting index are other repositories. The launcher looks for them
+beside this checkout:
+
+```sh
+git clone https://github.com/coasys/identity-services ../identity-services
+git clone https://github.com/coasys/adam-executor-index ../adam-executor-index   # private
+```
+
+Run `pnpm install` in `identity-services` (it needs `wrangler` and `vite`). Override the paths with
+`--identity-services` / `--hosting-index` or `AD4M_LOCAL_IDENTITY_SERVICES` / `AD4M_LOCAL_HOSTING_INDEX`.
+A missing checkout stops `up` with a message that names the `git clone` line. The hosting index
+and the link server use `better-sqlite3`, a native module. It must be built for the Node that runs the launcher. When it is not,
+`up` stops and prints the fix: `pnpm rebuild better-sqlite3` in that checkout, or start the launcher with the Node that installed it.
+
+## Captcha
+
+| Mode | Flag | Network |
+|---|---|---|
+| `local` (default) | none | none. The identity services run `CAPTCHA=local` and a page on `127.0.0.1:8083` with an "I'm a person" button. |
+| `turnstile` | `--turnstile` | yes (Cloudflare Turnstile test keys) |
+| `off` | `--no-captcha` | none |
+
+The default mode needs an identity-services checkout that has the `local` captcha
+(`docs/captcha.md` there). The Worker accepts `CAPTCHA=local`, `CAPTCHA=off` and the Turnstile test
+keys only with `ENVIRONMENT=development` and `EMAIL_SENDER=log`, so the launcher sets both.
+The custody service decides how the email check runs, and the launcher's test follows the screens it shows:
+
+- `check-email-in-browser`: custody opens `<identity site>/email?did=…&state=…&return=…` with the system opener and takes the token back on a loopback port. The page sends the captcha token. The test puts an `xdg-open` of its own first on `PATH`, then does what the page does (a captcha token, `email/start`, the code from the mail catcher, `email/verify`) and sends the token to `return`. This works with every captcha mode.
+- `enter-email`, `enter-email-code`: custody asks for the email in its own window. That step sends no captcha token, so it needs `--no-captcha` (e2e: `--captcha off`); with another mode the test stops and says so.
+
+## Mail
+
+The Worker's log sender writes each mail to its log as one JSON line. The mail catcher follows
+the logs of the Worker and the hosting index and keeps each mail under `<state>/mail/messages`.
+`pnpm local mail` shows the codes; so does `http://127.0.0.1:8025`.
+
+## End to end test
+
+`pnpm local:e2e [--captcha off|local|off,local] [--api-only] [--identity-services path] [--hosting-index path] [--no-hosting-index] [--no-link-server] [--no-gateway] [--port name=n]`
+starts its own universe in `~/.ad4m-local-universe-e2e`, then stops it and checks the ports.
+
+- `off` (default): an executor and the real `ad4m-custody` make an identity with the email check. The test reads the key log from the store and requires `vouched: true`.
+- `local`: checks the self-hosted captcha at the Worker: a request with no token, and with a token for another DID, is refused; a token works once. Then it makes the identity as in `off`, unless `--api-only`. Only a custody with the browser email page passes the captcha; the other stops with a message.
+
+Use `--captcha off,local` to run both, each in its own universe. `--api-only` leaves out the identity of `local`. `--port name=n` moves a port, as in `up`.
+
+The identity needs `AD4M_EXECUTOR` and `AD4M_CUSTODY` (or `AD4M_TARGET_DIR`, or builds under `target/`).
+`pnpm local:test` runs the unit tests (no network, no sibling checkout).
+
+CI runs `--captcha off,local --api-only` in `integration-tests-local-universe` and the unit tests in `js-unit-tests`.
+The job checks out the `dev` branch of the public `coasys/identity-services` and passes `--no-hosting-index`, because
+`adam-executor-index` is private. A job with a read token for that repository clones it beside this one and drops the flag.
+
+## Use as a module
+
+`stack.mjs` exports what the commands use. Each `start*` returns `{name, url, port, stop, ...}`.
+
+```js
+import { startUniverse, Custody, findProgram, codeFor } from './scripts/local-universe/stack.mjs';
+
+const universe = await startUniverse({ stateDir, captcha: 'off', skip: ['hosting-index', 'link-server'] });
+// universe.services.store.url, universe.services.mail.url, ...
+await universe.stop();
+```
+
+## `status --json`
+
+```json
+{
+  "running": true,
+  "healthy": true,
+  "startedAt": "2026-01-01T00:00:00.000Z",
+  "stateDir": "<state folder>",
+  "captcha": "local",
+  "services": [
+    { "name": "store", "url": "http://127.0.0.1:8080", "port": 8080, "pid": 1, "pgid": 1, "log": "<state>/logs/store.log", "health": { "url": "http://127.0.0.1:8080/v1/pow" }, "state": "running" }
+  ]
+}
+```
+
+`state` is `running`, `unhealthy` (the process lives, its health URL does not answer) or `crashed` (the process is gone).

@@ -22,5 +22,6 @@
   "unytTrustedSigners": [
     "PLACEHOLDER-local-trusts-no-signer"
   ],
-  "webApp": "http://127.0.0.1:5173"
+  "webApp": "http://127.0.0.1:5173",
+  "identityServices": "http://127.0.0.1:8082"
 }
