@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { alive, ensureNativeModule, freePort, groupAlive, healthy, isListening, isPortFree, portOwner, processStart, sameProcess, sleep, spawnService, stopGroup, until } from './processes.mjs';
+import { alive, ensureNativeModule, freePort, groupAlive, healthy, isListening, isPortFree, ownsGroup, portOwner, processStart, sleep, spawnService, stopGroup, until } from './processes.mjs';
 import { rpcCall } from './rpc.mjs';
 import { ROOT, readLocalUniverse } from './universe.mjs';
 
@@ -330,7 +330,7 @@ export async function startServices(ctx) {
   const port = ctx.ports['services-worker'] ?? (await freePort());
   const started = spawnService({
     command: wrangler,
-    args: ['dev', '--local', '--ip', '127.0.0.1', '--port', String(port), '--persist-to', persist, '--env-file', varsFile],
+    args: ['dev', '--local', '--ip', '127.0.0.1', '--port', String(port), '--inspector-port', String(await freePort()), '--persist-to', persist, '--env-file', varsFile],
     cwd: checkout,
     env: { WRANGLER_SEND_METRICS: 'false', CI: 'true' },
     log: logFile,
@@ -632,12 +632,13 @@ export async function startExecutor(ctx, { port = ctx.executorPort, custodyCrede
   const started = spawnService({
     command: binary,
     args: [
-      'run', '--app-data-path', data, '--universe', 'local', '--port', String(port), '--admin-credential', secrets.executorAdmin,
+      'run', '--app-data-path', data, '--universe', 'local', '--port', String(port),
       '--run-holochain', String(holochain), '--run-dapp-server', 'false', '--public-origin', origin,
       ...(multiUser ? ['--enable-multi-user', 'true'] : []),
     ],
     cwd: dir,
     env: {
+      AD4M_ADMIN_CREDENTIAL: secrets.executorAdmin,
       AD4M_STORAGE_SECRET_FILE: storageSecret,
       AD4M_ALLOW_SECRET_ON_DATA_DISK: 'true',
       AD4M_IDENTITY_STORE_URL: store.url,
@@ -815,11 +816,11 @@ export function isRunning(state) {
 }
 
 /**
- * Whether the process a saved record names still exists with the start time recorded. After a reboot or a long
+ * Whether the process group a saved record names is still ours (see `ownsGroup`). After a reboot or a long
  * time its group number may belong to another program, which must not be signalled.
  */
 function isOurs(service) {
-  return sameProcess(service.startTime, processStart(service.pid));
+  return ownsGroup(service.startTime, { leaderStart: processStart(service.pid), groupAlive: groupAlive(service.pgid) });
 }
 
 /** Stops every service of `state` (reverse start order), then checks that their ports are free. Returns the ports still held. */
@@ -832,7 +833,8 @@ export async function stopFromState(state) {
     for (let i = 0; i < 20 && !(await isPortFree(service.port)); i++) await sleep(100);
     if (!(await isPortFree(service.port))) held.push({ name: service.name, port: service.port, owner: portOwner(service.port) });
   }
-  rmSync(stateFile(state.stateDir), { force: true });
+  // A held port may belong to an orphan of a recorded service: keep the record so a later `down` finds it.
+  if (!held.length) rmSync(stateFile(state.stateDir), { force: true });
   return held;
 }
 

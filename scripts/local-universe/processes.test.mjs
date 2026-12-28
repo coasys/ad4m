@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { ensureNativeModule, processStart, sameProcess, stopGroup } from './processes.mjs';
+import { ensureNativeModule, ownsGroup, processStart, sameProcess, stopGroup } from './processes.mjs';
 
 /** A folder with a module `name` whose code is `code`. */
 function withModule(name, code, run) {
@@ -66,6 +66,14 @@ test('sameProcess: only the process with the recorded start time is ours', () =>
   assert.equal(sameProcess(start, null), false, 'a process that is gone');
   assert.equal(sameProcess(undefined, start), false, 'a record without a start time');
   assert.equal(sameProcess(undefined, null), false);
+});
+
+test('ownsGroup: a live leader needs its start time, a gone leader leaves the group ours while it has members', () => {
+  const start = 'Mon Dec 28 10:00:00 2026';
+  assert.equal(ownsGroup(start, { leaderStart: start, groupAlive: true }), true);
+  assert.equal(ownsGroup(start, { leaderStart: 'Tue Dec 29 09:00:00 2026', groupAlive: true }), false, 'a reused pid');
+  assert.equal(ownsGroup(start, { leaderStart: null, groupAlive: true }), true, 'leader died, members live');
+  assert.equal(ownsGroup(start, { leaderStart: null, groupAlive: false }), false, 'everything is gone');
 });
 
 test('processStart reads this process and nothing for a pid that does not exist', () => {

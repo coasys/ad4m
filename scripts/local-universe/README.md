@@ -55,8 +55,10 @@ Launcher services (not in `universes.json`):
 An executor: none starts by default. `up` prints the command to start one:
 
 ```sh
-source <state>/env && ad4m-executor run --universe local --enable-multi-user true --admin-credential <credential>
+source <state>/env && AD4M_ADMIN_CREDENTIAL=<credential> ad4m-executor run --universe local --enable-multi-user true
 ```
+
+The `local` seed names identity services at `http://127.0.0.1:8082`, so an executor on `--universe local` with custody runs the email check and needs `pnpm local up` first (or a seed without `identityServices`).
 
 ## State folder
 
@@ -107,7 +109,7 @@ the logs of the Worker and the hosting index and keeps each mail under `<state>/
 ## End to end test
 
 `pnpm local:e2e [--captcha off|local|off,local] [--api-only] [--identity-services path] [--hosting-index path] [--no-hosting-index] [--no-link-server] [--no-gateway] [--port name=n]`
-starts its own universe in a fresh temporary state folder (`ad4m-local-universe-e2e-*` in the system temp folder, one per run and mode, deleted after it), so a second run or a running `pnpm local up` is untouched. It then stops the universe and checks the ports.
+starts its own universe in a fresh temporary state folder (`ad4m-local-universe-e2e-*` in the system temp folder, one per run and mode, deleted after it), so a second run or a running `pnpm local up` is untouched. Every service and the executor start on a free port of their own (`--port name=n` fixes one), so runs in parallel, and other programs on the machine, do not collide; `pnpm local up` keeps the ports of `universes.json`. It then stops the universe and checks the ports.
 
 - `off` (default): an executor and the real `ad4m-custody` make an identity with the email check. The test reads the key log from the store and requires `vouched: true`.
 - `local`: checks the self-hosted captcha at the Worker: a request with no token, and with a token for another DID, is refused; a token works once. Then it makes the identity as in `off`, unless `--api-only`. Only a custody with the browser email page passes the captcha; the other stops with a message.
@@ -118,7 +120,7 @@ The identity needs `AD4M_EXECUTOR` and `AD4M_CUSTODY` (or `AD4M_TARGET_DIR`, or 
 `pnpm local:test` runs the unit tests (no network, no sibling checkout).
 
 CI runs `--captcha off,local --api-only` in `integration-tests-local-universe` and the unit tests in `deploy-scripts`.
-The job checks out the `dev` branch of the public `coasys/identity-services` and passes `--no-hosting-index`, because
+The job checks out the public `coasys/identity-services` at the commit pinned in `IDENTITY_SERVICES_SHA` (a `dev` commit; move it in the job when `dev` has a newer one that passes) into `.ci/identity-services` of its own working folder, passes it with `--identity-services`, and passes `--no-hosting-index`, because
 `adam-executor-index` is private. A job with a read token for that repository clones it beside this one and drops the flag.
 
 ## Use as a module

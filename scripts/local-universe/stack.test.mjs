@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, localCaptcha, readState } from './stack.mjs';
+import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, localCaptcha, readState, stopFromState } from './stack.mjs';
 
 test('captchaMode: the default is the self-hosted captcha', () => {
   assert.equal(captchaMode(undefined), 'local');
@@ -106,6 +106,28 @@ test('readState: a missing record is null, an unreadable one is an error', () =>
     writeFileSync(path.join(dir, 'universe.json'), '{"services":[]}');
     assert.deepEqual(readState(dir), { services: [] });
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stopFromState keeps the state record while a recorded port is still held', async () => {
+  const { existsSync } = await import('node:fs');
+  const net = await import('node:net');
+  const dir = mkdtempSync(path.join(tmpdir(), 'local-universe-held-'));
+  const server = net.createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const record = { name: 'mail', port, pid: 2 ** 22 + 99, pgid: 2 ** 22 + 99, startTime: 'x' };
+    writeFileSync(path.join(dir, 'universe.json'), JSON.stringify({ stateDir: dir, services: [record] }));
+    const held = await stopFromState({ stateDir: dir, services: [record] });
+    assert.deepEqual(held.map((h) => h.port), [port]);
+    assert.ok(existsSync(path.join(dir, 'universe.json')), 'the record stays');
+    await new Promise((resolve) => server.close(resolve));
+    assert.deepEqual(await stopFromState({ stateDir: dir, services: [record] }), []);
+    assert.ok(!existsSync(path.join(dir, 'universe.json')), 'the record goes once the ports are free');
+  } finally {
+    server.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

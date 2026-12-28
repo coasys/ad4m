@@ -144,6 +144,15 @@ export function sameProcess(recordedStart, currentStart) {
 }
 
 /**
+ * Whether a saved service record still names a process group of ours. A live leader is ours only with the recorded
+ * start time. A gone leader leaves the group ours while it has members: the kernel does not reuse a pid as a group id
+ * while that group exists. `leaderStart` is `processStart(pid)`, `groupAlive` is `groupAlive(pgid)`.
+ */
+export function ownsGroup(recordedStart, { leaderStart, groupAlive: members }) {
+  return leaderStart ? sameProcess(recordedStart, leaderStart) : Boolean(members);
+}
+
+/**
  * Starts a program detached in a process group of its own, its output appended to `log`. It outlives this process.
  * Returns `{pid, pgid, log, exited()}`; `exited()` is the exit text once the child has ended (while this process lives), else null.
  */

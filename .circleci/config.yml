@@ -1712,13 +1712,20 @@ jobs:
       - setup_integration_test_environment:
           local: true
       - run:
-          name: Check out coasys/identity-services beside this repository
+          # In this job's own folder: `..` is shared by every job slot of the runner.
+          # The commit is pinned in .circleci/identity-services.ref, so a bad push to identity-services `dev` cannot
+          # stop every ad4m workflow (`fail_fast`). To move it: write a newer `dev` commit that passes this job there.
+          name: Check out coasys/identity-services at the pinned commit
           command: |
-            test -d ../identity-services/.git || git clone --depth 1 --branch dev https://github.com/coasys/identity-services.git ../identity-services
-            cd ../identity-services
-            git fetch --depth 1 origin dev
+            IDENTITY_SERVICES_SHA="$(tr -d '[:space:]' < .circleci/identity-services.ref)"
+            [[ "$IDENTITY_SERVICES_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo ".circleci/identity-services.ref must hold one 40-character sha"; exit 1; }
+            rm -rf .ci/identity-services
+            mkdir -p .ci/identity-services
+            cd .ci/identity-services
+            git init --quiet
+            git fetch --depth 1 https://github.com/coasys/identity-services.git "$IDENTITY_SERVICES_SHA"
             git checkout --force FETCH_HEAD
-            pnpm install --frozen-lockfile
+            pnpm install --frozen-lockfile --ignore-workspace
       - run:
           # ad4m-custody links ad4m-client, which takes `ad4m-client/vendored`: no system OpenSSL here.
           name: Build ad4m-custody
@@ -1731,7 +1738,7 @@ jobs:
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
-            pnpm run local:e2e --captcha off,local --api-only --no-hosting-index --no-link-server --no-gateway 2>&1 | tee "$TEST_ARTIFACTS/local-universe.log"
+            pnpm run local:e2e --captcha off,local --api-only --no-hosting-index --no-link-server --no-gateway --identity-services "$PWD/.ci/identity-services" 2>&1 | tee "$TEST_ARTIFACTS/local-universe.log"
           no_output_timeout: 20m
       - store_artifacts:
           when: always

@@ -9,6 +9,7 @@
 //          send a captcha token: a custody with its own email window fails here, and says so.
 // Flags: --api-only (with `local`: only the captcha checks, no identity), --identity-services <path>,
 // --hosting-index <path>, --no-hosting-index, --no-link-server, --no-gateway, --port <name>=<n> (as `pnpm local up`).
+// Every service and the executor start on a free port of their own (a `--port` fixes one), so parallel runs do not collide.
 // Each universe has a state folder of its own (a fresh `mkdtemp` folder in the system temp dir, deleted after it),
 // so a running `pnpm local up` and a second e2e run are untouched. The identity needs ad4m-executor and ad4m-custody (AD4M_EXECUTOR, AD4M_CUSTODY or AD4M_TARGET_DIR).
 import { randomUUID } from 'node:crypto';
@@ -18,6 +19,7 @@ import path from 'node:path';
 import { parseArgs as parseNodeArgs } from 'node:util';
 
 import { parsePortMove, skippedServices } from './args.mjs';
+import { freePort } from './processes.mjs';
 import { Custody, codeFor, findProgram, localCaptcha, readLog, scidOf, startExecutor, startUniverse, statusOf } from './stack.mjs';
 
 const { values } = parseNodeArgs({
@@ -38,6 +40,15 @@ const skip = skippedServices(values);
 const ports = Object.assign({}, ...values.port.map(parsePortMove));
 const modes = values.captcha.split(',');
 if (modes.some((m) => m !== 'off' && m !== 'local')) throw new Error(`--captcha is off, local or off,local, not "${values.captcha}".`);
+
+/** `moved` plus a free port for every other service, so parallel runs and other programs on this machine never collide. */
+async function freePorts(moved) {
+  const ports = { ...moved };
+  for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'gateway', 'hosting-index', 'holochain', 'web-app']) {
+    ports[name] ??= await freePort();
+  }
+  return ports;
+}
 
 const startEmail = (services, body) =>
   fetch(`${services['identity-services-worker'].url}/api/vouch/email/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -105,7 +116,8 @@ for (const mode of modes) {
       skip,
       identityServices: values['identity-services'],
       hostingIndex: values['hosting-index'],
-      ports,
+      ports: await freePorts(ports),
+      executorPort: await freePort(),
     });
     const outcome = mode === 'local' ? await captchaPhase(universe) : {};
     if (withIdentity) outcome.identity = await identityPhase(universe, mode);

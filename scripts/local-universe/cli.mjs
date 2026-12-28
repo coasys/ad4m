@@ -47,7 +47,7 @@ async function up({ flags, ports }) {
     console.log(`Executor: ${universe.services.executor.url}  (admin credential in ${path.join(stateDir, 'secrets.json')})`);
   } else {
     console.log(
-      `\nStart an executor on this universe:\n  source ${path.join(stateDir, 'env')} && ad4m-executor run --universe local --enable-multi-user true --admin-credential <credential>`,
+      `\nStart an executor on this universe:\n  source ${path.join(stateDir, 'env')} && AD4M_ADMIN_CREDENTIAL=<credential> ad4m-executor run --universe local --enable-multi-user true`,
     );
   }
   console.log('\nStop everything with `pnpm local down`.');
@@ -58,7 +58,7 @@ async function down() {
   if (!state) return console.log('No local universe runs.');
   const held = await stopFromState(state);
   if (held.length) {
-    console.log(`Stopped, but these ports are still held:\n${held.map((h) => `  ${h.port} (${h.name}) by ${h.owner ?? 'an unknown process'}`).join('\n')}`);
+    console.log(`Stopped, but these ports are still held:\n${held.map((h) => `  ${h.port} (${h.name}) by ${h.owner ?? 'an unknown process'}`).join('\n')}\nThe state record is kept: stop that process, then run \`pnpm local down\` again.`);
     process.exitCode = 1;
     return;
   }
