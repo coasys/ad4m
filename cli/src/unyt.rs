@@ -1412,10 +1412,32 @@ async fn pow_status_call(client: &Ad4mClient, agent_key: Option<&str>) -> Result
 }
 
 /// Poll the run until it leaves `running`, printing a progress line per poll on
-/// stderr; the last status (a solved one carries `proof`).
-async fn watch_pow(client: &Ad4mClient, agent_key: Option<&str>) -> Result<Value> {
+/// stderr; the last status (a solved one carries `proof`). `want` pins the run
+/// by its challenge; `None` adopts the run the first poll sees.
+async fn watch_pow(client: &Ad4mClient, agent_key: Option<&str>, want: Option<&str>) -> Result<Value> {
+    watch_pow_with(|| pow_status_call(client, agent_key), want).await
+}
+
+/// [`watch_pow`] with the status call injected (tests).
+async fn watch_pow_with<S, SF>(get_status: S, want: Option<&str>) -> Result<Value>
+where
+    S: Fn() -> SF,
+    SF: Future<Output = Result<Value>>,
+{
+    let mut want = want.map(str::to_string);
     loop {
-        let status = pow_status_call(client, agent_key).await?;
+        let status = get_status().await?;
+        if let Some(challenge) = status.get("challenge").and_then(Value::as_str) {
+            match &want {
+                None => want = Some(challenge.to_string()),
+                Some(w) if w != challenge => {
+                    bail!(
+                        "the executor's pow run was replaced by another challenge's while it was watched (`ad4m unyt pow-status` shows the run that is there now)"
+                    )
+                }
+                _ => {}
+            }
+        }
         if status.get("state").and_then(Value::as_str) != Some("running") {
             return Ok(status);
         }
@@ -1821,14 +1843,19 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 .await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
             if wait {
-                let status = watch_pow(c, status["agentKey"].as_str()).await?;
+                let status = watch_pow(
+                    c,
+                    status["agentKey"].as_str(),
+                    status["challenge"].as_str(),
+                )
+                .await?;
                 println!("{}", serde_json::to_string_pretty(&status)?);
             }
         }
         UnytFunctions::PowStatus { agent_key, watch } => {
             let c = need_client()?;
             let status = if watch {
-                watch_pow(c, agent_key.as_deref()).await?
+                watch_pow(c, agent_key.as_deref(), None).await?
             } else {
                 pow_status_call(c, agent_key.as_deref()).await?
             };
@@ -4461,5 +4488,52 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("out of threads"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_returns_the_terminal_status_of_the_pinned_run() {
+        let status = watch_pow_with(
+            canned_statuses(vec![
+                Ok(pow_run_status("ch-1", "running")),
+                Ok(pow_solved_status("ch-1")),
+            ]),
+            Some("ch-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["proof"], json!({ "challenge": "ch-1", "nonces": [7, 8] }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_stops_when_the_pinned_run_is_replaced() {
+        // The run `pow-start --wait` began was cancelled and another challenge's
+        // started: the status of that other run is no answer for the wait.
+        let err = watch_pow_with(
+            canned_statuses(vec![
+                Ok(pow_run_status("ch-1", "running")),
+                Ok(pow_solved_status("other")),
+            ]),
+            Some("ch-1"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("replaced"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_without_a_pin_adopts_the_first_run_it_sees() {
+        let status = watch_pow_with(
+            canned_statuses(vec![Ok(pow_solved_status("ch-9"))]),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["challenge"], "ch-9");
+        // ...and a null status (no run) ends the watch at once.
+        let status = watch_pow_with(canned_statuses(vec![Ok(Value::Null)]), None)
+            .await
+            .unwrap();
+        assert_eq!(status, Value::Null);
     }
 }
