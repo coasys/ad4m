@@ -74,7 +74,7 @@ The same page links an app. Its key acts as the person everywhere, so read the k
 ```ts
 const kind = deviceStringKind(scannedText);   // "sign-in": a browser, "device": an app. Nothing is sent
 // Ask the person about this kind, and go on only after their yes.
-const link = BrowserLink.open(master, events, scannedText, storeUrl, store, now, false, kind);
+const link = BrowserLink.open(master, events, scannedText, storeUrl, store, now, kind);
 ```
 
 `open` throws `NotASignIn` or `NotAnApp` for a code of the other kind. `checkClaim` answers `canKeepMaster: true` for an app: it

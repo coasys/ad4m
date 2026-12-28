@@ -28613,7 +28613,6 @@ impl PhonePage {
             STORE_URL,
             &StoreKey::from_secret(STORE_SECRET).did(),
             link::ShownBy::SignIn,
-            false,
             SystemClock.now(),
             &mut rand_core::OsRng,
         )

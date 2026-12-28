@@ -66,7 +66,7 @@ assert.equal(requests.signedOffer.offer.offerId, link.offerId);
 // The page reads the kind first; a browser's code opens no link for an app.
 assert.equal(identity.deviceStringKind(deviceText), "sign-in");
 assert.throws(
-  () => identity.BrowserLink.open(held, created.events, deviceText, "https://store.example", "did:key:z6MkStore", 1_800_000_000, false, "device"),
+  () => identity.BrowserLink.open(held, created.events, deviceText, "https://store.example", "did:key:z6MkStore", 1_800_000_000, "device"),
   (e) => e.reason === "NotAnApp",
 );
 assert.throws(() => identity.checkClaim(requests.signedOffer, {}));

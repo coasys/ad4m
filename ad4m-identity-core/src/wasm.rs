@@ -39,8 +39,7 @@
 //! deviceStringKind(device: string): "sign-in" | "device";       // a browser's code, or an app's
 //! class BrowserLink {
 //!   static open(master, events: object[], device: string, storeUrl: string, store: string,
-//!               nowSeconds: number, allowKeepMaster?: boolean,
-//!               expects?: "sign-in" | "device"): BrowserLink;   // defaults: false, "sign-in"
+//!               nowSeconds: number, expects?: "sign-in" | "device"): BrowserLink;   // default: "sign-in"
 //!   requests(): { signedOffer: object, inboxPath: string, inboxBody: string, inboxHeader: string };
 //!   readonly offerId: string; readonly expires: number;
 //!   checkClaim(claimView: object, nowSeconds: number):
@@ -473,10 +472,9 @@ pub struct BrowserLinkJs {
 #[wasm_bindgen(js_class = BrowserLink)]
 impl BrowserLinkJs {
     /// The person scanned `device` (a device string or link): opens an offer bound to it.
-    /// `store` is the `did:key` of the store at `store_url`. `allow_keep_master` is false when
-    /// absent; `true` throws `MasterNotAllowed`. `expects` is what the person was asked about
-    /// (`deviceStringKind`), `"sign-in"` when absent: a code of the other kind throws `NotASignIn`
-    /// or `NotAnApp`.
+    /// `store` is the `did:key` of the store at `store_url`. `expects` is what the person was asked
+    /// about (`deviceStringKind`), `"sign-in"` when absent: a code of the other kind throws
+    /// `NotASignIn` or `NotAnApp`. Nothing here sends the master key.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         master: JsValue,
@@ -485,7 +483,6 @@ impl BrowserLinkJs {
         store_url: &str,
         store: &str,
         now_seconds: f64,
-        allow_keep_master: Option<bool>,
         expects: Option<String>,
     ) -> Result<BrowserLinkJs, JsValue> {
         let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
@@ -501,7 +498,6 @@ impl BrowserLinkJs {
             store_url,
             store,
             expects,
-            allow_keep_master.unwrap_or(false),
             now,
             &mut rand_core::OsRng,
         )

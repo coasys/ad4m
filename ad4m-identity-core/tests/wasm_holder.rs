@@ -186,7 +186,6 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
             "https://store.example",
             "did:key:z6MkStore",
             NOW,
-            None,
             Some(expects.into()),
         );
         assert!(refused.is_err(), "{expects}");
@@ -199,7 +198,6 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
         "https://store.example",
         "did:key:z6MkStore",
         NOW,
-        None,
         None,
     )
     .unwrap();

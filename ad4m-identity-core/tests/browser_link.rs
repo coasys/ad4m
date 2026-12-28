@@ -115,9 +115,8 @@ fn open(
     master: &MasterKey,
     events: &[Value],
     text: &str,
-    allow: bool,
 ) -> Result<(BrowserLink, Requests), holder::Failure> {
-    open_as(master, events, text, ShownBy::SignIn, allow)
+    open_as(master, events, text, ShownBy::SignIn)
 }
 
 fn open_as(
@@ -125,10 +124,9 @@ fn open_as(
     events: &[Value],
     text: &str,
     expects: ShownBy,
-    allow: bool,
 ) -> Result<(BrowserLink, Requests), holder::Failure> {
     BrowserLink::open(
-        master, events, text, STORE_URL, STORE, expects, allow, NOW, &mut OsRng,
+        master, events, text, STORE_URL, STORE, expects, NOW, &mut OsRng,
     )
 }
 
@@ -204,7 +202,7 @@ fn the_typed_code_adds_the_browsers_own_key_and_a_revoke_ends_it() {
     // The camera opens the link; the bare string works too.
     let link_text = device::device_link(&computer.string(NOW + 300)).unwrap();
     assert!(link_text.starts_with("https://coasys.id/d#coasys:device:1:"));
-    let (mut link, requests) = open(&master, &events, &link_text, false).unwrap();
+    let (mut link, requests) = open(&master, &events, &link_text).unwrap();
     let chain = fold_json(&events).unwrap();
     assert_eq!(verify_offer(&requests.signed_offer, &chain, NOW), Ok(()));
     let offer = &requests.signed_offer.offer;
@@ -252,7 +250,7 @@ fn the_typed_code_adds_the_browsers_own_key_and_a_revoke_ends_it() {
 fn a_forwarded_qr_code_without_the_code_adds_nothing() {
     let (master, events) = phone();
     let attacker = Computer::new(2);
-    let (mut link, requests) = open(&master, &events, &attacker.string(NOW + 300), false).unwrap();
+    let (mut link, requests) = open(&master, &events, &attacker.string(NOW + 300)).unwrap();
     let (view, code) = attacker.claim(&requests, &events, false);
     // The phone learns a claim is there, and never the code.
     let shown = format!("{:?}", link.check_claim(&view, NOW + 1).unwrap());
@@ -267,7 +265,7 @@ fn a_forwarded_qr_code_without_the_code_adds_nothing() {
 fn a_wrong_code_ends_the_link_and_so_does_a_right_one() {
     let (master, events) = phone();
     let computer = Computer::new(3);
-    let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
+    let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300)).unwrap();
     let (view, code) = computer.claim(&requests, &events, false);
     let wrong = if code == "AAA AAA" {
         "BBB BBB"
@@ -286,13 +284,13 @@ fn a_wrong_code_ends_the_link_and_so_does_a_right_one() {
 
     // Replay: after the right code the link signs no second event, and its claim fits no other
     // link.
-    let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
+    let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300)).unwrap();
     let (view, code) = computer.claim(&requests, &events, false);
     link.approve(&master, &events, &view, &code, NOW + 1)
         .unwrap();
     let again = link.approve(&master, &events, &view, &code, NOW + 1);
     assert_eq!(again.unwrap_err().reason, "Ended");
-    let (next, _) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
+    let (next, _) = open(&master, &events, &computer.string(NOW + 300)).unwrap();
     assert_eq!(
         next.check_claim(&view, NOW + 1).unwrap_err().reason,
         "cosig"
@@ -304,7 +302,7 @@ fn an_expired_string_or_link_is_refused() {
     let (master, events) = phone();
     let computer = Computer::new(4);
     let reason = |exp| {
-        open(&master, &events, &computer.string(exp), false)
+        open(&master, &events, &computer.string(exp))
             .err()
             .map(|e| e.reason)
     };
@@ -312,7 +310,7 @@ fn an_expired_string_or_link_is_refused() {
     // A string that never runs out is no use to whoever forwards it.
     assert_eq!(reason(NOW + 86_400).as_deref(), Some("TooLong"));
 
-    let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
+    let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300)).unwrap();
     let (view, code) = computer.claim(&requests, &events, false);
     let late = link.approve(&master, &events, &view, &code, NOW + BROWSER_LINK_TTL_S);
     assert_eq!(late.unwrap_err().reason, "Expired");
@@ -322,7 +320,7 @@ fn an_expired_string_or_link_is_refused() {
 fn a_browser_that_asks_for_the_master_key_is_refused() {
     let (master, events) = phone();
     let computer = Computer::new(5);
-    let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
+    let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300)).unwrap();
     let (view, code) = computer.claim(&requests, &events, true);
     assert_eq!(
         link.check_claim(&view, NOW + 1).unwrap_err().reason,
@@ -331,24 +329,20 @@ fn a_browser_that_asks_for_the_master_key_is_refused() {
     let refused = link.approve(&master, &events, &view, &code, NOW + 1);
     assert_eq!(refused.unwrap_err().reason, "AsksForMaster");
     // The flag cannot be dropped on the way: the co-signature covers it.
-    let (link, requests) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
+    let (link, requests) = open(&master, &events, &computer.string(NOW + 300)).unwrap();
     let (mut view, _) = computer.claim(&requests, &events, true);
     view.can_keep_master = false;
     assert_eq!(
         link.check_claim(&view, NOW + 1).unwrap_err().reason,
         "cosig"
     );
-
-    // No opt-in exists yet: a page that asks for one opens no offer.
-    let opted_in = open(&master, &events, &computer.string(NOW + 300), true);
-    assert_eq!(opted_in.err().unwrap().reason, "MasterNotAllowed");
 }
 
 #[test]
 fn a_store_cannot_swap_the_key_or_skip_the_code() {
     let (master, events) = phone();
     let (computer, other) = (Computer::new(6), Computer::new(7));
-    let (link, requests) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
+    let (link, requests) = open(&master, &events, &computer.string(NOW + 300)).unwrap();
     let (view, _) = computer.claim(&requests, &events, false);
     // Another key with its own valid co-signature over this very offer.
     let scid = &requests.signed_offer.offer.scid;
@@ -385,12 +379,10 @@ fn an_unmarked_key_has_no_way_through_this_link() {
     let mut string = DeviceString::parse(&computer.string(NOW + 300)).unwrap();
     assert_eq!(string.kind, ShownBy::SignIn);
     string.kind = ShownBy::Device;
-    let refused = open(&master, &events, &string.encode(), false)
-        .err()
-        .unwrap();
+    let refused = open(&master, &events, &string.encode()).err().unwrap();
     assert_eq!(refused.reason, "NotASignIn");
 
-    let (_, requests) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
+    let (_, requests) = open(&master, &events, &computer.string(NOW + 300)).unwrap();
     let chain = fold_json(&events).unwrap();
     let address = device::pre_address(&computer.key.key(), &computer.r).unwrap();
     let body: Value = serde_json::from_str(&requests.inbox_body).unwrap();
@@ -431,8 +423,8 @@ fn a_swapped_qr_code_gives_no_code_to_search_for() {
     let (attackers_master, attackers_log) = phone();
     let computer = Computer::new(10);
     let string = computer.string(NOW + 300);
-    let one = open(&attackers_master, &attackers_log, &string, false).unwrap();
-    let two = open(&attackers_master, &attackers_log, &string, false).unwrap();
+    let one = open(&attackers_master, &attackers_log, &string).unwrap();
+    let two = open(&attackers_master, &attackers_log, &string).unwrap();
     let (first, shown) = computer.claim(&one.1, &attackers_log, false);
     let (second, _) = computer.claim(&two.1, &attackers_log, false);
     let key = computer.key.key();
@@ -449,7 +441,7 @@ fn a_swapped_qr_code_gives_no_code_to_search_for() {
     // The other side: the attacker's own string fixed its steps before the phone drew the offer,
     // so its claim cannot carry a value it searched for, nor none.
     let attacker = Computer::new(11);
-    let (link, requests) = open(&master, &events, &attacker.string(NOW + 300), false).unwrap();
+    let (link, requests) = open(&master, &events, &attacker.string(NOW + 300)).unwrap();
     let (view, _) = attacker.claim(&requests, &events, false);
     for reveal in [None, first.reveal.clone()] {
         let searched = ClaimView {
@@ -469,7 +461,7 @@ fn the_code_is_not_known_before_the_scan() {
     let string = computer.string(NOW + 300);
     let codes: std::collections::BTreeSet<String> = (0..10)
         .map(|_| {
-            let (_, requests) = open(&master, &events, &string, false).unwrap();
+            let (_, requests) = open(&master, &events, &string).unwrap();
             computer.claim(&requests, &events, false).1
         })
         .collect();
@@ -483,13 +475,10 @@ fn only_the_current_master_opens_and_approves() {
     let computer = Computer::new(9);
     let string = computer.string(NOW + 300);
     assert_eq!(
-        open(&stranger, &events, &string, false)
-            .err()
-            .unwrap()
-            .reason,
+        open(&stranger, &events, &string).err().unwrap().reason,
         "NotMaster"
     );
-    let (mut link, requests) = open(&master, &events, &string, false).unwrap();
+    let (mut link, requests) = open(&master, &events, &string).unwrap();
     let (view, code) = computer.claim(&requests, &events, false);
     let refused = link.approve(&stranger, &events, &view, &code, NOW + 1);
     assert_eq!(refused.unwrap_err().reason, "NotMaster");
@@ -501,13 +490,12 @@ fn only_the_current_master_opens_and_approves() {
         "https://other.example",
         STORE,
         ShownBy::SignIn,
-        false,
         NOW,
         &mut OsRng,
     );
     assert_eq!(elsewhere.err().unwrap().reason, "OtherStore");
     let in_path = format!("https://coasys.id/{string}#{string}");
-    assert!(open(&master, &events, &in_path, false).is_err());
+    assert!(open(&master, &events, &in_path).is_err());
 }
 
 #[test]
@@ -548,7 +536,7 @@ fn the_typed_code_adds_an_apps_key_as_a_device_and_a_revoke_ends_it() {
     let app = App::new(20);
     let string = app.string(NOW + 300);
     assert_eq!(shown_by(&string).unwrap(), ShownBy::Device);
-    let (mut link, requests) = open_as(&master, &events, &string, ShownBy::Device, false).unwrap();
+    let (mut link, requests) = open_as(&master, &events, &string, ShownBy::Device).unwrap();
     let chain = fold_json(&events).unwrap();
     assert_eq!(verify_offer(&requests.signed_offer, &chain, NOW), Ok(()));
     let offer = &requests.signed_offer.offer;
@@ -601,7 +589,7 @@ fn a_page_opens_only_the_kind_it_asked_the_person_about() {
         (&app, ShownBy::SignIn, "NotASignIn"),
         (&browser, ShownBy::Device, "NotAnApp"),
     ] {
-        let refused = open_as(&master, &events, text, expects, false);
+        let refused = open_as(&master, &events, text, expects);
         assert_eq!(refused.err().unwrap().reason, reason);
     }
     assert_eq!(shown_by(&browser).unwrap(), ShownBy::SignIn);
@@ -612,25 +600,14 @@ fn a_page_opens_only_the_kind_it_asked_the_person_about() {
     // from a scan. So it passes the whole address.
     let (_, fragment) = in_a_link.split_once('#').unwrap();
     assert_eq!(shown_by(fragment).unwrap(), ShownBy::Device);
-    assert!(open_as(&master, &events, &in_a_link, ShownBy::Device, false).is_err());
-    // This page gives no app the master key.
-    let opted_in = open_as(&master, &events, &app, ShownBy::Device, true);
-    assert_eq!(opted_in.err().unwrap().reason, "MasterNotAllowed");
+    assert!(open_as(&master, &events, &in_a_link, ShownBy::Device).is_err());
 }
 
 #[test]
 fn an_app_gets_one_try_in_time_and_only_for_its_own_claim() {
     let (master, events) = phone();
     let app = App::new(23);
-    let scan = || {
-        open_as(
-            &master,
-            &events,
-            &app.string(NOW + 300),
-            ShownBy::Device,
-            false,
-        )
-    };
+    let scan = || open_as(&master, &events, &app.string(NOW + 300), ShownBy::Device);
     let (mut link, requests) = scan().unwrap();
     let (view, code) = app.claim(&requests, &events);
     let reason = |link: &mut BrowserLink, view: &ClaimView, typed: &str, now| {
@@ -645,7 +622,7 @@ fn an_app_gets_one_try_in_time_and_only_for_its_own_claim() {
     let (view, code) = app.claim(&requests, &events);
     let late = NOW + BROWSER_LINK_TTL_S;
     assert_eq!(reason(&mut link, &view, &code, late), "Expired");
-    let expired = open_as(&master, &events, &app.string(NOW), ShownBy::Device, false);
+    let expired = open_as(&master, &events, &app.string(NOW), ShownBy::Device);
     assert_eq!(expired.err().unwrap().reason, "Expired");
 
     // Another device's claim, a changed one, and one whose code was searched for.
@@ -653,14 +630,8 @@ fn an_app_gets_one_try_in_time_and_only_for_its_own_claim() {
     let (view, _) = app.claim(&requests, &events);
     let (stranger, _) = {
         let other = App::new(24);
-        let (_, theirs) = open_as(
-            &master,
-            &events,
-            &other.string(NOW + 300),
-            ShownBy::Device,
-            false,
-        )
-        .unwrap();
+        let (_, theirs) =
+            open_as(&master, &events, &other.string(NOW + 300), ShownBy::Device).unwrap();
         other.claim(&theirs, &events)
     };
     let changed = |change: fn(&mut ClaimView)| {
@@ -688,7 +659,7 @@ fn a_changed_kind_gives_another_code() {
     let mut string = DeviceString::parse(&browser.string(NOW + 300)).unwrap();
     string.kind = ShownBy::Device;
     let (mut link, requests) =
-        open_as(&master, &events, &string.encode(), ShownBy::Device, false).unwrap();
+        open_as(&master, &events, &string.encode(), ShownBy::Device).unwrap();
     // The browser itself refuses the ticket of an unmarked key. If it did not, its code would be
     // that of a browser, and the phone expects that of an app.
     let as_app = App {

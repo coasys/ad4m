@@ -104,11 +104,7 @@ impl BrowserLink {
     ///
     /// `expects` is the kind the person was asked about: a string of the other kind opens nothing
     /// (`NotASignIn`, `NotAnApp`). [`ShownBy::SignIn`] adds a key with the sign-in mark,
-    /// [`ShownBy::Device`] one without.
-    ///
-    /// `allow_keep_master` is a person's opt-in to a master key on the new device: always refused
-    /// (`MasterNotAllowed`), because a sign-in key may not keep it and this page does not send it to
-    /// an app.
+    /// [`ShownBy::Device`] one without. Nothing here sends the master key.
     #[allow(clippy::too_many_arguments)]
     pub fn open<R: CryptoRng + RngCore>(
         master: &MasterKey,
@@ -117,19 +113,9 @@ impl BrowserLink {
         store_url: &str,
         store: &str,
         expects: ShownBy,
-        allow_keep_master: bool,
         now: u64,
         rng: &mut R,
     ) -> Result<(BrowserLink, Requests), Failure> {
-        if allow_keep_master {
-            return Err(refused(
-                "MasterNotAllowed",
-                match expects {
-                    ShownBy::SignIn => "a sign-in key may not keep the master key",
-                    ShownBy::Device => "a page does not send the master key to an app",
-                },
-            ));
-        }
         let device = DeviceString::parse_link(text)?;
         match (expects, device.kind) {
             (ShownBy::SignIn, ShownBy::Device) => {
