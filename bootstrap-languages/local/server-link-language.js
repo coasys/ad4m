@@ -4941,7 +4941,6 @@ var language = defineLanguage({
         await setupKeyRingCoalesced();
       }
       if (keyRingStatus === "error") {
-        noteKeylessCommit();
         throw new Error(
           "server-link-language: cannot commit yet \u2014 this room's E2E key ring could not be acquired/decrypted. Retry once connectivity/auth recovers."
         );
