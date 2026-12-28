@@ -88,9 +88,7 @@ impl TurnGrants {
             Ok(Some(mut grant)) => {
                 // No answer is kept past the life of a login: an `expiresAt` far ahead would pin
                 // this grant against every later one.
-                grant.expires_at = grant
-                    .expires_at
-                    .min(unix(now + TURN_CREDENTIAL_LIFETIME));
+                grant.expires_at = grant.expires_at.min(unix(now + TURN_CREDENTIAL_LIFETIME));
                 // Two fetches of one identity can cross: the grant that lasts longer stays, so an
                 // older empty answer never replaces a newer relay login.
                 let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
@@ -288,7 +286,14 @@ mod tests {
         let grants = TurnGrants::default();
         let now = at(10);
         grants.ice_servers(&world.service, &world.agent, now).await;
-        let kept = grants.cached.lock().unwrap().values().next().unwrap().expires_at;
+        let kept = grants
+            .cached
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .expires_at;
         assert_eq!(kept, unix(now + TURN_CREDENTIAL_LIFETIME));
     }
 
