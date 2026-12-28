@@ -131,8 +131,10 @@ pub enum SiteChange {
     },
     /// A browser the person linked.
     Browser { key_id: KeyId, name: String },
-    /// A desktop app the person linked. It runs an executor that no other device reaches by an
-    /// address known here. A key with the sign-in mark is no app (`NotAnApp`).
+    /// A desktop app the person linked. The change sets the name, the kind and that it runs an
+    /// executor. A new entry has no address, so a page does not offer it as a host. A listed
+    /// entry keeps its place, address and operator. A key with the sign-in mark is no app
+    /// (`NotAnApp`).
     App { key_id: KeyId, name: String },
 }
 
@@ -635,8 +637,6 @@ fn apply(record: &mut PrivateRecord, chain: &KelChain, change: &SiteChange) -> R
             entry.name = name_or(name, key_id);
             entry.kind = DeviceKind::DesktopApp;
             entry.runs_executor = true;
-            // What it was listed with as a host: no page offers an app for a sign-in.
-            (entry.place, entry.address, entry.operator) = (None, None, None);
         }
         SiteChange::Host {
             name,
