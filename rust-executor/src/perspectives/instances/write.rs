@@ -859,9 +859,23 @@ pub(crate) async fn add_to_collection_with(
     } else {
         LinkStatus::Shared
     };
+    // Removal still uses the committed spelling (`effective.link`). A Shared
+    // restage of a stored Local link is judged by the staged status: commit
+    // publishes it, so the Shared chain names the member. A stored Shared
+    // link keeps its status. The store still holds that link after commit.
     let member_links: Vec<_> = existing
         .iter()
-        .map(|effective| (effective.link.clone(), effective.staged))
+        .map(|effective| {
+            let mut link = effective.link.clone();
+            if let Some(staged_status) = &effective.staged_status {
+                let staged_shared = staged_status != &LinkStatus::Local;
+                let stored_shared = link.status.as_ref() != Some(&LinkStatus::Local);
+                if staged_shared && !stored_shared {
+                    link.status = Some(staged_status.clone());
+                }
+            }
+            (link, effective.staged)
+        })
         .collect();
     let members = members_for_append(&member_links, &status);
     // The member and its ordering entry go in one batch: with no caller's, they commit

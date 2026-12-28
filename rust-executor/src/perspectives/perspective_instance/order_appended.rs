@@ -51,8 +51,10 @@ pub(crate) fn counts_or_staged(effective: &super::batch_view::EffectiveLink) -> 
 /// and the result items are `(target, timestamp)`. A staged link counts here
 /// the way [`counts_or_staged`] counts it. A Shared append leaves out a member
 /// whose counting links are all [`LinkStatus::Local`]: peers receive the new
-/// entry and never that member, so `after` must not name it. A member that
-/// also has a Shared counting link stays, once, with the earliest timestamp
+/// entry and never that member, so `after` must not name it. A stored Local
+/// link this batch has staged again as Shared is passed with that Shared
+/// status, so the member stays. A member that also has a Shared counting
+/// link stays, once, with the earliest timestamp
 /// among its counting links that are not Local (a tie keeps the first). A
 /// link that does not count, and a Local link, do not supply that timestamp.
 /// `reconstruct` places an unpositioned member by that timestamp, and this
