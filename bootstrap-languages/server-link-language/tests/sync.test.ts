@@ -1050,7 +1050,7 @@ describe("sync: what the room holds", () => {
 describe("sync: syncStatus (perspectiveSyncStatus)", () => {
     it("before any pull it names the cursor 0 and no held entry, and leaves out the head and the pull time", () => {
         setup();
-        assert.deepEqual(syncModule.syncStatus(), { cursor: 0, heldEntries: 0 });
+        assert.deepEqual(syncModule.syncStatus(), { cursor: 0, heldEntries: 0, waitingForKey: 0 });
     });
 
     it("after a pull it names the cursor, the room's head and when the pull ended", async () => {
@@ -1073,7 +1073,7 @@ describe("sync: syncStatus (perspectiveSyncStatus)", () => {
         cursorAt(server, 0);
         await syncModule.receivePush(await server.commit({ additions: [makeLink()] }, TEST_KEY));
 
-        assert.deepEqual(syncModule.syncStatus(), { cursor: 1, roomHead: 1, heldEntries: 1 });
+        assert.deepEqual(syncModule.syncStatus(), { cursor: 1, roomHead: 1, heldEntries: 1, waitingForKey: 1 });
     });
 
     it("a /sync answer older than a push does not lower the head the push named", async () => {
@@ -1105,7 +1105,13 @@ describe("sync: syncStatus (perspectiveSyncStatus)", () => {
 
         await syncModule.catchUp();
 
-        assert.deepEqual(syncModule.syncStatus(), { cursor: 0, roomHead: 0, heldEntries: 0, lastPullAt: syncModule.syncStatus().lastPullAt });
+        assert.deepEqual(syncModule.syncStatus(), {
+            cursor: 0,
+            roomHead: 0,
+            heldEntries: 0,
+            waitingForKey: 0,
+            lastPullAt: syncModule.syncStatus().lastPullAt,
+        });
     });
 
     it("a failed pull leaves the last good pull's time", async () => {

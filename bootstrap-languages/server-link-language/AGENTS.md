@@ -192,8 +192,11 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   absent and `""`) are.
 - **`status()` reads no network.** `sync.status` (export
   `perspectiveSyncStatus`) returns `syncStatus()` from `src/sync.ts`
-  (`cursor`, `heldEntries`, and once known `roomHead` and `lastPullAt`) plus
-  `socketConnected`. The executor waits 1 s for it in `perspective.status`,
+  (`cursor`, `heldEntries`, `waitingForKey`, and once known `roomHead` and
+  `lastPullAt`) plus `socketConnected`. `waitingForKey` is 1 when an entry is
+  held for a key, the ring lacks the newest room key version this module has
+  seen, or a commit is waiting because the ring has no key. The executor waits
+  1 s for it in `perspective.status`,
   so it reads only module state and the store.
 - **A commit is one sealed batch.** `sealBatch` brotli-compresses the JSON
   `{additions, removals}` (the `CompressionStream` the runtime provides:

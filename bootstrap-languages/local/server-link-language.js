@@ -3941,6 +3941,8 @@ function receive(entry, fromRender) {
     const commit2 = isBatchCommit(entry) ? entry : null;
     if (!commit2)
       console.error(`[server-link-language] skipping entry ${entry.sequence}: it is not a batch commit`);
+    if (commit2)
+      seeRoomKeyVersion(commit2.batch.key_version);
     const opened = commit2 ? await openWireBatch(entry.sequence, commit2.batch) : UNOPENABLE;
     const links = opened && opened !== UNOPENABLE ? await named(opened, commit2.added, commit2.removed) : null;
     if (links) {
@@ -4043,8 +4045,12 @@ async function commit(diff) {
   const keyRing2 = deps().getKeyRing();
   const version2 = keyRing2 ? latestKeyVersion(keyRing2) : 0;
   const key = keyRing2?.get(version2);
-  if (!key)
+  if (!key) {
+    _commitNeedsKey = true;
     throw new Error("commit: no room key to encrypt with yet");
+  }
+  _commitNeedsKey = false;
+  seeRoomKeyVersion(version2);
   const sealed = await sealBatch(diff, key, version2);
   const post = () => withToken((token) => commitDiff(config, token, sealed));
   await post().catch(async (err) => {
@@ -4145,10 +4151,36 @@ function seeHead(sequence) {
   _roomHead = Math.max(_roomHead ?? 0, sequence);
 }
 var _lastPullAt = null;
+var _roomKeyVersion = null;
+var _commitNeedsKey = false;
+function seeRoomKeyVersion(version2) {
+  if (Number.isSafeInteger(version2) && version2 > (_roomKeyVersion ?? 0))
+    _roomKeyVersion = version2;
+}
+function currentRing() {
+  return _deps ? _deps.getKeyRing() : null;
+}
+function ringHasUsableKey(ring) {
+  if (!ring)
+    return false;
+  const version2 = latestKeyVersion(ring);
+  return version2 > 0 && ring.has(version2);
+}
+function waitingForKey() {
+  if (heldEntries().length > 0)
+    return 1;
+  const ring = currentRing();
+  if (_roomKeyVersion !== null && !ring?.has(_roomKeyVersion))
+    return 1;
+  if (_commitNeedsKey && !ringHasUsableKey(ring))
+    return 1;
+  return 0;
+}
 function syncStatus() {
   const status = {
     cursor: cursorSequence(),
-    heldEntries: heldEntries().length
+    heldEntries: heldEntries().length,
+    waitingForKey: waitingForKey()
   };
   if (_roomHead !== null)
     status.roomHead = _roomHead;
