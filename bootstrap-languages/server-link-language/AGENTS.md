@@ -24,6 +24,11 @@ monorepo's own layout (`../../ad4m-ldk/...`, same convention every other
 `bootstrap-languages/*` package uses) — see "Build / test / typecheck"
 below.
 
+A committed build of this language is the `local` universe's first link
+language (`../local/server-link-language.js`). A change to `index.ts`,
+`esbuild.ts`, `package.json` or `src/` makes CI (`deploy-scripts`) fail until
+that build is made again: the steps are in `../local/README.md`.
+
 ## Build / test / typecheck
 
 Run from this directory (turbo also drives `build`/`test` via
