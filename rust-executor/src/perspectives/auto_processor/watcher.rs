@@ -2263,6 +2263,60 @@ mod tests {
         assert_eq!(w.drain_ready_batch(&c, 1_500), None);
     }
 
+    /// A lively stream resets the 15s pause on every new turn, so the quiet
+    /// window never elapses. The oldest turn's `max_wait_ms` is a deadline,
+    /// not another pause: it still reads the batch. `last_touched_ms` moves
+    /// on each new id; `first_touched_ms` does not. A batch that then goes
+    /// quiet is still read once the 15s pause elapses, and not before.
+    #[test]
+    fn drain_reads_at_max_wait_while_turns_keep_arriving() {
+        let mut w = WatcherState::new();
+        let mut c = cfg("p", 15_000, 32);
+        c.max_wait_ms = Some(60_000);
+
+        let mut seen = Vec::new();
+        // t = 0, 5s, …, 55s. Each arrival resets the 15s pause, and the
+        // oldest turn is still inside the 60s longest wait.
+        for i in 0..=11 {
+            let now = i * 5_000;
+            let id = format!("t{i}");
+            rec(&mut w, "p", &id, now);
+            seen.push(id);
+            assert_eq!(
+                w.drain_ready_batch(&c, now),
+                None,
+                "no read at t={now}: the pause just reset and max_wait has not elapsed"
+            );
+        }
+        assert_eq!(
+            w.drain_ready_batch(&c, 59_999),
+            None,
+            "one millisecond before the longest wait, still no read"
+        );
+
+        // A turn lands as the oldest one reaches max_wait, so the pause has
+        // had no quiet time at all.
+        rec(&mut w, "p", "t12", 60_000);
+        seen.push("t12".into());
+        let batch = w
+            .drain_ready_batch(&c, 60_000)
+            .expect("the longest wait reads the batch although a turn just arrived");
+        assert_eq!(ids(&batch), seen);
+
+        // The queue drained empty, so the next turn arms a fresh deadline.
+        // Nothing further arrives: the 15s pause still reads it, and not early.
+        rec(&mut w, "p", "quiet", 70_000);
+        assert_eq!(
+            w.drain_ready_batch(&c, 84_999),
+            None,
+            "a quiet batch waits out the 15s pause"
+        );
+        let quiet = w
+            .drain_ready_batch(&c, 85_000)
+            .expect("a quiet batch is read after the 15s pause");
+        assert_eq!(ids(&quiet), vec!["quiet".to_string()]);
+    }
+
     /// Per-processor state is isolated: draining one processor's queue does
     /// not touch another's, and their debounce windows tick independently.
     #[test]
