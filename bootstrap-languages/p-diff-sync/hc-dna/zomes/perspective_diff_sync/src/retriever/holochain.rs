@@ -29,6 +29,10 @@ impl PerspectiveDiffRetreiver for HolochainRetreiver {
             ))
     }
 
+    fn is_valid_on_dht(hash: &Hash) -> bool {
+        must_get_valid_record(hash.clone()).is_ok()
+    }
+
     fn create_entry<I, E: std::fmt::Debug, E2>(entry: I) -> SocialContextResult<Hash>
     where
         ScopedEntryDefIndex: for<'a> TryFrom<&'a I, Error = E2>,
