@@ -82,7 +82,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `POST /requests/{scid}` `{body, expires}` signed by a device key | `201 {id}` · `400 malformed`/`expires`/`canonical` (the body not sent as its JCS) · `403 signer` · `429 identity` (16 open, 4 per posting key, or the bucket) |
 | `GET /requests/{scid}?since=` signed (device key or master) | `200 [DeviceRequest]` oldest first |
 | `DELETE /requests/{scid}/{id}` by the poster or the master | `204` · `403 signer` · `404` |
-| `POST /turn` signed by a device key (empty body) | `200 TurnGrant {iceServers, expiresAt}`: one entry with `TURN_URLS` and a login for the identity's DID, valid 24 h, when the identity has a vouching note that verifies under a key the store trusts (a vouch does not lapse: the note's `time` is not checked, and a note stops counting only when its voucher key leaves `VOUCH_KEYS`); else an empty `iceServers` that holds 15 min · `403 signer`/`store` (also a bot, sign-in or master key) · `404` (no `TURN_SECRET` or no `TURN_URLS`) · `429 identity` (the identity bucket `turn:{scid}`) |
+| `POST /turn` signed by a device key (empty body) | `200 TurnGrant {iceServers, expiresAt}`: one entry with `TURN_URLS` and a login for the identity's DID, valid 24 h, when the identity has a vouching note that verifies under a key the store trusts (a vouch does not lapse: the note's `time` is not checked, and a note stops counting only when its voucher key leaves `VOUCH_KEYS`) and `DENY_DIDS` does not list it; else an empty `iceServers` that holds 15 min · `403 signer`/`store` (also a bot, sign-in or master key) · `404` (no `TURN_SECRET` or no `TURN_URLS`) · `429 identity` (the identity bucket `turn:{scid}`) |
 | `GET /feed?after=` `Authorization: Bearer <FEED_TOKEN>` | `200 {items, next}` · `401` |
 | `GET /health` | `200 {ok, version, protocol}` (`protocol` is `ad4m_ldk::identity::STORE_PROTOCOL`; an executor calls a store without it, or with a lower number, out of date) |
 
@@ -534,7 +534,7 @@ tests name them by these names.
 | `VOUCH_CREDENTIAL_FILE` / `VOUCH_CREDENTIAL` | none | the store's bearer credential at the vouching service (the file wins); never logged |
 | `VOUCH_KEYS` | none | comma-separated multikeys a note must verify under; without it the store fetches the service key from `GET /api/vouch/key`, keeps it, and refetches once when a note does not verify |
 | `VOUCH_REQUIRED` | `false` | `true` makes a vouching token necessary for a new log (`403 vouch-required`); needs `IDENTITY_SERVICES`, else `serve` refuses to start |
-| `DENY_DIDS` | none | comma-separated `did:scid` DIDs that get no membrane pass (`403 denied`); the one deny list of the universe, the services keep none |
+| `DENY_DIDS` | none | comma-separated `did:scid` DIDs that get no membrane pass (`403 denied`) and no relay login (an empty `POST /v1/turn` list); the one deny list of the universe, the services keep none |
 | `CORS_ORIGINS` | none | comma-separated browser origins, or `*` for any (all routes but the public host profile's, which allow any origin) |
 | `FEED_TOKEN` | none | the mirror token; without one the feed answers `401` |
 | `IDENTITY_BURST` | `10` | writes per identity at once (the identity bucket), 0 counts as 1; each writing key gets 6/10 of it, at least 1 |

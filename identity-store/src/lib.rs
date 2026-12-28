@@ -104,7 +104,8 @@ pub struct Settings {
     /// `VOUCH_REQUIRED`: a new log needs a vouching token (`403 vouch-required` without one; a
     /// proof of work does not replace it). Off: a proof of work (or none, with no brake) admits.
     pub vouch_required: bool,
-    /// `DENY_DIDS`: comma-separated `did:scid`s that get no membrane pass (`403 denied`). The
+    /// `DENY_DIDS`: comma-separated `did:scid`s that get no membrane pass (`403 denied`) and no
+    /// relay login (`POST /v1/turn` gives them the empty list). The
     /// only deny list of the infra membranes: a service holds none.
     pub deny_dids: Vec<String>,
     /// `TURN_URLS`: the relay URLs `POST /v1/turn` hands a vouched identity (`turn:`, `turns:`).

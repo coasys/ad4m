@@ -66,7 +66,9 @@ impl Store {
         let did = did_of(&scid);
         // The vouching keys only for a note, after the lock: after a restart the store knows the
         // service's key only once it fetched it, and an unknown key must not read as "not vouched".
+        // A denied identity gets no relay, as it gets no membrane pass.
         let vouched = match note {
+            _ if self.settings.deny_dids.contains(&did) => false,
             Some(note) => vouch::note_vouches(&note, &did, &self.vouch_keys().await?),
             None => false,
         };

@@ -102,6 +102,19 @@ async fn an_identity_without_a_vouch_note_gets_an_empty_list_that_holds_for_a_wh
     assert_eq!(got.expires_at, t.now() + UNVOUCHED_ASK_AGAIN.as_secs());
 }
 
+/// `DENY_DIDS` stops the relay too, not only the membrane pass.
+#[tokio::test]
+async fn a_denied_identity_gets_an_empty_list() {
+    let (t, server) = world().await;
+    let alice = vouched(&t, &server, "alice").await;
+    let t = t.restarted_with(Settings {
+        deny_dids: vec![alice.did()],
+        ..turn_settings(&server.url())
+    });
+    let got = grant(&ask(&t, &alice, "d1", &alice.device_key(1)).await);
+    assert!(got.ice_servers.is_empty());
+}
+
 /// A store that learns the vouching key from the service (no `VOUCH_KEYS`) fetches it after a
 /// restart before it decides, so a vouched identity still gets its relay on the first request.
 #[tokio::test]
