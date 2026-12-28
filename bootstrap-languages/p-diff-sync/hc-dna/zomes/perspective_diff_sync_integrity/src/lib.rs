@@ -119,6 +119,11 @@ pub struct LocalHashReference {
     /// written before this field existed read as empty.
     #[serde(default)]
     pub pending: Vec<HoloHash<holo_hash::hash_type::Action>>,
+    /// The action of the newest `PrivateOnlineStatus` of this agent. Every write of the head
+    /// carries it forward, so the status is one read away however many actions the chain has
+    /// gained since `set_online_status`. `None` when the agent set no status.
+    #[serde(default)]
+    pub status: Option<HoloHash<holo_hash::hash_type::Action>>,
 }
 
 app_entry!(LocalHashReference);
@@ -363,6 +368,7 @@ mod tests {
         let read: LocalHashReference = decode(&encode(&old).unwrap()).unwrap();
         assert_eq!(read.hash, old.hash);
         assert!(read.pending.is_empty());
+        assert!(read.status.is_none());
     }
 
     #[test]

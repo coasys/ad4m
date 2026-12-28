@@ -163,3 +163,49 @@ snapshot interval. They are not the same mechanism, so they stay.
 
 Limits. The reproduction has two agents, not 21 (20 writers and a remote). The full harness
 was not run: the sweettest shows the cause, and the scale check matches the reported 5 s.
+
+## Status lookup cost
+
+Evidence (two-executor run, 200 members, 600 s load): the language isolate was 80 to 100 %
+busy from minute 3 to 4. In minute 9 the `sync` language call took 11 to 13 s, of which
+`get_online_status` (4.3 s host, 2.9 s remote) and `get_online_agents` (2.9 s and 4.6 s, each
+active agent answers `get_online_status` by remote call) made 10 to 11.5 s, while the zome calls
+`sync` and `pull` stayed under 0.6 s.
+
+Cause (verified). `get_online_status` found the status with `newest_private_record(6)`, a window
+back from the chain head that doubles until it holds a status record. The status is set rarely
+and every commit appends actions, so the window grows to cover all actions since the last
+`set_online_status`. Holochain does not help: `SourceChain::query` pushes only the action type
+and the sequence range into SQL, not the entry type (holochain_state `source_chain.rs`,
+`query`), so a plain `query` filtered by entry type would load the whole chain.
+
+Options. (a) A query filtered by entry type: no gain, see above. (b) A pointer to the newest
+status in the head entry `LocalHashReference`, which every commit and pull already rewrites and
+reads in O(1): chosen. (c) Rewriting the status on read: a write in a getter, rejected.
+
+Change. `LocalHashReference` gets `status: Option<ActionHash>` (`serde(default)`, so the
+integrity zome changes and with it the DNA hash, as the rest of this stack does).
+`set_online_status` writes the status and a copy of the head with `status` set; the head write
+(`update_current_revision_with_pending`) carries the field forward, or finds the status by one
+scan when no head exists yet (a short chain). `get_online_status` reads the head, then the one
+record. `get_my_did` is unchanged: it is one `get_links` on the agent key, O(DidLinks of this
+agent), about one per member on a multi-user host, and local.
+
+Language: `refreshKey()` ran in `acquireRevision` and in `gossip`, so twice per `sync()`. It now
+runs once (in `acquireRevision`), through `refreshedKey` in `election.ts`, which keeps the last
+key on error and has unit tests.
+
+Before and after, `test_get_online_status_cost_does_not_grow_with_commits` (best of 5 calls,
+status set once, one link per commit):
+
+| Commits since the status was set | Before | After |
+|---|---|---|
+| 0 | 1.9 ms | 1.9 ms |
+| 200 | 5.5 ms | 2.8 ms |
+| 1000 | 25.5 ms | 3.1 ms |
+| 2000 | 75.9 ms | 4.1 ms |
+
+Limits. The numbers are one commit per link on one conductor, not the 200-member load; the
+real chain gains more actions per commit, so the before cost there was larger. The language-side
+change is covered for the key logic only; that `sync()` calls it once is not tested without a
+conductor.

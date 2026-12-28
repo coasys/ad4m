@@ -76,6 +76,7 @@ impl PerspectiveDiffRetreiver for MockPerspectiveGraph {
             hash: val,
             timestamp: Utc::now(),
             pending: pending.clone(),
+            status: None,
         }))
     }
 

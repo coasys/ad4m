@@ -1,17 +1,42 @@
 use hdk::prelude::*;
 
 use perspective_diff_sync_integrity::{
-    Anchor, EntryTypes, LinkTypes, OnlineAgent, OnlineAgentAndAction, PerspectiveExpression,
+    Anchor, EntryTypes, LinkTypes, LocalHashReference, OnlineAgent, OnlineAgentAndAction,
+    PerspectiveExpression,
 };
 
 use crate::errors::{SocialContextError, SocialContextResult};
-use crate::retriever::holochain::{get_active_agents, newest_private_record};
+use crate::retriever::holochain::{get_active_agents, newest_private_record, HolochainRetreiver};
+use crate::retriever::PerspectiveDiffRetreiver;
 use crate::utils::dedup;
 
+/// Writes the status and moves the status pointer of the head to it, so `get_online_status`
+/// reads one record. Without a head yet the next head write finds the status by a scan of
+/// the then short chain.
 pub fn set_online_status(status: PerspectiveExpression) -> SocialContextResult<()> {
+    let previous = HolochainRetreiver::current_revision()?;
     let entry = EntryTypes::PrivateOnlineStatus(status);
-    create_entry(&entry)?;
+    let status_action = create_entry(&entry)?;
+    if let Some(previous) = previous {
+        create_entry(&EntryTypes::LocalHashReference(LocalHashReference {
+            status: Some(status_action),
+            ..previous
+        }))?;
+    }
     Ok(())
+}
+
+/// The newest status record: the head names it; with no head the chain is short and a scan
+/// finds it.
+fn newest_status_record() -> ExternResult<Option<Record>> {
+    match HolochainRetreiver::current_revision() {
+        Ok(Some(head)) => match head.status {
+            Some(action) => get(action, GetOptions::local()),
+            None => Ok(None),
+        },
+        Ok(None) => newest_private_record(6),
+        Err(e) => Err(wasm_error!(WasmErrorInner::Guest(e.to_string()))),
+    }
 }
 
 pub fn get_online_status() -> SocialContextResult<OnlineAgentAndAction> {
@@ -19,7 +44,7 @@ pub fn get_online_status() -> SocialContextResult<OnlineAgentAndAction> {
     let my_did = get_my_did()?.ok_or(SocialContextError::NoDidFound)?;
 
     //Try and get my online status
-    let query = newest_private_record(6);
+    let query = newest_status_record();
 
     let status = match query {
         Ok(None) => None,

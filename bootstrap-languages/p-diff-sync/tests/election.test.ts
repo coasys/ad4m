@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { electionKey, isScribe } from "../election.ts";
+import { electionKey, isScribe, refreshedKey } from "../election.ts";
 
 const DIDS = { a: "did:key:zA", b: "did:key:zB", c: "did:key:zC" };
 
@@ -56,5 +56,23 @@ describe("scribe", () => {
         // Peers know the host as o: the remote's set is {r, o}, the host's set is {m, r}.
         const { host, remote } = scribes(oldHostKey, r, r, o);
         assert.deepEqual({ host, remote }, { host: false, remote: false });
+    });
+});
+
+describe("refreshedKey", () => {
+    it("follows the DID the cell names", async () => {
+        assert.equal(await refreshedKey(async () => ({ did: DIDS.b }), DIDS.a, DIDS.c), DIDS.b);
+    });
+
+    it("keeps the last key when the read fails", async () => {
+        const failing = async () => {
+            throw new Error("no DID link yet");
+        };
+        assert.equal(await refreshedKey(failing, DIDS.a, DIDS.c), DIDS.a);
+        assert.equal(await refreshedKey(failing, "", DIDS.c), DIDS.c);
+    });
+
+    it("falls back to the main DID when the cell names none", async () => {
+        assert.equal(await refreshedKey(async () => ({ did: null }), DIDS.a, DIDS.c), DIDS.c);
     });
 });
