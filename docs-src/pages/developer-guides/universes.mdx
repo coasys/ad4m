@@ -24,7 +24,7 @@ Agents in different universes do not share an identity store, a hosting index, U
 | `identityStore.url`, `identityStore.keys` | the identity store and the public keys it signs with |
 | `holochainBootstrap`, `holochainRelay` | Holochain bootstrap and relay servers |
 | `hostingIndex` | the hosting index the CLI and executor use by default |
-| `identityServices` | optional: the base URL (https, no path) of the identity services, whose vouching service (`/api/vouch`) checks an email address before a new identity. Not set for `local` |
+| `identityServices` | optional: the base URL (no path) of the identity services, whose email page (`/email`) checks an email address before a new identity. https, except `local`: `http://127.0.0.1:8082`, the identity site that `pnpm local up` starts |
 | `linkServer` | the link server |
 | `bootstrapStoreGateway` | the gateway that serves the bootstrap store (language bundles); source and deploy steps: `bootstrap-store-gateway/` |
 | `unytTrustedSigners` | the Unyt signers the executor trusts |
@@ -78,16 +78,27 @@ Each universe publishes its own languages to its own bootstrap store (`bootstrap
 
 Two ways to work without a deployed service:
 
-**A fully isolated executor: `--universe local`.** The seed `seeds/local.json` names only loopback services (`universes.json`, `local`: the identity store on `127.0.0.1:8080`, the Holochain bootstrap and relay on `127.0.0.1:4433`, the hosting index on `127.0.0.1:8081`, the link server on `127.0.0.1:3456`, the bootstrap store gateway on `127.0.0.1:8787`). Its languages are the plain-JS ones of `bootstrap-languages/local` (no Holochain DNA, and a language-language bundle that names only the loopback gateway), so no service of another universe is named.
+**A local universe: `--universe local`.** The seed `seeds/local.json` names only loopback services (`universes.json`, `local`: the identity store on `127.0.0.1:8080`, the hosting index on `127.0.0.1:8081`, the identity services and the identity site on `127.0.0.1:8082`, the link server on `127.0.0.1:3456`, the Holochain bootstrap and relay on `127.0.0.1:4433`, the bootstrap store gateway on `127.0.0.1:8787`). Its languages are the plain-JS ones of `bootstrap-languages/local` (no Holochain DNA, and a language-language bundle that names only the loopback gateway), so no service of another universe is named. The first known link language is the server link language, built for `http://127.0.0.1:3456`: a new space syncs through the link server, so two executors on this universe share it when they also share the neighbourhood and language stores (the `storagePath` setting of `bootstrap-languages/local/README.md`; the launcher sets it for its executors). The second is the plain-JS link language, which keeps its links in one executor. `pnpm local up` starts the link server with `--auto-admit`, so every executor on this computer joins a room.
+
+`pnpm local up` starts those services on your machine, with temporary data in `~/.ad4m-local-universe/` and a mail catcher on `127.0.0.1:8025` for the email check. It needs no network: the identity services run a self-hosted captcha. The identity services and the hosting index are other repositories, checked out beside this one (`scripts/local-universe/README.md` lists the flags, the ports and the checkouts). The `local` seed names identity services at `http://127.0.0.1:8082`, so an executor on `--universe local` with custody runs the email check and needs `pnpm local up` first (or a seed without `identityServices`).
 
 ```sh
+pnpm local up --executor    # the services and one executor
+pnpm local mail             # the code of the email check
+pnpm local down             # stop everything; the ports are free again
+```
+
+To start an executor yourself, source the env file that `up` wrote (it names the identity store and its keys) and run:
+
+```sh
+source ~/.ad4m-local-universe/env
 ad4m-executor init --universe local
 ad4m-executor run --universe local --run-holochain false --admin-credential <credential>
 ```
 
-Nothing else is set up: the seed's language-language bundle carries the other bootstrap languages, so the system languages load on the first start.
+The seed's language-language bundle carries the other bootstrap languages, so the system languages load on the first start.
 
-The local universe trusts no signer of any other universe (`trustedAgents` is empty), and its Unyt signer is a placeholder that trusts none. To work with Holochain, start a local `kitsune2-bootstrap-srv` on `127.0.0.1:4433`; to share links, start the `link-server` on `127.0.0.1:3456`. `node scripts/build-universe-seeds.mjs local` rewrites `seeds/local.json` when a local language changes.
+The local universe trusts no signer of any other universe (`trustedAgents` is empty), and its Unyt signer is a placeholder that trusts none. To work with Holochain, add `--holochain` to `pnpm local up`. `node scripts/build-universe-seeds.mjs local` rewrites `seeds/local.json` when a local language changes.
 
 **A source executor in the development universe.** A build from source has `development` as its default universe (`seeds/default-universe.txt`), so `init` and `run` use `seeds/development.json`: the development universe's own languages, published to `https://bootstrap-dev.coasys.app`, and its Holochain bootstrap. Its languages load from the development store once the `bootstrap-publish` workflow has published them (until then the seed's addresses are the ones computed from the built bundles). Local-only services for such an executor are set with the `development` overrides (`AD4M_UNYT_TRUSTED_SIGNERS`, the Holochain bootstrap settings of `ad4m-executor config print`).
 

@@ -49,7 +49,7 @@ pub struct BootstrapSeed {
     #[serde(rename = "bootstrapStoreGateway")]
     pub bootstrap_store_gateway: String,
     /// The base URL (no path) of the universe's identity services: `{url}/api/vouch` checks the
-    /// email address a new identity needs. The local universe has none.
+    /// email address a new identity needs.
     #[serde(
         rename = "identityServices",
         default,
@@ -808,7 +808,7 @@ mod tests {
     }
 
     /// Each deployed universe's seed names its own identity services (the email check a new
-    /// identity needs), the local universe none, and `runtime.info` reports the seed's.
+    /// identity needs), the local universe the loopback ones, and `runtime.info` reports the seed's.
     #[test]
     fn the_seed_names_the_identity_services_and_the_descriptor_reports_them() {
         let services = |universe| {
@@ -827,7 +827,10 @@ mod tests {
             services(Universe::Production).as_deref(),
             Some("https://coasys.id")
         );
-        assert_eq!(services(Universe::Local), None);
+        assert_eq!(
+            services(Universe::Local).as_deref(),
+            Some("http://127.0.0.1:8082")
+        );
         let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let previous = std::mem::replace(
             &mut *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap(),
@@ -836,7 +839,7 @@ mod tests {
         let reported = universe_info().identity_services;
         *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = previous;
         assert_eq!(reported, services(selected_universe()));
-        assert!(reported.is_some() || selected_universe() == Universe::Local);
+        assert!(reported.is_some());
     }
 
     /// `runtime.info` is open to anonymous callers: no URL it publishes may carry the user

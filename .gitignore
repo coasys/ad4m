@@ -59,6 +59,8 @@ target
 /release-units/
 /release-units.partial/
 /.ci-wasm-tools/
+# The identity-services checkout of the local universe CI job
+/.ci/
 
 tests/ad4m1
 tests/ad4m2
