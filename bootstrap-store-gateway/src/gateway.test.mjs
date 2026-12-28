@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { createGateway, MAX_VALUE_BYTES } from './gateway.js';
+import { createGateway, MAX_BODY_BYTES, MAX_VALUE_BYTES } from './gateway.js';
 import { contentHash, legacyContentHash } from './content-hash.js';
 
 const root = new URL('../../', import.meta.url);
@@ -200,7 +200,7 @@ test('a value over the largest file a person attaches (7 MiB as base64) is 413, 
   assert.equal((await call(env, 'POST', '/', { key: await contentHash(value), value })).status, 413);
   const exact = 'b'.repeat(MAX_VALUE_BYTES);
   assert.equal((await call(env, 'POST', '/', { key: await contentHash(exact), value: exact })).status, 200);
-  const huge = new Request(`${origin}/`, { method: 'POST', headers: { 'content-length': String(64 * 1024 * 1024) }, body: '{}' });
+  const huge = new Request(`${origin}/`, { method: 'POST', headers: { [MEMBRANE]: 'header', 'content-length': String(64 * 1024 * 1024) }, body: '{}' });
   assert.equal((await gateway.fetch(huge, env)).status, 413);
 });
 
@@ -309,4 +309,40 @@ test('the content addresses match the vectors of the runtime', async () => {
   assert.ok(vectors.cidv1.length > 0 && vectors.legacy.length > 0);
   for (const v of vectors.cidv1) assert.equal(await contentHash(v.input), v.output, v.name);
   for (const v of vectors.legacy) assert.equal(await legacyContentHash(v.input), v.output, v.name);
+});
+
+// A request whose body must stay unread: reading it fails the test.
+const unread = (headers) => ({
+  method: 'POST',
+  url: `${origin}/`,
+  headers: new Headers(headers),
+  arrayBuffer: async () => assert.fail('the body was read'),
+});
+
+test('a write with no membrane header and no replace token is refused before its body is read', async () => {
+  const env = { STORE: bucket(), REPLACE_TOKEN: 'secret' };
+  const verifier = [];
+  const silent = createGateway((...args) => verifier.push(args));
+  for (const headers of [{ 'content-length': '10' }, { authorization: 'Bearer wrong', 'content-length': '10' }]) {
+    const answer = await silent.fetch(unread(headers), env);
+    assert.equal(answer.status, 401);
+    assert.deepEqual(await answer.json(), { error: 'membrane-required', reason: 'missing' });
+  }
+  assert.equal(verifier.length, 0);
+  // Too large and no membrane: the 401 comes first, and the body is still unread.
+  const large = await silent.fetch(unread({ 'content-length': String(MAX_BODY_BYTES + 1) }), env);
+  assert.equal(large.status, 401);
+});
+
+test('a content-length above the largest body of a MAX_VALUE_BYTES value is 413 before its body is read', async () => {
+  const env = { STORE: bucket(), REPLACE_TOKEN: 'secret' };
+  const verifier = [];
+  const spy = createGateway((...args) => verifier.push(args));
+  const tooLarge = String(MAX_BODY_BYTES + 1);
+  const withMembrane = await spy.fetch(unread({ [MEMBRANE]: 'header', 'content-length': tooLarge }), env);
+  assert.equal(withMembrane.status, 413);
+  const withToken = await spy.fetch(unread({ authorization: 'Bearer secret', 'content-length': tooLarge }), env);
+  assert.equal(withToken.status, 413);
+  assert.equal(verifier.length, 0);
+  assert.equal(env.STORE.written.size, 0);
 });

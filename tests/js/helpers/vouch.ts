@@ -13,7 +13,7 @@ import type { AddressInfo } from "node:net";
 const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 /** `bytes` in base58btc. */
-function base58(bytes: Uint8Array): string {
+export function base58(bytes: Uint8Array): string {
     let n = BigInt("0x" + Buffer.from(bytes).toString("hex"));
     let out = "";
     while (n > 0n) {

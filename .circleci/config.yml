@@ -1701,7 +1701,7 @@ jobs:
           name: Install the gateway's wrangler
           command: pnpm --filter bootstrap-store-gateway install
       - run:
-          # The membrane of the infra services: a vouching service in the test (tests/js/helpers/vouching.ts),
+          # The membrane of the infra services: a vouching service in the test (tests/js/helpers/vouch.ts),
           # no identity-services checkout.
           name: Run membrane integration tests (identity-store, link server, gateway Worker, two executors)
           command: |

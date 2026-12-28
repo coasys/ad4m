@@ -28,9 +28,12 @@ const CORS = {
 // `fileTable.ts`), which reaches file storage as base64 (x 4/3, about 9.33 MiB) inside JSON. A language
 // bundle is smaller (the largest bootstrap bundle is 1,444,938 bytes). The cap is 10 MiB.
 export const MAX_VALUE_BYTES = 10 * 1024 * 1024;
-// The body is JSON text of the value, whose escapes take at most 6 bytes per byte of value (`\u00XX`),
-// and the key. A larger body is refused before it is read.
-const MAX_BODY_BYTES = 6 * MAX_VALUE_BYTES + 1024;
+// The body is JSON text of {key, value}. JSON can escape any character of the value as `\uXXXX`, so one
+// byte of value (an ASCII character) takes at most 6 bytes of body; a character of 2 to 4 bytes takes at
+// most 12 bytes for 4 or fewer, which is 3 per byte at most. So 6 times `MAX_VALUE_BYTES` is the least bound
+// that never refuses a valid value. The key (at most 256 characters, each at most 6 bytes escaped) and the
+// JSON syntax take the 2 KiB more. A larger body is refused before it is read.
+export const MAX_BODY_BYTES = 6 * MAX_VALUE_BYTES + 2048;
 // No leading dot, so `.` and `..` are not keys.
 const KEY = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,255}$/;
 const META = 'meta-';
@@ -106,14 +109,15 @@ async function readThrough(env, key) {
  */
 export function createGateway(verifyMembrane, now = () => Math.floor(Date.now() / 1000)) {
   async function write(request, env, url) {
+    // Both refusals come before the body is read: a request with no right to write costs no memory.
+    const replacing = await mayReplace(request, env);
+    const header = request.headers.get(MEMBRANE_HEADER);
+    if (!replacing && !header) return refusal('membrane-required', 'missing', 401);
     if (Number(request.headers.get('content-length')) > MAX_BODY_BYTES) return text('Value too large', 413);
     const raw = new Uint8Array(await request.arrayBuffer());
     if (raw.length > MAX_BODY_BYTES) return text('Value too large', 413);
-    const replacing = await mayReplace(request, env);
     let writer = 'replace-token';
     if (!replacing) {
-      const header = request.headers.get(MEMBRANE_HEADER);
-      if (!header) return refusal('membrane-required', 'missing', 401);
       try {
         const pass = verifyMembrane(header, url.host, request.method, url.pathname, raw, now(), storeKeys(env));
         writer = pass.did;

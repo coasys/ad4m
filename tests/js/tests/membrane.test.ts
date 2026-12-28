@@ -28,7 +28,7 @@ import { baseUrl, executorBinary, pollUntil } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import { buildIdentityTools, Holder, IdentityStore, REPO_ROOT } from "../helpers/identity";
 import { generateKeyPairSync } from "crypto";
-import { base58, VOUCH_CREDENTIAL, VouchingService } from "../helpers/vouching";
+import { base58, VouchingService } from "../helpers/vouch";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = path.join(__dirname, "..", "tst-tmp");
@@ -94,12 +94,9 @@ describe("The membrane of the infra services", () => {
         ports.push(...picked);
         const [storePort, linkPort, gatewayPort, servicesPort] = picked;
 
-        vouching = new VouchingService();
-        await vouching.start();
+        vouching = await VouchingService.start();
         store = await IdentityStore.start(path.join(TEST_DIR, "identity-store-membrane"), storePort, {
-            IDENTITY_SERVICES: vouching.url,
-            VOUCH_CREDENTIAL,
-            VOUCH_KEYS: vouching.multikey,
+            ...vouching.storeEnv(),
             VOUCH_REQUIRED: "false",
         });
         ctx = stack.createContext({
@@ -120,8 +117,7 @@ describe("The membrane of the infra services", () => {
         clientB = b.client;
         holderB = b.holder;
 
-        vouching.give("token-a");
-        const created = await holderA.send({ cmd: "create", vouch: "token-a" });
+        const created = await holderA.send({ cmd: "create", vouch: vouching.token() });
         didA = created.did;
         await holderB.send({ cmd: "create" });
     });
