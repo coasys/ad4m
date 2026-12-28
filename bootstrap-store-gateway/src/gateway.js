@@ -87,7 +87,8 @@ function fromFallback(env, url) {
   );
 }
 
-// The value the fallback gateway holds under `key`, kept in this bucket, or null.
+// The value the fallback gateway holds under `key`, kept in this bucket, or null (also when `key` is a
+// content address and the value is not its content).
 async function readThrough(env, key) {
   if (!env.FALLBACK_GATEWAY) return null;
   const located = await fetch(`${env.FALLBACK_GATEWAY.replace(/\/$/, '')}/?key=${encodeURIComponent(key)}`);
@@ -98,6 +99,10 @@ async function readThrough(env, key) {
   if (!object.ok || Number(object.headers.get('content-length')) > MAX_VALUE_BYTES) return null;
   const value = await object.text();
   if (new TextEncoder().encode(value).length > MAX_VALUE_BYTES) return null;
+  // The earlier gateway checked no content address, so anyone could put any value under an address
+  // that a publisher has not written yet: such a value is not taken. A key of an older form (a
+  // classic `Qm` hash) passes as it is: the earlier gateway is write-once, and new writes use none.
+  if (isContentAddress(key) && !(await keyFits(key, value))) return null;
   await env.STORE.put(key, value, { onlyIf: { etagDoesNotMatch: '*' }, customMetadata: { writer: 'fallback' } });
   return value;
 }

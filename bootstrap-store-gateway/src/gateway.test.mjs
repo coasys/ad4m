@@ -184,22 +184,23 @@ test('a body without a string key and value, or a key with other characters, is 
 
 test('the fallback gateway is followed only to https on its own host or R2', async (t) => {
   const old = 'https://old-gateway.example';
+  const fromR2 = await contentHash('from R2');
   const answers = {
     QmA: 'http://169.254.169.254/latest',
     QmB: 'https://elsewhere.example/QmB',
-    QmC: 'https://abc.r2.cloudflarestorage.com/bucket/QmC?X-Amz-Signature=s',
+    [fromR2]: `https://abc.r2.cloudflarestorage.com/bucket/${fromR2}?X-Amz-Signature=s`,
   };
   t.mock.method(globalThis, 'fetch', async (input) => {
     const href = String(input);
     const key = new URL(href).searchParams.get('key');
     if (href.startsWith(`${old}/?key=`)) return Response.json({ url: answers[key] });
-    if (href === answers.QmC) return new Response('from R2');
+    if (href === answers[fromR2]) return new Response('from R2');
     throw new Error(`fetched ${href}`);
   });
   const env = { STORE: bucket(), FALLBACK_GATEWAY: old };
   assert.equal((await call(env, 'GET', '/object/QmA')).status, 404);
   assert.equal((await call(env, 'GET', '/object/QmB')).status, 404);
-  assert.equal(await (await call(env, 'GET', '/object/QmC')).text(), 'from R2');
+  assert.equal(await (await call(env, 'GET', `/object/${fromR2}`)).text(), 'from R2');
 });
 
 test('only the replace token replaces an existing key, and it needs no membrane', async () => {
@@ -236,26 +237,35 @@ test('only the replace token replaces an existing key, and it needs no membrane'
 
 test('a key only the fallback gateway holds is read from it once, then served from this bucket', async (t) => {
   const old = 'https://old-gateway.example';
+  const value = '{"old":true}';
+  const key = await legacyContentHash(value);
+  const squatted = await contentHash('the real value');
+  const held = { [key]: value, [`meta-${key}`]: '{"meta":true}', [squatted]: 'something else' };
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (input) => {
     const href = String(input);
     asked.push(href);
-    if (href === `${old}/?key=meta-QmOld`) return Response.json({ url: `${old}/signed/meta-QmOld` });
-    if (href === `${old}/signed/meta-QmOld`) return new Response('{"old":true}');
-    if (href === `${old}/?key=QmNone`) return Response.json({ url: `${old}/signed/QmNone` });
+    const located = href.match(/\?key=(.*)$/)?.[1];
+    if (located !== undefined) return Response.json({ url: `${old}/signed/${located}` });
+    const signed = href.match(/\/signed\/(.*)$/)?.[1];
+    if (signed !== undefined && held[signed] !== undefined) return new Response(held[signed]);
     return new Response('missing', { status: 404 });
   });
   const env = { STORE: bucket(), FALLBACK_GATEWAY: `${old}/` };
 
-  const first = await call(env, 'GET', '/object/meta-QmOld');
+  const first = await call(env, 'GET', `/object/${key}`);
   assert.equal(first.status, 200);
-  assert.equal(await first.text(), '{"old":true}');
-  const again = await call(env, 'GET', '/object/meta-QmOld');
-  assert.equal(await again.text(), '{"old":true}');
-  assert.equal(asked.filter((href) => href.includes('meta-QmOld')).length, 2, 'the second read comes from this bucket');
+  assert.equal(await first.text(), value);
+  const again = await call(env, 'GET', `/object/${key}`);
+  assert.equal(await again.text(), value);
+  assert.equal(asked.filter((href) => href.endsWith(key)).length, 2, 'the second read comes from this bucket');
+  assert.equal(env.STORE.written.get(key).writer, 'fallback');
+  assert.equal(await (await call(env, 'GET', `/object/meta-${key}`)).text(), '{"meta":true}');
 
+  // A value that is not the content of its key is neither kept nor served, as a direct write would be refused.
+  assert.equal((await call(env, 'GET', `/object/${squatted}`)).status, 404);
+  assert.equal(env.STORE.written.has(squatted), false);
   assert.equal((await call(env, 'GET', '/object/QmNone')).status, 404);
-  assert.equal(env.STORE.written.get('meta-QmOld').writer, 'fallback');
 });
 
 test('without a fallback gateway, a missing key asks no other gateway', async (t) => {

@@ -138,8 +138,9 @@ The script fixes `IDENTITY_STORE_LISTEN`, `IDENTITY_STORE_DB` and `IDENTITY_STOR
 file does not take effect. The store reads no `TRUSTED_PROXIES`: it does not use the client address.
 
 Link server variables (`link-server/src/index.ts`): `DEPLOY_PORT` (staging 13456, production 13457
-when they share a host), `AUTO_ADMIT` (`true` or `false`), `OPERATOR_TOKEN_FILE`, `OPERATOR_ORIGINS`,
-`OPERATOR_LABEL`. The script fixes `PORT`, `HOST` and `DATA_DIR`. The operator console's port is not
+when they share a host), `MEMBRANE_STORE_KEYS` (required: the store keys of the universe, so that
+room creation and auto-admit need a pass; the script refuses an env file without it), `AUTO_ADMIT`
+(`true` or `false`), `OPERATOR_TOKEN_FILE`, `OPERATOR_ORIGINS`, `OPERATOR_LABEL`. The script fixes `PORT`, `HOST` and `DATA_DIR`. The operator console's port is not
 published by this deploy. A secret file goes into the dir named by `DEPLOY_SECRETS_DIR`, mounted
 read-only at `/secrets` for the container's user (uid 1000): `OPERATOR_TOKEN_FILE=/secrets/operator-token`.
 

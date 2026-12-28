@@ -153,6 +153,10 @@ read_env_file() {
   HEALTH_HOST=$BIND
   [[ $BIND == 0.0.0.0 ]] && HEALTH_HOST=127.0.0.1
   [[ $PORT =~ ^[0-9]+$ ]] || die "$ENV_FILE: DEPLOY_PORT must be a port number"
+  # A self-hosted link server runs without a membrane by default; a Coasys one never does.
+  if [[ $SERVICE == link-server && -z $(sed -n 's/^MEMBRANE_STORE_KEYS=//p' "$ENV_FILE" | tail -1) ]]; then
+    die "$ENV_FILE: MEMBRANE_STORE_KEYS must name the store keys of the universe (deploy/services/README.md)"
+  fi
   # Written outside the repo's reach and removed on exit: the container's own env file.
   CONTAINER_ENV=$(mktemp)
   # sed, not grep -v: a file of only DEPLOY_ lines is fine, and any read error stops the deploy

@@ -98,7 +98,8 @@ env_file() { # env_file <service> <environment> <port> [extra line]
 }
 env_file identity-store production "$PORT_BASE" 'POW_BITS=4'
 env_file identity-store staging $((PORT_BASE + 1))
-env_file link-server staging $((PORT_BASE + 2)) 'AUTO_ADMIT=false'
+LINK_ENV=$'AUTO_ADMIT=false\nMEMBRANE_STORE_KEYS=z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166'
+env_file link-server staging $((PORT_BASE + 2)) "$LINK_ENV"
 echo secret >"$T/secrets/token"
 chmod 644 "$T/secrets/token"
 
@@ -231,6 +232,10 @@ check "and the key is still the one served" eq "$(store_key $S production)" "$KG
 
 # --- The link server: the same script, its own table.
 L=link-server
+env_file $L staging $((PORT_BASE + 2)) 'AUTO_ADMIT=false'
+! deploy $L staging "$LINK_V1" && rc=0 || rc=$?
+check "a link server without MEMBRANE_STORE_KEYS is refused" test "$rc" = 0
+env_file $L staging $((PORT_BASE + 2)) "$LINK_ENV"
 check "the link server deploys" deploy $L staging "$LINK_V1"
 check "its /health answers" healthy $((PORT_BASE + 2)) /health
 check "it runs its digest" eq "$(running_image $L staging)" "$LINK_V1"
