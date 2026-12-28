@@ -190,7 +190,7 @@ describe("public commit: a keyless rejection records the wait", { concurrency: f
         assert.equal(commitsPosted(), 0);
     });
 
-    it("a member whose /keys read fails rejects and reports waitingForKey 1", async () => {
+    it("a member whose /keys read fails rejects, and a connection or auth error is not a missing key: waitingForKey stays 0", async () => {
         await bootMember({
             keys: () => [],
             keysError: { status: 500, body: "down" },
@@ -200,6 +200,6 @@ describe("public commit: a keyless rejection records the wait", { concurrency: f
         await assert.rejects(() => language.perspectiveCommit(diff()), /could not be acquired/);
 
         assert.equal(commitsPosted(), 0);
-        assert.equal((await language.perspectiveSyncStatus()).waitingForKey, 1);
+        assert.equal((await language.perspectiveSyncStatus()).waitingForKey, 0);
     });
 });
