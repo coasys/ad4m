@@ -1120,4 +1120,46 @@ describe("sync: syncStatus (perspectiveSyncStatus)", () => {
 
         assert.equal(syncModule.syncStatus().lastPullAt, good);
     });
+
+    it("waitingForKey is 1 while entries are held for a key", () => {
+        setup();
+        store.hold(1, 2);
+
+        assert.equal(syncModule.syncStatus().waitingForKey, 1);
+    });
+
+    it("waitingForKey is 0 when nothing is held and the key ring has the room's newest version", async () => {
+        const { server } = setup();
+        const newer = generateRoomKey();
+        keyRing = new Map([[1, TEST_KEY], [2, newer]]);
+        await server.commit({ additions: [makeLink()] }, newer, 2);
+        await syncModule.catchUp();
+
+        assert.equal(store.heldEntries().length, 0);
+        assert.equal(syncModule.syncStatus().waitingForKey, 0);
+    });
+
+    it("waitingForKey is 1 when the ring lacks the room's newest key version and nothing is held", async () => {
+        const { server } = setup();
+        const newer = generateRoomKey();
+        keyRing = new Map([[1, TEST_KEY], [2, newer]]);
+        await server.commit({ additions: [makeLink()] }, newer, 2);
+        await syncModule.catchUp();
+        assert.equal(store.heldEntries().length, 0);
+
+        keyRing = new Map([[1, TEST_KEY]]);
+
+        assert.equal(syncModule.syncStatus().waitingForKey, 1);
+    });
+
+    it("waitingForKey is 1 after a commit the ring has no key for, and 0 before that commit", async () => {
+        setup();
+        keyRing = null;
+        assert.equal(store.heldEntries().length, 0);
+        assert.equal(syncModule.syncStatus().waitingForKey, 0);
+
+        await assert.rejects(() => syncModule.commit({ additions: [makeLink()], removals: [] }), /no room key/);
+
+        assert.equal(syncModule.syncStatus().waitingForKey, 1);
+    });
 });
