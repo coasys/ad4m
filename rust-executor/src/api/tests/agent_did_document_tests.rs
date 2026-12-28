@@ -105,6 +105,8 @@ async fn a_generated_agent_reply_and_agent_json_carry_no_private_key() {
 async fn lock_reply_status_changed_event_and_unlock_carry_no_private_key() {
     setup_wallet();
     setup_agent();
+    // The executor was unlocked with this passphrase; `agent.lock` refuses another.
+    AgentService::with_mutable_global_instance(|s| s.passphrase = Some("pw-1229".into()));
     let secrets = wallet_private_key_values("main");
     let did = main_did();
     let mut events = get_global_pubsub().await.subscribe_events();

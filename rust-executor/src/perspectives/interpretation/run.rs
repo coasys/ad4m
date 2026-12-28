@@ -32,6 +32,19 @@ pub const INTERPRETATION_MAX_ATTEMPTS: u8 = 5;
 /// How much of an unparseable model response the debug log shows.
 const RAW_LOG_CHARS: usize = 500;
 
+/// How much of the previous parse error a retry prompt carries. A serde data
+/// error can quote a value of the model's own answer, which can be long.
+const PARSE_FEEDBACK_CHARS: usize = 200;
+
+/// `error` cut to [`PARSE_FEEDBACK_CHARS`] characters, on a character boundary,
+/// with `…` when something was cut.
+fn cap_feedback(error: &str) -> String {
+    match error.char_indices().nth(PARSE_FEEDBACK_CHARS) {
+        Some((end, _)) => format!("{}…", &error[..end]),
+        None => error.to_string(),
+    }
+}
+
 /// One line on the single extra ask after a non-empty transcript parsed to
 /// nothing and thinking is already off. It makes that call a different
 /// request from the thinking-off retry that just returned no ops.
@@ -43,6 +56,11 @@ const ZERO_BASE_NUDGE: &str = "The transcript contains items to classify.";
 /// async closure so callers can inject anything (real `AIService`, a canned
 /// script, a mock) without a live LLM.
 ///
+/// `prompt_fn` gets the attempt number and, after a parse failure, the reason
+/// the last answer was rejected ([`with_parse_feedback`] adds it to the
+/// prompt). A model that left out a required field answers the same way to an
+/// unchanged prompt, so a bare resend does not recover it.
+///
 /// This is deliberately a thin generic wrapper: it never mutates state, and it
 /// is the only place we tolerate LLM flake. Any bug in prompt assembly should
 /// fail deterministically in [`build_interpretation_input`], not here.
@@ -50,12 +68,14 @@ pub async fn retry_interpretation_parse<F, Fut>(
     mut prompt_fn: F,
 ) -> anyhow::Result<InterpretationOutput>
 where
-    F: FnMut(u8) -> Fut,
+    F: FnMut(u8, Option<String>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<String>>,
 {
     let mut last_err: Option<anyhow::Error> = None;
+    // The parse error of the previous attempt, `None` after a failed call.
+    let mut feedback: Option<String> = None;
     for attempt in 1..=INTERPRETATION_MAX_ATTEMPTS {
-        let raw = match prompt_fn(attempt).await {
+        let raw = match prompt_fn(attempt, feedback.take()).await {
             Ok(r) => r,
             Err(e) => {
                 // A prompt that does not fit the window will not fit on a
@@ -81,6 +101,11 @@ where
                     raw.len(),
                     raw.chars().take(RAW_LOG_CHARS).collect::<String>()
                 );
+                // A syntax error carries serde's position and the payload length
+                // (see `parse_error_does_not_leak_llm_payload`). A data error from
+                // `from_value` can quote a value of the answer, so the feedback is
+                // capped; it goes only to the same model that wrote it.
+                feedback = Some(cap_feedback(&format!("{e:#}")));
                 last_err = Some(e);
             }
         }
@@ -90,6 +115,19 @@ where
             "interpretation: failed after {INTERPRETATION_MAX_ATTEMPTS} attempts with no captured error"
         )
     }))
+}
+
+/// The prompt for one parse attempt: `prompt` itself on the first, and on a
+/// retry `prompt` plus the reason the last answer was rejected, so the model
+/// can correct that instead of repeating it.
+pub(crate) fn with_parse_feedback(prompt: &str, feedback: Option<&str>) -> String {
+    match feedback {
+        None => prompt.to_string(),
+        Some(why) => format!(
+            "{prompt}\nYour previous answer was rejected: {why}. Answer again with the JSON \
+             only, in the shape the instructions describe; every element carries `class`."
+        ),
+    }
 }
 
 /// One interpretation prompt: the request and response events, then the model
@@ -879,10 +917,17 @@ pub(super) async fn run_interpretation_once(
         // falls back, later parse retries stay there. A parsed empty answer
         // after that fallback is asked once more here, with thinking left off.
         let stick_no_thinking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut parsed = retry_interpretation_parse(|_attempt| {
+        // The prompt of the latest parse attempt: with the retry line, the kept
+        // answer was sampled from that text, not from `prompt`.
+        let parse_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut parsed = retry_interpretation_parse(|_attempt, feedback| {
             let service = service.clone();
             let task_id = task.task_id.clone();
-            let prompt = prompt.clone();
+            let prompt = with_parse_feedback(&prompt, feedback.as_deref());
+            if let Ok(mut slot) = parse_prompt.lock() {
+                *slot = Some(prompt.clone());
+            }
             let capture = debug_response_capture.clone();
             let emit_ctx_cloned = emit_ctx.cloned();
             let stick_no_thinking = stick_no_thinking.clone();
@@ -916,7 +961,13 @@ pub(super) async fn run_interpretation_once(
         // The debug prompt is the text the kept answer was sampled from.
         // A retry that parses replaces it. A retry that does not parse, or
         // that does not fit, leaves the original.
-        let mut debug_prompt = emit_debug_events.then(|| prompt.clone());
+        let mut debug_prompt = emit_debug_events.then(|| {
+            parse_prompt
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .unwrap_or_else(|| prompt.clone())
+        });
         if parsed.instances.is_empty()
             && parsed.flow_proposals.is_empty()
             && !transcript.is_empty()
@@ -3642,6 +3693,102 @@ mod empty_answer_retry_tests {
         first.assert_async().await;
         second.assert_async().await;
         thinking_off_call.assert_async().await;
+    }
+
+    fn has_parse_feedback(request: &mockito::Request) -> bool {
+        body(request)
+            .get("messages")
+            .and_then(|messages| messages.as_array())
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message
+                        .get("content")
+                        .and_then(|content| content.as_str())
+                        .is_some_and(|text| text.contains("Your previous answer was rejected"))
+                })
+            })
+    }
+
+    /// The first answer has no `class`, so the parse fails; the retry carries
+    /// the error, and its answer parses. The stored prompt is the one the kept
+    /// answer was sampled from: the retry prompt with the line, not the first.
+    #[tokio::test]
+    async fn a_retry_after_a_parse_error_stores_the_prompt_that_carried_the_error() {
+        let mut upstream = mockito::Server::new_async().await;
+        let first = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(|request| !has_parse_feedback(request))
+            .with_body(reply(r#"[{"title":"Write the spec"}]"#, "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let second = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(has_parse_feedback)
+            .with_body(reply(RECORD, "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+
+        let (mut perspective, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        install_llama(&upstream.url()).await;
+        let outcome = run_interpretation_with_strategy_and_model(
+            &mut perspective,
+            &shapes,
+            &said("Please write the spec by Friday"),
+            "ad4m://parse-feedback/",
+            &ctx,
+            &DedupStrategy::default(),
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+        .await;
+        let outcome = outcome.expect("the retry that names the error is applied");
+        assert!(!outcome.bases.is_empty(), "{outcome:?}");
+        let debug = outcome.debug.expect("emit_debug_events keeps the capture");
+        assert!(
+            debug.prompt.contains("Your previous answer was rejected")
+                && debug.prompt.contains("missing field `class`"),
+            "the stored prompt is the retry prompt, got {}",
+            debug.prompt
+        );
+        assert!(
+            debug.response.contains("Write the spec"),
+            "the stored response is the reply that parsed, got {}",
+            debug.response
+        );
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    /// A data error can quote a long value of the answer: the feedback is cut
+    /// to a fixed length, on a character boundary, and a short one is kept.
+    #[test]
+    fn the_parse_feedback_is_cut_to_a_fixed_length_on_a_character_boundary() {
+        let short = "interpretation JSON parse failed: missing field `class`";
+        assert_eq!(super::cap_feedback(short), short);
+        let exact = "x".repeat(super::PARSE_FEEDBACK_CHARS);
+        assert_eq!(super::cap_feedback(&exact), exact);
+
+        let long = format!(
+            "invalid type: string \"{}\", expected an object",
+            "é😀".repeat(400)
+        );
+        let cut = super::cap_feedback(&long);
+        assert_eq!(
+            cut.chars().count(),
+            super::PARSE_FEEDBACK_CHARS + 1,
+            "{cut}"
+        );
+        assert!(cut.ends_with('…'), "{cut}");
+        assert!(
+            long.starts_with(cut.trim_end_matches('…')),
+            "the cut is a prefix"
+        );
     }
 
     /// The nudged reply parses. The stored prompt is that ask, including

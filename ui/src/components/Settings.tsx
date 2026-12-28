@@ -307,11 +307,13 @@ const Profile = (props: Props) => {
   };
 
   const clearAgent = async (password: string) => {
-    console.log("clearAgent 0", password);
-    let agentStatus = await client?.agent.lock(password);
-    console.log("clearAgent 1", agentStatus);
-    if (!agentStatus?.isUnlocked) {
-      await invoke("clear_state");
+    try {
+      let agentStatus = await client?.agent.lock(password);
+      if (!agentStatus?.isUnlocked) {
+        await invoke("clear_state");
+      }
+    } catch (error) {
+      console.error("Error locking agent:", error);
     }
   };
 
