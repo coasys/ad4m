@@ -40,13 +40,10 @@ impl Workspace {
         let mut unprocessed_branches = VecDeque::new();
         unprocessed_branches.push_back(latest);
 
-        let mut snapshot_seen = vec![];
-
         while !unprocessed_branches.is_empty() {
             let current_hash = unprocessed_branches[0].clone();
 
-            if self.entry_map.contains_key(&current_hash) && !snapshot_seen.contains(&current_hash)
-            {
+            if self.entry_map.contains_key(&current_hash) {
                 debug!("===Workspace.collect_only_from_latest(): CIRCLE DETECTED! Closing current branch...");
                 unprocessed_branches.pop_front();
                 continue;
@@ -88,12 +85,10 @@ impl Workspace {
                         ),
                     );
 
-                    snapshot_seen.append(&mut snapshot.included_diffs);
-
-                    // Snapshot terminates like an orphan.
-                    // So we can close this branch and potentially continue
-                    // with other unprocessed branches, if they exist.
+                    // The snapshot holds what is new since the snapshots it names: they
+                    // are the branches to continue with, next to the other unprocessed ones.
                     unprocessed_branches.pop_front();
+                    unprocessed_branches.extend(snapshot.previous.drain(..));
                 };
             } else {
                 self.handle_parents::<Retriever>(current_diff, current_hash, &mut unprocessed_branches)?;

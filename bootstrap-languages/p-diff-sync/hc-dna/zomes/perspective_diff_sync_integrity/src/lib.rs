@@ -69,9 +69,12 @@ impl PerspectiveDiff {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, SerializedBytes)]
+/// The links of the entries that the snapshots in `previous` do not hold, in chunk entries. The
+/// links of a perspective are the chunks of the snapshot and of every snapshot below it.
 pub struct Snapshot {
     pub diff_chunks: Vec<HoloHash<holo_hash::hash_type::Action>>,
-    pub included_diffs: Vec<HoloHash<holo_hash::hash_type::Action>>,
+    /// The revisions that carry the snapshots this one builds on: none for the first snapshot.
+    pub previous: Vec<HoloHash<holo_hash::hash_type::Action>>,
 }
 
 app_entry!(Snapshot);

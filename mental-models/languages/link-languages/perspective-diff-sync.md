@@ -18,7 +18,8 @@
    - report `Synced` or `LinkLanguageInstalledButNotSynced` (more distinct peer revisions differ from its own than match it).
 4. Pulled diffs go to the executor through `linkSyncAddCallback`.
 5. The newest status is not searched for: `set_online_status` writes the `PrivateOnlineStatus` entry and a copy of the head entry (`LocalHashReference`) whose `status` field names it, every later head write carries the field forward, and `get_online_status` reads the head and then that one record, so its cost does not follow the commits since the status was set. Without a head yet it scans the short chain.
-6. Telepresence (`set_online_status`, `get_active_agents` then `get_agents_status`, `send_signal`, `send_broadcast`) uses Holochain remote signals; `recv_remote_signal` in the zome forwards them to the language.
+6. Snapshots: a commit that takes the entries since the last snapshot to 100 writes a `Snapshot` for its own revision: the links of every entry that no snapshot below holds, in chunk entries, and `previous`, the revisions that carry those snapshots. A snapshot costs what is new, not the whole perspective. `render` and the first pull walk down from the head, take the chunks of each snapshot they meet and continue with its `previous`; the first snapshot has none, so their cost follows links plus snapshots ([snapshots.rs](../../../bootstrap-languages/p-diff-sync/hc-dna/zomes/perspective_diff_sync/src/link_adapter/snapshots.rs), [workspace.rs](../../../bootstrap-languages/p-diff-sync/hc-dna/zomes/perspective_diff_sync/src/link_adapter/workspace.rs)).
+7. Telepresence (`set_online_status`, `get_active_agents` then `get_agents_status`, `send_signal`, `send_broadcast`) uses Holochain remote signals; `recv_remote_signal` in the zome forwards them to the language.
 
 </details>
 

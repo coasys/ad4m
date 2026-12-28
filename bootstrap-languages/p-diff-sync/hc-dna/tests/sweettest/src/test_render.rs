@@ -4,8 +4,9 @@
 //! all links from the perspective's history.
 
 use crate::utils::*;
-use holochain_types::prelude::ActionHash;
-use perspective_diff_sync_integrity::Perspective;
+use holochain::sweettest::{SweetCell, SweetConductor};
+use holochain_types::prelude::*;
+use perspective_diff_sync_integrity::{Perspective, PerspectiveDiffEntryReference, Snapshot};
 
 /// Test basic render after commits
 ///
@@ -242,6 +243,82 @@ async fn test_render_with_removals() {
         l.data.source == link2.data.source && l.data.target == link2.data.target
     });
     assert!(!has_link2, "link2 should have been removed");
+
+    conductor.shutdown().await;
+}
+
+/// What one snapshot entry on the chain of `cell` carries: the number of links (additions and
+/// removals) in its chunk entries.
+async fn snapshot_link_counts(
+    conductor: &SweetConductor,
+    cell: &SweetCell,
+) -> Vec<usize> {
+    let chain = conductor
+        .get_agent_source_chain(cell.agent_pubkey(), cell.dna_hash())
+        .await;
+    let records = chain
+        .query(ChainQueryFilter::new().include_entries(true))
+        .await
+        .expect("query the source chain");
+    let by_hash: std::collections::HashMap<ActionHash, &Record> = records
+        .iter()
+        .map(|record| (record.action_address().clone(), record))
+        .collect();
+    // `Snapshot` is the first entry type of the integrity zome.
+    let is_snapshot = |record: &Record| match record.action().entry_type() {
+        Some(EntryType::App(def)) => def.entry_index.0 == 0,
+        _ => false,
+    };
+    let app_bytes = |record: &Record| match record.entry().as_option() {
+        Some(Entry::App(bytes)) => bytes.clone().into_sb(),
+        _ => panic!("a snapshot or chunk record without app entry"),
+    };
+    records
+        .iter()
+        .filter(|record| is_snapshot(record))
+        .map(|record| {
+            let snapshot: Snapshot = app_bytes(record).try_into().expect("decode a snapshot");
+            snapshot
+                .diff_chunks
+                .iter()
+                .map(|chunk| {
+                    let chunk: PerspectiveDiffEntryReference = app_bytes(by_hash[chunk])
+                        .try_into()
+                        .expect("decode a chunk");
+                    chunk.diff.total_diff_number()
+                })
+                .sum()
+        })
+        .collect()
+}
+
+/// A snapshot costs what the entries since the previous snapshot hold, not the whole
+/// perspective (planning/pds-pull-stall-2026-12-28.md, "Snapshot cost"). The first snapshot
+/// covers 100 commits of 100 links; the second covers 100 commits of one link, and must not
+/// write the 10,000 links of the first again. Render still returns every link.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_writes_only_what_is_new() {
+    let (mut conductor, cell) = setup_1_conductor().await;
+    create_did_link(&conductor, &cell, "did:test:alice").await;
+
+    for _ in 0..100 {
+        commit_links(&conductor, &cell, "alice", 100).await;
+    }
+    for _ in 0..100 {
+        commit_link(&conductor, &cell, "alice").await;
+    }
+
+    let counts = snapshot_link_counts(&conductor, &cell).await;
+    eprintln!("SNAPSHOT links per snapshot: {:?}", counts);
+    assert_eq!(counts.len(), 2, "two snapshots after 200 commits: {:?}", counts);
+    assert!(
+        counts[1] <= 150,
+        "the second snapshot holds {} links; the 100 commits since the first hold 100",
+        counts[1]
+    );
+
+    let rendered: Perspective = call_zome(&conductor, &cell, "render", ()).await;
+    assert_eq!(rendered.links.len(), 10_100, "render returns every link");
 
     conductor.shutdown().await;
 }

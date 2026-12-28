@@ -95,6 +95,71 @@ impl<Retriever: PerspectiveDiffRetreiver> History<Retriever> {
         Ok(())
     }
 
+    /// Takes entries from the queue until no entry that only `theirs` reaches is left. Returns
+    /// those entries newest first, and the bases: entries that `is_base` accepts. A base is not
+    /// one of the entries; the walk takes every ancestor of it as held by `base`.
+    fn drain(
+        &mut self,
+        walk: &mut Walk,
+        is_base: &mut dyn FnMut(&Hash, &PerspectiveDiffEntryReference) -> SocialContextResult<bool>,
+    ) -> SocialContextResult<(Vec<Hash>, Vec<Hash>)> {
+        let mut newest_first = vec![];
+        let mut bases = vec![];
+        while walk.theirs_only_in_queue > 0 {
+            let (_, hash) = walk
+                .queue
+                .pop()
+                .ok_or(SocialContextError::InternalError("The walk queue ran empty"))?;
+            let reached = walk
+                .reached
+                .get_mut(&hash)
+                .ok_or(SocialContextError::InternalError("A queued entry was not reached"))?;
+            reached.queued = false;
+            let mut flags = reached.flags;
+            let entry = self.entry(&hash)?;
+            if flags == THEIRS {
+                walk.theirs_only_in_queue -= 1;
+                if is_base(&hash, entry)? {
+                    bases.push(hash.clone());
+                    flags = OURS;
+                } else {
+                    newest_first.push(hash.clone());
+                }
+            }
+            let parents = entry.parents.clone().unwrap_or_default();
+            for parent in &parents {
+                self.reach(walk, parent, flags)?;
+            }
+        }
+        Ok((newest_first, bases))
+    }
+
+    /// The entries of `head` that no base holds, oldest first, and the bases. `is_base` tells
+    /// whether an entry other than `head` stands for all its ancestors (a snapshot). A base that
+    /// another base holds is not returned. The cost follows the entries newer than the bases.
+    pub fn since_bases(
+        &mut self,
+        head: &Hash,
+        is_base: &mut dyn FnMut(&Hash, &PerspectiveDiffEntryReference) -> SocialContextResult<bool>,
+    ) -> SocialContextResult<(Vec<(Hash, PerspectiveDiffEntryReference)>, Vec<Hash>)> {
+        let mut walk = Walk::default();
+        self.reach(&mut walk, head, THEIRS)?;
+        let (newest_first, bases) =
+            self.drain(&mut walk, &mut |hash, entry| {
+                if hash == head {
+                    Ok(false)
+                } else {
+                    is_base(hash, entry)
+                }
+            })?;
+        let mut unseen = Vec::with_capacity(newest_first.len());
+        for hash in newest_first.into_iter().rev() {
+            let entry = self.entry(&hash)?.clone();
+            unseen.push((hash, entry));
+        }
+        Ok((unseen, bases))
+    }
+
     /// The entries of `theirs` that `base` does not hold, and how the two relate.
     pub fn gap(&mut self, theirs: &Hash, base: &Hash) -> SocialContextResult<Gap> {
         if theirs == base {
@@ -108,27 +173,7 @@ impl<Retriever: PerspectiveDiffRetreiver> History<Retriever> {
         self.reach(&mut walk, base, OURS)?;
         self.reach(&mut walk, theirs, THEIRS)?;
 
-        let mut newest_first = vec![];
-        while walk.theirs_only_in_queue > 0 {
-            let (_, hash) = walk
-                .queue
-                .pop()
-                .ok_or(SocialContextError::InternalError("The walk queue ran empty"))?;
-            let reached = walk
-                .reached
-                .get_mut(&hash)
-                .ok_or(SocialContextError::InternalError("A queued entry was not reached"))?;
-            reached.queued = false;
-            let flags = reached.flags;
-            if flags == THEIRS {
-                walk.theirs_only_in_queue -= 1;
-                newest_first.push(hash.clone());
-            }
-            let parents = self.entry(&hash)?.parents.clone().unwrap_or_default();
-            for parent in &parents {
-                self.reach(&mut walk, parent, flags)?;
-            }
-        }
+        let (newest_first, _) = self.drain(&mut walk, &mut |_, _| Ok(false))?;
 
         let flags_of = |hash: &Hash| walk.reached.get(hash).map_or(0, |reached| reached.flags);
         if flags_of(theirs) & OURS != 0 {
@@ -464,6 +509,80 @@ mod tests {
         assert!(gap.theirs_has_base);
         assert!(loaded <= 3, "the walk loaded {loaded} entries");
         assert_gap("1002", "300", &["1001", "1002"]);
+    }
+
+    /// The entries of `head` that the ancestors of no base hold, and the bases that no other base
+    /// holds, by a walk over the whole graph.
+    fn assert_since_bases(head: &str, bases: &[&str], unseen: &[&str], kept: &[&str]) {
+        let head = node(head);
+        let base_hashes: Vec<Hash> = bases.iter().map(|name| node(name)).collect();
+        let (got, got_bases) = History::<MockPerspectiveGraph>::new()
+            .since_bases(&head, &mut |hash, _| Ok(base_hashes.contains(hash)))
+            .unwrap();
+        let held: HashSet<Hash> = base_hashes.iter().flat_map(ancestors).collect();
+        let by_graph: HashSet<Hash> = ancestors(&head)
+            .into_iter()
+            .filter(|hash| !held.contains(hash))
+            .collect();
+        let got_hashes: HashSet<Hash> = got.iter().map(|(hash, _)| hash.clone()).collect();
+        assert_eq!(got.len(), got_hashes.len(), "an entry came twice");
+        assert_eq!(got_hashes, by_graph);
+        assert_eq!(got_hashes, unseen.iter().map(|name| node(name)).collect());
+        assert_eq!(
+            got_bases.into_iter().collect::<HashSet<_>>(),
+            kept.iter().map(|name| node(name)).collect()
+        );
+    }
+
+    #[test]
+    fn a_base_stands_for_its_ancestors_and_a_base_below_it_is_not_returned() {
+        let mut dot = String::from("digraph {\n");
+        for i in 0..=300 {
+            dot.push_str(&format!(" {i}\n"));
+        }
+        for i in 1..=300 {
+            dot.push_str(&format!(" {i} -> {}\n", i - 1));
+        }
+        dot.push('}');
+        load(&dot);
+        let names: Vec<String> = (201..=300).map(|i| i.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_since_bases("300", &["100", "200"], &names, &["200"]);
+        // The assertion walks the whole graph itself, so count the walk of `since_bases` alone.
+        let before_walk = GET_COUNT.load(Ordering::Relaxed);
+        History::<MockPerspectiveGraph>::new()
+            .since_bases(&node("300"), &mut |hash, _| Ok(*hash == node("200")))
+            .unwrap();
+        let loaded = GET_COUNT.load(Ordering::Relaxed) - before_walk;
+        assert!(loaded <= 105, "the walk loaded {loaded} entries for 100 new ones");
+    }
+
+    #[test]
+    fn a_branch_that_forked_below_the_base_is_new() {
+        load(
+            r#"digraph {
+            0
+            1
+            2
+            3
+            4
+            5
+            7
+            8
+            9
+            1 -> 0
+            2 -> 1
+            3 -> 2
+            4 -> 3
+            5 -> 4
+            7 -> 1
+            8 -> 7
+            9 -> 5
+            9 -> 8
+        }"#,
+        );
+        assert_since_bases("9", &["3"], &["4", "5", "7", "8", "9"], &["3"]);
+        assert_since_bases("9", &[], &["0", "1", "2", "3", "4", "5", "7", "8", "9"], &[]);
     }
 
     /// An entry whose generation is not above its parent's breaks the order the walk relies on.

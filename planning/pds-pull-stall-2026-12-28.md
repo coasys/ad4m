@@ -209,3 +209,55 @@ Limits. The numbers are one commit per link on one conductor, not the 200-member
 real chain gains more actions per commit, so the before cost there was larger. The language-side
 change is covered for the key logic only; that `sync()` calls it once is not tested without a
 conductor.
+
+## Snapshot cost
+
+Evidence (two-executor run, 200 members, 600 s load, about 120k links at the end): from minute
+5 to 9 the language isolate was 71 to 99 % busy, mostly in the zome call `commit`. About 75 % of
+the commit time was in calls of 5 s or more (about 10 per executor over those minutes, 48 to 57 %
+of the isolate); they grew from about 6 s at 210 s into the load to 29 s at 577 s, and a commit of
+one link took 29 s. Of 14 long remote commits, 13 overlapped a long host commit.
+
+Cause (verified). Every `SNAPSHOT_INTERVAL` (100) entries since the last snapshot, `commit` calls
+`generate_snapshot`. The snapshot was cumulative: it loaded the chunks of the previous snapshot (every
+link), added the new diffs, wrote all additions and removals again as chunk entries, and wrote
+`included_diffs`, every diff hash of the history. A snapshot cost O(all links + all diffs ever),
+and merges bring the next one sooner (`diffs_since_snapshot` adds the parents' counts). The test
+`test_snapshot_writes_only_what_is_new` (100 commits of 100 links, then 100 commits of one link)
+failed before the change: the second snapshot wrote 10,100 links for the 100 new ones. The long
+commits of the run are this write; the cost grows with the perspective, matching 6 s to 29 s.
+
+Options.
+
+- A larger interval: fewer snapshots, each as costly, and a longer walk for `render`. Rejected: the
+  cost per snapshot still grows with the perspective.
+- Compaction every k snapshots: bounds the chain, but every k-th snapshot is a cumulative write
+  again, so the stall comes back at k times the interval.
+- A snapshot that holds what is new and names the snapshots it builds on (chosen). Its write cost
+  follows the entries since them. No hash list is needed: the walk of `walk.rs` (generation
+  order) tells which entries a snapshot holds, because everything below a snapshot is held.
+
+Choice. `Snapshot` is `{ diff_chunks, previous }`: the links of the entries that no snapshot
+below holds, and the revisions that carry those snapshots (`included_diffs` is gone, so is the
+old walk of `generate_snapshot`). `generate_snapshot` runs `History::since_bases` from the new
+revision: it takes entries newest generation first, treats a revision that carries a visible
+snapshot as a base (its ancestors count as held, so the walk ends there), and stops when no
+entry only the new revision reaches is left; its cost follows the new entries. `render` and the
+first pull (`collect_only_from_latest`) take the chunks of each snapshot they meet and continue
+with its `previous`: their cost is O(links + entries + snapshots), as before plus one read per
+snapshot (one per 100 entries). A snapshot link that has not reached this agent yet makes the
+revision an ordinary entry, and the walk goes on below it to older snapshots: the result stays
+correct, and costs the entries between. `render` and pull results do not change (all sweettests,
+including render, convergence and growth, and the zome tests pass).
+
+Before and after, `test_snapshot_writes_only_what_is_new` (links in the chunks of each snapshot):
+
+| Snapshot | Before | After |
+|---|---|---|
+| first (100 commits of 100 links) | 10,000 | 10,000 |
+| second (100 commits of one link) | 10,100 | 100 |
+
+Limits. Numbers are from one conductor, counting the links a snapshot writes, not the 200-member
+run, where the write was 120k links and the commit 29 s; not re-measured there. A long perspective
+has one snapshot per 100 entries, and `render` reads each. No compaction exists; if that count
+grows too large, compaction can fold `previous` snapshots into one without changing the form.
