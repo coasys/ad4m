@@ -3,7 +3,10 @@
 //! The hosting index (coasys/adam-executor-index, <https://hosting.ad4m.dev>) holds the Unyt
 //! partner API key. A host signs up there with email, verifies the email, and asks the index
 //! for a membrane proof for the executor's Unyt agent key. The executor checks the proof and
-//! joins (`runtime.unytJoin`). The executor never talks to the joining service itself.
+//! joins (`runtime.unytJoin`). An index that requires a proof of work refuses the bare request
+//! `pow_required`: the join fetches its challenge, waits on the executor's solve and resends
+//! with `{challenge, nonces}` (`unyt_pow.rs`). The executor never talks to the joining service
+//! itself.
 //!
 //! Ported from the launcher's `ui/src/components/Hosting.tsx` and `Wallet.tsx`.
 
@@ -84,7 +87,7 @@ pub enum UnytFunctions {
     },
     /// Advanced/debug: fetch and save a provision, then print it. Normally use join.
     #[command(
-        long_about = "Advanced/debug step: fetch a provision for this executor and save it locally before printing it. Reuses the saved provision for the same host, index and agent key. Normally use join, which also installs it."
+        long_about = "Advanced/debug step: fetch a provision for this executor and save it locally before printing it. Reuses the saved provision for the same host, index and agent key. Normally use join, which also installs it. An index that requires a proof of work for this key gets the executor's solve of its challenge (that needs the local admin credential) and the proof goes with the request."
     )]
     RequestProof {
         /// Also write the provision to this file.
@@ -93,7 +96,7 @@ pub enum UnytFunctions {
     },
     /// Request a proof (or read one with --provision-file) and join HoloFuel with it.
     #[command(
-        long_about = "Join in one step after host-signup (or login) and verify-email. Checks email verification, obtains and saves a provision for this executor, then starts installation. Retries reuse the saved proof rather than registering the key again. --provision-file bypasses the index flow; --replace destroys the previous cell source chain."
+        long_about = "Join in one step after host-signup (or login) and verify-email. Checks email verification, obtains and saves a provision for this executor, then starts installation. An index that requires a proof of work gets the executor's solve of its challenge (progress is shown; interrupting leaves the run going — `unyt pow-status` shows it, `unyt pow-cancel` stops it, and a fresh join uses the solved proof) and the proof goes with the proof request. Retries reuse the saved proof rather than registering the key again. --provision-file bypasses the index flow; --replace destroys the previous cell source chain."
     )]
     Join {
         #[arg(long)]
