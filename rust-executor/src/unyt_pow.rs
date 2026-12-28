@@ -607,7 +607,11 @@ impl PowSolvers {
             let deadline = Instant::now() + POW_DRAIN_TIMEOUT;
             while let Some(existing) = runs.get(agent_key) {
                 if matches!(
-                    *existing.shared.phase.read().unwrap_or_else(|e| e.into_inner()),
+                    *existing
+                        .shared
+                        .phase
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner()),
                     Phase::Running
                 ) {
                     return Err(UnytPowError::Conflict(format!(

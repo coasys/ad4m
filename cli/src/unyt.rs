@@ -1414,7 +1414,11 @@ async fn pow_status_call(client: &Ad4mClient, agent_key: Option<&str>) -> Result
 /// Poll the run until it leaves `running`, printing a progress line per poll on
 /// stderr; the last status (a solved one carries `proof`). `want` pins the run
 /// by its challenge; `None` adopts the run the first poll sees.
-async fn watch_pow(client: &Ad4mClient, agent_key: Option<&str>, want: Option<&str>) -> Result<Value> {
+async fn watch_pow(
+    client: &Ad4mClient,
+    agent_key: Option<&str>,
+    want: Option<&str>,
+) -> Result<Value> {
     watch_pow_with(|| pow_status_call(client, agent_key), want).await
 }
 
@@ -1843,12 +1847,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 .await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
             if wait {
-                let status = watch_pow(
-                    c,
-                    status["agentKey"].as_str(),
-                    status["challenge"].as_str(),
-                )
-                .await?;
+                let status =
+                    watch_pow(c, status["agentKey"].as_str(), status["challenge"].as_str()).await?;
                 println!("{}", serde_json::to_string_pretty(&status)?);
             }
         }
@@ -4501,7 +4501,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(status["proof"], json!({ "challenge": "ch-1", "nonces": [7, 8] }));
+        assert_eq!(
+            status["proof"],
+            json!({ "challenge": "ch-1", "nonces": [7, 8] })
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -4523,12 +4526,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_watch_without_a_pin_adopts_the_first_run_it_sees() {
-        let status = watch_pow_with(
-            canned_statuses(vec![Ok(pow_solved_status("ch-9"))]),
-            None,
-        )
-        .await
-        .unwrap();
+        let status = watch_pow_with(canned_statuses(vec![Ok(pow_solved_status("ch-9"))]), None)
+            .await
+            .unwrap();
         assert_eq!(status["challenge"], "ch-9");
         // ...and a null status (no run) ends the watch at once.
         let status = watch_pow_with(canned_statuses(vec![Ok(Value::Null)]), None)
