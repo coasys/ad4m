@@ -295,13 +295,51 @@ fn challenge_expiry(challenge: &UnytPowChallenge) -> Result<DateTime<Utc>, UnytP
             ))
         })?
         .with_timezone(&Utc);
-    if expires <= Utc::now() {
+    if expires <= now() {
         return Err(UnytPowError::BadRequest(format!(
             "pow challenge expired at {}",
             challenge.expires_at
         )));
     }
     Ok(expires)
+}
+
+/// The wall clock the challenge deadline checks read: `Utc::now()` everywhere
+/// but in tests, which pin it through `TEST_NOW`.
+fn now() -> DateTime<Utc> {
+    #[cfg(test)]
+    match TEST_NOW.load(Ordering::Relaxed) {
+        0 => {}
+        millis => return DateTime::from_timestamp_millis(millis as i64).unwrap(),
+    }
+    Utc::now()
+}
+
+/// The test clock: when set (millis since epoch), `now()` answers it instead of
+/// the real time. Tests are serial, so one global clock is enough; `TestClock`
+/// resets it on drop.
+#[cfg(test)]
+static TEST_NOW: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+struct TestClock;
+
+#[cfg(test)]
+impl TestClock {
+    fn freeze(t: DateTime<Utc>) -> Self {
+        TEST_NOW.store(t.timestamp_millis() as u64, Ordering::Relaxed);
+        TestClock
+    }
+    fn advance(&self, t: DateTime<Utc>) {
+        TEST_NOW.store(t.timestamp_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestClock {
+    fn drop(&mut self) {
+        TEST_NOW.store(0, Ordering::Relaxed);
+    }
 }
 
 // ── One run ──────────────────────────────────────────────────────────────────
@@ -386,7 +424,7 @@ fn worker_loop(
         let mut out = [0u8; 32];
         let mut nonce = idx as u64;
         while !shared.stop.load(Ordering::Relaxed) {
-            if Utc::now() >= expires {
+            if now() >= expires {
                 // The index would refuse a proof started now; stop spending.
                 shared.stop.store(true, Ordering::SeqCst);
                 settle(&shared, Phase::Expired);
@@ -403,12 +441,20 @@ fn worker_loop(
                 let mut found = shared.found.lock().unwrap_or_else(|e| e.into_inner());
                 found.push(nonce);
                 if found.len() as u32 >= challenge.solutions {
-                    let mut nonces = found.clone();
-                    nonces.sort_unstable();
-                    nonces.truncate(challenge.solutions as usize);
                     shared.stop.store(true, Ordering::SeqCst);
+                    // The hash may have ended after the deadline it started
+                    // under: the index refuses the proof, so the run ends
+                    // expired, not solved.
+                    let outcome = if now() >= expires {
+                        Phase::Expired
+                    } else {
+                        let mut nonces = found.clone();
+                        nonces.sort_unstable();
+                        nonces.truncate(challenge.solutions as usize);
+                        Phase::Solved(nonces)
+                    };
                     drop(found);
-                    settle(&shared, Phase::Solved(nonces));
+                    settle(&shared, outcome);
                     return Ok(());
                 }
             }
@@ -992,6 +1038,46 @@ mod tests {
             assert!(Instant::now() < deadline, "{agent_key} never finished");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Poll `condition` (≤100 ms apart) until it holds, bounded at 10 s.
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "condition never held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A nonce whose hash finishes after the deadline is no proof the index
+    /// accepts: the run ends expired, not solved.
+    #[test]
+    fn a_solution_that_finishes_after_the_deadline_ends_the_run_expired() {
+        let key = "uhCAkLateSolve";
+        let mut c = challenge();
+        c.agent_key = key.into();
+        c.challenge = "late-solve-ch".into();
+        c.solutions = 1;
+        c.difficulty = 1; // every nonce passes
+        c.memory_kib = 64 * 1024; // a slow enough hash to hold `found` across
+        let t0 = Utc::now();
+        c.expires_at = (t0 + chrono::Duration::minutes(5)).to_rfc3339();
+        let expires = DateTime::parse_from_rfc3339(&c.expires_at)
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let clock = TestClock::freeze(t0);
+        solvers().start_with_threads(key, c, 1).unwrap();
+        let run = solvers().runs.lock().unwrap().get(key).cloned().unwrap();
+        // The one solution's hash is under way; hold `found` so recording it
+        // waits, let the deadline land, then let it through.
+        let held = run.shared.found.lock().unwrap();
+        wait_until(|| run.shared.tries.load(Ordering::Relaxed) >= 1);
+        clock.advance(expires + chrono::Duration::seconds(1));
+        drop(held);
+        let status = wait_done(key);
+        assert_eq!(status.state, UnytPowState::Expired, "{status:?}");
+        assert!(status.proof.is_none());
     }
 
     fn hex(bytes: [u8; 32]) -> String {
