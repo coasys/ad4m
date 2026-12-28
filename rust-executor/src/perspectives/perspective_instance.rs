@@ -4001,8 +4001,16 @@ impl PerspectiveInstance {
             {
                 continue;
             }
+            // Staged additions are committed as this executor's own writes
+            // (`commit_batch` passes `own`). Judge them that way here. The
+            // ordinary check says `cantCheck` when the local signer's cached
+            // head is older than `ADMIT_FRESHNESS`, and the next save in this
+            // batch would then ignore an entry the commit will count. A signer
+            // that is not local is not exempt, so a foreign or unverifiable
+            // entry still does not count. Persisted links above keep the
+            // verdict the store already holds.
             let status = expr.status.clone().unwrap_or_default();
-            out.push(DecoratedLinkExpression::from((expr.clone(), status)));
+            out.push(DecoratedLinkExpression::own(expr.clone(), status));
         }
         out
     }

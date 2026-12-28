@@ -433,6 +433,79 @@ async fn stamp_source_a_counting_entry_ahead_of_the_clock_sets_the_next_save() {
     );
 }
 
+/// Two setters in one batch, while the local signer's cached head is older
+/// than `ADMIT_FRESHNESS`.
+///
+/// Committed order is `[a, b]`. The batch sets `[b, a]`, then `[a, b]`, and
+/// membership does not change. Decorating the first setter's staged entries
+/// with the ordinary check makes them `cantCheck` on that head, so a filter
+/// that keeps counting entries only drops them. The second setter then sees
+/// the committed `[a, b]` and writes nothing
+/// (`LinkedListStrategy::diff` skips a save whose projection already matches).
+/// Commit judges those same entries as this executor's own write, which still
+/// counts, so the reverse is what would land.
+///
+/// The second setter has to write the entries that put the order back, and
+/// the committed read has to be `[a, b]`.
+#[tokio::test]
+async fn a_second_setter_in_one_batch_restores_order_on_a_stale_local_head() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/stale-batch";
+    create_ordered_parent(&mut perspective, parent).await;
+    set_ordered_children(&mut perspective, parent, &["we://a", "we://b"], None).await;
+    assert_valid_order(&perspective, parent, &["we://a", "we://b"]).await;
+
+    let _head = stale_local_head();
+
+    let batch_id = perspective.create_batch().await;
+    set_ordered_children(
+        &mut perspective,
+        parent,
+        &["we://b", "we://a"],
+        Some(batch_id.clone()),
+    )
+    .await;
+    let reversed = staged_order_links(&perspective, &batch_id, parent).await;
+    assert!(
+        !reversed.is_empty(),
+        "the first setter stages the reverse of the committed order"
+    );
+    for link in &reversed {
+        let status = link.status.clone().unwrap_or_default();
+        let ordinary = DecoratedLinkExpression::from((link.clone(), status.clone()));
+        let own = DecoratedLinkExpression::own(link.clone(), status);
+        assert!(
+            !ordinary.counts(),
+            "ordinary check must not count a staged entry while the local head is stale: {ordinary:?}"
+        );
+        assert!(
+            own.counts(),
+            "the own-write judgement commit uses must count that entry: {own:?}"
+        );
+    }
+
+    set_ordered_children(
+        &mut perspective,
+        parent,
+        &["we://a", "we://b"],
+        Some(batch_id.clone()),
+    )
+    .await;
+    let after = staged_order_links(&perspective, &batch_id, parent).await;
+    perspective
+        .commit_batch(batch_id, &AgentContext::main_agent())
+        .await
+        .expect("commit the batch");
+    let order = read_ordered_children(&perspective, parent).await;
+    assert!(
+        after.len() > reversed.len(),
+        "the second setter wrote no restore entries (staged {} then {}); committed order is {order:?}",
+        reversed.len(),
+        after.len()
+    );
+    assert_valid_order(&perspective, parent, &["we://a", "we://b"]).await;
+}
+
 /// A raw member has no ordering entry. `add*` after it must put that
 /// member on the chain from the head, then the new members, or the new
 /// entries hang off an address the head cannot reach and a read falls
@@ -761,6 +834,139 @@ async fn create_ordered_child(perspective: &mut PerspectiveInstance, id: &str) {
         )
         .await
         .expect("create child");
+}
+
+async fn set_ordered_children(
+    perspective: &mut PerspectiveInstance,
+    parent: &str,
+    children: &[&str],
+    batch_id: Option<String>,
+) {
+    perspective
+        .update_subject_raw(
+            SubjectClassOption {
+                class_name: Some("Parent".to_string()),
+                query: None,
+            },
+            parent.to_string(),
+            serde_json::json!({ "children": children }),
+            batch_id,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("set {children:?} on {parent}: {e:?}"));
+}
+
+/// The local signer's key, listed in a log the store confirmed longer ago than
+/// `ADMIT_FRESHNESS`. Drop restores whatever the key map held for that key.
+fn stale_local_head() -> StaleHeadGuard {
+    use crate::identity::cache::tests::TestLog;
+    use crate::identity::cache::{global_key_map, KeyLookup, TrustedLog};
+    use crate::identity::resolver::{multikey_of, ADMIT_FRESHNESS};
+    use ad4m_identity_core::build::Signer;
+
+    let secret = crate::wallet::wallet_backend()
+        .get_secret_key(crate::wallet::KEY_NAME_MAIN)
+        .expect("the test wallet holds the main key");
+    let device = ed25519_dalek::SigningKey::from_bytes(
+        &secret[..32]
+            .try_into()
+            .expect("the wallet holds a 32-byte ed25519 secret"),
+    );
+    let log = TestLog::with_device(211, device);
+    let main = crate::agent::did();
+    assert_eq!(
+        format!("did:key:{}", log.device.key()),
+        main,
+        "the planted log must list this executor's own device key"
+    );
+    let map = global_key_map();
+    let key = multikey_of(&main).expect("the main agent is a did:key");
+    let now = chrono::Utc::now().timestamp() as u64;
+    let previous = match map.lookup(key) {
+        KeyLookup::Listed { scid, log } => Some(ListedHead {
+            scid: scid.clone(),
+            state: log.state.clone(),
+            trusted: log.trusted,
+            admitted: map.admits(&scid, now, ADMIT_FRESHNESS),
+        }),
+        _ => None,
+    };
+    map.publish(
+        &log.scid(),
+        TrustedLog {
+            state: log.chain().state().clone(),
+            trusted: 0,
+        },
+    );
+    map.note_confirmed(&log.scid(), now - ADMIT_FRESHNESS - 10);
+    assert!(
+        !map.admits(&log.scid(), now, ADMIT_FRESHNESS),
+        "the planted confirmation must be outside the freshness window"
+    );
+    StaleHeadGuard {
+        scid: log.scid(),
+        previous,
+    }
+}
+
+struct ListedHead {
+    scid: String,
+    state: ad4m_identity_core::KeyState,
+    trusted: u64,
+    admitted: bool,
+}
+
+struct StaleHeadGuard {
+    scid: String,
+    previous: Option<ListedHead>,
+}
+
+impl Drop for StaleHeadGuard {
+    fn drop(&mut self) {
+        use crate::identity::cache::{global_key_map, TrustedLog};
+        use crate::identity::resolver::ADMIT_FRESHNESS;
+
+        let map = global_key_map();
+        map.forget(&self.scid);
+        let Some(previous) = self.previous.take() else {
+            return;
+        };
+        map.publish(
+            &previous.scid,
+            TrustedLog {
+                state: previous.state,
+                trusted: previous.trusted,
+            },
+        );
+        let now = chrono::Utc::now().timestamp() as u64;
+        let at = if previous.admitted {
+            now
+        } else {
+            now.saturating_sub(ADMIT_FRESHNESS + 10)
+        };
+        map.note_confirmed(&previous.scid, at);
+    }
+}
+
+async fn staged_order_links(
+    perspective: &PerspectiveInstance,
+    batch_id: &str,
+    parent: &str,
+) -> Vec<LinkExpression> {
+    let batches = perspective.batch_store.read().await;
+    let batch = batches.get(batch_id).expect("batch is still open");
+    batch
+        .diff
+        .additions
+        .iter()
+        .filter(|link| {
+            link.data.source == parent
+                && link.data.predicate.as_deref()
+                    == Some(crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE)
+        })
+        .cloned()
+        .collect()
 }
 
 async fn add_ordered_member(perspective: &mut PerspectiveInstance, parent: &str, child: &str) {
