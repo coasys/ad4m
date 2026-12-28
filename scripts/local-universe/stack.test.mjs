@@ -110,6 +110,25 @@ test('readState: a missing record is null, an unreadable one is an error', () =>
   }
 });
 
+test('stopFromState stops a group whose leader exited while a child of it lives', async () => {
+  const { alive, bootTime, groupAlive, processStart, sleep, spawnService } = await import('./processes.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'local-universe-orphan-'));
+  // The leader starts a child in its group, then exits: the way a wrapper (wrangler) dies with its `workerd` alive.
+  const started = spawnService({ command: 'sh', args: ['-c', 'sleep 60 & sleep 0.5; exit 0'], log: path.join(dir, 'log') });
+  const record = { name: 'mail', port: 1, pid: started.pid, pgid: started.pgid, startTime: processStart(started.pid), bootTime: bootTime() };
+  try {
+    assert.ok(record.startTime);
+    for (let i = 0; i < 50 && alive(started.pid); i++) await sleep(100);
+    assert.ok(!alive(started.pid), 'the leader exited');
+    assert.ok(groupAlive(started.pgid), 'its child lives on in the group');
+    await stopFromState({ stateDir: dir, services: [record] });
+    assert.ok(!groupAlive(started.pgid), 'down stopped the child');
+  } finally {
+    if (groupAlive(started.pgid)) process.kill(-started.pgid, 'SIGKILL');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('stopFromState keeps the state record while a recorded port is still held', async () => {
   const { existsSync } = await import('node:fs');
   const net = await import('node:net');
