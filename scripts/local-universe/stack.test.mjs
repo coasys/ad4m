@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, localCaptcha } from './stack.mjs';
+import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, localCaptcha, readState } from './stack.mjs';
 
 test('captchaMode: the default is the self-hosted captcha', () => {
   assert.equal(captchaMode(undefined), 'local');
@@ -93,6 +93,19 @@ test('startGateway retries once with the newest compatibility date its wrangler 
     assert.ok(lines.some((line) => line.includes('2026-11-26')));
   } finally {
     if (service) await stopGroup(service.pgid);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readState: a missing record is null, an unreadable one is an error', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'local-universe-state-'));
+  try {
+    assert.equal(readState(dir), null);
+    writeFileSync(path.join(dir, 'universe.json'), '{ not json');
+    assert.throws(() => readState(dir), /not valid JSON/);
+    writeFileSync(path.join(dir, 'universe.json'), '{"services":[]}');
+    assert.deepEqual(readState(dir), { services: [] });
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -96,14 +96,19 @@ function mail({ flags }) {
 }
 
 async function reset({ flags }) {
-  const state = readState(stateDir);
-  if (state && isRunning(state)) throw new Error('The local universe runs. Run `pnpm local down` first.');
+  const refuseWhileRunning = () => {
+    const state = readState(stateDir); // throws on an unreadable record: its processes may still run
+    if (state && isRunning(state)) throw new Error('The local universe runs. Run `pnpm local down` first.');
+  };
+  refuseWhileRunning();
   if (!existsSync(stateDir)) return console.log(`Nothing to reset: ${stateDir} does not exist.`);
   if (!flags.yes) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     const answer = await rl.question(`Delete ${stateDir}? Keys, identities and mail of the local universe go with it. [y/N] `);
     rl.close();
     if (!/^y(es)?$/i.test(answer.trim())) return console.log('Nothing deleted.');
+    // A universe may have started while the question waited.
+    refuseWhileRunning();
   }
   rmSync(stateDir, { recursive: true, force: true });
   console.log(`Deleted ${stateDir}.`);

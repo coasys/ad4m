@@ -53,11 +53,15 @@ export class Custody {
     this.child.stderr.on('data', (chunk) => this.stderr.push(String(chunk)));
     // A custody that ended answers nothing more: fail every call at once, with what it said.
     this.ended = null;
-    this.child.on('exit', (code, signal) => {
-      this.ended = signal ? `killed by ${signal}` : `exited with code ${code}`;
+    const end = (reason) => {
+      this.ended ??= reason;
       for (const answer of this.answers.values()) answer({ error: `the custody process ${this.ended}: ${this.stderr.join('').slice(-800).trim()}` });
       this.answers.clear();
-    });
+    };
+    this.child.on('exit', (code, signal) => end(signal ? `killed by ${signal}` : `exited with code ${code}`));
+    // A binary that cannot start (not executable, missing) emits `error` instead of `exit`; so does a broken stdin.
+    this.child.on('error', (error) => end(`failed to start: ${error.message}`));
+    this.child.stdin.on('error', (error) => end(`stdin failed: ${error.message}`));
     this.child.stdin.write(`${credential}\n`);
     readline.createInterface({ input: this.child.stdout }).on('line', (line) => {
       try {

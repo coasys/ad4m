@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 
-import { createHostProxy, createSiteServer, resolveFile } from './site-server.mjs';
+import { createHostProxy, createSiteServer, resolveFile, upstreamUrl } from './site-server.mjs';
 
 let dir;
 let upstream;
@@ -98,4 +98,29 @@ test('a proxy with no upstream answers 502', async () => {
   } finally {
     await close(lone);
   }
+});
+
+test('the destination of a proxied request never comes from the request', async () => {
+  const origin = new URL(upstream.url).origin;
+  for (const target of ['//other.example:1234/api/x', '///other.example/api/x', '/\\other.example/api/x']) {
+    assert.equal(new URL(upstreamUrl(upstream.url, target)).origin, origin, target);
+  }
+  assert.equal(upstreamUrl(upstream.url, '//other.example:1234/api/x?a=1#f').href, `${origin}/other.example:1234/api/x?a=1`);
+  // A request over the wire with a `//host` target reaches the upstream, with that path, and no other host.
+  const seen = await new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: new URL(site.url).port, path: '//other.example:1234/api/x' }, (response) => {
+      let body = '';
+      response.on('data', (c) => (body += c));
+      response.on('end', () => resolve(JSON.parse(body)));
+    }).on('error', reject);
+  });
+  assert.equal(seen.url, '/other.example:1234/api/x');
+  const viaProxy = await new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: new URL(proxy.url).port, path: '//other.example:1234/y' }, (response) => {
+      let body = '';
+      response.on('data', (c) => (body += c));
+      response.on('end', () => resolve(JSON.parse(body)));
+    }).on('error', reject);
+  });
+  assert.equal(viaProxy.url, '/other.example:1234/y');
 });

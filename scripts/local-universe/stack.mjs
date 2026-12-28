@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { alive, ensureNativeModule, freePort, groupAlive, healthy, isListening, isPortFree, portOwner, sleep, spawnService, stopGroup, until } from './processes.mjs';
+import { alive, ensureNativeModule, freePort, groupAlive, healthy, isListening, isPortFree, portOwner, processStart, sameProcess, sleep, spawnService, stopGroup, until } from './processes.mjs';
 import { rpcCall } from './rpc.mjs';
 import { ROOT, readLocalUniverse } from './universe.mjs';
 
@@ -160,6 +160,7 @@ async function launch(ctx, name, { port, started, health, tcp = false, extra = {
     port,
     pid: started.pid,
     pgid: started.pgid,
+    startTime: processStart(started.pid),
     log: started.log,
     health: { url: health, tcp },
     exited: started.exited,
@@ -167,11 +168,14 @@ async function launch(ctx, name, { port, started, health, tcp = false, extra = {
     ...extra,
   };
   ctx.running[name] = service;
+  // Recorded before the health wait: a Ctrl-C during it leaves a detached service that `down` must find.
+  writeState(ctx);
   try {
     await until(`${name} at ${health}`, () => answers(service), { timeout, abort: abortIfEnded(service) });
   } catch (error) {
     await service.stop().catch(() => {});
     delete ctx.running[name];
+    writeState(ctx);
     throw new Error(`${name} did not start: ${error.message}\n--- ${service.log} (end) ---\n${tail(service.log)}`);
   }
   return service;
@@ -351,6 +355,12 @@ export async function startStore(ctx) {
     const out = execFileSync(binary, ['keygen'], { env: { ...process.env, IDENTITY_STORE_KEY: keyFile }, encoding: 'utf8' });
     writeFileSync(multikeyFile, `${out.trim()}\n`);
   }
+  // Read before the store starts: a store with no known multikey would run unregistered. The key is never remade.
+  if (!existsSync(multikeyFile)) {
+    throw new Error(`The store's key ${keyFile} exists but its multikey file ${multikeyFile} is missing. Run \`pnpm local reset\` to start with a new key.`);
+  }
+  const multikey = readFileSync(multikeyFile, 'utf8').trim();
+  if (!multikey) throw new Error(`The store's multikey file ${multikeyFile} is empty. Run \`pnpm local reset\` to start with a new key.`);
   const credentialFile = path.join(dir, 'vouch-credential');
   writeSecretFile(credentialFile, secrets.storeCredential);
   const port = ctx.ports.store;
@@ -374,7 +384,7 @@ export async function startStore(ctx) {
     },
     log: logFile,
   });
-  return launch(ctx, 'store', { port, started, health: `${url(port)}/v1/pow`, extra: { key: readFileSync(multikeyFile, 'utf8').trim() }, timeout: 60_000 });
+  return launch(ctx, 'store', { port, started, health: `${url(port)}/v1/pow`, extra: { key: multikey }, timeout: 60_000 });
 }
 
 // ───────────────────────────── identity site ─────────────────────────────
@@ -382,7 +392,18 @@ export async function startStore(ctx) {
 /** A hash of what a checkout holds right now (HEAD, the changed files), so a build is redone only when it changed. */
 function checkoutState(dir) {
   const git = (...args) => spawnSync('git', args, { cwd: dir, encoding: 'utf8', maxBuffer: 256 << 20 }).stdout ?? '';
-  return createHash('sha256').update(git('rev-parse', 'HEAD')).update(git('status', '--porcelain')).update(git('diff', 'HEAD')).digest('hex');
+  const hash = createHash('sha256').update(git('rev-parse', 'HEAD')).update(git('status', '--porcelain')).update(git('diff', 'HEAD'));
+  // `diff HEAD` leaves out untracked files: their path and content count too.
+  for (const file of git('ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean).sort()) {
+    let content = '';
+    try {
+      content = readFileSync(path.join(dir, file));
+    } catch {
+      // Gone or unreadable (a dangling link): the path alone stands for it.
+    }
+    hash.update(`\0${file}\0`).update(content);
+  }
+  return hash.digest('hex');
 }
 
 /** The endpoints the identity site is built with (`COASYS_E2E_ENDPOINTS`): this universe's own services. */
@@ -631,7 +652,9 @@ export async function startExecutor(ctx, { port = ctx.executorPort, custodyCrede
     // A single-user executor needs its agent before custody can reach it; a multi-user one makes each person's on sign-up.
     try {
       const agent = await until('the executor API', () => rpcCall(origin, secrets.executorAdmin, 'agent.status'), { timeout: 120_000, interval: 500, abort: abortIfEnded(service) });
+      // The agent is made once, with the admin credential as its passphrase. A later start finds it locked.
       if (!agent.isInitialized) await rpcCall(origin, secrets.executorAdmin, 'agent.generate', { passphrase: secrets.executorAdmin }, { timeout: 120_000 });
+      else if (!agent.isUnlocked) await rpcCall(origin, secrets.executorAdmin, 'agent.unlock', { passphrase: secrets.executorAdmin }, { timeout: 120_000 });
     } catch (error) {
       await service.stop().catch(() => {});
       delete ctx.running.executor;
@@ -658,8 +681,8 @@ function envFileText(store) {
 
 /** The serializable part of a service (no function, no secret). */
 function publicRecord(service) {
-  const { name, url: serviceUrl, port, pid, pgid, log, health } = service;
-  return { name, url: serviceUrl, port, pid, pgid, log, health, ...(service.emailPage ? { emailPage: service.emailPage } : {}) };
+  const { name, url: serviceUrl, port, pid, pgid, startTime, log, health } = service;
+  return { name, url: serviceUrl, port, pid, pgid, startTime, log, health, ...(service.emailPage ? { emailPage: service.emailPage } : {}) };
 }
 
 /** Writes the state file from the running services. */
@@ -754,10 +777,18 @@ export async function startUniverse(options = {}) {
 
 /** The state file's content, or null when no universe was started here. */
 export function readState(stateDir = defaultStateDir()) {
+  const file = stateFile(stateDir);
+  let text;
   try {
-    return JSON.parse(readFileSync(stateFile(stateDir), 'utf8'));
-  } catch {
-    return null;
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error(`Cannot read the state record ${file}: ${error.message}. Services of ${stateDir} may still run.`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error(`The state record ${file} is not valid JSON (${error.message}). Services of ${stateDir} may still run: stop them, then delete the file.`);
   }
 }
 
@@ -769,7 +800,7 @@ export async function statusOf(state) {
   return Promise.all(
     state.services.map(async (service) => {
       let status;
-      if (!groupAlive(service.pgid) && !alive(service.pid)) status = 'crashed';
+      if (!isOurs(service) || (!groupAlive(service.pgid) && !alive(service.pid))) status = 'crashed';
       else {
         status = (await answers(service)) ? 'running' : 'unhealthy';
       }
@@ -780,14 +811,22 @@ export async function statusOf(state) {
 
 /** Whether any process of the recorded universe lives. */
 export function isRunning(state) {
-  return Boolean(state) && state.services.some((service) => groupAlive(service.pgid));
+  return Boolean(state) && state.services.some((service) => groupAlive(service.pgid) && isOurs(service));
+}
+
+/**
+ * Whether the process a saved record names still exists with the start time recorded. After a reboot or a long
+ * time its group number may belong to another program, which must not be signalled.
+ */
+function isOurs(service) {
+  return sameProcess(service.startTime, processStart(service.pid));
 }
 
 /** Stops every service of `state` (reverse start order), then checks that their ports are free. Returns the ports still held. */
 export async function stopFromState(state) {
   const order = [...SERVICE_ORDER].reverse();
   const services = [...state.services].sort((a, b) => order.indexOf(a.name) - order.indexOf(b.name));
-  for (const service of services) await stopGroup(service.pgid);
+  for (const service of services) if (isOurs(service)) await stopGroup(service.pgid);
   const held = [];
   for (const service of services) {
     for (let i = 0; i < 20 && !(await isPortFree(service.port)); i++) await sleep(100);

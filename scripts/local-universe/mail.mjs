@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
 /** The first 6-digit number in `text`, or null. */
 export function extractCode(text) {
@@ -73,6 +74,8 @@ export class MailStore {
 export function tailFiles(files, onLine, intervalMs = 200) {
   const offsets = new Map(files.map((f) => [f, 0]));
   const partial = new Map(files.map((f) => [f, '']));
+  // One decoder per file: a character cut by the end of one read is finished by the next.
+  const decoders = new Map(files.map((f) => [f, new StringDecoder('utf8')]));
   const poll = () => {
     for (const file of files) {
       if (!existsSync(file)) continue;
@@ -81,6 +84,7 @@ export function tailFiles(files, onLine, intervalMs = 200) {
       if (size < offset) {
         offset = 0;
         partial.set(file, '');
+        decoders.set(file, new StringDecoder('utf8'));
       }
       if (size === offset) continue;
       const fd = openSync(file, 'r');
@@ -88,7 +92,7 @@ export function tailFiles(files, onLine, intervalMs = 200) {
         const buffer = Buffer.alloc(size - offset);
         readSync(fd, buffer, 0, buffer.length, offset);
         offsets.set(file, size);
-        const text = partial.get(file) + buffer.toString('utf8');
+        const text = partial.get(file) + decoders.get(file).write(buffer);
         const lines = text.split('\n');
         partial.set(file, lines.pop());
         for (const line of lines) onLine(line, file);

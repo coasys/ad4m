@@ -45,6 +45,7 @@ test('a missing service or universe is an error', () => {
 
 test('only http://127.0.0.1:<port> is a local address', () => {
   assert.equal(loopbackPort('http://127.0.0.1:9'), 9);
+  assert.equal(loopbackPort('http://127.0.0.1:80'), 80);
   for (const bad of ['https://127.0.0.1:9', 'http://localhost:9', 'http://127.0.0.1', 'nope']) assert.throws(() => loopbackPort(bad), /universes.json/);
 });
 

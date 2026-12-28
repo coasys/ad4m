@@ -9,10 +9,10 @@
 //          send a captcha token: a custody with its own email window fails here, and says so.
 // Flags: --api-only (with `local`: only the captcha checks, no identity), --identity-services <path>,
 // --hosting-index <path>, --no-hosting-index, --no-link-server, --no-gateway, --port <name>=<n> (as `pnpm local up`).
-// The state folder is its own (`~/.ad4m-local-universe-e2e`, deleted at the end), so a running `pnpm local up` is
-// untouched. The identity needs ad4m-executor and ad4m-custody (AD4M_EXECUTOR, AD4M_CUSTODY or AD4M_TARGET_DIR).
+// Each universe has a state folder of its own (a fresh `mkdtemp` folder in the system temp dir, deleted after it),
+// so a running `pnpm local up` and a second e2e run are untouched. The identity needs ad4m-executor and ad4m-custody (AD4M_EXECUTOR, AD4M_CUSTODY or AD4M_TARGET_DIR).
 import { randomUUID } from 'node:crypto';
-import { rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs as parseNodeArgs } from 'node:util';
@@ -33,7 +33,6 @@ const { values } = parseNodeArgs({
   },
 });
 
-const stateDir = path.join(os.homedir(), '.ad4m-local-universe-e2e');
 const skip = skippedServices(values);
 
 const ports = Object.assign({}, ...values.port.map(parsePortMove));
@@ -95,7 +94,7 @@ for (const mode of modes) {
   let universe;
   custody = null;
   const withIdentity = !(mode === 'local' && values['api-only']);
-  rmSync(stateDir, { recursive: true, force: true });
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'ad4m-local-universe-e2e-'));
   try {
     if (withIdentity && !findProgram('ad4m-custody')) {
       throw new Error('No ad4m-custody found. Set AD4M_CUSTODY or AD4M_TARGET_DIR, or build it: cargo build -p ad4m-custody.');
@@ -116,10 +115,9 @@ for (const mode of modes) {
   }
   await custody?.stop();
   held.push(...((await universe?.stop()) ?? []).map((service) => service.port));
+  rmSync(stateDir, { recursive: true, force: true });
   if (failure) break;
 }
-
-rmSync(stateDir, { recursive: true, force: true });
 
 if (failure) {
   console.error(`e2e failed: ${failure.message}`);

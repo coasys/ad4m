@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { ensureNativeModule } from './processes.mjs';
+import { ensureNativeModule, processStart, sameProcess, stopGroup } from './processes.mjs';
 
 /** A folder with a module `name` whose code is `code`. */
 function withModule(name, code, run) {
@@ -43,4 +44,32 @@ test('a module whose binary loads only when it is used says the fix too', () => 
   withModule('lazy', lazy, (dir) => {
     assert.throws(() => ensureNativeModule(dir, 'lazy', 'service'), /service: lazy was built for another Node than v\d+/);
   });
+});
+
+test('stopGroup ignores a group that is gone and rethrows any other signal error', async () => {
+  const child = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  const failing = (code) => () => {
+    throw Object.assign(new Error(code), { code });
+  };
+  try {
+    await assert.rejects(() => stopGroup(child.pid, 100, failing('EPERM')), /EPERM/);
+    await stopGroup(child.pid, 100, failing('ESRCH'));
+  } finally {
+    process.kill(-child.pid, 'SIGKILL');
+  }
+});
+
+test('sameProcess: only the process with the recorded start time is ours', () => {
+  const start = 'Mon Dec 28 10:00:00 2026';
+  assert.equal(sameProcess(start, start), true);
+  assert.equal(sameProcess(start, 'Tue Dec 29 09:00:00 2026'), false, 'a reused pid');
+  assert.equal(sameProcess(start, null), false, 'a process that is gone');
+  assert.equal(sameProcess(undefined, start), false, 'a record without a start time');
+  assert.equal(sameProcess(undefined, null), false);
+});
+
+test('processStart reads this process and nothing for a pid that does not exist', () => {
+  assert.ok(processStart(process.pid));
+  assert.equal(processStart(process.pid), processStart(process.pid));
+  assert.equal(processStart(2 ** 22 + 12345), null);
 });

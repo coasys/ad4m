@@ -51,9 +51,21 @@ export function resolveFile(dist, pathname) {
   return null;
 }
 
+/**
+ * The URL to fetch for a request target: the origin of `upstream` plus the target's path and query only, so the
+ * destination host never comes from the request (`//other.example/x` is a path, not a host).
+ */
+export function upstreamUrl(upstream, requestUrl) {
+  const origin = new URL(upstream).origin;
+  const target = String(requestUrl ?? '/').split('#')[0];
+  const query = target.indexOf('?');
+  const pathname = (query >= 0 ? target.slice(0, query) : target).replace(/^\/*/, '/');
+  return new URL(`${origin}${pathname}${query >= 0 ? target.slice(query) : ''}`);
+}
+
 /** Forwards `request` to `upstream` (a `http://127.0.0.1:<port>` origin). `host` is the Host header to send. */
 function forward(request, response, upstream, host) {
-  const target = new URL(request.url ?? '/', upstream);
+  const target = upstreamUrl(upstream, request.url);
   const proxied = http.request(
     target,
     { method: request.method, headers: { ...request.headers, host } },

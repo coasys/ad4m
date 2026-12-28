@@ -22,13 +22,13 @@ It is a Node ESM script (Node 22 or later, built-ins only). It is not an `ad4m` 
 |---|---|
 | `--holochain` | Also start the Holochain bootstrap and relay server (`kitsune2-bootstrap-srv`, or `AD4M_KITSUNE2_BOOTSTRAP_SRV`). |
 | `--executor` | Also start one multi-user executor. Its admin credential is in `<state>/secrets.json`. |
-| `--executor-port n` | Port of that executor (default: a free port). |
+| `--executor-port n` | Port of that executor (default: 12000). |
 | `--no-captcha` | `CAPTCHA=off`: the identity services ask for no captcha. |
 | `--turnstile` | Cloudflare Turnstile test keys. Needs the network and a browser. |
 | `--identity-services path` | The identity-services checkout (default `../identity-services`). |
 | `--hosting-index path` | The hosting-index checkout (default `../adam-executor-index`). |
 | `--no-hosting-index`, `--no-link-server`, `--no-gateway` | Do not start that service. |
-| `--port name=n` | Move `store`, `mail`, `captcha-page` or `services-worker`. The store's new URL goes into the env file. The other ports are fixed by `universes.json`. |
+| `--port name=n` | Move `store`, `mail`, `captcha-page`, `services-worker`, `link-server`, `gateway`, `hosting-index` or `holochain`. Only the store's new URL reaches a separate executor (through the env file); the other ports are for tests that start no executor. The ports of the identity site and the other services stay as `universes.json` says. |
 
 ## Services
 
@@ -107,7 +107,7 @@ the logs of the Worker and the hosting index and keeps each mail under `<state>/
 ## End to end test
 
 `pnpm local:e2e [--captcha off|local|off,local] [--api-only] [--identity-services path] [--hosting-index path] [--no-hosting-index] [--no-link-server] [--no-gateway] [--port name=n]`
-starts its own universe in `~/.ad4m-local-universe-e2e`, then stops it and checks the ports.
+starts its own universe in a fresh temporary state folder (`ad4m-local-universe-e2e-*` in the system temp folder, one per run and mode, deleted after it), so a second run or a running `pnpm local up` is untouched. It then stops the universe and checks the ports.
 
 - `off` (default): an executor and the real `ad4m-custody` make an identity with the email check. The test reads the key log from the store and requires `vouched: true`.
 - `local`: checks the self-hosted captcha at the Worker: a request with no token, and with a token for another DID, is refused; a token works once. Then it makes the identity as in `off`, unless `--api-only`. Only a custody with the browser email page passes the captcha; the other stops with a message.

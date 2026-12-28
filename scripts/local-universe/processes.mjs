@@ -125,6 +125,24 @@ export function groupAlive(pgid) {
   }
 }
 
+/** The start time of process `pid` as `ps` prints it (`ps -o lstart=`, on Linux and macOS), or null when there is no such process. */
+export function processStart(pid) {
+  if (!pid) return null;
+  try {
+    return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a saved process record still names the process it was made for: the recorded start time equals the current
+ * one. A process that is gone (`current` null) or reused by another program (a different start time) is not ours.
+ */
+export function sameProcess(recordedStart, currentStart) {
+  return Boolean(currentStart) && recordedStart === currentStart;
+}
+
 /**
  * Starts a program detached in a process group of its own, its output appended to `log`. It outlives this process.
  * Returns `{pid, pgid, log, exited()}`; `exited()` is the exit text once the child has ended (while this process lives), else null.
@@ -149,23 +167,26 @@ export function spawnService({ command, args = [], cwd, env = {}, log, stdin }) 
 }
 
 /** Stops a process group: SIGTERM, then SIGKILL after `ms`. Resolves once no member is left (or says so by throwing). */
-export async function stopGroup(pgid, ms = 10_000) {
+export async function stopGroup(pgid, ms = 10_000, kill = (...args) => process.kill(...args)) {
   if (!groupAlive(pgid)) return;
-  try {
-    process.kill(-pgid, 'SIGTERM');
-  } catch {
-    return;
-  }
+  if (!signalGroup(pgid, 'SIGTERM', kill)) return;
   const deadline = Date.now() + ms;
   while (groupAlive(pgid) && Date.now() < deadline) await sleep(100);
   if (groupAlive(pgid)) {
-    try {
-      process.kill(-pgid, 'SIGKILL');
-    } catch {
-      return;
-    }
+    if (!signalGroup(pgid, 'SIGKILL', kill)) return;
     const killDeadline = Date.now() + 5000;
     while (groupAlive(pgid) && Date.now() < killDeadline) await sleep(50);
     if (groupAlive(pgid)) throw new Error(`Process group ${pgid} did not stop after SIGKILL.`);
+  }
+}
+
+/** Signals a group; false when it is already gone (`ESRCH`). Any other error (`EPERM`) is thrown. */
+function signalGroup(pgid, signal, kill) {
+  try {
+    kill(-pgid, signal);
+    return true;
+  } catch (error) {
+    if (error.code === 'ESRCH') return false;
+    throw error;
   }
 }

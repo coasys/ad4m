@@ -88,3 +88,28 @@ test('the mail server serves the page and the JSON', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('tailFiles keeps a UTF-8 character that two reads split', async () => {
+  const dir = tmp();
+  const file = path.join(dir, 'worker.log');
+  const seen = [];
+  const waiting = [];
+  const next = (count) => new Promise((resolve) => waiting.push({ count, resolve }));
+  const stop = tailFiles([file], (line) => {
+    seen.push(line);
+    for (const w of waiting) if (seen.length >= w.count) w.resolve();
+  }, 20);
+  try {
+    // The first read ends inside the two bytes of "é"; the line `first` shows that it happened.
+    const first = next(1);
+    writeFileSync(file, Buffer.concat([Buffer.from('first\ncaf'), Buffer.from([0xc3])]));
+    await first;
+    const second = next(2);
+    appendFileSync(file, Buffer.concat([Buffer.from([0xa9]), Buffer.from('\n')]));
+    await second;
+    assert.deepEqual(seen, ['first', 'café']);
+  } finally {
+    stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
