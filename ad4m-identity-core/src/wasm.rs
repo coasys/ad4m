@@ -39,7 +39,7 @@
 //! deviceStringKind(device: string): "sign-in" | "device";       // a browser's code, or an app's
 //! class BrowserLink {
 //!   static open(master, events: object[], device: string, storeUrl: string, store: string,
-//!               nowSeconds: number, expects?: "sign-in" | "device"): BrowserLink;   // default: "sign-in"
+//!               nowSeconds: number, expects: "sign-in" | "device"): BrowserLink;
 //!   requests(): { signedOffer: object, inboxPath: string, inboxBody: string, inboxHeader: string };
 //!   readonly offerId: string; readonly expires: number;
 //!   checkClaim(claimView: object, nowSeconds: number):
@@ -473,8 +473,8 @@ pub struct BrowserLinkJs {
 impl BrowserLinkJs {
     /// The person scanned `device` (a device string or link): opens an offer bound to it.
     /// `store` is the `did:key` of the store at `store_url`. `expects` is what the person was asked
-    /// about (`deviceStringKind`), `"sign-in"` when absent: a code of the other kind throws
-    /// `NotASignIn` or `NotAnApp`. Nothing here sends the master key.
+    /// about (`deviceStringKind`): a code of the other kind throws `NotASignIn` or `NotAnApp`.
+    /// Nothing here sends the master key.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         master: JsValue,
@@ -483,14 +483,11 @@ impl BrowserLinkJs {
         store_url: &str,
         store: &str,
         now_seconds: f64,
-        expects: Option<String>,
+        expects: &str,
     ) -> Result<BrowserLinkJs, JsValue> {
         let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
-        let expects = match expects.as_deref() {
-            None => ShownBy::SignIn,
-            Some(kind) => shown_by_named(kind)
-                .ok_or_else(|| malformed("expects is \"sign-in\" or \"device\""))?,
-        };
+        let expects = shown_by_named(expects)
+            .ok_or_else(|| malformed("expects is \"sign-in\" or \"device\""))?;
         let (link, requests) = browser_link::BrowserLink::open(
             &master_of(&master)?,
             &events_of(&events)?,

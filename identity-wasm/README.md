@@ -58,7 +58,7 @@ const proof = signedStatement(statement, await sign(statementBytes(statement)));
 The phone's page (`master` is the current derived master key, `store` the store's `did:key`):
 
 ```ts
-const link = BrowserLink.open(master, events, scannedText, storeUrl, store, now);           // 2; a browser's code only
+const link = BrowserLink.open(master, events, scannedText, storeUrl, store, now, "sign-in"); // 2; a browser's code only
 const { signedOffer, inboxPath, inboxBody, inboxHeader } = link.requests();
 // POST /v1/offers/{scid} signedOffer; then PUT inboxPath inboxBody, X-Coasys-Request: inboxHeader.
 // Poll GET /v1/offers/{scid} (signStoreRequest) until link.offerId is `claimed`:

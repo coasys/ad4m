@@ -176,7 +176,7 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
     )
     .unwrap();
 
-    // The page reads the kind first, and a page that names none, or another one, opens nothing.
+    // The page reads the kind first. Another kind, or a word that is not one, opens nothing.
     assert_eq!(device_string_kind(&string).unwrap(), "sign-in");
     for expects in ["device", "browser"] {
         let refused = BrowserLinkJs::open(
@@ -186,7 +186,7 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
             "https://store.example",
             "did:key:z6MkStore",
             NOW,
-            Some(expects.into()),
+            expects,
         );
         assert!(refused.is_err(), "{expects}");
     }
@@ -198,7 +198,7 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
         "https://store.example",
         "did:key:z6MkStore",
         NOW,
-        None,
+        "sign-in",
     )
     .unwrap();
     let requests = rust(&phone.requests().unwrap());
