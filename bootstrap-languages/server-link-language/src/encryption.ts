@@ -33,7 +33,6 @@ import type {
     BatchCommit,
     EncryptedBatch,
     KeysResponseEntry,
-    Link,
     LinkExpression,
     PerspectiveDiff,
     SealedBox,
@@ -417,21 +416,40 @@ export async function sealBatch(diff: PerspectiveDiff, roomKey: Uint8Array, keyV
     };
 }
 
-/** The link a batch's JSON holds at one position, or a throw when it is not a LinkExpression. */
+const isText = (value: unknown): value is string => typeof value === "string";
+/** The executor reads a missing or null text of a link as an empty one. */
+const isOptionalText = (value: unknown): boolean => value === undefined || value === null || isText(value);
+const LINK_STATUSES: readonly unknown[] = [undefined, null, "SHARED", "LOCAL", "shared", "local"];
+
+/**
+ * Whether the executor can read `raw` as a link: the types of `LinkExpression` in
+ * rust-executor/src/types/core.rs, no stricter and no looser. A member of the room writes the batch,
+ * and the server cannot read it, so nothing else checks these types. A link the executor cannot read
+ * makes the emit throw, and an emit that throws leaves its entry to apply again: that one entry would
+ * stop the sync of every member for good.
+ */
+function isLinkExpression(raw: unknown): raw is LinkExpression {
+    const link = raw as { author?: unknown; timestamp?: unknown; status?: unknown; data?: Record<string, unknown>; proof?: Record<string, unknown> } | null;
+    if (!link || typeof link !== "object" || !isText(link.author) || !link.author || !isText(link.timestamp)) return false;
+    const { data, proof } = link;
+    if (!data || typeof data !== "object" || Array.isArray(data) || !proof || typeof proof !== "object" || Array.isArray(proof)) return false;
+    const anchor = proof.anchor ?? 0;
+    return isOptionalText(data.source) && isOptionalText(data.target) && isOptionalText(data.predicate) &&
+        isText(proof.key) && isText(proof.signature) && Number.isSafeInteger(anchor) && (anchor as number) >= 0 &&
+        LINK_STATUSES.includes(link.status);
+}
+
+/** The link a batch's JSON holds at one position, or a throw when the executor could not read it. */
 function batchLink(raw: unknown): LinkExpression {
-    const parsed = raw as Partial<LinkExpression> | null;
-    if (
-        !parsed || typeof parsed !== "object" || !parsed.author || typeof parsed.timestamp !== "string" ||
-        !parsed.proof || typeof parsed.proof !== "object" || !parsed.data || typeof parsed.data !== "object"
-    ) {
-        throw new Error("openBatch: a link in the batch is not {author, timestamp, proof, data}");
+    if (!isLinkExpression(raw)) {
+        throw new Error("openBatch: an item of the batch is not a link expression {author, timestamp, proof, data}");
     }
     return {
-        author: parsed.author,
-        timestamp: parsed.timestamp,
-        proof: parsed.proof,
-        ...statusField(parsed.status),
-        data: parsed.data as Link,
+        author: raw.author,
+        timestamp: raw.timestamp,
+        proof: raw.proof,
+        ...statusField(raw.status),
+        data: raw.data,
     };
 }
 
