@@ -536,7 +536,7 @@ tests name them by these names.
 | `IDENTITY_BURST` | `10` | writes per identity at once (the identity bucket), 0 counts as 1; each writing key gets 6/10 of it, at least 1 |
 | `IDENTITY_REFILL_S` | `60` | seconds per write the identity bucket refills, 0 counts as 1; a key's bucket takes twice as long |
 | `TURN_URLS` | none | comma-separated URLs of the network's TURN relay (`turn:` and `turns:`); `POST /v1/turn` answers `404` without them |
-| `TURN_SECRET` | none | the relay's shared secret (coturn `static-auth-secret`); never logged, never answered; `POST /v1/turn` answers `404` without it |
+| `TURN_SECRET` | none | the relay's shared secret (coturn `static-auth-secret`); never logged, never answered; `POST /v1/turn` answers `404` without it. To stop every relay login at once, change it on the relay and the store together: the relay then refuses each pair minted before, those that executors keep in their cache too |
 | `HELD_LOG_BYTES` | `268435456` (256 MiB) | the most heap the logs held folded in memory take together (`held::held_bytes_of`); at least twice `LOG_FOLD_BYTES`, else `serve` refuses to start |
 | `LOG_FOLD_BYTES` | `16777216` (16 MiB) | the per-log budget: the most heap one log's fold may take without the records of revoked keys, and half the most its whole fold may take; an append past either is `400 log-too-large`, unless all its events are `rotate`s |
 
