@@ -7,6 +7,8 @@
 //   local  first the self-hosted captcha through the Worker's API (no token is refused, a token for another did is
 //          refused, a token is accepted once and not twice), then the same identity. Only the browser page can
 //          send a captcha token: a custody with its own email window fails here, and says so.
+// Then the sync phase (not with --no-link-server): two executors share a space through the link server, links go both ways,
+// and the server's sqlite holds the room.
 // Flags: --api-only (with `local`: only the captcha checks, no identity), --identity-services <path>,
 // --hosting-index <path>, --no-hosting-index, --no-link-server, --no-gateway, --port <name>=<n> (as `pnpm local up`).
 // Every service and the executor start on a free port of their own (a `--port` fixes one), so parallel runs do not collide.
@@ -19,8 +21,9 @@ import path from 'node:path';
 import { parseArgs as parseNodeArgs } from 'node:util';
 
 import { parsePortMove, skippedServices } from './args.mjs';
-import { freePort } from './processes.mjs';
-import { Custody, codeFor, findProgram, localCaptcha, readLog, scidOf, startExecutor, startUniverse, statusOf } from './stack.mjs';
+import { freePort, until } from './processes.mjs';
+import { rpcCall } from './rpc.mjs';
+import { Custody, codeFor, findProgram, localCaptcha, readLinkServerRooms, readLog, scidOf, startExecutor, startUniverse, statusOf } from './stack.mjs';
 
 const { values } = parseNodeArgs({
   options: {
@@ -48,7 +51,8 @@ async function freePorts(moved) {
   for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'gateway', 'hosting-index', 'holochain', 'web-app']) {
     ports[name] ??= await freePort(taken);
   }
-  return { ports, executorPort: await freePort(taken) };
+  const executorPort = await freePort(taken);
+  return { ports, executorPort, syncPorts: [await freePort(taken), await freePort(taken)] };
 }
 
 const startEmail = (services, body) =>
@@ -78,6 +82,63 @@ async function identityPhase(universe, mode) {
   const log = await readLog(services.store.url, scidOf(identity.did));
   if (log.vouched !== true) throw new Error(`the store holds ${identity.did} with vouched=${JSON.stringify(log.vouched)}, not true`);
   return { did: identity.did, screens: identity.screens, vouched: log.vouched };
+}
+
+/** How long a link takes to reach the other executor. */
+const SYNC_TIMEOUT = 90_000;
+
+/**
+ * Two executors share a space through the link server: A publishes a perspective as a neighbourhood with the seed's
+ * link language (the one that declares `SERVER_URL`, which is what WE picks), B joins it, and a link added on either
+ * side reaches the other. The link server must then hold the room, with both agents as members and authors.
+ * The two executors read the neighbourhood and the language from the universe's `shared` folder (see `writeLanguageSettings`),
+ * which stands in for the stores two machines would reach.
+ */
+async function syncPhase(universe, syncPorts) {
+  const { ctx } = universe;
+  const a = await startExecutor(ctx, { name: 'executor-a', port: syncPorts[0], multiUser: false, holochain: false });
+  const b = await startExecutor(ctx, { name: 'executor-b', port: syncPorts[1], multiUser: false, holochain: false });
+  const call = (executor, method, params) => rpcCall(executor.url, executor.adminCredential, method, params, { timeout: 120_000 });
+  const linksOf = (executor, uuid, source) => call(executor, 'perspective.queryLinks', { uuid, source });
+  const waitForLink = (executor, uuid, link, what) =>
+    until(what, async () => (await linksOf(executor, uuid, link.source)).find((l) => l.data.target === link.target), { timeout: SYNC_TIMEOUT, interval: 100 });
+
+  // The seed's link languages: the first declares SERVER_URL (the server link language), the plain-JS one does not.
+  const templates = await call(a, 'runtime.linkLanguageTemplates', {});
+  const serverTemplate = templates.find((t) => t.possibleTemplateParams?.includes('SERVER_URL'));
+  if (!serverTemplate) throw new Error(`no known link language declares SERVER_URL: ${JSON.stringify(templates.map((t) => [t.address, t.name, t.possibleTemplateParams]))}`);
+  const info = await call(a, 'runtime.info', {});
+  const room = randomUUID();
+  const language = await call(a, 'language.applyTemplate', {
+    sourceLanguageHash: serverTemplate.address,
+    templateData: JSON.stringify({ SERVER_URL: universe.services['link-server'].url, UID: room }),
+  });
+
+  // The creating executor loads the language before the URL exists: the first member of a room is its admin.
+  const perspective = await call(a, 'perspective.create', { name: 'e2e-sync' });
+  const url = await call(a, 'neighbourhood.publish', { perspectiveUuid: perspective.uuid, linkLanguage: language.address, meta: { links: [] } });
+  if (!/^neighbourhood:\/\//.test(url)) throw new Error(`neighbourhood.publish answered ${JSON.stringify(url)}`);
+  const fromA = { source: 'e2e://sync', predicate: 'e2e://from-a', target: `e2e://a-${randomUUID()}` };
+  await call(a, 'perspective.addLink', { uuid: perspective.uuid, link: fromA, status: 'shared' });
+
+  const joined = await call(b, 'neighbourhood.join', { url });
+  const usable = ['LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED', 'SYNCED'];
+  await until('B to install the link language', async () => usable.includes((await call(b, 'perspective.get', { uuid: joined.uuid }))?.state), { timeout: SYNC_TIMEOUT, interval: 100 });
+  await waitForLink(b, joined.uuid, fromA, 'the link of A to reach B');
+  const fromB = { source: 'e2e://sync', predicate: 'e2e://from-b', target: `e2e://b-${randomUUID()}` };
+  await call(b, 'perspective.addLink', { uuid: joined.uuid, link: fromB, status: 'shared' });
+  await waitForLink(a, perspective.uuid, fromB, 'the link of B to reach A');
+
+  const agents = await Promise.all([a, b].map(async (executor) => (await call(executor, 'agent.status', {})).did));
+  const rooms = readLinkServerRooms(ctx);
+  if (rooms.length !== 1) throw new Error(`the link server holds ${rooms.length} rooms, not 1: ${JSON.stringify(rooms)}`);
+  const [held] = rooms;
+  for (const did of agents) {
+    if (!held.members.includes(did)) throw new Error(`${did} is not a member of the room ${held.id}: ${JSON.stringify(held)}`);
+    if (!held.authors.includes(did)) throw new Error(`${did} committed nothing to the room ${held.id}: ${JSON.stringify(held)}`);
+  }
+  if (held.admin !== agents[0]) throw new Error(`the admin of the room is ${held.admin}, not the creating executor ${agents[0]}`);
+  return { linkLanguage: serverTemplate.address, templated: language.address, linkServer: info.universe?.linkServer, room: { adminIsCreator: true, members: held.members.length, commits: held.commits }, aToB: true, bToA: true };
 }
 
 async function captchaPhase(universe) {
@@ -111,16 +172,20 @@ for (const mode of modes) {
     if (withIdentity && !findProgram('ad4m-custody')) {
       throw new Error('No ad4m-custody found. Set AD4M_CUSTODY or AD4M_TARGET_DIR, or build it: cargo build -p ad4m-custody.');
     }
+    const planned = await freePorts(ports);
+    const { syncPorts } = planned;
     universe = await startUniverse({
       stateDir,
       captcha: mode,
       skip,
       identityServices: values['identity-services'],
       hostingIndex: values['hosting-index'],
-      ...(await freePorts(ports)),
+      ports: planned.ports,
+      executorPort: planned.executorPort,
     });
     const outcome = mode === 'local' ? await captchaPhase(universe) : {};
     if (withIdentity) outcome.identity = await identityPhase(universe, mode);
+    if (!skip.includes('link-server')) outcome.sync = await syncPhase(universe, syncPorts);
     results.push({ captcha: mode, ...outcome, services: await checkHealth(universe) });
   } catch (error) {
     failure = error;

@@ -39,7 +39,7 @@ The ports of the first block come from `universes.json` (`local`). They are not 
 | identity store | `127.0.0.1:8080` | `identity-store` binary (built by `cargo build -p identity-store` when missing) |
 | hosting index | `127.0.0.1:8081` | `node dist/index.js` of the hosting-index checkout |
 | identity site and `/api` | `127.0.0.1:8082` | built identity site (`vite build`), served by the launcher; `/api/*` goes to the Worker |
-| link server | `127.0.0.1:3456` | `link-server/dist/index.js` (`pnpm --filter @coasys/link-server build`) |
+| link server | `127.0.0.1:3456` | `link-server/dist/index.js` (`pnpm --filter @coasys/link-server build`). It syncs the spaces of the seed's server link language. It runs with `--auto-admit`, so every local executor can join a room. |
 | Holochain bootstrap and relay | `127.0.0.1:4433` | only with `--holochain` |
 | bootstrap store gateway | `127.0.0.1:8787` | `wrangler dev --local` on `bootstrap-store-gateway` |
 | web app | `127.0.0.1:5173` | not started (it belongs to WE) |
@@ -116,16 +116,23 @@ starts its own universe in a fresh temporary state folder (`ad4m-local-universe-
 
 Use `--captcha off,local` to run both, each in its own universe. `--api-only` leaves out the identity of `local`. `--port name=n` moves a port, as in `up`.
 
+After the identity phase, each universe runs the sync phase, unless `--no-link-server` is set:
+
+1. It starts two executors (`startExecutor` with a `name`, on free ports). They share the language and neighbourhood stores of the universe.
+2. Executor A applies the server link language template of the seed. It passes the link server's URL as `SERVER_URL`, as WE does. A creates a perspective, publishes it as a neighbourhood and adds a link.
+3. Executor B joins the neighbourhood URL, waits for `LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED` or `SYNCED`, and reads A's link. B adds a link, and A reads it.
+4. The test opens `<state>/link-server/data.sqlite` read-only. It requires one room with A as admin, both DIDs as members, and the links of both as commits.
+
 The identity needs `AD4M_EXECUTOR` and `AD4M_CUSTODY` (or `AD4M_TARGET_DIR`, or builds under `target/`).
 `pnpm local:test` runs the unit tests (no network, no sibling checkout).
 
-CI runs `--captcha off,local --api-only` in `integration-tests-local-universe` and the unit tests in `deploy-scripts`.
+CI runs `--captcha off,local --api-only --no-gateway` (with the sync phase) in `integration-tests-local-universe` and the unit tests in `deploy-scripts`. The job installs `better-sqlite3` for the link server with `pnpm --filter @coasys/link-server install`.
 The job checks out the public `coasys/identity-services` at the commit in `.circleci/identity-services.ref` (a `dev` commit; write a newer one there when it passes the job) into `.ci/identity-services` of its own working folder, passes it with `--identity-services`, and passes `--no-hosting-index`, because
 `adam-executor-index` is private. A job with a read token for that repository clones it beside this one and drops the flag.
 
 ## Use as a module
 
-`stack.mjs` exports what the commands use. Each `start*` returns `{name, url, port, stop, ...}`.
+`stack.mjs` exports what the commands use. Each `start*` returns `{name, url, port, stop, ...}`. `startExecutor` takes a `name` (default `executor`) to start more than one executor; they share the stores of the `executor` folder.
 
 ```js
 import { startUniverse, Custody, findProgram, codeFor } from './scripts/local-universe/stack.mjs';

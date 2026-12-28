@@ -1,7 +1,8 @@
 # Local bootstrap languages
 
 Plain-JS system languages that need no Holochain: agent, file-storage,
-language, link, neighbourhood and perspective languages. They store data
+language, link, neighbourhood and perspective languages. The server link
+language (a build of `server-link-language`) joins them in the `local` seed. They store data
 through the `ad4m:host` KV (`storageGet` / `storagePut`), which belongs to one
 language on one executor. Use them with `ad4m-executor run --run-holochain false` (plus an
 admin credential, or `--insecure-no-admin-credential` in tests) for local,
@@ -20,6 +21,43 @@ first, so a language published there wins.
 
 `node ../../scripts/build-universe-seeds.mjs local` writes `seeds/local.json` from these files; `all --check`
 fails when the committed seed is out of date.
+
+## Link languages of the seed
+
+The seed lists two known link languages, in this order:
+
+1. `server-link-language.js`: the build of `bootstrap-languages/server-link-language` for the `local`
+   universe. It syncs a space through the link server of the universe (`linkServer` in `universes.json`,
+   `http://127.0.0.1:3456`), so two executors on the universe share a space. Its meta declares the template
+   parameters `SERVER_URL` and `UID`. WE offers a template with `SERVER_URL` first, and fills `SERVER_URL` from
+   `runtime.info`.
+2. `link-language.js`: the plain-JS link language. It keeps links in one executor. It needs no link server,
+   so a space of one executor works with `--no-link-server`.
+
+The seed's language-language `BOOTSTRAP` table carries both, so a fresh executor needs no store.
+
+`server-link-language.js` is a build output, not a hand-written file. The seed script refuses a bundle
+that does not name the seed's link server. Rebuild it after you change `server-link-language` or
+`linkServer`:
+
+```sh
+pnpm --filter @coasys/ad4m-ldk build
+cd bootstrap-languages/server-link-language
+AD4M_UNIVERSE=local deno run --allow-all esbuild.ts
+cp build/bundle.js ../local/server-link-language.js
+cd ../.. && node scripts/build-universe-seeds.mjs local
+```
+
+The link server must admit the executors of the universe: `pnpm local up` starts it with `--auto-admit`
+(its default, `allowlist`, refuses every agent except the admin of a room). The executor that creates a
+neighbourhood loads the link language before the URL exists, because the first member of a room is its
+admin. A joiner waits for the perspective state `LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED` or `SYNCED`
+before it uses the space.
+
+Two executors find each other's neighbourhoods and languages only through the same stores. The plain-JS
+neighbourhood and language-language store their data in one executor, unless the `storagePath` setting
+points both at one folder (see "Shared mode"). The launcher's executors use one such folder
+(`scripts/local-universe/README.md`). Two executors on two computers need their own shared stores.
 
 `pnpm test` runs the unit tests in `tests/` on Node (22.15 or later). `tests/ad4m-host.mjs`
 stands in for `ad4m:host` with an in-memory store and a fake `httpFetch`.

@@ -16,6 +16,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 import { alive, bootTime, ensureNativeModule, freePort, groupAlive, healthy, isListening, isPortFree, ownsGroup, portOwner, processStart, sameBoot, sleep, spawnService, stopGroup, until } from './processes.mjs';
@@ -322,6 +323,12 @@ function workerVars(ctx, secrets) {
   return Object.entries(vars).map(([key, value]) => `${key}=${value}\n`).join('');
 }
 
+/** Every port the universe plans to bind (each service of `ctx.ports`, and the executor's when it is known). `freePort(taken)` adds what it hands out. */
+export function reservedPorts(ctx) {
+  const ports = [...Object.values(ctx.ports), ctx.executorPort];
+  return new Set(ports.filter((port) => Number.isInteger(port)));
+}
+
 /** The identity services' Worker under `wrangler dev --local` on an internal port, its D1 database in the state folder. */
 export async function startServices(ctx) {
   const dir = dirOf(ctx, 'identity-services');
@@ -333,10 +340,12 @@ export async function startServices(ctx) {
   const persist = path.join(dir, 'worker-state');
   const logFile = logOf(ctx, 'identity-services-worker');
   runStep(ctx, 'identity-services: apply the D1 migrations', wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', persist], { cwd: checkout, logFile });
-  const port = ctx.ports['services-worker'] ?? (await freePort());
+  // Neither the Worker's port nor its inspector port may be a port another service or the executor will bind.
+  const taken = reservedPorts(ctx);
+  const port = ctx.ports['services-worker'] ?? (await freePort(taken));
   const started = spawnService({
     command: wrangler,
-    args: ['dev', '--local', '--ip', '127.0.0.1', '--port', String(port), '--inspector-port', String(await freePort(new Set([port]))), '--persist-to', persist, '--env-file', varsFile],
+    args: ['dev', '--local', '--ip', '127.0.0.1', '--port', String(port), '--inspector-port', String(await freePort(taken)), '--persist-to', persist, '--env-file', varsFile],
     cwd: checkout,
     env: { WRANGLER_SEND_METRICS: 'false', CI: 'true' },
     log: logFile,
@@ -476,6 +485,35 @@ export async function startCaptchaPage(ctx) {
 
 // ───────────────────────────── link server, gateway, hosting index, Holochain ─────────────────────────────
 
+/**
+ * The command line of the link server. It listens on loopback only, and `--auto-admit` admits every agent that proves its
+ * key: the local universe has no operator to approve a DID, and only programs on this computer can reach the server.
+ * Without it the server runs in allowlist mode and refuses (403) every agent except the first one of a room.
+ */
+export function linkServerArgs({ entry, port, dir }) {
+  return [entry, '--port', String(port), '--host', '127.0.0.1', '--data', dir, '--auto-admit'];
+}
+
+/**
+ * The rooms the link server holds, read from its SQLite file (read-only): per room its id, admin, ACL members, the
+ * authors of its commits and the number of commits. Needs the server's own `better-sqlite3`.
+ */
+export function readLinkServerRooms(ctx) {
+  const server = path.join(ctx.root, 'link-server');
+  const Database = createRequire(path.join(server, 'package.json'))('better-sqlite3');
+  const db = new Database(path.join(ctx.stateDir, 'link-server', 'data.sqlite'), { readonly: true, fileMustExist: true });
+  try {
+    return db.prepare('SELECT id, admin_did AS admin FROM rooms').all().map((room) => ({
+      ...room,
+      members: db.prepare('SELECT did FROM acl WHERE room_id = ?').all(room.id).map((row) => row.did),
+      authors: db.prepare('SELECT DISTINCT author_did AS did FROM diffs WHERE room_id = ?').all(room.id).map((row) => row.did),
+      commits: db.prepare('SELECT COUNT(*) AS n FROM diffs WHERE room_id = ?').get(room.id).n,
+    }));
+  } finally {
+    db.close();
+  }
+}
+
 /** ad4m's link server (`link-server/`), built with `pnpm --filter @coasys/link-server build` when `dist` is missing. */
 export async function startLinkServer(ctx) {
   const dir = dirOf(ctx, 'link-server');
@@ -491,7 +529,7 @@ export async function startLinkServer(ctx) {
   }
   ensureNativeModule(server, 'better-sqlite3', 'link-server');
   const port = ctx.ports['link-server'];
-  const started = spawnService({ command: process.execPath, args: [entry, '--port', String(port), '--host', '127.0.0.1', '--data', dir], cwd: dir, log: logOf(ctx, 'link-server') });
+  const started = spawnService({ command: process.execPath, args: linkServerArgs({ entry, port, dir }), cwd: dir, log: logOf(ctx, 'link-server') });
   return launch(ctx, 'link-server', { port, started, health: `${url(port)}/health` });
 }
 
@@ -604,19 +642,46 @@ function writeLanguageSettings(dataDir, seedFile, shared) {
 }
 
 /**
+ * The command line and the environment of an executor on `--universe local`. `env` holds only what the launcher
+ * sets; `spawnService` puts it over the process environment. The executor binds loopback only: its API
+ * (`--localhost true`) and its SFU (`--sfu-bind-addr 127.0.0.1`, so its media stays on this machine). A flag beats
+ * the environment variable of the same setting, so `AD4M_LOCALHOST=false` in the process environment changes nothing.
+ */
+export function executorLaunch({ data, port, origin, holochain, multiUser, custodyCredential, adminCredential, storageSecretFile, store }) {
+  return {
+    args: [
+      'run', '--app-data-path', data, '--universe', 'local', '--port', String(port),
+      '--run-holochain', String(holochain), '--run-dapp-server', 'false', '--public-origin', origin, '--localhost', 'true',
+      '--sfu-bind-addr', '127.0.0.1',
+      ...(multiUser ? ['--enable-multi-user', 'true'] : []),
+    ],
+    env: {
+      AD4M_ADMIN_CREDENTIAL: adminCredential,
+      // The executor refuses a credential from both the environment and a file: drop an inherited file setting.
+      AD4M_ADMIN_CREDENTIAL_FILE: undefined,
+      AD4M_STORAGE_SECRET_FILE: storageSecretFile,
+      AD4M_ALLOW_SECRET_ON_DATA_DISK: 'true',
+      AD4M_IDENTITY_STORE_URL: store.url,
+      AD4M_IDENTITY_STORE_KEYS: store.key,
+      ...(custodyCredential ? { AD4M_CUSTODY_CHANNEL: 'true' } : {}),
+    },
+  };
+}
+
+/**
  * One executor on `--universe local`, signed to this store (`AD4M_IDENTITY_STORE_URL`, `AD4M_IDENTITY_STORE_KEYS`),
  * with the admin credential of the state folder. Options: `port`, `custodyCredential` (opens the desktop custody channel, the
  * first line of stdin), `multiUser` (default true), `holochain` (default: `ctx.holochain`).
  * `service.adminCredential` is the credential.
  */
-export async function startExecutor(ctx, { port = ctx.executorPort, custodyCredential, multiUser = true, holochain = ctx.holochain } = {}) {
-  const dir = dirOf(ctx, 'executor');
+export async function startExecutor(ctx, { name = 'executor', port = ctx.executorPort, custodyCredential, multiUser = true, holochain = ctx.holochain } = {}) {
+  const dir = dirOf(ctx, name);
   const binary = executorBinary(ctx);
   const secrets = ensureSecrets(ctx.stateDir);
   const data = path.join(dir, 'data');
   const store = ctx.running.store;
   if (!(await isPortFree(port))) throw new Error(`The executor port ${port} is taken${portOwner(port) ? ` by ${portOwner(port)}` : ''}. Use --executor-port.`);
-  const logFile = logOf(ctx, 'executor');
+  const logFile = logOf(ctx, name);
   // The binary's own local seed (its language bundles must be the ones it was built with), with this universe's
   // identity services named in it: a binary built before the seed named them gets them here.
   const seedFile = path.join(dir, 'seed.json');
@@ -631,32 +696,22 @@ export async function startExecutor(ctx, { port = ctx.executorPort, custodyCrede
   if (!existsSync(path.join(data, 'ad4m'))) {
     runStep(ctx, 'executor: init with the universe seed', binary, ['init', '--data-path', data, '--universe', 'local', '--bootstrap-seed', seedFile], { cwd: dir, logFile });
   }
-  writeLanguageSettings(data, seedFile, path.join(dir, 'shared'));
+  writeLanguageSettings(data, seedFile, path.join(dirOf(ctx, 'executor'), 'shared'));
   const storageSecret = path.join(dir, 'storage-secret');
   writeSecretFile(storageSecret, `${secrets.storageSecret}\n`);
   const origin = url(port);
+  const launchSpec = executorLaunch({ data, port, origin, holochain, multiUser, custodyCredential, adminCredential: secrets.executorAdmin, storageSecretFile: storageSecret, store });
   const started = spawnService({
     command: binary,
-    args: [
-      'run', '--app-data-path', data, '--universe', 'local', '--port', String(port),
-      '--run-holochain', String(holochain), '--run-dapp-server', 'false', '--public-origin', origin, '--localhost', 'true',
-      ...(multiUser ? ['--enable-multi-user', 'true'] : []),
-    ],
-    cwd: dir,
-    env: {
-      AD4M_ADMIN_CREDENTIAL: secrets.executorAdmin,
-      // The executor refuses a credential from both the environment and a file: drop an inherited file setting.
-      AD4M_ADMIN_CREDENTIAL_FILE: undefined,
-      AD4M_STORAGE_SECRET_FILE: storageSecret,
-      AD4M_ALLOW_SECRET_ON_DATA_DISK: 'true',
-      AD4M_IDENTITY_STORE_URL: store.url,
-      AD4M_IDENTITY_STORE_KEYS: store.key,
-      ...(custodyCredential ? { AD4M_CUSTODY_CHANNEL: 'true' } : {}),
-    },
+    args: launchSpec.args,
+    // System languages may write only below the executor's working folder. The shared stores are there,
+    // so the executors of one universe find what another published.
+    cwd: path.join(dirOf(ctx, 'executor'), 'shared'),
+    env: launchSpec.env,
     stdin: custodyCredential ? `${custodyCredential}\n` : undefined,
     log: logFile,
   });
-  const service = await launch(ctx, 'executor', { port, started, health: origin, tcp: true, extra: { adminCredential: secrets.executorAdmin }, timeout: 180_000 });
+  const service = await launch(ctx, name, { port, started, health: origin, tcp: true, extra: { adminCredential: secrets.executorAdmin }, timeout: 180_000 });
   if (!multiUser) {
     // A single-user executor needs its agent before custody can reach it; a multi-user one makes each person's on sign-up.
     try {
@@ -666,8 +721,8 @@ export async function startExecutor(ctx, { port = ctx.executorPort, custodyCrede
       else if (!agent.isUnlocked) await rpcCall(origin, secrets.executorAdmin, 'agent.unlock', { passphrase: secrets.executorAdmin }, { timeout: 120_000 });
     } catch (error) {
       await service.stop().catch(() => {});
-      delete ctx.running.executor;
-      throw new Error(`executor: ${error.message}\n--- ${logFile} (end) ---\n${tail(logFile)}`);
+      delete ctx.running[name];
+      throw new Error(`${name}: ${error.message}\n--- ${logFile} (end) ---\n${tail(logFile)}`);
     }
   }
   return service;
@@ -696,7 +751,9 @@ function publicRecord(service) {
 
 /** Writes the state file from the running services. */
 function writeState(ctx, extra = {}) {
-  const services = SERVICE_ORDER.filter((name) => ctx.running[name]).map((name) => publicRecord(ctx.running[name]));
+  // The services of SERVICE_ORDER, then the extra executors a caller started under their own names.
+  const names = [...SERVICE_ORDER.filter((name) => ctx.running[name]), ...Object.keys(ctx.running).filter((name) => !SERVICE_ORDER.includes(name))];
+  const services = names.map((name) => publicRecord(ctx.running[name]));
   const state = {
     startedAt: ctx.startedAt ?? (ctx.startedAt = new Date().toISOString()),
     stateDir: ctx.stateDir,

@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, localCaptcha, readState, stopFromState } from './stack.mjs';
+import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, executorLaunch, linkServerArgs, localCaptcha, readState, reservedPorts, stopFromState } from './stack.mjs';
 
 test('captchaMode: the default is the self-hosted captcha', () => {
   assert.equal(captchaMode(undefined), 'local');
@@ -149,4 +149,68 @@ test('stopFromState keeps the state record while a recorded port is still held',
     server.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const launchOptions = {
+  data: '/state/executor/data', port: 12345, origin: 'http://127.0.0.1:12345', holochain: false, multiUser: false,
+  adminCredential: 'admin-secret', storageSecretFile: '/state/executor/storage-secret', store: { url: 'http://127.0.0.1:8080', key: 'store-key' },
+};
+
+/** The environment the executor gets: the process environment with the launcher's settings over it (`spawnService`), `undefined` removes a variable. */
+const effectiveEnv = (given, env) => Object.fromEntries(Object.entries({ ...given, ...env }).filter(([, value]) => value !== undefined));
+const flagValue = (args, flag) => args[args.indexOf(flag) + 1];
+
+test('executorLaunch: the executor binds loopback for its API and its SFU, on the universe local', () => {
+  const { args } = executorLaunch(launchOptions);
+  assert.equal(args[0], 'run');
+  assert.equal(flagValue(args, '--universe'), 'local');
+  assert.equal(flagValue(args, '--port'), '12345');
+  assert.equal(flagValue(args, '--public-origin'), 'http://127.0.0.1:12345');
+  assert.equal(flagValue(args, '--run-holochain'), 'false');
+  assert.equal(flagValue(args, '--localhost'), 'true');
+  assert.equal(flagValue(args, '--sfu-bind-addr'), '127.0.0.1');
+  assert.ok(!args.includes('--enable-multi-user'));
+  assert.equal(flagValue(executorLaunch({ ...launchOptions, multiUser: true }).args, '--enable-multi-user'), 'true');
+});
+
+test('executorLaunch: the admin credential is the only one, whatever the process environment holds', () => {
+  const given = { AD4M_LOCALHOST: 'false', AD4M_ADMIN_CREDENTIAL_FILE: '/home/someone/credential', AD4M_ADMIN_CREDENTIAL: 'inherited', AD4M_SFU_BIND_ADDR: '0.0.0.0', PATH: '/usr/bin' };
+  const { args, env } = executorLaunch(launchOptions);
+  const effective = effectiveEnv(given, env);
+  assert.equal(effective.AD4M_ADMIN_CREDENTIAL, 'admin-secret');
+  assert.ok(!('AD4M_ADMIN_CREDENTIAL_FILE' in effective));
+  assert.equal(effective.PATH, '/usr/bin');
+  // A flag beats the environment variable of its setting, so the loopback flags hold against AD4M_LOCALHOST=false.
+  assert.equal(flagValue(args, '--localhost'), 'true');
+  assert.equal(flagValue(args, '--sfu-bind-addr'), '127.0.0.1');
+  assert.equal(effective.AD4M_STORAGE_SECRET_FILE, '/state/executor/storage-secret');
+  assert.equal(effective.AD4M_IDENTITY_STORE_URL, 'http://127.0.0.1:8080');
+  assert.equal(effective.AD4M_IDENTITY_STORE_KEYS, 'store-key');
+  assert.ok(!('AD4M_CUSTODY_CHANNEL' in effective));
+  assert.equal(effectiveEnv(given, executorLaunch({ ...launchOptions, custodyCredential: 'c' }).env).AD4M_CUSTODY_CHANNEL, 'true');
+});
+
+test('linkServerArgs: loopback only, and every agent that proves its key is admitted', () => {
+  const args = linkServerArgs({ entry: '/x/dist/index.js', port: 3456, dir: '/state/link-server' });
+  assert.equal(args[0], '/x/dist/index.js');
+  assert.equal(flagValue(args, '--host'), '127.0.0.1');
+  assert.equal(flagValue(args, '--port'), '3456');
+  assert.equal(flagValue(args, '--data'), '/state/link-server');
+  assert.ok(args.includes('--auto-admit'));
+});
+
+test('reservedPorts: every planned port and the executor port, so the Worker and its inspector take none of them', async () => {
+  const { freePort } = await import('./processes.mjs');
+  const services = mkdtempSync(path.join(tmpdir(), 'local-universe-services-'));
+  writeFileSync(path.join(services, 'wrangler.toml'), '');
+  const ctx = createContext({ stateDir: tmpdir(), identityServices: services, skip: ['hosting-index'], executorPort: 4242, ports: { store: 4101, 'services-worker': 4102 } });
+  rmSync(services, { recursive: true, force: true });
+  const taken = reservedPorts(ctx);
+  for (const port of Object.values(ctx.ports).filter(Number.isInteger)) assert.ok(taken.has(port), `port ${port}`);
+  assert.ok(taken.has(4242));
+  assert.ok(taken.has(4101));
+  const before = taken.size;
+  const inspector = await freePort(taken);
+  assert.ok(!Object.values(ctx.ports).includes(inspector) && inspector !== 4242);
+  assert.equal(taken.size, before + 1);
 });

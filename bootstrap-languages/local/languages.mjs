@@ -20,6 +20,17 @@ export const LOCAL_LANGUAGES = [
     { role: "neighbourhoodLanguage", file: "neighbourhood-language.js" },
     { role: "perspectiveLanguage", file: "perspective-language.js" },
     { role: "linkLanguage", file: "link-language.js" },
+    {
+        role: "serverLinkLanguage",
+        file: "server-link-language.js",
+        // Its template parameters are those of the language (WE offers a template that has `SERVER_URL`
+        // as a server link language).
+        meta: {
+            name: "Server Link Language",
+            description: "Link language that syncs through the link server of the local universe",
+            possibleTemplateParams: ["SERVER_URL", "UID"],
+        },
+    },
     { role: "fileStorageLanguage", file: "file-storage-language.js" },
 ];
 
@@ -71,7 +82,7 @@ export function readLocalLanguages(dir = LOCAL_DIR) {
         addresses[role] = legacyAddress(bundles[role]);
     }
     const store = {};
-    for (const { role } of LOCAL_LANGUAGES) {
+    for (const { role, meta } of LOCAL_LANGUAGES) {
         if (role === "languageLanguage") continue;
         const address = addresses[role];
         store[`bundle-${address}`] = bundles[role];
@@ -81,9 +92,9 @@ export function readLocalLanguages(dir = LOCAL_DIR) {
             data: {
                 address,
                 author: "",
-                name: role,
-                description: `Bootstrap ${role}`,
-                possibleTemplateParams: ["uid", "name"],
+                name: meta?.name ?? role,
+                description: meta?.description ?? `Bootstrap ${role}`,
+                possibleTemplateParams: meta?.possibleTemplateParams ?? ["uid", "name"],
                 templateAppliedParams: null,
                 templateSourceLanguageAddress: null,
                 templated: false,
@@ -106,7 +117,9 @@ export function readLocalLanguages(dir = LOCAL_DIR) {
 export function localLanguageFields(dir = LOCAL_DIR) {
     const { addresses, bundles } = readLocalLanguages(dir);
     return {
-        knownLinkLanguages: [addresses.linkLanguage],
+        // The server link language first: it syncs through the local link server, so two executors
+        // share a space. The plain-JS one keeps its links in one executor.
+        knownLinkLanguages: [addresses.serverLinkLanguage, addresses.linkLanguage],
         directMessageLanguage: "",
         agentLanguage: addresses.agentLanguage,
         perspectiveLanguage: addresses.perspectiveLanguage,

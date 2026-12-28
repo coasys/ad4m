@@ -41,6 +41,10 @@ and a service URL that is not https (only `local` may use loopback http); `deno 
 
 `local/` holds the plain-JS languages of the `local` universe: `languages.mjs` computes their
 addresses, `scripts/build-universe-seeds.mjs local` writes `seeds/local.json` from them.
+`local/server-link-language.js` is not plain JS written by hand: it is the build of
+`server-link-language` for the `local` universe (its link server is `universes.json` `local.linkServer`).
+After you change `server-link-language` or that URL, rebuild it (`bootstrap-languages/local/README.md`)
+and rerun the seed script; the seed script refuses a bundle built for another link server.
 `local/agent-language.js` serves the identity interface by `httpFetch` to the `storeUrl` setting,
 like `centralized-agent-language`; after you change it, rerun the seed script (its address changes)
 and `node --test local/tests/*.test.mjs`.

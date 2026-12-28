@@ -38,6 +38,25 @@ test('the local seed holds exactly the plain-JS languages of bootstrap-languages
   }
 })
 
+test('the local seed\'s first link language is the server link language, built for the local link server', () => {
+  const { addresses, bundles } = readLocalLanguages()
+  assert.deepStrictEqual(committed.local.knownLinkLanguages, [addresses.serverLinkLanguage, addresses.linkLanguage])
+  const linkServer = manifest.universes.local.linkServer.replace(/\/+$/, '')
+  assert.ok(bundles.serverLinkLanguage.startsWith('// ad4m-universe: local\n'))
+  assert.ok(bundles.serverLinkLanguage.includes(`"${linkServer}"`))
+  assert.ok(!bundles.serverLinkLanguage.includes('@ad4m-universe:'))
+  // The meta in the language-language table is a JSON string inside JSON: WE lists a template that declares SERVER_URL as a server language.
+  const table = committed.local.languageLanguageBundle
+  const at = table.indexOf(`"meta-${addresses.serverLinkLanguage}"`)
+  assert.ok(at > 0)
+  assert.ok(table.slice(at, at + 700).includes('\\"possibleTemplateParams\\":[\\"SERVER_URL\\",\\"UID\\"]'))
+})
+
+test('a local seed whose server link language names another link server is refused', () => {
+  const moved = { ...manifest.universes.local, linkServer: 'http://127.0.0.1:3999' }
+  assert.throws(() => buildSeeds({ universes: ['local'], manifest: { universes: { ...manifest.universes, local: moved } }, languages: () => localLanguageFields(), check: true }), /does not carry its link server http:\/\/127.0.0.1:3999/)
+})
+
 test('every seed names its universe and its profile from universes.json', () => {
   for (const universe of UNIVERSES) {
     assert.strictEqual(committed[universe].network, universe)

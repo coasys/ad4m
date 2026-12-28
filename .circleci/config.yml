@@ -1705,6 +1705,7 @@ jobs:
   # makes the identity with the captcha off, and checks the default captcha (`local`) through the Worker's
   # API only (--api-only): the custody built here asks for the email in its own window, which sends no
   # captcha token. A custody that opens the email page in the browser needs no --api-only.
+  # It also runs the sync phase: two executors share a space through the link server.
   integration-tests-local-universe:
     machine: true
     resource_class: coasys/marvin-light
@@ -1734,11 +1735,16 @@ jobs:
               cargo build --release -p ad4m-custody --bin ad4m-custody --features ad4m-client/vendored
           no_output_timeout: 30m
       - run:
-          name: Local universe end to end (identity with the email check, the local captcha, down)
+          # link-server/dist comes from build's stash; this installs the native better-sqlite3
+          # module that the link server and the e2e's room check need.
+          name: Install link-server dependencies
+          command: pnpm --filter @coasys/link-server install
+      - run:
+          name: Local universe end to end (identity with the email check, the local captcha, spaces syncing through the link server, down)
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
-            pnpm run local:e2e --captcha off,local --api-only --no-hosting-index --no-link-server --no-gateway --identity-services "$PWD/.ci/identity-services" 2>&1 | tee "$TEST_ARTIFACTS/local-universe.log"
+            pnpm run local:e2e --captcha off,local --api-only --no-hosting-index --no-gateway --identity-services "$PWD/.ci/identity-services" 2>&1 | tee "$TEST_ARTIFACTS/local-universe.log"
           no_output_timeout: 20m
       - store_artifacts:
           when: always

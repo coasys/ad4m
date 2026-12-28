@@ -183,6 +183,9 @@ export function checkUniverses(seeds) {
     const bundle = seed.languageLanguageBundle
     if (!bundle) continue
     if (universe === 'local') {
+      // The server link language in the table was built for this seed's link server.
+      if (!bundle.includes(origin(seed.linkServer))) problems.push(`the local language-language bundle does not carry its link server ${origin(seed.linkServer)} (rebuild bootstrap-languages/local/server-link-language.js, see bootstrap-languages/local/README.md)`)
+      if (bundle.includes('@ad4m-universe:')) problems.push('the local language-language bundle has an unreplaced @ad4m-universe: token')
       for (const other of names.filter((n) => n !== 'local')) {
         for (const field of URL_FIELDS) {
           const host = new URL(seeds[other][field]).host
