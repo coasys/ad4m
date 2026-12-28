@@ -668,6 +668,11 @@ pub struct IndexClient {
 struct IndexError {
     status: u16,
     code: Option<String>,
+    /// `Retry-After` seconds a refusal asked for (`pow_busy`).
+    retry_after: Option<u64>,
+    /// A 404 that is the router's missing-route answer, not a missing resource
+    /// — the index simply has no such endpoint.
+    missing_route: bool,
     message: String,
 }
 
@@ -682,14 +687,25 @@ impl std::error::Error for IndexError {}
 async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
     let status = res.status();
     let path = res.url().path().to_string();
+    let retry_after = res
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
     let text = res
         .text()
         .await
         .with_context(|| format!("{what}: reading index response body"))?;
-    index_error(status, &path, &text, what)
+    index_error(status, &path, &text, what, retry_after)
 }
 
-fn index_error(status: reqwest::StatusCode, path: &str, text: &str, what: &str) -> Result<Value> {
+fn index_error(
+    status: reqwest::StatusCode,
+    path: &str,
+    text: &str,
+    what: &str,
+    retry_after: Option<u64>,
+) -> Result<Value> {
     let body: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(body);
@@ -705,16 +721,17 @@ fn index_error(status: reqwest::StatusCode, path: &str, text: &str, what: &str) 
         .get("error")
         .and_then(Value::as_str)
         .is_none_or(|e| e.trim().eq_ignore_ascii_case("not found"));
-    let missing_route = if status.as_u16() == 404 && route_not_found {
+    let missing_route = status.as_u16() == 404 && route_not_found;
+    let missing_route_text = if missing_route {
         format!(" — the hosting index has no {path}: is it an older version?")
     } else {
         String::new()
     };
     let message = if let Some(msg) = body.get("error").and_then(Value::as_str) {
-        format!("{what}: index answered {status_text}: {msg}{missing_route}")
+        format!("{what}: index answered {status_text}: {msg}{missing_route_text}")
     } else if !body.is_null() {
         format!(
-            "{what}: index answered {status_text}: {}{missing_route}",
+            "{what}: index answered {status_text}: {}{missing_route_text}",
             body.to_string().chars().take(300).collect::<String>()
         )
     } else {
@@ -741,6 +758,8 @@ fn index_error(status: reqwest::StatusCode, path: &str, text: &str, what: &str) 
     Err(IndexError {
         status: status.as_u16(),
         code,
+        retry_after,
+        missing_route,
         message,
     }
     .into())
@@ -933,7 +952,9 @@ impl IndexClient {
 
     /// `POST /hosts/:id/pow-challenge {agent_key}`: `Some` challenge when the index
     /// asks this key for a proof of work, `None` on `{required:false}` (the index
-    /// requires none, the key already has a provision, or an earlier proof stands).
+    /// requires none, the key already has a provision, or an earlier proof stands)
+    /// and on a missing route (an index without the feature asks for none). A
+    /// resource 404 like `Host not found` stays an error.
     /// The `required` flag itself is not part of the challenge `unytPowStart` takes.
     pub async fn pow_challenge(&self, s: &HostSession, agent_key: &str) -> Result<Option<Value>> {
         let res = self
@@ -943,7 +964,15 @@ impl IndexClient {
             .json(&json!({ "agent_key": agent_key }))
             .send()
             .await?;
-        let mut body = json_or_error(res, "pow-challenge").await?;
+        let mut body = match json_or_error(res, "pow-challenge").await {
+            Ok(body) => body,
+            // An index without the feature has no such route: that means
+            // `required: false`, not a failure.
+            Err(e) if e.downcast_ref::<IndexError>().is_some_and(|i| i.missing_route) => {
+                return Ok(None)
+            }
+            Err(e) => return Err(e),
+        };
         if body.get("required").and_then(Value::as_bool) != Some(true) {
             return Ok(None);
         }
@@ -977,7 +1006,7 @@ impl IndexClient {
             if missing_host {
                 return Ok(());
             }
-            return index_error(status, &path, &text, "delete host").map(|_| ());
+            return index_error(status, &path, &text, "delete host", None).map(|_| ());
         }
         json_or_error(res, "delete host").await.map(|_| ())
     }
@@ -1107,6 +1136,30 @@ where
     Ok(provision)
 }
 
+/// Resends of the same proof on a `pow_busy` refusal, after the first.
+const POW_BUSY_RESENDS: u32 = 4;
+/// `Retry-After` seconds assumed when a `pow_busy` refusal lacks a readable
+/// header; a header beyond `POW_BUSY_WAIT_MAX` is capped.
+const POW_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const POW_BUSY_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A pow refusal the flow cannot fix. The context names the code itself (the
+/// top line of the error), so a refusal is identified wherever it is printed.
+fn pow_refusal(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<IndexError>().and_then(|i| i.code.as_deref()) {
+        Some("pow_used") => e.context(
+            "pow_used: the proof of work was already used — it stands for this key, so `ad4m unyt join` again asks for no new work",
+        ),
+        Some("pow_required") => e.context(
+            "pow_required: the index demands a proof of work but issued no usable challenge for it",
+        ),
+        Some("pow_too_many_tries") => e.context(
+            "pow_too_many_tries: this proof-of-work challenge is dead; `ad4m unyt join` again gets a fresh one",
+        ),
+        _ => e,
+    }
+}
+
 /// `request-membrane-proof` with the proof of work the index may demand. A
 /// `pow_required`, `pow_expired` or `pow_unknown_challenge` refusal fetches a
 /// challenge and lets `pow` solve it — at most two challenges in all, so a
@@ -1116,14 +1169,65 @@ async fn request_provision<P, PF>(
     index: &IndexClient,
     session: &HostSession,
     key: &str,
-    _pow: &mut P,
-    _progress: &(dyn Fn(&str) + Send + Sync),
+    pow: &mut P,
+    progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Value>
 where
     P: FnMut(Value) -> PF,
     PF: Future<Output = Result<Value>>,
 {
-    index.request_proof(session, key, None).await
+    let mut proof: Option<Value> = None;
+    // Challenges 1 and 2: the one `pow_required` buys plus the one refresh a
+    // `pow_expired`/`pow_unknown_challenge` may take — never a silent loop.
+    let mut challenges = 0;
+    let mut busy_resends = 0;
+    loop {
+        match index.request_proof(session, key, proof.as_ref()).await {
+            Ok(provision) => return Ok(provision),
+            Err(e) => {
+                let refusal = e.downcast_ref::<IndexError>();
+                match refusal.and_then(|i| i.code.as_deref()) {
+                    Some("pow_busy") if busy_resends < POW_BUSY_RESENDS => {
+                        busy_resends += 1;
+                        let wait = refusal
+                            .and_then(|i| i.retry_after)
+                            .map(|s| std::time::Duration::from_secs(s).min(POW_BUSY_WAIT_MAX))
+                            .unwrap_or(POW_BUSY_WAIT);
+                        progress(&format!(
+                            "The index is busy checking proofs of work; sending the same one again in {}s.",
+                            wait.as_secs()
+                        ));
+                        tokio::time::sleep(wait).await;
+                    }
+                    Some("pow_required" | "pow_expired" | "pow_unknown_challenge")
+                        if challenges < 2 =>
+                    {
+                        challenges += 1;
+                        proof = match index.pow_challenge(session, key).await? {
+                            Some(challenge) => {
+                                let bound =
+                                    challenge.get("agent_key").and_then(Value::as_str);
+                                if bound != Some(key) {
+                                    bail!(
+                                        "the index's pow challenge is bound to agent key {}, not this executor's {key}",
+                                        bound.unwrap_or("<none>")
+                                    );
+                                }
+                                progress(
+                                    "The index requires a proof of work for this agent key; the executor solves it now.",
+                                );
+                                Some(pow(challenge).await?)
+                            }
+                            // The index no longer asks for a proof: an earlier
+                            // one already stands for this key — resend bare.
+                            None => None,
+                        };
+                    }
+                    _ => return Err(pow_refusal(e)),
+                }
+            }
+        }
+    }
 }
 
 /// CLI recovery for [`ProvisionNotSaved`]: print the only copy to stdout.
@@ -3973,14 +4077,20 @@ mod tests {
             .with_body(r#"{"emailVerified":true}"#)
             .create_async()
             .await;
-        for body in [
-            json!({ "agent_key": "uhCAkMe" }),
-            json!({ "agent_key": "uhCAkMe", "pow": { "challenge": "ch-1" } }),
-            json!({ "agent_key": "uhCAkMe", "pow": { "challenge": "ch-2" } }),
-        ] {
+        server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkMe" })))
+            .with_status(403)
+            .with_body(r#"{"error":"A proof of work is required.","code":"pow_required"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        for id in ["ch-1", "ch-2"] {
             server
                 .mock("POST", "/hosts/h1/request-membrane-proof")
-                .match_body(mockito::Matcher::Json(body))
+                .match_body(mockito::Matcher::PartialJson(json!({
+                    "pow": { "challenge": id }
+                })))
                 .with_status(403)
                 .with_body(r#"{"error":"A proof of work is required.","code":"pow_required"}"#)
                 .expect(1)
