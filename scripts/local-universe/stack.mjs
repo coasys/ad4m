@@ -336,7 +336,7 @@ export async function startServices(ctx) {
   const port = ctx.ports['services-worker'] ?? (await freePort());
   const started = spawnService({
     command: wrangler,
-    args: ['dev', '--local', '--ip', '127.0.0.1', '--port', String(port), '--inspector-port', String(await freePort()), '--persist-to', persist, '--env-file', varsFile],
+    args: ['dev', '--local', '--ip', '127.0.0.1', '--port', String(port), '--inspector-port', String(await freePort(new Set([port]))), '--persist-to', persist, '--env-file', varsFile],
     cwd: checkout,
     env: { WRANGLER_SEND_METRICS: 'false', CI: 'true' },
     log: logFile,
@@ -639,12 +639,14 @@ export async function startExecutor(ctx, { port = ctx.executorPort, custodyCrede
     command: binary,
     args: [
       'run', '--app-data-path', data, '--universe', 'local', '--port', String(port),
-      '--run-holochain', String(holochain), '--run-dapp-server', 'false', '--public-origin', origin,
+      '--run-holochain', String(holochain), '--run-dapp-server', 'false', '--public-origin', origin, '--localhost', 'true',
       ...(multiUser ? ['--enable-multi-user', 'true'] : []),
     ],
     cwd: dir,
     env: {
       AD4M_ADMIN_CREDENTIAL: secrets.executorAdmin,
+      // The executor refuses a credential from both the environment and a file: drop an inherited file setting.
+      AD4M_ADMIN_CREDENTIAL_FILE: undefined,
       AD4M_STORAGE_SECRET_FILE: storageSecret,
       AD4M_ALLOW_SECRET_ON_DATA_DISK: 'true',
       AD4M_IDENTITY_STORE_URL: store.url,

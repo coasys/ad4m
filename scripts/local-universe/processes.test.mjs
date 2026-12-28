@@ -76,6 +76,7 @@ test('ownsGroup: a live leader needs its start time, a gone leader leaves the gr
   assert.equal(ownsGroup(start, { ...now, leaderStart: null, groupAlive: true }), true, 'leader died, members live');
   assert.equal(ownsGroup(start, { ...now, leaderStart: null, groupAlive: false }), false, 'everything is gone');
   assert.equal(ownsGroup(start, { sameBoot: false, leaderStart: null, groupAlive: true }), false, 'a group of a later boot');
+  assert.equal(ownsGroup(start, { sameBoot: false, leaderStart: start, groupAlive: true }), true, 'a live leader after a step of the wall clock');
 });
 
 test('sameBoot: two readings of one boot match, another boot or a missing reading does not', () => {
@@ -89,4 +90,12 @@ test('processStart reads this process and nothing for a pid that does not exist'
   assert.ok(processStart(process.pid));
   assert.equal(processStart(process.pid), processStart(process.pid));
   assert.equal(processStart(2 ** 22 + 12345), null);
+});
+
+test('freePort never returns a port that is in its taken set, and adds the one it returns', async () => {
+  const { freePort } = await import('./processes.mjs');
+  const first = await freePort();
+  const taken = new Set([first]);
+  for (let i = 0; i < 20; i++) assert.notEqual(await freePort(taken), first);
+  assert.equal(taken.size, 21);
 });

@@ -41,13 +41,14 @@ const ports = Object.assign({}, ...values.port.map(parsePortMove));
 const modes = values.captcha.split(',');
 if (modes.some((m) => m !== 'off' && m !== 'local')) throw new Error(`--captcha is off, local or off,local, not "${values.captcha}".`);
 
-/** `moved` plus a free port for every other service, so parallel runs and other programs on this machine never collide. */
+/** `moved` plus a free port for every other service and the executor, all distinct, so parallel runs and other programs on this machine never collide. */
 async function freePorts(moved) {
   const ports = { ...moved };
+  const taken = new Set(Object.values(moved));
   for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'gateway', 'hosting-index', 'holochain', 'web-app']) {
-    ports[name] ??= await freePort();
+    ports[name] ??= await freePort(taken);
   }
-  return ports;
+  return { ports, executorPort: await freePort(taken) };
 }
 
 const startEmail = (services, body) =>
@@ -116,8 +117,7 @@ for (const mode of modes) {
       skip,
       identityServices: values['identity-services'],
       hostingIndex: values['hosting-index'],
-      ports: await freePorts(ports),
-      executorPort: await freePort(),
+      ...(await freePorts(ports)),
     });
     const outcome = mode === 'local' ? await captchaPhase(universe) : {};
     if (withIdentity) outcome.identity = await identityPhase(universe, mode);

@@ -28,16 +28,25 @@ export async function until(what, read, { timeout = 60_000, interval = 200, abor
   }
 }
 
-/** A free TCP port on 127.0.0.1. */
-export function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
+/**
+ * A free TCP port on 127.0.0.1 that is not in `taken`; the port is added to `taken`. The probe closes its listener
+ * before it returns, so two calls can get the same port: callers that start several services pass one `taken` set.
+ */
+export async function freePort(taken = new Set()) {
+  for (;;) {
+    const port = await new Promise((resolve, reject) => {
+      const server = net.createServer();
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        const { port } = server.address();
+        server.close(() => resolve(port));
+      });
     });
-  });
+    if (!taken.has(port)) {
+      taken.add(port);
+      return port;
+    }
+  }
 }
 
 /** Whether something accepts connections on 127.0.0.1:`port`. */
@@ -153,14 +162,15 @@ export function bootTime() {
 export const sameBoot = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) < 60;
 
 /**
- * Whether a saved service record still names a process group of ours. Nothing of an earlier boot is ours. A live
- * leader is ours only with the recorded start time. A gone leader leaves the group ours while it has members: within
- * one boot the kernel does not reuse a pid as a group id while that group exists. `leaderStart` is
- * `processStart(pid)`, `groupAlive` is `groupAlive(pgid)`, `sameBoot` compares `bootTime()` with the record's.
+ * Whether a saved service record still names a process group of ours. A live leader is ours only with the recorded
+ * start time (that check needs no boot reading, so a step of the wall clock does not lose a running service). A gone
+ * leader leaves the group ours while it has members and the boot is the record's: within one boot the kernel does not
+ * reuse a pid as a group id while that group exists. `leaderStart` is `processStart(pid)`, `groupAlive` is
+ * `groupAlive(pgid)`, `sameBoot` compares `bootTime()` with the record's.
  */
 export function ownsGroup(recordedStart, { leaderStart, groupAlive: members, sameBoot }) {
-  if (!sameBoot) return false;
-  return leaderStart ? sameProcess(recordedStart, leaderStart) : Boolean(members);
+  if (leaderStart) return sameProcess(recordedStart, leaderStart);
+  return Boolean(sameBoot && members);
 }
 
 /**
