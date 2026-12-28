@@ -96,6 +96,7 @@ export function createContext(options = {}) {
       'link-server': port('link-server', universe['link-server'].port),
       gateway: port('gateway', universe.gateway.port),
       holochain: port('holochain', universe.holochain.port),
+      'web-app': port('web-app', universe['web-app'].port),
       mail: port('mail', 8025),
       'captcha-page': port('captcha-page', universe['identity-services'].port + 1),
       'services-worker': ports['services-worker'],
@@ -388,7 +389,7 @@ function checkoutState(dir) {
 function siteEndpoints(ctx) {
   const store = ctx.running.store;
   const origin = url(ctx.ports['identity-services']);
-  const webApp = ctx.universe['web-app'].url;
+  const webApp = url(ctx.ports['web-app']);
   const apps = { [webApp]: 'Coasys', [webApp.replace('127.0.0.1', 'localhost')]: 'Coasys' };
   return {
     authDomain: origin,

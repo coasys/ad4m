@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, localCaptcha } from './stack.mjs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, localCaptcha } from './stack.mjs';
 
 test('captchaMode: the default is the self-hosted captcha', () => {
   assert.equal(captchaMode(undefined), 'local');
@@ -14,6 +18,19 @@ test('captchaMode: the default is the self-hosted captcha', () => {
 test('every service has a place in the start order once', () => {
   assert.equal(new Set(SERVICE_ORDER).size, SERVICE_ORDER.length);
   assert.ok(SERVICE_ORDER.includes('mail'));
+});
+
+test('createContext: a port option moves a port, the rest come from universes.json', () => {
+  const services = mkdtempSync(path.join(tmpdir(), 'local-universe-services-'));
+  writeFileSync(path.join(services, 'wrangler.toml'), '');
+  const options = { stateDir: tmpdir(), identityServices: services, skip: ['hosting-index'] };
+  const fixed = createContext(options);
+  assert.equal(fixed.ports['web-app'], fixed.universe['web-app'].port);
+  const moved = createContext({ ...options, ports: { 'web-app': 4100, store: 4101 } });
+  assert.equal(moved.ports['web-app'], 4100);
+  assert.equal(moved.ports.store, 4101);
+  assert.equal(moved.ports.gateway, fixed.ports.gateway);
+  rmSync(services, { recursive: true, force: true });
 });
 
 test('localCaptcha binds the token request to the nonce and the did', async () => {

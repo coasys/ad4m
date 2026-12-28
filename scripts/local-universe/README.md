@@ -133,6 +133,8 @@ const universe = await startUniverse({ stateDir, captcha: 'off', skip: ['hosting
 await universe.stop();
 ```
 
+`ports` moves any service's port by its name, as `--port` does, and also `web-app`: the app address that the identity site lists (a test that serves the web app on a free port passes it).
+
 ## `status --json`
 
 ```json
