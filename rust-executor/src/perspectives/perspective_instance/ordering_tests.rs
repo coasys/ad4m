@@ -687,6 +687,210 @@ async fn a_shared_add_keeps_the_earlier_timestamp_of_a_duplicate_member() {
     );
 }
 
+/// A link that does not count can name the same member as a counting Shared
+/// link, and `get_links` lists the earlier timestamp first. That link must
+/// not move the member: B stays at its counting Shared timestamp, 2022.
+///
+/// A@2019 is the only member with an ordering entry, at the head. C@2021 and
+/// B@2022 are counting and Shared. B@2018 is Shared and its signature does
+/// not hold (`proof.valid` is not `Some(true)`), and it is the first link
+/// for B that the append reads. Counting B@2018 would write [A, B, C, N].
+/// The append of N writes [A, C, B, N].
+#[tokio::test]
+async fn a_shared_add_ignores_an_earlier_non_counting_link_of_the_same_member() {
+    let chain = shared_chain_with_an_earlier_link_for_b(
+        "we://parent/earlier-non-counting",
+        LinkStatus::Shared,
+        "2018-01-01T00:00:00.000Z",
+        false,
+    )
+    .await;
+    assert_eq!(
+        chain,
+        vec![
+            "we://a".to_string(),
+            "we://c".to_string(),
+            "we://b".to_string(),
+            "we://n".to_string()
+        ],
+        "B stays at 2022; a non-counting B@2018 listed first would write [A, B, C, N]. chain={chain:?}"
+    );
+}
+
+/// A counting Local link can name the same member as a counting Shared link,
+/// and the Local one can be the earlier timestamp, listed first. A Shared
+/// append chains on Shared members only, so the Local timestamp must not
+/// move the member.
+///
+/// Same committed members as the non-counting case: A@2019 at the head,
+/// C@2021 and B@2022 counting and Shared. B@2016 is counting and Local, and
+/// it is the first link for B that the append reads. Counting it would write
+/// [A, B, C, N]. The append of N writes [A, C, B, N].
+#[tokio::test]
+async fn a_shared_add_ignores_an_earlier_local_link_of_the_same_member() {
+    let chain = shared_chain_with_an_earlier_link_for_b(
+        "we://parent/earlier-local",
+        LinkStatus::Local,
+        "2016-01-01T00:00:00.000Z",
+        true,
+    )
+    .await;
+    assert_eq!(
+        chain,
+        vec![
+            "we://a".to_string(),
+            "we://c".to_string(),
+            "we://b".to_string(),
+            "we://n".to_string()
+        ],
+        "B stays at 2022; a Local B@2016 listed first would write [A, B, C, N]. chain={chain:?}"
+    );
+}
+
+/// Counting Shared A@2019, C@2021 and B@2022, plus one earlier link for B,
+/// and an ordering entry only for A at the head. Returns the Shared chain
+/// after appending N.
+///
+/// `get_links` sorts by timestamp, so the earlier link is before B@2022 in
+/// the list the append reads. `earlier_counts` is false when that link's
+/// signature does not hold.
+async fn shared_chain_with_an_earlier_link_for_b(
+    parent: &str,
+    earlier_status: LinkStatus,
+    earlier_stamp: &str,
+    earlier_counts: bool,
+) -> Vec<String> {
+    let mut perspective = ordered_collection_perspective().await;
+    create_ordered_parent(&mut perspective, parent).await;
+    create_ordered_child(&mut perspective, "we://n").await;
+    let signer = TestSigner::generate();
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://a",
+        LinkStatus::Shared,
+        at("2019-01-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://c",
+        LinkStatus::Shared,
+        at("2021-01-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://b",
+        LinkStatus::Shared,
+        at("2022-01-01T00:00:00.000Z"),
+    );
+    store_member_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://b",
+        earlier_status.clone(),
+        at(earlier_stamp),
+        earlier_counts,
+    );
+    let head = crate::perspectives::ordering::OrderingEntry {
+        predicate: "we://children".to_string(),
+        item: "we://a".to_string(),
+        pid: crate::perspectives::ordering::make_pid(1, 0, &crate::agent::did()),
+        after: Some(crate::perspectives::ordering::LIST_HEAD.to_string()),
+        position: None,
+    };
+    let target =
+        crate::perspectives::ordering::encode_ordering_entry(&head).expect("encode A's entry");
+    perspective
+        .add_link(
+            Link {
+                source: parent.to_string(),
+                predicate: Some(
+                    crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                ),
+                target,
+            },
+            LinkStatus::Shared,
+            None,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .expect("plant A's ordering entry at the head");
+
+    let seen = perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some("we://children".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("members the append sees");
+    let b_links: Vec<_> = seen
+        .iter()
+        .filter(|link| link.data.target == "we://b")
+        .collect();
+    assert_eq!(
+        b_links.len(),
+        2,
+        "B has the earlier link and the counting Shared one: {seen:?}"
+    );
+    assert!(
+        b_links[0].timestamp.as_str() < b_links[1].timestamp.as_str(),
+        "the earlier link is first in the input: {:?}",
+        b_links
+            .iter()
+            .map(|link| &link.timestamp)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(b_links[0].status.as_ref(), Some(&earlier_status));
+    assert_eq!(
+        b_links[0].counts(),
+        earlier_counts,
+        "the earlier link's proof.valid is {:?}",
+        b_links[0].proof.valid
+    );
+    if !earlier_counts {
+        assert_ne!(
+            b_links[0].proof.valid,
+            Some(true),
+            "a non-counting link is stored with proof.valid not Some(true): {:?}",
+            b_links[0].proof
+        );
+    }
+    assert!(
+        b_links[1].counts() && b_links[1].status == Some(LinkStatus::Shared),
+        "the later link is the counting Shared member: {:?}",
+        b_links[1]
+    );
+    assert!(
+        b_links[1].timestamp.starts_with("2022-"),
+        "the counting Shared link is B@2022, not the earlier one: {}",
+        b_links[1].timestamp
+    );
+    let entries = ordering_entries(&perspective, parent).await;
+    assert_eq!(entries.len(), 1, "only A is positioned: {entries:?}");
+
+    add_ordered_member(&mut perspective, parent, "we://n").await;
+
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let chain = shared_chain(&links);
+    assert_eq!(
+        read_ordered_children(&perspective, parent).await,
+        chain,
+        "the read follows the entries the append wrote"
+    );
+    chain
+}
+
 /// A Local add chains on every member, including a Local one. `l` is Local,
 /// `s` is Shared, and the Local add of `n` places `n` after `l` as well.
 #[tokio::test]
@@ -759,6 +963,31 @@ fn store_counted_link(
     status: LinkStatus,
     at: chrono::DateTime<chrono::Utc>,
 ) {
+    store_member_link(
+        perspective,
+        signer,
+        source,
+        predicate,
+        target,
+        status,
+        at,
+        true,
+    );
+}
+
+/// [`store_counted_link`], and with `counts` false a signature that does not
+/// hold. The store judges the link from the signature, so the read comes
+/// back with `proof.valid` not `Some(true)`.
+fn store_member_link(
+    perspective: &PerspectiveInstance,
+    signer: &TestSigner,
+    source: &str,
+    predicate: &str,
+    target: &str,
+    status: LinkStatus,
+    at: chrono::DateTime<chrono::Utc>,
+    counts: bool,
+) {
     let mut link: LinkExpression = signer
         .sign_at(
             Link {
@@ -771,6 +1000,9 @@ fn store_counted_link(
         )
         .into();
     link.status = Some(status);
+    if !counts {
+        link.proof.signature = "ab".repeat(64);
+    }
     perspective
         .sparql_store
         .add_link(&link)

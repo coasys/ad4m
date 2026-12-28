@@ -41,10 +41,12 @@ impl PerspectiveInstance {
 /// whose counting links (`proof.valid == Some(true)`) are all
 /// [`LinkStatus::Local`]: peers receive the new entry and never that member,
 /// so `after` must not name it. A member that also has a Shared counting link
-/// stays, once, with the earliest timestamp among its links (a tie keeps the
-/// first). `reconstruct` places an unpositioned member by that timestamp, and
-/// this list is not sorted by it: a batch lists committed links before staged
-/// additions. A Local append keeps every link, in the order they were given.
+/// stays, once, with the earliest timestamp among its counting links that are
+/// not Local (a tie keeps the first). A link that does not count, and a Local
+/// link, do not supply that timestamp. `reconstruct` places an unpositioned
+/// member by that timestamp, and this list is not sorted by it: a batch lists
+/// committed links before staged additions. A Local append keeps every link,
+/// in the order they were given.
 pub(crate) fn members_for_append(
     links: &[DecoratedLinkExpression],
     status: &LinkStatus,
@@ -74,6 +76,11 @@ pub(crate) fn members_for_append(
             .copied()
             .unwrap_or(false)
         {
+            continue;
+        }
+        // The same cut as the `shared` flag above. The target stays on the
+        // chain; only a counting link that is not Local moves its timestamp.
+        if !link.counts() || link.status.as_ref() == Some(&LinkStatus::Local) {
             continue;
         }
         let target = link.data.target.as_str();

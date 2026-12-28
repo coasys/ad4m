@@ -102,7 +102,7 @@ adapters):
   `add_to_collection` / `remove_from_collection` (`add` / `remove` of an update) are
   incremental; an `add` to an ordered relation writes its ordering entry. A Shared add
   chains only on members with a Shared counting link (`members_for_append`); a target named
-  by several links keeps the earliest timestamp. A `set` of `null`,
+  by several links keeps the earliest timestamp of its counting Shared links. A `set` of `null`,
   `""` or `[]` on a required collection is `missingRequired`, as for a scalar. A single-valued
   relation takes one id (or `null` to clear); only a collection takes an array.
   Through an abstract class, `add` and `remove` go to each record class's own collection
