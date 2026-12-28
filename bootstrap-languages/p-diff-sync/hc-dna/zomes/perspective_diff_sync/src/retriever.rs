@@ -22,6 +22,10 @@ pub trait PerspectiveDiffRetreiver {
         Entry: TryFrom<I, Error = E>,
         WasmError: From<E>,
         WasmError: From<E2>;
+    /// Whether the revision `hash` is valid on the DHT as this agent sees it. An entry that
+    /// names a revision as its parent fails to commit (`DepMissingFromDht`) until the revision
+    /// is.
+    fn is_valid_on_dht(hash: &Hash) -> bool;
     fn current_revision() -> SocialContextResult<Option<LocalHashReference>>;
     fn latest_revision() -> SocialContextResult<Option<HashReference>>;
     /// Moves the head to `hash` and clears the pending revisions.

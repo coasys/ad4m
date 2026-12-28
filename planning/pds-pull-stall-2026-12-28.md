@@ -209,3 +209,52 @@ Limits. The numbers are one commit per link on one conductor, not the 200-member
 real chain gains more actions per commit, so the before cost there was larger. The language-side
 change is covered for the key logic only; that `sync()` calls it once is not tested without a
 conductor.
+
+## Convergence flake
+
+`test_both_commit_without_pause_scribe_first` and `..._scribe_second` failed about 1 run in 7
+(`2 of 27` runs of the first with the diagnostics on). Two causes.
+
+1. The test counted only what a pull returned. A revision that announces itself on the head of
+   the receiver (`handle_broadcast`) fast-forwards it and reaches its executor by signal alone,
+   so the links of those revisions (59 of 402, 81 of 384 in the two runs kept) were not in
+   `emitted`: "bob: 344 of 402 links of the other agent reached the executor". How many
+   arrive that way depends on whether the other agent committed when the revision came. The
+   test now subscribes to each agent's signals and counts a link as heard when a pull returned
+   it or a signal carried it, once by signal and at most once by pull result (a pull both
+   returns and signals what it applies), and its settle waits for that count instead of time.
+2. A real defect, which the first fix made visible: a scribe's merge pull signals the diff
+   (`emit_signal`) and then writes the merge entry, whose parent `theirs` must be valid on the
+   scribe's DHT. While it is not, the flush fails with `DepMissingFromDht`, the call rolls
+   back, the head stays, and the next tick applies and signals the same diff again: the
+   executor got a link 2 to 5 times (`{(1,1): 298, (1,2): 66, (1,3): 40, (1,4): 22, (1,5): 22}`
+   as (returned, signalled) -> links) and, with the pull result counted alone, the scribe's
+   executor seemed to get nothing for 8 s (`alice got no link of bob while both commit`: eight
+   failed pulls in a row in the runs kept, each preceded by a signal). `pull` now checks that `theirs` and the
+   head are valid (`PerspectiveDiffRetreiver::is_valid_on_dht`, `must_get_valid_record`) before
+   it applies anything on the merge path, and leaves a followed revision that is not valid yet
+   in `pending`. Zome tests: `the_scribe_applies_nothing_while_theirs_is_not_valid_on_the_dht`,
+   `the_scribe_leaves_a_followed_revision_that_is_not_valid_yet_pending`.
+
+What is left after both fixes is the network's delay, not the pull logic:
+
+3. The DHT of one agent can take from seconds to a minute to validate the other's revisions
+   while both flood it (about 100 commits a second). In the failing runs the scribe's pulls
+   failed 100 to 140 times in a row with `a parent of the merge is not valid on the DHT yet`
+   or `Could not find entry` (bob had no failures), and the scribe's first successful pull came
+   after the busy phase; in one run the heads had not met after the 70 s settle. The same delay
+   makes a commit fail with `DepMissingFromDht` for several seconds (one commit retried 27
+   times), which leaves the peer nothing new to pull. The test no longer fails the check
+   at 8 s (`alice got no link of bob while both commit`) when that agent's pulls failed on a
+   missing revision, or the peer's commits failed on one; it still fails when pulls succeed and
+   deliver nothing. Its final `render` retries while an entry has not arrived (`Workspace::get_snapshot:
+   Could not find entry`), as the executor does.
+
+A check that is still open: one run in about 40 counted a link twice by signal for one pull
+(`(1,2)`), with no pull failure in its log. A guess, not shown: `handle_broadcast` fast-forwards
+and signals while a concurrent `pull` writes the same head, and the later flush fails with a
+moved head after its signal went out.
+
+Runs of the two tests after the changes (`--test integration`, one test per run, `RUST_LOG=warn`):
+39 of 40 passed (20 of 20 of the second, 19 of 20 of the first; the failure was the settle limit
+of 70 s with 140 failed pulls of the scribe). Before the changes: 2 of 14 to 2 of 27 runs failed.

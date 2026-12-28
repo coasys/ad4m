@@ -4,7 +4,7 @@ use perspective_diff_sync_integrity::{
     expected_generation, EntryTypes, HashBroadcast, PerspectiveDiff, PerspectiveDiffEntryReference, PullResult,
 };
 
-use crate::errors::SocialContextResult;
+use crate::errors::{SocialContextError, SocialContextResult};
 use crate::link_adapter::chunked_diffs::load_diff_from_entry;
 use crate::link_adapter::revisions::{
     current_revision, update_current_revision, update_current_revision_with_pending,
@@ -16,11 +16,13 @@ use crate::utils::get_now;
 use crate::Hash;
 
 /// Merges `latest` and `current`, and the pending revisions `extra_parents` that this agent has
-/// followed but not merged, into one entry. The scribe is the only agent that calls it.
+/// followed but not merged, into one entry. `still_pending` stay pending. The scribe is the only
+/// agent that calls it.
 fn merge<Retriever: PerspectiveDiffRetreiver>(
     latest: Hash,
     current: Hash,
     extra_parents: Vec<Hash>,
+    still_pending: Vec<Hash>,
 ) -> SocialContextResult<Hash> {
     debug!("===PerspectiveDiffSync.merge(): Function start");
     let fn_start = get_now()?.time();
@@ -61,7 +63,11 @@ fn merge<Retriever: PerspectiveDiffRetreiver>(
     );
 
     let now = get_now()?;
-    update_current_revision::<Retriever>(merge_entry_reference_hash.clone(), now)?;
+    update_current_revision_with_pending::<Retriever>(
+        merge_entry_reference_hash.clone(),
+        still_pending,
+        now,
+    )?;
 
     let fn_end = get_now()?.time();
     debug!(
@@ -190,8 +196,21 @@ pub fn pull<Retriever: PerspectiveDiffRetreiver>(
         (out, theirs)
     } else if is_scribe {
         debug!("===PerspectiveDiffSync.pull():There are no paths between current and latest, we must merge current and latest");
+        // The merge entry names its parents; it fails to commit while one of them is not valid
+        // on the DHT yet, and the signal of what this pull applies would already be out. So the
+        // pull ends before it applies anything, and the next tick retries. A followed revision
+        // that is not valid yet stays pending for a later merge or commit.
+        if !Retriever::is_valid_on_dht(&theirs) || !Retriever::is_valid_on_dht(&current.hash) {
+            return Err(SocialContextError::InternalError(
+                "pull: a parent of the merge is not valid on the DHT yet",
+            ));
+        }
+        let (extra_parents, still_pending): (Vec<Hash>, Vec<Hash>) = pending
+            .into_iter()
+            .partition(|followed| Retriever::is_valid_on_dht(followed));
         let out = join_diffs::<Retriever>(&unseen)?;
-        let merge_hash = merge::<Retriever>(theirs, current.hash.clone(), pending)?;
+        let merge_hash =
+            merge::<Retriever>(theirs, current.hash.clone(), extra_parents, still_pending)?;
         (out, merge_hash)
     } else {
         debug!("===PerspectiveDiffSync.pull(): Have to merge but I'm not a scribe. Applying the new diffs and following theirs with my next commit...");
@@ -949,6 +968,7 @@ mod follow_tests {
     use crate::link_adapter::revisions::current_revision;
     use crate::retriever::{
         node_id_hash, MockPerspectiveGraph, PerspectiveDiffRetreiver, GLOBAL_MOCKED_GRAPH,
+        NOT_YET_ON_DHT,
     };
     use crate::utils::create_link_expression;
     use crate::Hash;
@@ -988,6 +1008,7 @@ mod follow_tests {
             let mut graph = GLOBAL_MOCKED_GRAPH.lock().unwrap();
             *graph = MockPerspectiveGraph::from_dot(GRAPH).unwrap();
         }
+        NOT_YET_ON_DHT.lock().unwrap().clear();
         MockPerspectiveGraph::update_current_revision(node(head), chrono::Utc::now()).unwrap();
     }
 
@@ -1051,6 +1072,37 @@ mod follow_tests {
         let res = pull_as("8", false);
         assert_eq!(res.diff.additions, vec![link("8")]);
         assert_eq!(state(), (node("4"), vec![node("3"), node("8")]));
+    }
+
+    /// A merge names `theirs` as a parent and fails to commit while `theirs` is not valid on the
+    /// DHT; the signal of what the pull applied is out by then, and the next pull applies and
+    /// signals it again. The pull ends before it applies anything.
+    #[test]
+    fn the_scribe_applies_nothing_while_theirs_is_not_valid_on_the_dht() {
+        start_at("4");
+        NOT_YET_ON_DHT.lock().unwrap().insert(node("3"));
+        let before = state();
+        assert!(pull::<MockPerspectiveGraph>(true, node("3"), true).is_err());
+        assert_eq!(state(), before);
+
+        NOT_YET_ON_DHT.lock().unwrap().clear();
+        let res = pull_as("3", true);
+        assert!(res.diff.additions.contains(&link("2")));
+        assert_ne!(res.current_revision, Some(node("4")));
+    }
+
+    /// A followed revision that is not valid yet stays out of the merge and stays pending.
+    #[test]
+    fn the_scribe_leaves_a_followed_revision_that_is_not_valid_yet_pending() {
+        start_at("4");
+        pull_as("3", false);
+        NOT_YET_ON_DHT.lock().unwrap().insert(node("3"));
+        let res = pull_as("8", true);
+        assert_eq!(res.diff.additions, vec![link("8")]);
+        let (head, pending) = state();
+        assert_eq!(pending, vec![node("3")]);
+        let merge = MockPerspectiveGraph::get::<PerspectiveDiffEntryReference>(head).unwrap();
+        assert_eq!(merge.parents, Some(vec![node("8"), node("4")]));
     }
 
     #[test]
