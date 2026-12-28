@@ -86,11 +86,16 @@ impl TurnGrants {
                 Vec::new()
             }
             Ok(Some(grant)) => {
-                self.cached
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(position.scid.clone(), grant.clone());
-                into_ice_servers(grant)
+                // Two fetches of one identity can cross: the grant that lasts longer stays, so an
+                // older empty answer never replaces a newer relay login.
+                let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+                let kept = cached
+                    .entry(position.scid.clone())
+                    .or_insert_with(|| grant.clone());
+                if grant.expires_at > kept.expires_at {
+                    *kept = grant;
+                }
+                into_ice_servers(kept.clone())
             }
             Err(cause) => {
                 log::warn!("sfu: no TURN grant from the identity store at {base}: {cause}");
@@ -232,6 +237,39 @@ mod tests {
             .ice_servers(&world.service, &world.agent, at(100_000 - 299))
             .await;
         assert_eq!(host.connections(), 2);
+    }
+
+    /// Two fetches of one identity cross: an answer that ends sooner than the kept grant (an
+    /// older decision) does not replace it.
+    #[tokio::test]
+    async fn an_answer_that_ends_sooner_does_not_replace_the_kept_grant() {
+        let older = TurnGrant {
+            ice_servers: Vec::new(),
+            expires_at: 50_000,
+        };
+        let host = store("200 OK", serde_json::to_string(&older).unwrap()).await;
+        let world = bound_to(&host).await;
+        let grants = TurnGrants::default();
+        let scid = world
+            .service
+            .device_position(&world.agent)
+            .await
+            .unwrap()
+            .unwrap()
+            .scid;
+        grants
+            .cached
+            .lock()
+            .unwrap()
+            .insert(scid, grant_expiring(100_000, "relay-password"));
+
+        // Within five minutes of the kept grant's expiry, so the store is asked.
+        let servers = grants
+            .ice_servers(&world.service, &world.agent, at(100_000 - 200))
+            .await;
+        assert_eq!(host.connections(), 1);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].credential.as_deref(), Some("relay-password"));
     }
 
     #[tokio::test]

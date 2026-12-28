@@ -35,36 +35,42 @@ impl Store {
         if urls.is_empty() {
             return Err(no_relay());
         }
-        // The vouching keys first, outside the database lock: after a restart the store knows the
+        // The request, the bucket and the note under the database lock.
+        let (scid, now, note) = {
+            let mut conn = self.db.lock()?;
+            let tx = SignedTx::begin(&mut conn)?;
+            let now = self.now();
+            let verified = self.verify_request_in(&tx, incoming, None, Signer::AnyKey)?;
+            let signed = decode_header(incoming.header.unwrap_or_default())?;
+            let chain = &verified.chain;
+            let state = chain.state();
+            let by = &verified.key_id;
+            // The keys that post a request to the request box: a device key valid at the head and
+            // at the position the request is signed for, without the bot or the sign-in mark, and
+            // not a master key.
+            let device = state.keys.contains_key(by)
+                && state.speaks_for_person(by)
+                && state.key_valid_at(by, chain.head().seq)
+                && state.key_valid_at(by, signed.req.kel_seq);
+            if !device {
+                return Err(ApiError::forbidden(
+                    "signer",
+                    "only a device key without the bot or the sign-in mark asks for a relay",
+                ));
+            }
+            limits::take_turn(&tx, &self.settings, &verified.scid, now)?;
+            let note = vouch::stored_note(&tx, &verified.scid)?;
+            tx.commit()?;
+            (verified.scid, now, note)
+        };
+        let did = did_of(&scid);
+        // The vouching keys only for a note, after the lock: after a restart the store knows the
         // service's key only once it fetched it, and an unknown key must not read as "not vouched".
-        let vouch_keys = self.vouch_keys().await?;
-        let mut conn = self.db.lock()?;
-        let tx = SignedTx::begin(&mut conn)?;
-        let now = self.now();
-        let verified = self.verify_request_in(&tx, incoming, None, Signer::AnyKey)?;
-        let signed = decode_header(incoming.header.unwrap_or_default())?;
-        let chain = &verified.chain;
-        let state = chain.state();
-        let by = &verified.key_id;
-        // The keys that post a request to the request box: a device key valid at the head and at
-        // the position the request is signed for, without the bot or the sign-in mark, and not
-        // a master key.
-        let device = state.keys.contains_key(by)
-            && state.speaks_for_person(by)
-            && state.key_valid_at(by, chain.head().seq)
-            && state.key_valid_at(by, signed.req.kel_seq);
-        if !device {
-            return Err(ApiError::forbidden(
-                "signer",
-                "only a device key without the bot or the sign-in mark asks for a relay",
-            ));
-        }
-        let scid = &verified.scid;
-        limits::take_turn(&tx, &self.settings, scid, now)?;
-        let did = did_of(scid);
-        let vouched = vouch::stored_note(&tx, scid)?
-            .is_some_and(|note| vouch::note_vouches(&note, &did, &vouch_keys));
-        let grant = if vouched {
+        let vouched = match note {
+            Some(note) => vouch::note_vouches(&note, &did, &self.vouch_keys().await?),
+            None => false,
+        };
+        Ok(if vouched {
             let (username, credential, expires_at) = turn_credential(
                 secret.0.as_bytes(),
                 &did,
@@ -83,8 +89,6 @@ impl Store {
                 ice_servers: Vec::new(),
                 expires_at: now + UNVOUCHED_ASK_AGAIN.as_secs(),
             }
-        };
-        tx.commit()?;
-        Ok(grant)
+        })
     }
 }
