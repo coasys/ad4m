@@ -201,8 +201,10 @@ describe("Svc sweep: remote peer over Holochain", function () {
       if (peer) {
         let hostWritten = LINKS;
         for (const d of active) hostWritten += d.written.get(space(d).uuid) ?? 0;
-        const remoteHeld = async () => (await peer.get(new LinkQuery({}))).length - remoteWrites;
-        await pollUntil(async () => (await remoteHeld()) >= hostWritten, { timeoutMs: TIMEOUT_MS, intervalMs: 500, label: "the remote node holds every host link" }).catch(() => {});
+        // One read of the whole room: at 275k-395k links it took longer than the default 30 s call
+        // timeout, so it gets the test's timeout and is not repeated more often than every 10 s.
+        const remoteHeld = async () => (await peer.get(new LinkQuery({}), { timeoutMs: TIMEOUT_MS })).length - remoteWrites;
+        await pollUntil(async () => (await remoteHeld()) >= hostWritten, { timeoutMs: TIMEOUT_MS, intervalMs: 10_000, label: "the remote node holds every host link" }).catch(() => {});
         body.hostToRemote = { hostWritten, remoteHeld: await remoteHeld() };
       }
       body.hostRssMib = sampleProcs([hostPid]).rssMib;
