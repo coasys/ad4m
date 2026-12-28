@@ -1,6 +1,6 @@
 # p-diff-sync: why two executors stall, and the change that removes it
 
-Status: built (proposal items 1 and the first option of 2). The test
+Status: built (proposal items 1 and the first option of 2; the bounded pull walk, options A and D, at the end). The test
 `stall_tests::non_scribe_with_moved_head_receives_the_remote_link` in
 `bootstrap-languages/p-diff-sync/hc-dna/zomes/perspective_diff_sync/src/link_adapter/pull.rs`
 passes, and two sweettests with two conductors that commit without pause
@@ -112,9 +112,8 @@ link per 2 s, 3 s tick; logs in `sweep-out-2026-12-29-growth/`):
 - One pull runs 14 common-ancestor searches at 47 s (`cas` in `run4.short`) and 21 at 64 s, one
   for each merge parent the walk left open.
 - The cost drops when a merge makes a single entry that all later entries pass through
-  (a sawtooth: 718 ms at 72.7 s to 56 ms at 76.5 s in `run1.log`).- A unit test with a mock graph (`walk_tests::test_ladder_pull_loads_a_bounded_number_of_entries`,
-  ignored until the walk is bounded) pulls 2 new entries: 215 `get` calls at 50 rounds,
-  1812 at 400.
+  (a sawtooth: 718 ms at 72.7 s to 56 ms at 76.5 s in `run1.log`).- A unit test with a mock graph (`walk_tests::test_ladder_pull_loads_a_bounded_number_of_entries`) pulls 2 new entries:
+  on the old walk 215 `get` calls at 50 rounds, 1812 at 400.
 - Scale check (arithmetic, not measured): 10 rounds/s for 300 s is about 3000 entries, at 1.2 ms
   about 3.6 s per pull; the instrumented bundle showed 5 s.
 
@@ -133,8 +132,34 @@ Options:
 | D. Keep the walk, remove its constant cost: load each entry once per call (2.3 `get` per entry now, 1812 for 801 entries), drop the `Vec::contains` and the `clone` of both searches in each step, drop the `println!` in the walk. | About 2x faster. | The growth stays. |
 | E. Merge more often so that a cut entry exists (the scribe waits for a quiet moment). | Resets the walk now and then. | Needs a pause in the writes; with 20 writers there is none. |
 
-Proposal: A, with D first (D is local and safe, and it halves the slope while A is made).
-Not built: A changes the DNA and needs a decision on the migration.
+Proposal: A, with D in the same walk.
+
+Built (29 Dec): A and D.
+- `PerspectiveDiffEntryReference.generation` is required (no serde default): the integrity
+  change of the pending revisions already gives a new DNA hash and a new network, so no entry
+  without a generation exists. `commit`, `merge` and the snapshot reference set it; the
+  integrity `validate` checks `generation == 1 + max(parent generations)` from the parent
+  records it already loads with `must_get_valid_record` (no extra get).
+- `link_adapter/walk.rs` (`History::gap`) replaces `Workspace::build_diffs` and the code only
+  it used (`topo_sort`, the common-ancestor searches, `NoCommonAncestorFound`). It paints
+  `ancestors(theirs)` and `ancestors(ours)` from a max-heap on the generation and stops when
+  no entry that only `theirs` reaches is left in the queue. One `History` per `pull` loads each
+  entry once for the head and for every pending revision. A generation that does not increase
+  is an error.
+- The unseen entries come oldest generation first (ties by hash), no longer in the Kahn order
+  of the old walk. The sets are the same.
+
+Before and after:
+
+| Measure | Before | After |
+|---|---|---|
+| Ladder test, `get` calls for a pull of 2 new entries | 215 at 50 rounds, 1812 at 400 | 9 at 30, 50 and 400 rounds |
+| `test_pull_cost_does_not_grow_with_time`, 120 s, mean pull ms by 30 s window | 4 to 10 (3 s), 229 to 275 (30 s), 383 to 616 (60 s), 1003 (100 s) | 13 to 14, 17 to 21, 17 to 22, 20 to 24 (3 runs) |
+
+The test stays on (not ignored): it takes about 127 s. `render`, `squashed_diff` and
+`collect_only_from_latest` walk one source down to the snapshots, not two sides; `render` is
+called by the language's `render()` only, not on the 3 s tick, and the walk is bounded by the
+snapshot interval. They are not the same mechanism, so they stay.
 
 Limits. The reproduction has two agents, not 21 (20 writers and a remote). The full harness
 was not run: the sweettest shows the cause, and the scale check matches the reported 5 s.

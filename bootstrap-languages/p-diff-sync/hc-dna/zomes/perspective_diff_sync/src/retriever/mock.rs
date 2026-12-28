@@ -12,7 +12,6 @@ use std::sync::Mutex;
 
 use super::PerspectiveDiffRetreiver;
 use crate::errors::{SocialContextError, SocialContextResult};
-use crate::link_adapter::workspace::NULL_NODE;
 use crate::utils::create_link_expression;
 use crate::Hash;
 
@@ -138,9 +137,6 @@ pub fn node_id_hash(id: &dot_structures::Id) -> Hash {
 
 #[allow(dead_code)]
 pub fn hash_to_node_id(hash: ActionHash) -> String {
-    if hash == NULL_NODE() {
-        return String::from("NULL_NODE");
-    };
     let hash_bytes = hash.get_raw_36();
 
     match std::str::from_utf8(hash_bytes) {
@@ -227,11 +223,59 @@ fn unwrap_edge(
     }
 }
 
+/// The generation of every entry of a mocked graph, from its edges: 0 without parents, else 1 +
+/// the highest parent generation. A parent that is no entry of the graph counts as generation 0.
+fn generations(parents: &BTreeMap<Hash, Vec<Hash>>) -> BTreeMap<Hash, u64> {
+    let mut known: BTreeMap<Hash, u64> = BTreeMap::new();
+    for start in parents.keys() {
+        let mut stack = vec![start.clone()];
+        while let Some(entry) = stack.last().cloned() {
+            if known.contains_key(&entry) {
+                stack.pop();
+                continue;
+            }
+            let open: Vec<Hash> = parents
+                .get(&entry)
+                .into_iter()
+                .flatten()
+                .filter(|parent| parents.contains_key(*parent) && !known.contains_key(*parent))
+                .cloned()
+                .collect();
+            if open.is_empty() {
+                let generation = parents.get(&entry).map_or(0, |own| {
+                    own.iter()
+                        .map(|parent| known.get(parent).copied().unwrap_or(0))
+                        .max()
+                        .map_or(0, |highest| highest + 1)
+                });
+                known.insert(entry, generation);
+                stack.pop();
+            } else {
+                stack.extend(open);
+            }
+        }
+    }
+    known
+}
+
 impl MockPerspectiveGraph {
     pub fn new(graph_input: GraphInput) -> MockPerspectiveGraph {
         let mut graph = MockPerspectiveGraph {
             graph_map: BTreeMap::new(),
         };
+
+        let mut edges: BTreeMap<Hash, Vec<Hash>> = BTreeMap::new();
+        for n in 0..graph_input.nodes {
+            let own: Vec<Hash> = graph_input
+                .associations
+                .iter()
+                .filter(|association| association.node_source == n)
+                .flat_map(|association| association.node_targets.iter())
+                .map(|target| ActionHash::from_raw_36(vec![*target; 36]))
+                .collect();
+            edges.insert(ActionHash::from_raw_36(vec![n; 36]), own);
+        }
+        let generations = generations(&edges);
 
         for n in 0..graph_input.nodes {
             let mocked_hash = ActionHash::from_raw_36(vec![n; 36]);
@@ -251,6 +295,7 @@ impl MockPerspectiveGraph {
             } else {
                 None
             };
+            let generation = generations[&mocked_hash];
             let mocked_diff = PerspectiveDiffEntryReference::new(
                 PerspectiveDiff {
                     additions: vec![create_link_expression(
@@ -260,6 +305,7 @@ impl MockPerspectiveGraph {
                     removals: vec![],
                 },
                 parents,
+                generation,
             );
             let sb = mocked_diff
                 .try_into()
@@ -310,6 +356,12 @@ impl MockPerspectiveGraph {
                     }
                 }
 
+                let edges: BTreeMap<Hash, Vec<Hash>> = hashes
+                    .iter()
+                    .map(|hash| (hash.clone(), parents.get(hash).cloned().unwrap_or_default()))
+                    .collect();
+                let generations = generations(&edges);
+
                 for ref_hash in hashes.iter() {
                     //Create a mock diff
                     let diff = PerspectiveDiff {
@@ -324,6 +376,7 @@ impl MockPerspectiveGraph {
                     let diff_ref = PerspectiveDiffEntryReference::new(
                         diff,
                         parents.get(ref_hash).as_ref().cloned().cloned(),
+                        generations[ref_hash],
                     );
                     //Insert only the diff reference into the map at the node hash
                     let diff_ref_sb = diff_ref
@@ -428,45 +481,57 @@ fn can_create_graph_from_dot() {
 }
 
 #[test]
-fn example_test() {
-    use crate::link_adapter::workspace::Workspace;
-
-    fn update() {
-        let mut graph = GLOBAL_MOCKED_GRAPH.lock().unwrap();
-        *graph = MockPerspectiveGraph::new(GraphInput {
-            nodes: 6,
-            associations: vec![
-                Associations {
-                    node_source: 1,
-                    node_targets: vec![0],
-                },
-                Associations {
-                    node_source: 2,
-                    node_targets: vec![0],
-                },
-                Associations {
-                    node_source: 3,
-                    node_targets: vec![1],
-                },
-                Associations {
-                    node_source: 4,
-                    node_targets: vec![2],
-                },
-                Associations {
-                    node_source: 5,
-                    node_targets: vec![3, 4],
-                },
-            ],
-        });
-    }
-    update();
-
-    let mut workspace = Workspace::new();
-    let res = workspace.collect_until_common_ancestor::<MockPerspectiveGraph>(
-        ActionHash::from_raw_36(vec![5; 36]),
-        ActionHash::from_raw_36(vec![4; 36]),
+fn mocked_entries_get_a_generation_from_their_edges() {
+    let graph = MockPerspectiveGraph::new(GraphInput {
+        nodes: 6,
+        associations: vec![
+            Associations {
+                node_source: 1,
+                node_targets: vec![0],
+            },
+            Associations {
+                node_source: 2,
+                node_targets: vec![0],
+            },
+            Associations {
+                node_source: 3,
+                node_targets: vec![1],
+            },
+            Associations {
+                node_source: 4,
+                node_targets: vec![2],
+            },
+            Associations {
+                node_source: 5,
+                node_targets: vec![3, 0],
+            },
+        ],
+    });
+    let generation = |n: u8| {
+        let entry = graph.graph_map[&ActionHash::from_raw_36(vec![n; 36])].clone();
+        PerspectiveDiffEntryReference::try_from(entry)
+            .unwrap()
+            .generation
+    };
+    assert_eq!(
+        (0..6).map(generation).collect::<Vec<_>>(),
+        vec![0, 1, 1, 2, 2, 3]
     );
-    println!("Got result: {:#?}", res);
+
+    let dot = MockPerspectiveGraph::from_dot(
+        "digraph {\n 0\n 1\n 2\n 3\n 1 -> 0\n 2 -> 1\n 3 -> 2\n 3 -> 0\n}",
+    )
+    .unwrap();
+    let generation = |name: &str| {
+        let hash = node_id_hash(&dot_structures::Id::Plain(String::from(name)));
+        PerspectiveDiffEntryReference::try_from(dot.graph_map[&hash].clone())
+            .unwrap()
+            .generation
+    };
+    assert_eq!(
+        ["0", "1", "2", "3"].map(generation),
+        [0, 1, 2, 3]
+    );
 }
 
 #[test]
@@ -519,6 +584,7 @@ fn can_get_and_create_mocked_holochain_objects() {
                 removals: vec![],
             },
             None,
+            0,
         ),
     ));
     assert!(commit.is_ok());

@@ -1,7 +1,7 @@
 use hdk::prelude::*;
 use std::collections::HashSet;
 use perspective_diff_sync_integrity::{
-    EntryTypes, HashBroadcast, PerspectiveDiff, PerspectiveDiffEntryReference, PullResult,
+    expected_generation, EntryTypes, HashBroadcast, PerspectiveDiff, PerspectiveDiffEntryReference, PullResult,
 };
 
 use crate::errors::SocialContextResult;
@@ -9,7 +9,8 @@ use crate::link_adapter::chunked_diffs::load_diff_from_entry;
 use crate::link_adapter::revisions::{
     current_revision, update_current_revision, update_current_revision_with_pending,
 };
-use crate::link_adapter::workspace::{Workspace, NULL_NODE};
+use crate::link_adapter::walk::History;
+use crate::link_adapter::workspace::Workspace;
 use crate::retriever::PerspectiveDiffRetreiver;
 use crate::utils::get_now;
 use crate::Hash;
@@ -28,9 +29,11 @@ fn merge<Retriever: PerspectiveDiffRetreiver>(
     let current_diff = Retriever::get::<PerspectiveDiffEntryReference>(current.clone())?;
     let mut diffs_since_snapshot =
         latest_diff.diffs_since_snapshot + current_diff.diffs_since_snapshot + 1;
+    let mut parent_generations = vec![latest_diff.generation, current_diff.generation];
     for extra in &extra_parents {
-        diffs_since_snapshot +=
-            Retriever::get::<PerspectiveDiffEntryReference>(extra.clone())?.diffs_since_snapshot;
+        let extra_diff = Retriever::get::<PerspectiveDiffEntryReference>(extra.clone())?;
+        diffs_since_snapshot += extra_diff.diffs_since_snapshot;
+        parent_generations.push(extra_diff.generation);
     }
     //Create the merge diff
     let merge_diff = PerspectiveDiff {
@@ -46,6 +49,7 @@ fn merge<Retriever: PerspectiveDiffRetreiver>(
         parents: Some(parents),
         diff: merge_diff.clone(),
         diffs_since_snapshot,
+        generation: expected_generation(parent_generations),
         diff_chunks: None, // Merge entries always have empty inline diff
     };
     let merge_entry_reference_hash = Retriever::create_entry(
@@ -65,42 +69,6 @@ fn merge<Retriever: PerspectiveDiffRetreiver>(
         (fn_end - fn_start).num_milliseconds()
     );
     Ok(merge_entry_reference_hash)
-}
-
-/// What the revision `theirs` holds that the revision `base` does not, and how the two relate.
-struct Gap {
-    /// `theirs` is an ancestor of `base`.
-    base_has_theirs: bool,
-    /// `base` is an ancestor of `theirs`.
-    theirs_has_base: bool,
-    /// The entries of `theirs` that `base` does not hold, oldest first. `base` is not one of them.
-    unseen: Vec<(Hash, PerspectiveDiffEntryReference)>,
-}
-
-fn gap<Retriever: PerspectiveDiffRetreiver>(theirs: &Hash, base: &Hash) -> SocialContextResult<Gap> {
-    let mut workspace = Workspace::new();
-    workspace.build_diffs::<Retriever>(theirs.clone(), base.clone())?;
-
-    let seen = workspace.all_ancestors(base)?;
-    if seen.contains(theirs) {
-        return Ok(Gap {
-            base_has_theirs: true,
-            theirs_has_base: false,
-            unseen: vec![],
-        });
-    }
-    let theirs_has_base = workspace.all_ancestors(theirs)?.contains(base);
-    let unseen = workspace
-        .sorted_diffs
-        .expect("should be unseen diffs after build_diffs() call")
-        .into_iter()
-        .filter(|val| val.0 != NULL_NODE() && val.0 != *base && !seen.contains(&val.0))
-        .collect::<Vec<(Hash, PerspectiveDiffEntryReference)>>();
-    Ok(Gap {
-        base_has_theirs: false,
-        theirs_has_base,
-        unseen,
-    })
 }
 
 fn join_diffs<Retriever: PerspectiveDiffRetreiver>(
@@ -177,7 +145,8 @@ pub fn pull<Retriever: PerspectiveDiffRetreiver>(
         return Ok(nothing_new());
     }
 
-    let against_head = gap::<Retriever>(&theirs, &current.hash)?;
+    let mut history = History::<Retriever>::new();
+    let against_head = history.gap(&theirs, &current.hash)?;
 
     // First check if we are actually ahead of them -> we don't have to do anything
     // they will have to merge with / or fast-forward to our current
@@ -192,7 +161,7 @@ pub fn pull<Retriever: PerspectiveDiffRetreiver>(
     let mut unseen = against_head.unseen;
     let mut pending = vec![];
     for followed in &current.pending {
-        let against_followed = gap::<Retriever>(&theirs, followed)?;
+        let against_followed = history.gap(&theirs, followed)?;
         if against_followed.base_has_theirs {
             debug!("===PerspectiveDiffSync.pull(): A revision we followed holds theirs. Exiting without change...");
             return Ok(nothing_new());
@@ -1163,16 +1132,15 @@ mod walk_tests {
         assert!(result.diff.additions.contains(&link("1029")));
     }
 
-    /// Fails today: the walk loads every entry of the history (about `4n`), so the cost of a pull
-    /// grows with the time the agents have committed, though the pull is about two entries.
+    /// The walk loads the entries newer than the merge bases, not the whole history (about `4n`):
+    /// a pull of two entries costs the same at 50 and at 400 rounds.
     #[test]
-    #[ignore = "pull walks the whole history while both agents commit: planning/pds-pull-stall-2026-12-28.md"]
     fn test_ladder_pull_loads_a_bounded_number_of_entries() {
         let small = pull_ladder(50).1;
         let large = pull_ladder(400).1;
         eprintln!("ladder gets: n=50 -> {small}, n=400 -> {large}");
         assert!(
-            large <= small * 2,
+            large <= small + 2,
             "a pull of 2 entries loaded {small} entries at n=50 and {large} at n=400"
         );
     }

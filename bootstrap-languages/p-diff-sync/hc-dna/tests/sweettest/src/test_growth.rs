@@ -100,11 +100,10 @@ fn mean(values: impl Iterator<Item = u128>) -> f64 {
     all.iter().sum::<u128>() as f64 / all.len().max(1) as f64
 }
 
-/// Fails today: a pull loads every entry since the start while both agents commit, so its cost
-/// grows (planning/pds-pull-stall-2026-12-28.md). The cost drops now and then, when a merge
-/// makes one entry that all later entries pass through; a run of 150 s shows both.
+/// The walk of a pull stops at the merge base, so the cost follows the new entries, not the
+/// history (planning/pds-pull-stall-2026-12-28.md). The test runs `GROWTH_SECS` seconds
+/// (default 120) with two conductors, so it is slow; it runs with the other sweettests.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "pull walks the whole history while both agents commit"]
 async fn test_pull_cost_does_not_grow_with_time() {
     let seconds: u64 = std::env::var("GROWTH_SECS")
         .ok()

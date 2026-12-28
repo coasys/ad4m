@@ -1,7 +1,7 @@
 //use chrono::Timelike;
 use hdk::prelude::*;
 use perspective_diff_sync_integrity::{
-    EntryTypes, HashBroadcast, LinkTypes, LocalHashReference, PerspectiveDiff,
+    expected_generation, EntryTypes, HashBroadcast, LinkTypes, LocalHashReference, PerspectiveDiff,
     PerspectiveDiffEntryReference,
 };
 
@@ -28,6 +28,7 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
     let initial_current_revision: Option<LocalHashReference> = current_revision::<Retriever>()?;
 
     let mut entries_since_snapshot = 0;
+    let mut parent_generations: Vec<u64> = vec![];
     // The head first, then the revisions this agent followed without merging (`pull`): this
     // commit takes them as parents, so the scribe can fast-forward to it.
     let mut parents: Option<Vec<Hash>> = None;
@@ -37,15 +38,16 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
     if let Some(initial) = &initial_current_revision {
         let current = Retriever::get::<PerspectiveDiffEntryReference>(initial.hash.clone())?;
         entries_since_snapshot = current.diffs_since_snapshot;
+        parent_generations.push(current.generation);
         let mut all = vec![initial.hash.clone()];
         for followed in &initial.pending {
             if must_get_valid_record(followed.clone()).is_err() {
                 still_pending.push(followed.clone());
                 continue;
             }
-            entries_since_snapshot +=
-                Retriever::get::<PerspectiveDiffEntryReference>(followed.clone())?
-                    .diffs_since_snapshot;
+            let followed_entry = Retriever::get::<PerspectiveDiffEntryReference>(followed.clone())?;
+            entries_since_snapshot += followed_entry.diffs_since_snapshot;
+            parent_generations.push(followed_entry.generation);
             all.push(followed.clone());
         }
         parents = Some(all);
@@ -56,6 +58,7 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
     );
     //Add one since we are comitting an entry here
     entries_since_snapshot += 1;
+    let generation = expected_generation(parent_generations);
 
     let create_snapshot_here = if entries_since_snapshot >= *SNAPSHOT_INTERVAL {
         entries_since_snapshot = 0;
@@ -133,6 +136,7 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
             diff: PerspectiveDiff::new(), // Empty diff when using chunks
             parents: parents.clone(),
             diffs_since_snapshot: entries_since_snapshot,
+            generation,
             diff_chunks: Some(chunk_hashes.clone()),
         };
         let hash =
@@ -144,6 +148,7 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
             diff: diff.clone(),
             parents: parents.clone(),
             diffs_since_snapshot: entries_since_snapshot,
+            generation,
             diff_chunks: None,
         };
         let hash =
