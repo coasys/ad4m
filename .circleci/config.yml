@@ -1690,6 +1690,10 @@ jobs:
             fi
             pnpm --filter @coasys/identity-wasm run build
       - run:
+          # The gateway with the real identity-wasm verifier, against the shared membrane vectors.
+          name: bootstrap-store-gateway test with identity-wasm
+          command: node --test bootstrap-store-gateway/src/wasm.test.mjs
+      - run:
           name: Run identity integration tests (identity-store, three executors)
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"

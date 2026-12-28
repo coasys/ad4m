@@ -71,4 +71,4 @@ Then push the merge to the universe's branch (`dev`; a release to `staging` or `
 
 ## Test
 
-`pnpm test` in this folder (`node --test src/gateway.test.mjs`) checks the contract against an in-memory bucket, with the real `@coasys/identity-wasm` verifier for one case. Build that package first: `pnpm --filter @coasys/identity-wasm build`.
+`pnpm test` in this folder (`node --test src/gateway.test.mjs`) checks the contract against an in-memory bucket, with a stand-in verifier. It needs no build. `node --test src/wasm.test.mjs` checks the real `@coasys/identity-wasm` verifier against the shared membrane vectors. Build that package first: `pnpm --filter @coasys/identity-wasm build`. CI runs it in `integration-tests-identity`, after that build.
