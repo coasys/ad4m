@@ -4,7 +4,7 @@
 coasys.id site uses it for the master key holder's steps: a new master and its words, the key
 log, the cloud-device link (node offer, claim check, `add`), the master-signed web login, and
 "link this browser": a page with the master key (`BrowserLink`, `signRevoke`) gives another
-coasys.id page a device key of its own (the `device` exports).
+coasys.id page a device key of its own (the `device` exports), and with the same class an app.
 There is no Rust and no crypto in this directory: the code is
 `ad4m-identity-core/src/{holder,browser_link,device,site_key,site_record,site_rotation,key_log_file,wasm}.rs` and `src/wasm/site.rs`.
 
@@ -34,7 +34,8 @@ record, the rotation and the key log file against a real store and the client li
   takes the signature, checks it and answers the value to send. Only its X25519 key (`EncKey`,
   which opens sealed messages and signs nothing) lives in WASM memory.
 - `BrowserLink` never answers the match code: the page asks the person to type the code the
-  computer shows. One `approve` per link. `checkClaim` and `signAdd` take a host's `node` offer
+  computer shows. One `approve` per link. An app's code
+  opens a link only when the page says `expects: "device"`, after it asked the person about an app. `checkClaim` and `signAdd` take a host's `node` offer
   only, so no path adds a scanned browser without the typed code.
 - A `CodeChain` belongs to one device string and stays in memory: its `commit` is in the QR code,
   and each claim reveals the next step, so nobody can search for a match code

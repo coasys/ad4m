@@ -543,9 +543,19 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   forwarded the QR code must also get the person to type a code. One typed code per scan, within
   180 seconds. The asking browser cannot know the code before the scan (the phone draws the
   offer id after it) and can change nothing in it afterwards; the host never sees `r`, so it
-  cannot compute the code. The page refuses a device string that does not say `kind: "sign-in"`. One attack stays: an attacker who talks to the person live can pass on
+  cannot compute the code. One attack stays: an attacker who talks to the person live can pass on
   both the QR code and the code. So the computer's page names the identity it is about to join
   before it shows the code.
+- **An app linked by a phone's page.** The same page takes the device string that an app shows
+  (`kind: "device"`), with the same typed code, the same single try and the same 180 seconds. The
+  key it adds carries no mark: it acts as the person everywhere. So the page reads `kind` before it
+  opens an offer, asks the person with the words for an app, and opens the offer only for the kind
+  it asked about. The live attack above gives more here: the attacker's own app, with a real code.
+  Only the words on the page stand against it, as they do on the screen of an app that is the
+  holder. A device link holds only a sign-in string, so nobody can send a person a link that opens
+  the page on an app's code: the person has to scan it. The app's claim says `canKeepMaster`, and
+  the log keeps the co-signature over it: a later holder may send that app the master key when the
+  person asks for it there. The page itself never sends it.
 - **The device string commits to its codes.** An attacker who replaces the QR code on its way,
   and has read the real one, needs the real device to show the code the holder expects. Without
   more it could try offers of its own identity until one gives that code (2^30 hashes, seconds).

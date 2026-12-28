@@ -483,6 +483,33 @@ fn browser_change(key_id: &str, name: &str) -> SiteChange {
     }
 }
 
+/// An app that a page linked is in the list by name, without an address, and no page offers it as a
+/// host. A linked browser's key is never listed as one.
+#[tokio::test]
+async fn an_app_is_listed_by_name_and_is_no_host() {
+    let (router, _dir) = store();
+    let mut phone = Phone::created(&router, 61).await;
+    let (id, _) = phone.join_host(62).await;
+    let app = |key_id: &str| SiteChange::App {
+        key_id: key_id.to_string(),
+        name: "A computer".into(),
+    };
+    phone.save(&[app(&id)]).await;
+    let listed = phone.list().await.unwrap().unwrap();
+    let entry = &listed.record.devices[&id];
+    assert_eq!(
+        (entry.kind, entry.runs_executor),
+        (DeviceKind::DesktopApp, true)
+    );
+    assert_eq!((entry.name.as_str(), &entry.address), ("A computer", &None));
+    assert!(listed.hosts.is_empty() && !listed.unlisted.contains(&id));
+
+    let computer = Browser::new(&router, &phone.browser.scid, 63, "Firefox", None);
+    let browser = phone.link(&computer).await;
+    let refused = phone.build(&[app(&browser)]).await;
+    assert_eq!(refused.err().unwrap().reason, "NotAnApp");
+}
+
 /// The record as the client library's recovery path opens it.
 async fn words_open(router: &Router, scid: &str, entropy: u8, index: u32) -> PrivateRecord {
     let seed = words::seed(&words::from_entropy(&[entropy; 16]));

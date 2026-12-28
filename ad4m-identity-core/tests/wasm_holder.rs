@@ -176,6 +176,22 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
     )
     .unwrap();
 
+    // The page reads the kind first, and a page that names none, or another one, opens nothing.
+    assert_eq!(device_string_kind(&string).unwrap(), "sign-in");
+    for expects in ["device", "browser"] {
+        let refused = BrowserLinkJs::open(
+            held.clone(),
+            js(&events),
+            &string,
+            "https://store.example",
+            "did:key:z6MkStore",
+            NOW,
+            None,
+            Some(expects.into()),
+        );
+        assert!(refused.is_err(), "{expects}");
+    }
+
     let mut phone = BrowserLinkJs::open(
         held.clone(),
         js(&events),
@@ -183,6 +199,7 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
         "https://store.example",
         "did:key:z6MkStore",
         NOW,
+        None,
         None,
     )
     .unwrap();

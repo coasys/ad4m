@@ -1,6 +1,7 @@
 //! "Link this browser", the holder's side: a coasys.id page that keeps the current master key (a
 //! phone's browser) gives another browser its own device key. The other browser's side is
-//! [`crate::device`].
+//! [`crate::device`]. The same page links an app: its side is the executor's
+//! (`identity.prepareDevice` and the ticket of its pre-join inbox), as for a holder that is an app.
 //!
 //! | step | who | what |
 //! |---|---|---|
@@ -23,8 +24,14 @@
 //! code cannot search for an offer that makes the real browser show the same code. What the code
 //! does not stop is in the spec, section 11.
 //!
-//! The key goes into the log with the sign-in mark, signed by the master key: it signs web logins,
-//! never a native one (the host's rule, not part of the key's name).
+//! A browser's key goes into the log with the sign-in mark, signed by the master key: it signs web
+//! logins, never a native one (the host's rule, not part of the key's name).
+//!
+//! An app's key goes in without a mark: it acts as the person everywhere. So the page says which of
+//! the two it expects ([`BrowserLink::open`]), and the device string has to say the same. It reads
+//! the string's word first ([`shown_by`]) and asks the person with the words for that kind, before
+//! it opens anything. An app's claim always says that it could keep the master key (its custody
+//! service has a key for it): that is reported and never answered. Nothing here sends the master key.
 //!
 //! Like [`crate::holder`]: no I/O, no clock.
 
@@ -36,10 +43,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::build::{add_claimed, revoke};
 use crate::holder::{at_head, failure, malformed, sign_store_request, Failure, MasterKey};
 use crate::inbox::{pre_address, seal, sign_payload, InboxAddress, InboxBody, OfferTicket};
-use crate::link::{
-    self, ClaimView, DeviceString, LinkError, Offer, OfferKind, ShownBy, SignedOffer,
-};
-use crate::{Event, KeyId, KeyLife};
+use crate::link::{self, ClaimView, DeviceString, LinkError, Offer, ShownBy, SignedOffer};
+use crate::{Event, KeyId};
 
 /// How long the phone takes an answer after the scan. An offer may live [`link::OFFER_TTL_S`];
 /// this link needs one claim and one typed code, both within reach of one person.
@@ -65,31 +70,45 @@ pub struct Requests {
     pub inbox_header: String,
 }
 
-/// The asking browser's claim, checked: what the phone shows. The match code is not in it.
+/// The asking device's claim, checked: what the phone shows. The match code is not in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claimant {
     pub device_key: Multikey,
     pub enc_key: Multikey,
     pub can_keep_master: bool,
-    /// What the browser calls itself. Nothing proves it.
+    /// What the device calls itself. Nothing proves it. An app gives no name.
     pub hint: Option<String>,
+}
+
+/// What shows the scanned `text` (a device string or a device link), by its own word. Nothing is
+/// opened and nothing is sent: the page asks the person with the words for this kind, and then opens
+/// the link for it.
+pub fn shown_by(text: &str) -> Result<ShownBy, Failure> {
+    Ok(DeviceString::parse_link(text)?.kind)
 }
 
 /// One link in progress on the phone.
 pub struct BrowserLink {
+    /// What the person was asked about, and what the match code covers.
+    expects: ShownBy,
     offer: Offer,
     r: Zeroizing<String>,
     commit: String,
-    allow_keep_master: bool,
     ended: bool,
 }
 
 impl BrowserLink {
     /// The person scanned `text` (a device string or a device link): an offer bound to that
-    /// browser's key, signed by the log's current master key, and its ticket sealed to the
-    /// browser. `store_url` is the store's address, `store` its `did:key`. A claim that asks to
-    /// keep the master key is refused. `allow_keep_master` is the person's opt-in: refused
-    /// (`MasterNotAllowed`) while [`link::life_may_keep_master`] refuses sign-in keys.
+    /// device's key, signed by the log's current master key, and its ticket sealed to the
+    /// device. `store_url` is the store's address, `store` its `did:key`.
+    ///
+    /// `expects` is the kind the person was asked about: a string of the other kind opens nothing
+    /// (`NotASignIn`, `NotAnApp`). [`ShownBy::SignIn`] adds a key with the sign-in mark,
+    /// [`ShownBy::Device`] one without.
+    ///
+    /// `allow_keep_master` is a person's opt-in to a master key on the new device: always refused
+    /// (`MasterNotAllowed`), because a sign-in key may not keep it and this page does not send it to
+    /// an app.
     #[allow(clippy::too_many_arguments)]
     pub fn open<R: CryptoRng + RngCore>(
         master: &MasterKey,
@@ -97,22 +116,35 @@ impl BrowserLink {
         text: &str,
         store_url: &str,
         store: &str,
+        expects: ShownBy,
         allow_keep_master: bool,
         now: u64,
         rng: &mut R,
     ) -> Result<(BrowserLink, Requests), Failure> {
-        if allow_keep_master && !link::life_may_keep_master(KeyLife::SignIn) {
+        if allow_keep_master {
             return Err(refused(
                 "MasterNotAllowed",
-                "a sign-in key may not keep the master key",
+                match expects {
+                    ShownBy::SignIn => "a sign-in key may not keep the master key",
+                    ShownBy::Device => "a page does not send the master key to an app",
+                },
             ));
         }
         let device = DeviceString::parse_link(text)?;
-        if device.kind != ShownBy::SignIn {
-            return Err(refused(
-                "NotASignIn",
-                "that code is an app's: add it with the app that holds the master key",
-            ));
+        match (expects, device.kind) {
+            (ShownBy::SignIn, ShownBy::Device) => {
+                return Err(refused(
+                    "NotASignIn",
+                    "that code is an app's: the person was asked about a browser",
+                ))
+            }
+            (ShownBy::Device, ShownBy::SignIn) => {
+                return Err(refused(
+                    "NotAnApp",
+                    "that code is a browser's: the person was asked about an app",
+                ))
+            }
+            (ShownBy::SignIn, ShownBy::SignIn) | (ShownBy::Device, ShownBy::Device) => {}
         }
         if now >= device.exp {
             return Err(refused("Expired", "the code on the other screen expired"));
@@ -126,7 +158,7 @@ impl BrowserLink {
         if device.store.trim_end_matches('/') != store_url.trim_end_matches('/') {
             return Err(refused(
                 "OtherStore",
-                "the other browser reads its inbox at another store",
+                "the other device reads its inbox at another store",
             ));
         }
         let (chain, signer, by) = at_head(master, events)?;
@@ -137,7 +169,7 @@ impl BrowserLink {
         let offer = Offer {
             scid: chain.id().clone(),
             offer_id: bs58::encode(id).into_string(),
-            kind: OfferKind::SignIn,
+            kind: expects.offer_kind(),
             commit: link::offer_commit(&s),
             expires: now + BROWSER_LINK_TTL_S,
             device_key: Some(device.sign.clone()),
@@ -183,10 +215,10 @@ impl BrowserLink {
         )?;
         Ok((
             BrowserLink {
+                expects,
                 offer,
                 r: Zeroizing::new(device.r),
                 commit: device.commit,
-                allow_keep_master,
                 ended: false,
             },
             Requests {
@@ -218,11 +250,13 @@ impl BrowserLink {
         Ok(())
     }
 
-    /// Checks the claim the store lists for this offer: it is the scanned browser's own key, its
-    /// co-signature covers the claim, its `reveal` opens the string's `commit`, and it asks for the master key only where this link lets it.
+    /// Checks the claim the store lists for this offer: it is the scanned device's own key, its
+    /// co-signature covers the claim, and its `reveal` opens the string's `commit`. A browser's claim
+    /// that asks to keep the master key is refused (`AsksForMaster`). An app's claim says so as a
+    /// matter of course: [`Claimant::can_keep_master`] reports it, and nobody is sent anything.
     pub fn check_claim(&self, view: &ClaimView, now: u64) -> Result<Claimant, Failure> {
         self.live(now)?;
-        if view.can_keep_master && !self.allow_keep_master {
+        if view.can_keep_master && self.expects == ShownBy::SignIn {
             return Err(refused(
                 "AsksForMaster",
                 "the other browser asks to keep the master key",
@@ -238,7 +272,7 @@ impl BrowserLink {
         })
     }
 
-    /// The `add` of the browser's key, when `typed` is the code its screen shows (case, spaces
+    /// The `add` of the device's key, when `typed` is the code its screen shows (case, spaces
     /// and dashes do not matter). The link ends with this call, whatever it answers: after a
     /// wrong code (`WrongCode`) the page cancels the offer and the person scans again. A page
     /// whose publish of the `add` failed sends the same event again.
@@ -258,7 +292,7 @@ impl BrowserLink {
             &self.offer.offer_id,
             &view.device_key,
             Some(link::Scanned {
-                kind: ShownBy::SignIn,
+                kind: self.expects,
                 r: &self.r,
                 reveal: view.reveal.as_deref().unwrap_or_default(),
             }),
@@ -291,7 +325,7 @@ fn plain(code: &str) -> String {
 }
 
 /// The `revoke` of the device keys `key_ids`, signed by the current master key at the head of
-/// `events`. It ends a linked browser: its sessions, and every signature after it.
+/// `events`. It ends a linked browser or app: its sessions, and every signature after it.
 pub fn sign_revoke(
     master: &MasterKey,
     events: &[Value],

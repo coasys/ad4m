@@ -32,12 +32,15 @@
 //! signWebLogin(master, statement: object): { statement: object, sig: string };
 //! ```
 //!
-//! "Link this browser", on the page that holds the master key (`crate::browser_link`):
+//! "Link this browser" and "link this app", on the page that holds the master key
+//! (`crate::browser_link`):
 //!
 //! ```ts
+//! deviceStringKind(device: string): "sign-in" | "device";       // a browser's code, or an app's
 //! class BrowserLink {
 //!   static open(master, events: object[], device: string, storeUrl: string, store: string,
-//!               nowSeconds: number, allowKeepMaster?: boolean): BrowserLink;   // default false
+//!               nowSeconds: number, allowKeepMaster?: boolean,
+//!               expects?: "sign-in" | "device"): BrowserLink;   // defaults: false, "sign-in"
 //!   requests(): { signedOffer: object, inboxPath: string, inboxBody: string, inboxHeader: string };
 //!   readonly offerId: string; readonly expires: number;
 //!   checkClaim(claimView: object, nowSeconds: number):
@@ -91,6 +94,7 @@ use crate::browser_link;
 use crate::device::{self, EncKey as Enc};
 use crate::holder::{self, Failure, MasterKey};
 use crate::inbox::Accept;
+use crate::link::ShownBy;
 use crate::record::Seen;
 use crate::{error_code, KelChain as Chain};
 
@@ -437,7 +441,28 @@ pub fn sign_revoke(
     )
 }
 
-/// One "link this browser" on the page that holds the master key ([`crate::browser_link`]). Kept
+const SHOWN_BY: [(ShownBy, &str); 2] = [(ShownBy::SignIn, "sign-in"), (ShownBy::Device, "device")];
+
+fn shown_by_named(name: &str) -> Option<ShownBy> {
+    SHOWN_BY
+        .iter()
+        .find(|(_, n)| *n == name)
+        .map(|(kind, _)| *kind)
+}
+
+/// What shows the scanned `device` (a device string or link), by its own word: `"sign-in"` for a
+/// browser, `"device"` for an app. It opens and sends nothing.
+#[wasm_bindgen(js_name = deviceStringKind)]
+pub fn device_string_kind(device: &str) -> Result<String, JsValue> {
+    let shown = browser_link::shown_by(device).map_err(failed)?;
+    let (_, name) = SHOWN_BY
+        .iter()
+        .find(|(kind, _)| *kind == shown)
+        .expect("both kinds are named");
+    Ok(name.to_string())
+}
+
+/// One "link this browser" or "link this app" on the page that holds the master key ([`crate::browser_link`]). Kept
 /// in memory only; `approve` ends it, right or wrong.
 #[wasm_bindgen(js_name = BrowserLink)]
 pub struct BrowserLinkJs {
@@ -449,7 +474,10 @@ pub struct BrowserLinkJs {
 impl BrowserLinkJs {
     /// The person scanned `device` (a device string or link): opens an offer bound to it.
     /// `store` is the `did:key` of the store at `store_url`. `allow_keep_master` is false when
-    /// absent; `true` throws `MasterNotAllowed` while no browser may keep the master key.
+    /// absent; `true` throws `MasterNotAllowed`. `expects` is what the person was asked about
+    /// (`deviceStringKind`), `"sign-in"` when absent: a code of the other kind throws `NotASignIn`
+    /// or `NotAnApp`.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         master: JsValue,
         events: JsValue,
@@ -458,14 +486,21 @@ impl BrowserLinkJs {
         store: &str,
         now_seconds: f64,
         allow_keep_master: Option<bool>,
+        expects: Option<String>,
     ) -> Result<BrowserLinkJs, JsValue> {
         let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
+        let expects = match expects.as_deref() {
+            None => ShownBy::SignIn,
+            Some(kind) => shown_by_named(kind)
+                .ok_or_else(|| malformed("expects is \"sign-in\" or \"device\""))?,
+        };
         let (link, requests) = browser_link::BrowserLink::open(
             &master_of(&master)?,
             &events_of(&events)?,
             device,
             store_url,
             store,
+            expects,
             allow_keep_master.unwrap_or(false),
             now,
             &mut rand_core::OsRng,

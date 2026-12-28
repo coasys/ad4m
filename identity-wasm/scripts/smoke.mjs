@@ -63,6 +63,12 @@ assert.equal(requests.signedOffer.offer.deviceKey, deviceKey);
 assert.equal(requests.signedOffer.offer.kind, "sign-in");
 assert.ok(requests.inboxPath.startsWith("/v1/inbox/pre/"));
 assert.equal(requests.signedOffer.offer.offerId, link.offerId);
+// The page reads the kind first; a browser's code opens no link for an app.
+assert.equal(identity.deviceStringKind(deviceText), "sign-in");
+assert.throws(
+  () => identity.BrowserLink.open(held, created.events, deviceText, "https://store.example", "did:key:z6MkStore", 1_800_000_000, false, "device"),
+  (e) => e.reason === "NotAnApp",
+);
 assert.throws(() => identity.checkClaim(requests.signedOffer, {}));
 assert.throws(() => identity.statementBytes({ ...statement, client: { kind: "native" } }), (e) => e.reason === "NotWeb");
 // The private record: version 1 with the words' recovery key and this page as its first device.

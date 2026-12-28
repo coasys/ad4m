@@ -1,4 +1,4 @@
-//! "Link this browser" (`browser_link` and `device`): the phone's page holds the derived master
+//! "Link this browser" and "link this app" (`browser_link` and `device`): the phone's page holds the derived master
 //! key, the computer's page a signing key it only signs bytes with. Each attack has its test.
 //! Runs native and on wasm32.
 #![cfg(all(feature = "build", feature = "words"))]
@@ -8,14 +8,16 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use std::cell::RefCell;
 
-use ad4m_identity_core::browser_link::{sign_revoke, BrowserLink, Requests, BROWSER_LINK_TTL_S};
+use ad4m_identity_core::browser_link::{
+    shown_by, sign_revoke, BrowserLink, Requests, BROWSER_LINK_TTL_S,
+};
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::device::{self, EncKey};
 use ad4m_identity_core::holder::{self, MasterKey};
-use ad4m_identity_core::inbox::{sign_payload, Accept, InboxBody};
+use ad4m_identity_core::inbox::{check_payload, sign_payload, Accept, InboxBody};
 use ad4m_identity_core::link::{
-    claim_view, may_keep_master, sign_offer, verify_offer, ClaimView, CodeChain, DeviceString,
-    OfferKind, ShownBy,
+    self, claim_view, may_keep_master, sign_offer, verify_offer, ClaimView, CodeChain,
+    DeviceString, OfferKind, ShownBy,
 };
 use ad4m_identity_core::{fold_json, Event, Op};
 use ed25519_dalek::SigningKey;
@@ -115,9 +117,78 @@ fn open(
     text: &str,
     allow: bool,
 ) -> Result<(BrowserLink, Requests), holder::Failure> {
+    open_as(master, events, text, ShownBy::SignIn, allow)
+}
+
+fn open_as(
+    master: &MasterKey,
+    events: &[Value],
+    text: &str,
+    expects: ShownBy,
+    allow: bool,
+) -> Result<(BrowserLink, Requests), holder::Failure> {
     BrowserLink::open(
-        master, events, text, STORE_URL, STORE, allow, NOW, &mut OsRng,
+        master, events, text, STORE_URL, STORE, expects, allow, NOW, &mut OsRng,
     )
+}
+
+/// The app on a computer, as its executor does it (`identity.prepareDevice` and the ticket of its
+/// pre-join inbox): the claim carries the custody service's X25519 key and says that it could keep
+/// the master key.
+struct App {
+    computer: Computer,
+    custody: EncKey,
+}
+
+impl App {
+    fn new(seed: u8) -> Self {
+        App {
+            computer: Computer::new(seed),
+            custody: EncKey::generate(&mut OsRng),
+        }
+    }
+
+    fn string(&self, exp: u64) -> String {
+        let mut string = DeviceString::parse(&self.computer.string(exp)).unwrap();
+        string.kind = ShownBy::Device;
+        string.hint = None;
+        string.encode()
+    }
+
+    fn claim(&self, requests: &Requests, events: &[Value]) -> (ClaimView, String) {
+        let Computer { key, enc, r, codes } = &self.computer;
+        let me = key.key();
+        let address = device::pre_address(&me, r).unwrap();
+        let body: Value = serde_json::from_str(&requests.inbox_body).unwrap();
+        let payload =
+            device::open_message(enc, &address, r, body["sealed"].as_str().unwrap()).unwrap();
+        let chain = fold_json(events).unwrap();
+        let Accept::ClaimOffer(ticket) = check_payload(&payload, &me, &chain, NOW).unwrap() else {
+            panic!("a ticket asks for a claim");
+        };
+        let secret = bs58::decode(&ticket.s).into_vec().unwrap();
+        let mut claim = link::make_claim(
+            &ticket.scid,
+            &ticket.offer_id,
+            secret.try_into().unwrap(),
+            key,
+            self.custody.multikey(),
+            true,
+            None,
+        )
+        .unwrap();
+        let reveal = codes.borrow_mut().reveal_for(&ticket.offer_id).unwrap();
+        claim.reveal = Some(reveal.clone());
+        let scanned = link::Scanned {
+            kind: ShownBy::Device,
+            r,
+            reveal: &reveal,
+        };
+        (
+            claim_view(&claim, NOW + 5),
+            link::match_code(&ticket.scid, &ticket.offer_id, &me, Some(scanned)),
+        )
+    }
 }
 
 fn grown(events: &[Value], event: &Event) -> Vec<Value> {
@@ -429,6 +500,7 @@ fn only_the_current_master_opens_and_approves() {
         &string,
         "https://other.example",
         STORE,
+        ShownBy::SignIn,
         false,
         NOW,
         &mut OsRng,
@@ -468,4 +540,165 @@ fn before_it_joins_a_browser_opens_no_master_key_message() {
     .unwrap();
     let refused = device::open_message(&computer.enc, &address, &computer.r, &sealed);
     assert_eq!(refused.unwrap_err().reason, "NotATicket");
+}
+
+#[test]
+fn the_typed_code_adds_an_apps_key_as_a_device_and_a_revoke_ends_it() {
+    let (master, events) = phone();
+    let app = App::new(20);
+    let string = app.string(NOW + 300);
+    assert_eq!(shown_by(&string).unwrap(), ShownBy::Device);
+    let (mut link, requests) = open_as(&master, &events, &string, ShownBy::Device, false).unwrap();
+    let chain = fold_json(&events).unwrap();
+    assert_eq!(verify_offer(&requests.signed_offer, &chain, NOW), Ok(()));
+    let offer = &requests.signed_offer.offer;
+    assert_eq!(offer.kind, OfferKind::Device);
+    assert_eq!(offer.device_key, Some(app.computer.key.key()));
+    // As short as for a browser, not the ten minutes an offer may live.
+    assert_eq!(link.expires(), NOW + BROWSER_LINK_TTL_S);
+
+    let (view, code) = app.claim(&requests, &events);
+    let claimant = link.check_claim(&view, NOW + 10).unwrap();
+    // The app's claim says that it could keep the master key. The page is told, and no more.
+    assert!(claimant.can_keep_master && claimant.hint.is_none());
+    assert_eq!(claimant.enc_key, app.custody.multikey());
+    let add = link
+        .approve(&master, &events, &view, &code, NOW + 20)
+        .unwrap();
+    // The store takes it: the offer, the claim and the `add` fit, and the key carries no mark.
+    let checked = link::check_add(&requests.signed_offer, &view, chain.state(), &add, NOW + 20);
+    assert_eq!(checked, Ok(()));
+    let linked = grown(&events, &add);
+    let chain = fold_json(&linked).unwrap();
+    let id = chain
+        .state()
+        .device_key_id_of(&app.computer.key.key())
+        .unwrap()
+        .clone();
+    assert!(!chain.state().is_sign_in(&id) && chain.state().speaks_for_person(&id));
+    // No secret of the master key is in what the page sends or publishes.
+    let secret = bs58::encode(&master.secret[..]).into_string();
+    for sent in [
+        requests.inbox_body.clone(),
+        serde_json::to_string(&requests.signed_offer).unwrap(),
+        serde_json::to_string(&add).unwrap(),
+    ] {
+        assert!(!sent.contains(&secret));
+    }
+
+    let revoke = sign_revoke(&master, &linked, std::slice::from_ref(&id)).unwrap();
+    let chain = fold_json(&grown(&linked, &revoke)).unwrap();
+    assert!(!chain.state().key_valid_at(&id, chain.head().seq));
+}
+
+/// The person is asked about one kind, and a code of the other kind opens nothing.
+#[test]
+fn a_page_opens_only_the_kind_it_asked_the_person_about() {
+    let (master, events) = phone();
+    let app = App::new(21).string(NOW + 300);
+    let browser = Computer::new(22).string(NOW + 300);
+    for (text, expects, reason) in [
+        (&app, ShownBy::SignIn, "NotASignIn"),
+        (&browser, ShownBy::Device, "NotAnApp"),
+    ] {
+        let refused = open_as(&master, &events, text, expects, false);
+        assert_eq!(refused.err().unwrap().reason, reason);
+    }
+    assert_eq!(shown_by(&browser).unwrap(), ShownBy::SignIn);
+    // Nobody can send a link that opens the page on an app's code: only a browser's code is one.
+    let in_a_link = format!("https://coasys.id/d#{app}");
+    assert!(shown_by(&in_a_link).is_err());
+    assert!(open_as(&master, &events, &in_a_link, ShownBy::Device, false).is_err());
+    // This page gives no app the master key.
+    let opted_in = open_as(&master, &events, &app, ShownBy::Device, true);
+    assert_eq!(opted_in.err().unwrap().reason, "MasterNotAllowed");
+}
+
+#[test]
+fn an_app_gets_one_try_in_time_and_only_for_its_own_claim() {
+    let (master, events) = phone();
+    let app = App::new(23);
+    let scan = || {
+        open_as(
+            &master,
+            &events,
+            &app.string(NOW + 300),
+            ShownBy::Device,
+            false,
+        )
+    };
+    let (mut link, requests) = scan().unwrap();
+    let (view, code) = app.claim(&requests, &events);
+    let reason = |link: &mut BrowserLink, view: &ClaimView, typed: &str, now| {
+        link.approve(&master, &events, view, typed, now)
+            .unwrap_err()
+            .reason
+    };
+    assert_eq!(reason(&mut link, &view, "", NOW + 1), "WrongCode");
+    assert_eq!(reason(&mut link, &view, &code, NOW + 1), "Ended");
+
+    let (mut link, requests) = scan().unwrap();
+    let (view, code) = app.claim(&requests, &events);
+    let late = NOW + BROWSER_LINK_TTL_S;
+    assert_eq!(reason(&mut link, &view, &code, late), "Expired");
+    let expired = open_as(&master, &events, &app.string(NOW), ShownBy::Device, false);
+    assert_eq!(expired.err().unwrap().reason, "Expired");
+
+    // Another device's claim, a changed one, and one whose code was searched for.
+    let (link, requests) = scan().unwrap();
+    let (view, _) = app.claim(&requests, &events);
+    let (stranger, _) = {
+        let other = App::new(24);
+        let (_, theirs) = open_as(
+            &master,
+            &events,
+            &other.string(NOW + 300),
+            ShownBy::Device,
+            false,
+        )
+        .unwrap();
+        other.claim(&theirs, &events)
+    };
+    let changed = |change: fn(&mut ClaimView)| {
+        let mut view = view.clone();
+        change(&mut view);
+        link.check_claim(&view, NOW + 1).unwrap_err().reason
+    };
+    assert_eq!(
+        link.check_claim(&stranger, NOW + 1).unwrap_err().reason,
+        "bound"
+    );
+    assert_eq!(changed(|v| v.can_keep_master = false), "cosig");
+    assert_eq!(
+        changed(|v| v.enc_key = EncKey::generate(&mut OsRng).multikey()),
+        "cosig"
+    );
+    assert_eq!(changed(|v| v.reveal = None), "reveal");
+}
+
+/// Whoever changes the word on the way gets another code on each screen.
+#[test]
+fn a_changed_kind_gives_another_code() {
+    let (master, events) = phone();
+    let browser = Computer::new(25);
+    let mut string = DeviceString::parse(&browser.string(NOW + 300)).unwrap();
+    string.kind = ShownBy::Device;
+    let (mut link, requests) =
+        open_as(&master, &events, &string.encode(), ShownBy::Device, false).unwrap();
+    // The browser itself refuses the ticket of an unmarked key. If it did not, its code would be
+    // that of a browser, and the phone expects that of an app.
+    let as_app = App {
+        computer: browser,
+        custody: EncKey::generate(&mut OsRng),
+    };
+    let (view, _) = as_app.claim(&requests, &events);
+    let shown = device::match_code(
+        &requests.signed_offer.offer.scid,
+        link.offer_id(),
+        &as_app.computer.key.key(),
+        &as_app.computer.r,
+        view.reveal.as_deref().unwrap(),
+    );
+    let refused = link.approve(&master, &events, &view, &shown, NOW + 1);
+    assert_eq!(refused.unwrap_err().reason, "WrongCode");
 }

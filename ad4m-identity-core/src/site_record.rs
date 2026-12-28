@@ -131,6 +131,9 @@ pub enum SiteChange {
     },
     /// A browser the person linked.
     Browser { key_id: KeyId, name: String },
+    /// A desktop app the person linked. It runs an executor that no other device reaches by an
+    /// address known here. A key with the sign-in mark is no app (`NotAnApp`).
+    App { key_id: KeyId, name: String },
 }
 
 /// A host of the person that a page can offer for a sign-in.
@@ -600,7 +603,9 @@ fn place_of(kind: DeviceKind) -> Option<Place> {
 /// Puts `change` into `record`. A listed entry keeps what the change does not say, its word on
 /// the master key above all.
 fn apply(record: &mut PrivateRecord, chain: &KelChain, change: &SiteChange) -> Result<(), Failure> {
-    let (SiteChange::Host { key_id, .. } | SiteChange::Browser { key_id, .. }) = change;
+    let (SiteChange::Host { key_id, .. }
+    | SiteChange::Browser { key_id, .. }
+    | SiteChange::App { key_id, .. }) = change;
     let state = chain.state();
     if !state.keys.contains_key(key_id)
         || state.is_bot(key_id)
@@ -611,6 +616,12 @@ fn apply(record: &mut PrivateRecord, chain: &KelChain, change: &SiteChange) -> R
             format!("{key_id} is no device key of the log at its head"),
         ));
     }
+    if matches!(change, SiteChange::App { .. }) && state.is_sign_in(key_id) {
+        return Err(refused(
+            "NotAnApp",
+            format!("{key_id} is a sign-in key, which no app has"),
+        ));
+    }
     let entry = record
         .devices
         .entry(key_id.clone())
@@ -619,6 +630,11 @@ fn apply(record: &mut PrivateRecord, chain: &KelChain, change: &SiteChange) -> R
         SiteChange::Browser { name, .. } => {
             entry.name = name_or(name, key_id);
             entry.kind = DeviceKind::Browser;
+        }
+        SiteChange::App { name, .. } => {
+            entry.name = name_or(name, key_id);
+            entry.kind = DeviceKind::DesktopApp;
+            entry.runs_executor = true;
         }
         SiteChange::Host {
             name,
