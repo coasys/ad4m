@@ -42,6 +42,7 @@ const TIMEOUT_MS = Number(process.env.SVC_SWEEP_REMOTE_TIMEOUT_MS ?? 120_000);
 const THINK_MS = Number(process.env.SVC_SWEEP_THINK_MS ?? 200);
 const NO_REMOTE = process.env.SVC_SWEEP_REMOTE_OFF === "1";
 const SLICE_SECS = Number(process.env.SVC_SWEEP_SLICE_SECS ?? 30);
+const TRACE = process.env.SVC_SWEEP_REMOTE_TRACE === "1";
 const CLOCK_TICKS_PER_SECOND = 100;
 const READY = ["LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED", "SYNCED"];
 
@@ -88,7 +89,10 @@ describe("Svc sweep: remote peer over Holochain", function () {
         const member = space(drivers[k]);
         drivers[k].handle.client.on("link-added", (event: { link: { data: { target: unknown } } }) => {
           const times = arrived.get(String(event.link.data.target));
-          if (times) times[k] = performance.now();
+          if (times) {
+            times[k] = performance.now();
+            if (TRACE && k === 0) console.log(`[svc-trace] ${new Date().toISOString()} link-added ${String(event.link.data.target)}`);
+          }
         }, { perspective: member.uuid });
       }
 
@@ -109,6 +113,8 @@ describe("Svc sweep: remote peer over Holochain", function () {
         remoteSpace = joinedSpace;
         await pollUntil(async () => READY.includes(String((await client.perspective.byUUID(joined.uuid))?.state)), { timeoutMs: 300_000, intervalMs: 100, label: "the remote node's link language installed" });
         body.remoteJoinMs = performance.now() - joinStart;
+        // The language elects the scribe (the only peer that may merge diverged chains) by DID order.
+        body.dids = { remote: (await client.agent.me()).did, hostOwner: (await drivers[0].handle.client.agent.me()).did };
 
         // Wait until the remote node has pulled the owner's links, so its writes land in a joined space.
         const t0 = performance.now();
@@ -122,12 +128,15 @@ describe("Svc sweep: remote peer over Holochain", function () {
       const slices: number[] = [];
       let from = { ticks: sampleProcs([hostPid]).cpuTicks, at: performance.now() };
       const loadStart = from;
+      const remotePid = remote ? remote.pid ?? null : null;
+      const remoteTicks0 = remotePid ? sampleProcs([remotePid]).cpuTicks : 0;
       const sliceTimer = setInterval(() => {
         const now = { ticks: sampleProcs([hostPid]).cpuTicks, at: performance.now() };
         slices.push(cpuPercent(from.ticks, now.ticks, (now.at - from.at) / 1000, CLOCK_TICKS_PER_SECOND));
         from = now;
       }, SLICE_SECS * 1000);
       const wrote = new Map<string, number>();
+      const returned = new Map<string, number>();
       let remoteWrites = 0;
       let writing = true;
       const remoteWriter = (async () => {
@@ -135,7 +144,10 @@ describe("Svc sweep: remote peer over Holochain", function () {
           const marker = `literal://string:remote-${remoteWrites}`;
           arrived.set(marker, new Array<number>(watchers).fill(NaN));
           wrote.set(marker, performance.now());
+          if (TRACE) console.log(`[svc-trace] ${new Date().toISOString()} write-call ${marker}`);
           await peer.add(new Link({ source: "svc-scale://remote/event", predicate: "svc-scale://has", target: marker }));
+          returned.set(marker, performance.now());
+          if (TRACE) console.log(`[svc-trace] ${new Date().toISOString()} write-returned ${marker}`);
           remoteWrites++;
           await new Promise((r) => setTimeout(r, GAP_MS));
         }
@@ -153,6 +165,9 @@ describe("Svc sweep: remote peer over Holochain", function () {
         remoteWrites,
         hostCpuPct: cpuPercent(loadStart.ticks, sampleProcs([hostPid]).cpuTicks, loadSeconds, CLOCK_TICKS_PER_SECOND),
         hostCpuSlicesPct: slices,
+        remoteCpuPct: remotePid ? cpuPercent(remoteTicks0, sampleProcs([remotePid]).cpuTicks, loadSeconds, CLOCK_TICKS_PER_SECOND) : null,
+        remoteRssMib: remotePid ? sampleProcs([remotePid]).rssMib : null,
+        loadEndAfterFirstWriteMs: Math.round(performance.now() - Math.min(...wrote.values())),
       };
 
       // Remote to host: every watcher heard every remote link, or the bound passed; a link that never arrives is a result.
@@ -168,7 +183,14 @@ describe("Svc sweep: remote peer over Holochain", function () {
         if (got.length) first.push(Math.min(...got) - w);
         for (const t of got) each.push(t - w);
       }
+      // Per remote link, in ms from the first write: the write call, the call's return, the first host event (null: never).
+      const t0Write = Math.min(...wrote.values());
+      const perLink = [...arrived].map(([marker, times]) => {
+        const got = times.filter((t) => !Number.isNaN(t));
+        return [wrote.get(marker)! - t0Write, (returned.get(marker) ?? NaN) - t0Write, got.length ? Math.min(...got) - t0Write : null].map((v) => (v === null || Number.isNaN(v) ? null : Math.round(v)));
+      });
       body.remoteToHost = {
+        perLinkMs: perLink,
         latencyFirstMs: stats(first),
         latencyEachMs: stats(each),
         missingEvents: missing,
