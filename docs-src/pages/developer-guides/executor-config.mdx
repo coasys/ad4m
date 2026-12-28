@@ -145,7 +145,8 @@ the identity store of its universe for a relay: a vouched identity that acts on
 this host with its own device key receives the network's TURN URLs and a login
 of its own, valid 24 hours; any other caller, and a store that does not answer,
 give an empty list and the SDK uses public STUN. A list set here wins and the
-store is not asked. A relay entry takes one of two forms:
+store is not asked: its relay logins go to every member who can call
+`sfu.getConfig`, vouched or not. Set it only for a relay of your own. A relay entry takes one of two forms:
 a `secret`, from which the executor mints a short-lived credential for each
 member, or a fixed `username` and `credential`. An entry with both stops the
 start, and so does a URL that holds a user name and password

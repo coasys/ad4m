@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ad4m_identity_core::turn::TurnGrant;
+use ad4m_identity_core::turn::{TurnGrant, TURN_CREDENTIAL_LIFETIME};
 
 use super::types::IceServer;
 use crate::agent::AgentContext;
@@ -85,7 +85,12 @@ impl TurnGrants {
                 log::debug!("sfu: the identity store at {base} runs no TURN relay");
                 Vec::new()
             }
-            Ok(Some(grant)) => {
+            Ok(Some(mut grant)) => {
+                // No answer is kept past the life of a login: an `expiresAt` far ahead would pin
+                // this grant against every later one.
+                grant.expires_at = grant
+                    .expires_at
+                    .min(unix(now + TURN_CREDENTIAL_LIFETIME));
                 // Two fetches of one identity can cross: the grant that lasts longer stays, so an
                 // older empty answer never replaces a newer relay login.
                 let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
@@ -217,7 +222,7 @@ mod tests {
         let grants = TurnGrants::default();
 
         let first = grants
-            .ice_servers(&world.service, &world.agent, at(10_000))
+            .ice_servers(&world.service, &world.agent, at(20_000))
             .await;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].urls, URLS);
@@ -270,6 +275,21 @@ mod tests {
         assert_eq!(host.connections(), 1);
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].credential.as_deref(), Some("relay-password"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_ends_after_a_login_lifetime_is_kept_only_for_that_lifetime() {
+        let far = TurnGrant {
+            ice_servers: Vec::new(),
+            expires_at: u64::MAX,
+        };
+        let host = store("200 OK", serde_json::to_string(&far).unwrap()).await;
+        let world = bound_to(&host).await;
+        let grants = TurnGrants::default();
+        let now = at(10);
+        grants.ice_servers(&world.service, &world.agent, now).await;
+        let kept = grants.cached.lock().unwrap().values().next().unwrap().expires_at;
+        assert_eq!(kept, unix(now + TURN_CREDENTIAL_LIFETIME));
     }
 
     #[tokio::test]
