@@ -113,6 +113,21 @@ async fn a_restarted_store_fetches_the_vouching_key_before_it_decides() {
     assert_eq!(got.ice_servers.len(), 1);
 }
 
+/// With the vouching service down, a request that needs no key still gets its answer: an
+/// identity without a note gets the empty list, and an unsigned request is refused, with no
+/// lookup of the key.
+#[tokio::test]
+async fn a_request_that_needs_no_vouching_key_does_not_wait_on_the_vouching_service() {
+    let t = TestStore::with_settings(turn_settings("http://127.0.0.1:9"));
+    let bob = Person::new("bob");
+    t.publish(&bob).await;
+    let got = grant(&ask(&t, &bob, "d1", &bob.device_key(1)).await);
+    assert!(got.ice_servers.is_empty());
+
+    let unsigned = t.send("POST", "/v1/turn", None, None).await;
+    assert_eq!(unsigned.status, StatusCode::FORBIDDEN, "{}", unsigned.body);
+}
+
 /// A note that does not verify under the keys the store trusts now is no vouch.
 #[tokio::test]
 async fn a_note_of_a_voucher_the_store_no_longer_trusts_gets_an_empty_list() {
