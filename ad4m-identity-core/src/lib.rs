@@ -28,6 +28,8 @@ pub mod link;
 pub mod pow;
 pub mod record;
 pub mod requests;
+#[cfg(feature = "turn")]
+pub mod turn;
 pub mod vouch;
 
 #[cfg(all(feature = "build", feature = "words"))]

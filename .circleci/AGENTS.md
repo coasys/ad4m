@@ -227,6 +227,7 @@ refuses a pipeline with a parameter that no longer exists.
 Each job has its own serial group, except `llm-e2e` and `coasys-spaces`, which
 share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),
+`integration-tests-sfu-turn` (coturn in Docker and the identity store's relay logins: `sfu-turn.test.ts`, which also runs the wind tunnel's W5 and F3; the runner needs Docker),
 `integration-tests-sfu-capacity` (executor CPU for 3, 8 and 16 participants,
 recorded in the perf history),
 `coasys-spaces`, `feed-scale`, `agent-scale`
@@ -416,7 +417,7 @@ with the last lines of `nightly/<job>.jsonl` in the history repository
 
 | Code the PR changes | Nightly jobs | Local commands |
 |---|---|---|
-| The SFU and the call layer: `rust-executor/src/sfu/`, `rust-executor/src/api/sfu_ws.rs`, `Session`, `MeshManager` and `SfuManager` in `core/src/neighbourhood/`, `tests/js/helpers/sfu/` | `integration-tests-sfu`, `integration-tests-sfu-browsers`, `integration-tests-sfu-capacity`, `integration-tests-sfu-e2e-timing` | in `tests/js`: `pnpm run prepare-test`, then `pnpm run test-sfu` (T21 needs Holochain); `pnpm run prepare-test-local`, then `SFU_BROWSERS_REQUIRED=1 pnpm run test-sfu-browsers`, `SFU_BROWSERS_REQUIRED=1 pnpm run test-sfu-capacity` and `SFU_E2E_SET=timing pnpm run test-sfu-e2e` |
+| The SFU and the call layer: `rust-executor/src/sfu/`, `rust-executor/src/api/sfu_ws.rs`, `Session`, `MeshManager` and `SfuManager` in `core/src/neighbourhood/`, `tests/js/helpers/sfu/` | `integration-tests-sfu`, `integration-tests-sfu-browsers`, `integration-tests-sfu-turn`, `integration-tests-sfu-capacity`, `integration-tests-sfu-e2e-timing` | in `tests/js`: `pnpm run prepare-test`, then `pnpm run test-sfu` (T21 needs Holochain); `pnpm run prepare-test-local`, then `SFU_BROWSERS_REQUIRED=1 pnpm run test-sfu-browsers`, `pnpm run test-sfu-turn` (Docker), `SFU_BROWSERS_REQUIRED=1 pnpm run test-sfu-capacity` and `SFU_E2E_SET=timing pnpm run test-sfu-e2e` |
 | Agents, users, identity and link verdicts, perspective storage, executor start and stop: `rust-executor/src/{agent,identity,perspectives,db}`, `rust-executor/src/db.rs` | `agent-scale` | in `tests/js`: `pnpm run prepare-test-local`, then `pnpm run test:agent-scale` |
 | Link import and sync, model queries, the SDK's perspective and mirror code: `rust-executor/src/perspectives/`, `rust-executor/src/languages/`, `core/src/perspectives/`, `core/src/mirror/` | `feed-scale` | at the top level: `bash scripts/feed-scale.sh all` |
 | The server link language and the link server: `bootstrap-languages/server-link-language/`, `link-server/` | `link-scale` | in `link-server/`: `pnpm run bench`; then in `tests/js`: `pnpm run prepare-test-local`, `pnpm run test:link-scale` |

@@ -28,6 +28,7 @@ The **identity services** are an external Worker. `POST /api/vouch/email/start {
 | Event #0 that the store holds, sent again with a token or `pow` | `409` with the stored head; the token is not redeemed again |
 
 - A log that has no note can get one later: `POST /v1/notes/{scid} {token}`, signed by a device key without the bot or sign-in mark, or by the current master key (`Store::attach_note`). A log with a note answers `409 already-vouched` before the redeem.
+- A vouching note also admits the identity to the network's TURN relay: `POST /v1/turn` (`Store::turn_grant`), signed by a device key, answers a login for the relay only when the note verifies under a known key, and an empty list otherwise.
 - A proof of work is a 16-byte `nonce` where `sha256("coasys:pow" ‖ scid ‖ nonce)` has `POW_BITS` leading zero bits. It binds to one SCID. `GET /v1/pow` tells the bits.
 - `export` writes the note with the log. `import` keeps it only when it verifies under `VOUCH_KEYS`; it never fetches the service key. Without a match, the log is imported with `vouched` false.
 
@@ -36,6 +37,7 @@ The **identity services** are an external Worker. `POST /api/vouch/email/start {
 <details><summary>Where in the code</summary>
 
 - [vouch.rs](../../../../identity-store/src/vouch.rs): `Store::redeem`, `Store::attach_note`, `fetch_service_key`, `note_vouches`, `put_note`, `log_page_vouched`.
+- [turn.rs](../../../../identity-store/src/turn.rs): `Store::turn_grant`.
 - [log.rs](../../../../identity-store/src/log.rs): `Store::append`, `Admission`, `admit_new_log`.
 - [transfer.rs](../../../../identity-store/src/transfer.rs): notes in export and import.
 - [lib.rs](../../../../identity-store/src/lib.rs) and [main.rs](../../../../identity-store/src/main.rs): `Settings` and the env vars `IDENTITY_SERVICES`, `VOUCH_CREDENTIAL`, `VOUCH_KEYS`, `VOUCH_REQUIRED`, `POW_BITS`.

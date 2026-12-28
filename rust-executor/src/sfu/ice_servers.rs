@@ -5,36 +5,14 @@
 //! ([`IceServer`]) are two types, and only the first has a `secret` field: the
 //! secret cannot reach a caller through the wire type.
 //!
-//! Minting follows the TURN REST API scheme
-//! (`draft-uberti-behave-turn-rest-00`), which coturn implements with
-//! `use-auth-secret` and `static-auth-secret`:
-//!
-//! ```text
-//! username   = <expiry, unix seconds>:<member DID>
-//! credential = base64(HMAC-SHA1(key = secret, message = username))
-//! ```
+//! The minting rule is `ad4m_identity_core::turn::turn_credential`, the one the
+//! identity store uses too.
 
 use super::types::IceServer;
 use crate::secret::Secret;
-use base64::Engine;
-use hmac::{Hmac, Mac};
+use ad4m_identity_core::turn::turn_credential;
 use serde::{Deserialize, Serialize, Serializer};
-use sha1::Sha1;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-/// How long a minted TURN credential stays valid: one day, the value
-/// `draft-uberti-behave-turn-rest-00` recommends.
-///
-/// The relay checks the expiry when a connection to it first authenticates.
-/// coturn then keeps that connection's key, so refreshing an allocation, its
-/// permissions and channels goes on working after the expiry: a call is not
-/// cut off, however long it runs. A *new* allocation needs an unexpired
-/// credential: a join, an ICE restart, a rebuild of a lost connection. The SDK
-/// uses the `sfuConfig` a session was created with for all of these, so the
-/// lifetime has to outlast a session, not only the delay between
-/// `sfu.getConfig` and the join. It also bounds how long a removed member can
-/// still use the relay.
-pub const TURN_CREDENTIAL_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+use std::time::SystemTime;
 
 /// One entry of `sfu_ice_servers`: a STUN or TURN server, with either a fixed
 /// `username` and `credential`, or the relay's shared `secret`, from which
@@ -89,13 +67,8 @@ impl IceServerSetting {
     pub fn for_member(&self, member: &str, now: SystemTime) -> IceServer {
         let (username, credential) = match &self.secret {
             Some(secret) => {
-                let expiry = (now + TURN_CREDENTIAL_LIFETIME)
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let username = format!("{expiry}:{member}");
-                // The secret keys the HMAC here and goes nowhere else.
-                let credential = turn_credential(secret.expose(), &username);
+                let (username, credential, _) =
+                    turn_credential(secret.expose().as_bytes(), member, now);
                 (Some(username), Some(credential))
             }
             None => (self.username.clone(), self.credential.clone()),
@@ -108,17 +81,11 @@ impl IceServerSetting {
     }
 }
 
-/// `base64(HMAC-SHA1(secret, username))`.
-fn turn_credential(secret: &str, username: &str) -> String {
-    let mut mac =
-        Hmac::<Sha1>::new_from_slice(secret.as_bytes()).expect("HMAC takes a key of any length");
-    mac.update(username.as_bytes());
-    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ad4m_identity_core::turn::TURN_CREDENTIAL_LIFETIME;
+    use std::time::{Duration, UNIX_EPOCH};
 
     const SECRET: &str = "ad4m-test-turn-secret";
     const MEMBER: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
@@ -131,10 +98,10 @@ mod tests {
         }
     }
 
-    /// The vector was computed with OpenSSL, not with this code:
-    /// `printf '%s' '<username>' | openssl dgst -sha1 -hmac '<secret>' -binary | base64`.
+    /// The minting rule and its OpenSSL vector are tested in `ad4m-identity-core`; this
+    /// checks that an entry with a secret carries that rule's pair.
     #[test]
-    fn a_minted_pair_matches_the_openssl_vector() {
+    fn a_secret_entry_is_minted_with_the_shared_rule() {
         let expiry = 1_893_456_000;
         let now = UNIX_EPOCH + Duration::from_secs(expiry) - TURN_CREDENTIAL_LIFETIME;
 

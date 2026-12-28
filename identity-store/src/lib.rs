@@ -36,6 +36,7 @@ pub mod request;
 pub mod request_box;
 pub mod routes;
 pub mod transfer;
+pub mod turn;
 pub mod vouch;
 
 pub use error::ApiError;
@@ -102,6 +103,11 @@ pub struct Settings {
     /// `VOUCH_REQUIRED`: a new log needs a vouching token (`403 vouch-required` without one; a
     /// proof of work does not replace it). Off: a proof of work (or none, with no brake) admits.
     pub vouch_required: bool,
+    /// `TURN_URLS`: the relay URLs `POST /v1/turn` hands a vouched identity (`turn:`, `turns:`).
+    pub turn_urls: Vec<String>,
+    /// `TURN_SECRET`: coturn's `static-auth-secret`. None: the
+    /// route answers `404`. Never logged.
+    pub turn_secret: Option<vouch::Credential>,
 }
 
 impl Default for Settings {
@@ -118,6 +124,8 @@ impl Default for Settings {
             vouch_credential: None,
             vouch_keys: Vec::new(),
             vouch_required: false,
+            turn_urls: Vec::new(),
+            turn_secret: None,
         }
     }
 }

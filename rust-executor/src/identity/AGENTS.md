@@ -36,7 +36,9 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
 ## Invariants
 
 - The configured store's logs arrive through the agent language, so a deployment can swap the
-  store behind it. A foreign `src` (a host a DID URL names) is read by the executor itself
+  store behind it. The executor calls the store's HTTP routes itself in two places: the health
+  probe (`store_protocol.rs`) and `POST /v1/turn` (`sfu/turn_grant.rs`: `sfu.getConfig` without
+  `sfu_ice_servers`, signed by `DevicePosition::request`; every failure is an empty list). A foreign `src` (a host a DID URL names) is read by the executor itself
   over the did:scid host profile (`src_fetch.rs`), where the address policy can be enforced at
   connect time; its events are folded in memory for that one answer and never cached, its head
   is only a paging hint. Nothing else here speaks HTTP.

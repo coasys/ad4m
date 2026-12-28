@@ -1555,6 +1555,31 @@ jobs:
           path: test-artifacts
           destination: test-logs
 
+  # Calls through a real TURN relay with the logins the identity store grants
+  # (tests/js/tests/sfu-turn.test.ts): coturn in Docker, a real identity-store with
+  # `TURN_URLS` and `TURN_SECRET`, a relay-only SFU call, and the wind tunnel's W5
+  # and F3 with a granted login. One executor, local languages. Nightly only. It
+  # builds its own binaries: that pipeline has no `build` job. The runner needs
+  # Docker; the test fails without it.
+  integration-tests-sfu-turn:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - setup_integration_test_environment:
+          local: true
+          build_binaries: true
+      - run:
+          name: Run the TURN relay tests
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-main-sfu-turn 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
+          no_output_timeout: 20m
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
+
   # What the executor spends on calls of 3, 8 and 16 participants in real
   # Chromium tabs (tests/js/tests/sfu-capacity.test.ts): its CPU, the UDP
   # datagrams the SFU sends and the passes of its media loop, per second. The
@@ -2763,6 +2788,8 @@ workflows:
           serial-group: << pipeline.project.slug >>/nightly-sfu
       - integration-tests-sfu-browsers:
           serial-group: << pipeline.project.slug >>/nightly-sfu-browsers
+      - integration-tests-sfu-turn:
+          serial-group: << pipeline.project.slug >>/nightly-sfu-turn
       - integration-tests-sfu-capacity:
           serial-group: << pipeline.project.slug >>/nightly-sfu-capacity
       - coasys-spaces:
