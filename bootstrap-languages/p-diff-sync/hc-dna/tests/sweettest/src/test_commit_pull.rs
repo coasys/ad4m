@@ -132,6 +132,68 @@ async fn test_merge_fetch() {
     }
 }
 
+/// The generation of an entry is one above its highest parent, for a commit and for a merge.
+/// The zome validates it, so a wrong value would also fail the commit or the merge.
+///
+/// Alice commits twice (generations 0, 1), Bob once (0). Alice pulls Bob's head as scribe and
+/// merges: 1 + max(1, 0) = 2. Her next commit follows the merge: 3.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_generation_is_one_above_the_highest_parent() {
+    use perspective_diff_sync_integrity::PerspectiveDiffEntryReference;
+
+    let (mut conductors, cells) = setup_conductors(2, false).await;
+    let alice_cell = &cells[0];
+    let bob_cell = &cells[1];
+    create_did_link(&conductors[0], alice_cell, "did:test:alice").await;
+    create_did_link(&conductors[1], bob_cell, "did:test:bob").await;
+
+    async fn generation(
+        conductor: &holochain::sweettest::SweetConductor,
+        cell: &holochain::sweettest::SweetCell,
+        hash: &ActionHash,
+    ) -> u64 {
+        let entry: PerspectiveDiffEntryReference =
+            call_zome(conductor, cell, "get_diff_entry_reference", hash.clone()).await;
+        entry.generation
+    }
+
+    let first = commit_link(&conductors[0], alice_cell, "alice").await;
+    let second = commit_link(&conductors[0], alice_cell, "alice").await;
+    let bob_head = commit_link(&conductors[1], bob_cell, "bob").await;
+    assert_eq!(generation(&conductors[0], alice_cell, &first).await, 0);
+    assert_eq!(generation(&conductors[0], alice_cell, &second).await, 1);
+    assert_eq!(generation(&conductors[1], bob_cell, &bob_head).await, 0);
+
+    for _ in 0..5 {
+        conductors.exchange_peer_info().await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(2000)).await;
+    }
+
+    retry_until_success(
+        &conductors[0],
+        alice_cell,
+        "pull",
+        serde_json::json!({ "hash": bob_head, "is_scribe": true }),
+        5,
+        2000,
+        |result: &perspective_diff_sync_integrity::PullResult| result.diff.additions.len() == 1,
+    )
+    .await
+    .expect("Alice's pull should succeed");
+    let merge = current_revision(&conductors[0], alice_cell)
+        .await
+        .expect("Alice has a head");
+    assert_ne!(merge, second);
+    assert_eq!(generation(&conductors[0], alice_cell, &merge).await, 2);
+
+    let after_merge = commit_link(&conductors[0], alice_cell, "alice").await;
+    assert_eq!(generation(&conductors[0], alice_cell, &after_merge).await, 3);
+
+    for conductor in conductors.into_inner().iter_mut() {
+        conductor.shutdown().await;
+    }
+}
+
 /// Test deep merge with multiple commits on both sides
 ///
 /// Scenario:
@@ -346,6 +408,7 @@ async fn test_chunked_broadcast_does_not_update_revision_on_failure() {
                     .expect("serialize bob_current_hash")
             ],
             "diffs_since_snapshot": diffs_since_snapshot,
+            "generation": alice_entry.generation,
             "diff_chunks": serde_json::to_value(&chunk_hashes)
                 .expect("serialize chunk_hashes"),
         },

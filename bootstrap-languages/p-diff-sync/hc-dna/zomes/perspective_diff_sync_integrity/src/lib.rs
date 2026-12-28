@@ -81,6 +81,11 @@ pub struct PerspectiveDiffEntryReference {
     pub diff: PerspectiveDiff,
     pub parents: Option<Vec<HoloHash<holo_hash::hash_type::Action>>>,
     pub diffs_since_snapshot: usize,
+    /// The length of the longest path from this entry down to an entry without parents: 0 for
+    /// an entry without parents, else 1 + the highest generation of its parents. A parent has a
+    /// lower generation than its child, so a walk that takes the highest generation first sees
+    /// every child of an entry before the entry (`expected_generation`, checked in `validate`).
+    pub generation: u64,
     /// Optional hashes of chunked diff entries for large diffs.
     /// When this is Some and non-empty, the `diff` field should be empty/default
     /// and the actual diff data is stored in separate chunk entries.
@@ -108,6 +113,12 @@ app_entry!(HashReference);
 pub struct LocalHashReference {
     pub hash: HoloHash<holo_hash::hash_type::Action>,
     pub timestamp: DateTime<Utc>,
+    /// Revisions of other agents that this agent has pulled and applied to its perspective
+    /// but that its head does not descend from yet. Only the scribe may merge, so any other
+    /// agent keeps them here and its next commit takes them as extra parents. Entries
+    /// written before this field existed read as empty.
+    #[serde(default)]
+    pub pending: Vec<HoloHash<holo_hash::hash_type::Action>>,
 }
 
 app_entry!(LocalHashReference);
@@ -225,11 +236,13 @@ impl PerspectiveDiffEntryReference {
     pub fn new(
         diff: PerspectiveDiff,
         parents: Option<Vec<HoloHash<holo_hash::hash_type::Action>>>,
+        generation: u64,
     ) -> Self {
         Self {
             diff: diff,
             parents: parents,
             diffs_since_snapshot: 0,
+            generation,
             diff_chunks: None,
         }
     }
@@ -239,11 +252,13 @@ impl PerspectiveDiffEntryReference {
         diff_chunks: Vec<HoloHash<holo_hash::hash_type::Action>>,
         parents: Option<Vec<HoloHash<holo_hash::hash_type::Action>>>,
         diffs_since_snapshot: usize,
+        generation: u64,
     ) -> Self {
         Self {
             diff: PerspectiveDiff::new(), // Empty diff when using chunks
             parents: parents,
             diffs_since_snapshot: diffs_since_snapshot,
+            generation,
             diff_chunks: Some(diff_chunks),
         }
     }
@@ -266,6 +281,14 @@ impl PerspectiveDiffEntryReference {
         let has_parents = self.parents.is_some();
         (!has_parents, &self.parents, self.diffs_since_snapshot, self.diff.total_diff_number(), &self.diff)
     }
+}
+
+/// The generation an entry must carry, given the generations of its parents (none: no parents).
+pub fn expected_generation(parent_generations: impl IntoIterator<Item = u64>) -> u64 {
+    parent_generations
+        .into_iter()
+        .max()
+        .map_or(0, |highest| highest + 1)
 }
 
 impl PartialOrd for PerspectiveDiffEntryReference {
@@ -324,6 +347,31 @@ mod tests {
         key: String,
     }
 
+    /// The head as the DNA before `pending` wrote it.
+    #[derive(Serialize, Deserialize, Debug)]
+    struct OldHead {
+        hash: HoloHash<holo_hash::hash_type::Action>,
+        timestamp: DateTime<Utc>,
+    }
+
+    #[test]
+    fn a_head_written_before_pending_reads_without_pending() {
+        let old = OldHead {
+            hash: ActionHash::from_raw_36(vec![7; 36]),
+            timestamp: Utc::now(),
+        };
+        let read: LocalHashReference = decode(&encode(&old).unwrap()).unwrap();
+        assert_eq!(read.hash, old.hash);
+        assert!(read.pending.is_empty());
+    }
+
+    #[test]
+    fn the_generation_of_an_entry_is_one_above_its_highest_parent() {
+        assert_eq!(expected_generation([]), 0);
+        assert_eq!(expected_generation([0]), 1);
+        assert_eq!(expected_generation([3, 7, 5]), 8);
+    }
+
     fn triple() -> Triple {
         Triple {
             source: Some("ad4m://self".into()),
@@ -345,6 +393,7 @@ mod tests {
         let entry = encode(&PerspectiveDiffEntryReference::new(
             PerspectiveDiff { additions: vec![link], removals: vec![] },
             None,
+            0,
         ))
         .unwrap();
         let stored: PerspectiveDiffEntryReference = decode(&entry).unwrap();
@@ -380,13 +429,28 @@ pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
 
             if let Ok(Some(pdiff_ref)) = maybe_entry {
                 let mut missing: Vec<AnyDhtHash> = Vec::new();
+                let mut parent_generations: Vec<u64> = Vec::new();
 
                 // Validate parent dependencies
                 if let Some(parents) = pdiff_ref.parents {
                     for parent_action_hash in parents {
                         // Ensure each declared parent exists and is valid in the source chain/DHT
-                        if must_get_valid_record(parent_action_hash.clone()).is_err() {
-                            missing.push(parent_action_hash.into());
+                        match must_get_valid_record(parent_action_hash.clone()) {
+                            Err(_) => missing.push(parent_action_hash.into()),
+                            Ok(parent) => {
+                                // The record is at hand: its generation costs no further get.
+                                match parent.entry().to_app_option::<PerspectiveDiffEntryReference>() {
+                                    Ok(Some(parent_entry)) => {
+                                        parent_generations.push(parent_entry.generation)
+                                    }
+                                    _ => {
+                                        return Ok(ValidateCallbackResult::Invalid(
+                                            "A parent is not a perspective diff entry reference"
+                                                .to_string(),
+                                        ))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -405,6 +469,15 @@ pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
 
                 if !missing.is_empty() {
                     return Ok(ValidateCallbackResult::UnresolvedDependencies(UnresolvedDependencies::Hashes(missing)));
+                }
+
+                // The walk of `pull` relies on the generation to stop early.
+                let expected = expected_generation(parent_generations);
+                if pdiff_ref.generation != expected {
+                    return Ok(ValidateCallbackResult::Invalid(format!(
+                        "Generation {} does not match its parents: expected {}",
+                        pdiff_ref.generation, expected
+                    )));
                 }
             }
 

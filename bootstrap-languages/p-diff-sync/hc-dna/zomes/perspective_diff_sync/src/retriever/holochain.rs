@@ -29,6 +29,10 @@ impl PerspectiveDiffRetreiver for HolochainRetreiver {
             ))
     }
 
+    fn is_valid_on_dht(hash: &Hash) -> bool {
+        must_get_valid_record(hash.clone()).is_ok()
+    }
+
     fn create_entry<I, E: std::fmt::Debug, E2>(entry: I) -> SocialContextResult<Hash>
     where
         ScopedEntryDefIndex: for<'a> TryFrom<&'a I, Error = E2>,
@@ -97,8 +101,16 @@ impl PerspectiveDiffRetreiver for HolochainRetreiver {
         Ok(latest_hash_revisions.pop())
     }
 
-    fn update_current_revision(hash: Hash, timestamp: DateTime<Utc>) -> SocialContextResult<()> {
-        let hash_ref = LocalHashReference { hash, timestamp };
+    fn update_current_revision_with_pending(
+        hash: Hash,
+        pending: Vec<Hash>,
+        timestamp: DateTime<Utc>,
+    ) -> SocialContextResult<()> {
+        let hash_ref = LocalHashReference {
+            hash,
+            timestamp,
+            pending,
+        };
         create_entry(EntryTypes::LocalHashReference(hash_ref.clone()))?;
         Ok(())
     }

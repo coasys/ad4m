@@ -76,6 +76,7 @@ impl ChunkedDiffs {
                 );
                 let diff_entry = PerspectiveDiffEntryReference::new(
                     chunk_diff, None, // No parents for chunk entries
+                    0,
                 );
                 Retreiver::create_entry(EntryTypes::PerspectiveDiffEntryReference(diff_entry))
             })
@@ -349,6 +350,7 @@ mod tests {
             diff: PerspectiveDiff::new(), // Empty inline diff
             parents: None,
             diffs_since_snapshot: 0,
+            generation: 0,
             diff_chunks: Some(chunk_hashes.clone()),
         };
 
@@ -405,7 +407,7 @@ mod tests {
             ],
             removals: vec![],
         };
-        let inline_entry = PerspectiveDiffEntryReference::new(inline_diff.clone(), None);
+        let inline_entry = PerspectiveDiffEntryReference::new(inline_diff.clone(), None, 0);
         let inline_hash = MockPerspectiveGraph::create_entry(
             EntryTypes::PerspectiveDiffEntryReference(inline_entry),
         )
@@ -426,6 +428,7 @@ mod tests {
             diff: PerspectiveDiff::new(),
             parents: None,
             diffs_since_snapshot: 0,
+            generation: 0,
             diff_chunks: Some(chunk_hashes),
         };
         let chunked_hash = MockPerspectiveGraph::create_entry(
@@ -487,6 +490,7 @@ mod tests {
             diff: PerspectiveDiff::new(), // Empty
             parents: None,
             diffs_since_snapshot: 0,
+            generation: 0,
             diff_chunks: None, // No chunks
         };
         let empty_hash = MockPerspectiveGraph::create_entry(

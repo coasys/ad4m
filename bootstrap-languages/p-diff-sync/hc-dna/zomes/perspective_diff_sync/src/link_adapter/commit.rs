@@ -1,13 +1,13 @@
 //use chrono::Timelike;
 use hdk::prelude::*;
 use perspective_diff_sync_integrity::{
-    EntryTypes, HashBroadcast, LinkTypes, LocalHashReference, PerspectiveDiff,
+    expected_generation, EntryTypes, HashBroadcast, LinkTypes, LocalHashReference, PerspectiveDiff,
     PerspectiveDiffEntryReference,
 };
 
 use crate::errors::{SocialContextError, SocialContextResult};
 use crate::link_adapter::chunked_diffs::ChunkedDiffs;
-use crate::link_adapter::revisions::{current_revision, update_current_revision};
+use crate::link_adapter::revisions::{current_revision, update_current_revision_with_pending};
 use crate::link_adapter::snapshots::generate_snapshot;
 use crate::retriever::holochain::{get_active_agent_anchor, get_active_agents};
 use crate::retriever::PerspectiveDiffRetreiver;
@@ -28,11 +28,29 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
     let initial_current_revision: Option<LocalHashReference> = current_revision::<Retriever>()?;
 
     let mut entries_since_snapshot = 0;
-    if initial_current_revision.is_some() {
-        let current = Retriever::get::<PerspectiveDiffEntryReference>(
-            initial_current_revision.clone().unwrap().hash,
-        )?;
+    let mut parent_generations: Vec<u64> = vec![];
+    // The head first, then the revisions this agent followed without merging (`pull`): this
+    // commit takes them as parents, so the scribe can fast-forward to it.
+    let mut parents: Option<Vec<Hash>> = None;
+    // A followed revision that the validation of the new entry cannot resolve yet (its author's
+    // entry has not reached the network) would fail the whole commit: it stays pending.
+    let mut still_pending: Vec<Hash> = vec![];
+    if let Some(initial) = &initial_current_revision {
+        let current = Retriever::get::<PerspectiveDiffEntryReference>(initial.hash.clone())?;
         entries_since_snapshot = current.diffs_since_snapshot;
+        parent_generations.push(current.generation);
+        let mut all = vec![initial.hash.clone()];
+        for followed in &initial.pending {
+            if !Retriever::is_valid_on_dht(followed) {
+                still_pending.push(followed.clone());
+                continue;
+            }
+            let followed_entry = Retriever::get::<PerspectiveDiffEntryReference>(followed.clone())?;
+            entries_since_snapshot += followed_entry.diffs_since_snapshot;
+            parent_generations.push(followed_entry.generation);
+            all.push(followed.clone());
+        }
+        parents = Some(all);
     };
     debug!(
         "===PerspectiveDiffSync.commit(): Entries since snapshot: {:#?}",
@@ -40,6 +58,7 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
     );
     //Add one since we are comitting an entry here
     entries_since_snapshot += 1;
+    let generation = expected_generation(parent_generations);
 
     let create_snapshot_here = if entries_since_snapshot >= *SNAPSHOT_INTERVAL {
         entries_since_snapshot = 0;
@@ -115,8 +134,9 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
         // Create the main entry reference with chunk hashes instead of inline diff
         let entry = PerspectiveDiffEntryReference {
             diff: PerspectiveDiff::new(), // Empty diff when using chunks
-            parents: initial_current_revision.clone().map(|val| vec![val.hash]),
+            parents: parents.clone(),
             diffs_since_snapshot: entries_since_snapshot,
+            generation,
             diff_chunks: Some(chunk_hashes.clone()),
         };
         let hash =
@@ -126,8 +146,9 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
         // Small diff - use inline storage as before
         let entry = PerspectiveDiffEntryReference {
             diff: diff.clone(),
-            parents: initial_current_revision.clone().map(|val| vec![val.hash]),
+            parents: parents.clone(),
             diffs_since_snapshot: entries_since_snapshot,
+            generation,
             diff_chunks: None,
         };
         let hash =
@@ -177,7 +198,11 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
         .map(|r| format!("{:?}", r))
         == latest_current_revision.map(|r| format!("{:?}", r))
     {
-        update_current_revision::<Retriever>(diff_entry_reference.clone(), now)?;
+        update_current_revision_with_pending::<Retriever>(
+            diff_entry_reference.clone(),
+            still_pending,
+            now,
+        )?;
 
         if *ENABLE_SIGNALS {
             // let signal_data = PerspectiveDiffReference {

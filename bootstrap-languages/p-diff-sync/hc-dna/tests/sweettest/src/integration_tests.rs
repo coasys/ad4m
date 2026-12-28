@@ -6,6 +6,8 @@
 mod utils;
 mod test_broadcast;
 mod test_commit_pull;
+mod test_convergence;
+mod test_growth;
 mod test_render;
 mod test_revisions;
 mod test_telepresence;

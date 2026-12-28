@@ -20,6 +20,10 @@ pub fn render<Retriever: PerspectiveDiffRetreiver>() -> SocialContextResult<Pers
 
     let mut workspace = Workspace::new();
     workspace.collect_only_from_latest::<Retriever>(current.hash)?;
+    // The revisions we followed and did not merge yet hold links we applied already.
+    for followed in current.pending {
+        workspace.collect_only_from_latest::<Retriever>(followed)?;
+    }
 
     let mut perspective = Perspective { links: vec![] };
 

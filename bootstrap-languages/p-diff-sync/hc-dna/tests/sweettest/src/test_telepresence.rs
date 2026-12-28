@@ -161,3 +161,38 @@ async fn test_get_others() {
         conductor.shutdown().await;
     }
 }
+
+/// The DID a peer learns for an agent (`get_agents_status`, a remote call) is the DID the agent's
+/// own cell names (`get_online_status`), also when the cell holds the DID of a member before the
+/// DID of the main agent. The language elects its scribe with that DID (election.ts).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_peers_see_the_did_the_cell_names() {
+    let (mut conductors, cells) = setup_conductors(2, true).await;
+    let host_cell = &cells[0];
+    let remote_cell = &cells[1];
+
+    create_did_link(&conductors[0], host_cell, "did:test:member").await;
+    create_did_link(&conductors[0], host_cell, "did:test:main").await;
+    create_did_link(&conductors[1], remote_cell, "did:test:remote").await;
+
+    let own: perspective_diff_sync_integrity::OnlineAgentAndAction =
+        call_zome(&conductors[0], host_cell, "get_online_status", ()).await;
+    assert_eq!(own.did, "did:test:member");
+
+    let seen = retry_until_success(
+        &conductors[1],
+        remote_cell,
+        "get_agents_status",
+        host_cell.agent_pubkey().clone(),
+        20,
+        500,
+        |agent: &Option<OnlineAgent>| agent.is_some(),
+    )
+    .await
+    .expect("the remote could not reach the host");
+    assert_eq!(seen.map(|agent| agent.did), Some(own.did));
+
+    for conductor in conductors.into_inner().iter_mut() {
+        conductor.shutdown().await;
+    }
+}

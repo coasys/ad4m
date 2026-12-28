@@ -16,8 +16,6 @@ pub enum SocialContextError {
     HoloHashError(#[from] HoloHashError),
     #[error("Internal Error. Error: {0}")]
     InternalError(&'static str),
-    #[error("No common ancestor found")]
-    NoCommonAncestorFound,
     #[error("No did found")]
     NoDidFound,
 }
