@@ -4200,6 +4200,25 @@ impl SparqlStore {
         })
     }
 
+    /// Whether the viewer of this handle has a private store holding a link out of `subject`
+    /// (any predicate) in the graphs this handle reads. Such a subject's `Under` list in the
+    /// scope index, which is made of shared links, may lack members the viewer's dataset has, and
+    /// a holder check of a containment edge on it may pass only on the private links.
+    pub(crate) fn viewer_holds_links_of(&self, subject: &str) -> bool {
+        let Ok(subject) = NamedNode::new(subject) else {
+            // Not an IRI: no link of the store has it as its subject.
+            return false;
+        };
+        self.view_private().is_some_and(|p| {
+            self.read_graphs().into_iter().any(|graph| {
+                p.store
+                    .quads_for_pattern(Some(subject.as_ref().into()), None, None, Some(graph))
+                    .next()
+                    .is_some()
+            })
+        })
+    }
+
     /// Close every private store of this perspective and delete their directories (the
     /// perspective is removed). The shared store's directory is the caller's.
     pub fn discard_private_stores(&self) -> Result<(), Error> {

@@ -25,6 +25,11 @@
 //! - No `where` and no `linkStatus`: the index holds members by verified links
 //!   of any status. A store handle that reads the unadmitted links
 //!   (`with_unadmitted`) goes to SPARQL.
+//! - The reader's private store holds no member of the class, and none of its links leaves the
+//!   parent node: the index lists the members shared links make, and a private link out of
+//!   the parent (a `Local` containment edge, or a `Local` property that makes the parent a
+//!   holder) can add members to its scopes. Either goes to SPARQL, which reads the reader's
+//!   dataset.
 //! - The class has a flag, its rule in the index is the rule of this shape,
 //!   and the class is ready.
 //! - The SPARQL path orders by the same flag triple (its timestamp probe), and
@@ -127,7 +132,10 @@ pub(super) fn index_page(
     };
     // The index lists the members admitted shared links make: a caller with private members of
     // the class, and a read that includes the unadmitted, go through the dataset.
-    if store.reads_unadmitted() || store.viewer_holds_class(&rule.class) {
+    if store.reads_unadmitted()
+        || store.viewer_holds_class(&rule.class)
+        || parent_id(query).is_some_and(|id| store.viewer_holds_links_of(id))
+    {
         return Ok(None);
     }
     let Some(scopes) = scopes_of(stop, store, &rule, query)? else {
@@ -357,6 +365,16 @@ fn probe_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
 /// alone: a model query's members are the instances the type index holds.
 fn membership_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
     membership_triples(shape) == [(rule.flag_predicate.clone(), Some(rule.flag_value.clone()))]
+}
+
+/// The node the query's parent scope hangs under, when it has a parent.
+fn parent_id(query: &ModelQueryInput) -> Option<&str> {
+    match query.parent.as_ref()? {
+        QueryScope::Raw { id, .. }
+        | QueryScope::Model { id, .. }
+        | QueryScope::Contained(ContainedScope { id }) => Some(id),
+        QueryScope::Traverse { .. } => None,
+    }
 }
 
 /// The scopes whose union is the query's parent scope, or `None` when the

@@ -934,3 +934,65 @@ async fn leap_second_uses_sparql_order() {
             .await
     );
 }
+
+/// A message whose flag and body are Shared and whose only parent edge is a `Local` link in the
+/// reader's private store: the reader's page and total include it (as plain SPARQL over the
+/// reader's dataset does), another reader's page does not, and a reader with no private store
+/// still gets the index.
+#[tokio::test]
+async fn a_local_parent_edge_of_a_shared_member_is_in_the_readers_page() {
+    let world = World::empty();
+    let author = TestSigner::generate();
+    let ch = world.channels[0].clone();
+    for i in 0..5u64 {
+        let id = format!("si://m/{i}");
+        world.add(&flag_link(&author, &id, T0 + i));
+        world.add(&channel_link(&author, &ch, &id, T0 + i));
+    }
+    // Shared flag, no shared parent edge: the edge below is the only one.
+    let hidden = "si://m/hidden";
+    world.add(&flag_link(&author, hidden, T0 + 10));
+    world.index();
+    let reader = flag_link(&author, hidden, T0).author;
+    let parents = [
+        json!({"id": ch, "predicate": IN_CHANNEL}),
+        json!({"model": "Channel", "id": ch, "field": IN_CHANNEL}),
+        json!({"id": ch}),
+    ];
+    for (n, parent) in parents.iter().enumerate() {
+        let edge_predicate = if n == 2 { HAS_CHILD } else { IN_CHANNEL };
+        let mut edge = signed(&author, &ch, edge_predicate, hidden, T0 + 10);
+        edge.status = Some(crate::types::LinkStatus::Local);
+        let reader = reader.clone();
+        world.indexed.view_for(&reader).add_link(&edge).unwrap();
+        world.plain.view_for(&reader).add_link(&edge).unwrap();
+        let q = query(json!({"limit": 20, "order": {"timestamp": "DESC"}, "parent": parent}));
+        let run = |store: SparqlStore| {
+            let (world, q) = (&world, &q);
+            async move { world.run(&store, q).await }
+        };
+        let fast = run(world.indexed.view_for(&reader)).await;
+        let slow = run(world.plain.view_for(&reader)).await;
+        assert!(
+            ids(&slow).contains(&hidden.to_string()),
+            "parent {parent}: SPARQL includes the private edge's member"
+        );
+        assert_eq!(ids(&fast), ids(&slow), "parent {parent}: ids");
+        assert_eq!(fast.total_count, slow.total_count, "parent {parent}: total");
+        // Another reader lacks the Local edge.
+        let page = run(world.indexed.view_for("did:key:other")).await;
+        let plain = run(world.plain.view_for("did:key:other")).await;
+        assert!(
+            !ids(&page).contains(&hidden.to_string()),
+            "parent {parent}: another reader sees no private edge"
+        );
+        assert_eq!(ids(&page), ids(&plain), "parent {parent}: other ids");
+        assert_eq!(
+            page.total_count, plain.total_count,
+            "parent {parent}: other total"
+        );
+        // Drop the edge again for the next parent form.
+        world.indexed.view_for(&reader).remove_link(&edge).unwrap();
+        world.plain.view_for(&reader).remove_link(&edge).unwrap();
+    }
+}
