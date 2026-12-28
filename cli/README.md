@@ -271,6 +271,7 @@ friend(X, Y), hobby(Y, 'coding')
 ```bash
 # Publish a universe's bootstrap languages (see docs-src/pages/developer-guides/universes.mdx).
 # The gateway takes the write only with its REPLACE_TOKEN: set it in AD4M_GATEWAY_TOKEN.
+# Set AD4M_GATEWAY_TOKEN only for this run, never on an executor that serves agents.
 ad4m-executor dev --universe <universe> generate-bootstrap <agent-path> <passphrase> <seed-proto>
 
 # Test expression language

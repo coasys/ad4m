@@ -18,11 +18,14 @@
 //! asked again [`RENEW_BEFORE_S`] before it ends. When the store refuses (`not-vouched`,
 //! `sign-in-key`, `denied`), the write does not go out: [`Membrane::Refused`] carries the
 //! store's reason and the fetch answers `401 {"error":"membrane-required","reason":...}`, the
-//! answer a service gives, so a caller matches one shape.
+//! answer a service gives, so a caller matches one shape. A store that gives no answer it can
+//! read refuses the same way, with [`STORE_UNREACHABLE`].
 //!
 //! One exception: a write to the gateway carries `Authorization: Bearer` with the gateway's
 //! operator token, in place of a membrane, when [`GATEWAY_TOKEN_ENV`] is set
-//! ([`operator_credential`]). The token never goes into a log.
+//! ([`operator_credential`]). The token never goes into a log. It applies to every write of the
+//! process, guests included, and skips the gateway's write-once check: set it only for the
+//! bootstrap publish run, never on an executor that serves agents.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -43,6 +46,10 @@ pub const RENEW_BEFORE_S: u64 = 600;
 /// services enforce.
 const REQUEST_TTL_S: u64 = REQUEST_MAX_TTL_S / 2;
 const PASS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The reason of a write that does not go out because the identity store gave no pass and no
+/// refusal (it did not answer, or answered with something other than a pass or a `403`).
+pub const STORE_UNREACHABLE: &str = "store-unreachable";
 
 /// The environment variable that holds the gateway's operator token (`REPLACE_TOKEN` of
 /// `bootstrap-store-gateway`). When set, a write to the seed's gateway carries it as
@@ -202,11 +209,16 @@ async fn sign(
             .as_ref()
             .filter(|held| held.pass.exp > now() + RENEW_BEFORE_S && held.pass.key == position.key);
         if fresh.is_none() {
-            match fetch_pass(&store, &position).await? {
-                Fetched::Pass(pass) => *held = Some(pass),
-                Fetched::Refused(reason) => {
+            match fetch_pass(&store, &position).await {
+                Ok(Fetched::Pass(pass)) => *held = Some(pass),
+                Ok(Fetched::Refused(reason)) => {
                     *held = None;
                     return Ok(Membrane::Refused(reason));
+                }
+                Err(why) => {
+                    log::warn!("membrane: no pass for {}: {why}", position.did);
+                    *held = None;
+                    return Ok(Membrane::Refused(STORE_UNREACHABLE.into()));
                 }
             }
         }
@@ -413,6 +425,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer, Membrane::Refused("not-vouched".into()));
+    }
+
+    #[tokio::test]
+    async fn a_store_that_gives_no_pass_or_refusal_is_store_unreachable() {
+        let mut world = Bound::new(83).await;
+        let (store, _) = mock_store("500 Internal Server Error", "oops".into()).await;
+        use_store(&mut world, store);
+        let url = url::Url::parse("http://g.example/").unwrap();
+        let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
+            .await
+            .unwrap();
+        assert_eq!(answer, Membrane::Refused(STORE_UNREACHABLE.into()));
     }
 
     #[tokio::test]
