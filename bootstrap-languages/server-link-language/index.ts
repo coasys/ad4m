@@ -491,8 +491,8 @@ const language = defineLanguage({
                 await setupKeyRingCoalesced();
             }
             if (keyRingStatus === "error") {
-                // This throw is before `sync.commit`, which is what records the wait.
-                syncModule.noteKeylessCommit();
+                // A key read that failed is a connection or auth error, not a missing key:
+                // it is not recorded as a wait for the key.
                 throw new Error(
                     "server-link-language: cannot commit yet — this room's E2E key ring could not be " +
                     "acquired/decrypted. Retry once connectivity/auth recovers.",

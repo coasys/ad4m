@@ -198,8 +198,9 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   `lastPullAt`) plus `socketConnected`. `waitingForKey` is 1 when an entry is
   held for a key, the ring lacks the newest room key version this module has
   seen, or a commit is waiting because the ring has no key. A commit the
-  language refuses before it seals is that wait, and it ends when the ring
-  holds a key. A server reset forgets the versions of the entries it drops.
+  language refuses before it seals, because the ring holds no key, is that wait,
+  and it ends when the ring holds a key. A key read that failed (a connection or
+  auth error) is not a missing key and is not that wait. A server reset forgets the versions of the entries it drops.
   The executor waits
   1 s for it in `perspective.status`,
   so it reads only module state and the store.
