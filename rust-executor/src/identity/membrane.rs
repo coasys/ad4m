@@ -1,11 +1,16 @@
 //! The membrane header of a language's write to the universe's own services.
 //!
-//! A language's write to any HTTP(S) service the active seed names ([`seed_services`]) carries
-//! `X-Coasys-Membrane` (`ad4m_identity_core::membrane`): a pass that the identity store signed
-//! for a vouched identity, and a request signature by the device key the pass names. The
-//! gateway and the link server require it; the identity store requires it for a `did:key`
-//! agent record when its `MEMBRANE_AUD` is set. A language does not
-//! build the header. The fetch of every language runtime asks [`header_for`] for each write
+//! A language's write that a service of the active seed takes only with a membrane
+//! ([`service_in`]: every write to the gateway and the link server, and a `did:key` agent record
+//! at the identity store) carries `X-Coasys-Membrane` (`ad4m_identity_core::membrane`): a pass
+//! that the identity store signed for a vouched identity, and a request signature by the device
+//! key the pass names. Every other write goes out as it is, so a person who is not vouched yet
+//! can still attach a vouching note or revoke a device. A language does not
+//! build the header.
+//!
+//! A pass opens a door; it is never a login. It shows that a vouched identity stands behind a
+//! write, and nothing more: any language signs through this fetch, also one that came with a
+//! joined space, so no service may take a pass in place of its own proof of who may act. The fetch of every language runtime asks [`header_for`] for each write
 //! (`js_core/language_bootstrap.js`), so the bundles of the bootstrap languages stay as they
 //! are.
 //!
@@ -65,7 +70,7 @@ pub enum Membrane {
     Header(String),
     /// Send the write with this `Authorization` value: the operator credential of the gateway.
     Authorization(String),
-    /// Send the write as it is: the target is no HTTP(S) service of the seed, or this agent has no key
+    /// Send the write as it is: no service of the seed needs a membrane for it, or this agent has no key
     /// that can get a pass.
     Unsigned,
     /// Do not send the write: the identity store refused a pass for this reason.
@@ -96,21 +101,6 @@ pub fn authority(url: &url::Url) -> Option<String> {
     })
 }
 
-/// The HTTP(S) services of `seed`: every base URL it names that a language writes to. A service
-/// that a later seed adds is covered by listing it here once, which is the only place; the
-/// Holochain bootstrap and relay are not among them (the conductor talks to them, not a
-/// language).
-fn seed_services(seed: &crate::runtime_service::BootstrapSeed) -> Vec<&str> {
-    let mut services = vec![
-        seed.bootstrap_store_gateway.as_str(),
-        seed.link_server.as_str(),
-        seed.identity_store.url.as_str(),
-        seed.hosting_index.as_str(),
-    ];
-    services.extend(seed.identity_services.as_deref());
-    services
-}
-
 /// True when `service` is an HTTP(S) URL whose authority is `target`.
 fn names(service: &str, target: &str) -> bool {
     url::Url::parse(service).ok().is_some_and(|service| {
@@ -119,19 +109,44 @@ fn names(service: &str, target: &str) -> bool {
     })
 }
 
-/// What `seed` makes of the host of `url`: `None` for a host that is no HTTP(S) service of the
-/// seed, else `Some(is_gateway)`.
-fn service_in(seed: &crate::runtime_service::BootstrapSeed, url: &url::Url) -> Option<bool> {
+/// Whether a write of `method` to `url` needs a membrane under `seed`: `Some(is_gateway)` when
+/// it does, `None` when it goes out as it is. Only the writes a service takes only with a
+/// membrane carry one: every write to the gateway and the link server, and at the identity store
+/// the agent record of a `did:key` (`PUT /v1/agents/did:key:…`), its one write without a signed
+/// request of its own. Every other store write (a vouching note, a device revocation, an offer)
+/// carries its own signed request, so a person who is not vouched yet can make it; the identity
+/// services' vouch routes are for people without a pass; the hosting index checks none. A
+/// service that takes a new write behind the membrane gets a line here.
+fn service_in(
+    seed: &crate::runtime_service::BootstrapSeed,
+    method: &str,
+    url: &url::Url,
+) -> Option<bool> {
     let target = authority(url)?;
-    seed_services(seed)
-        .into_iter()
-        .any(|service| names(service, &target))
-        .then(|| names(&seed.bootstrap_store_gateway, &target))
+    if names(&seed.bootstrap_store_gateway, &target) {
+        return Some(true);
+    }
+    let store_record = names(&seed.identity_store.url, &target)
+        && method.eq_ignore_ascii_case("PUT")
+        && is_key_agent_record(url);
+    (names(&seed.link_server, &target) || store_record).then_some(false)
+}
+
+/// True when `url` is the store path of a `did:key`'s agent record (`…/v1/agents/did:key:…`).
+fn is_key_agent_record(url: &url::Url) -> bool {
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    matches!(segments.as_slice(), [.., "v1", "agents", did]
+        if percent_encoding::percent_decode_str(did)
+            .decode_utf8_lossy()
+            .starts_with("did:key:"))
 }
 
 /// [`service_in`] for the active seed.
-fn service_of(url: &url::Url) -> Option<bool> {
-    service_in(&crate::runtime_service::active_seed(), url)
+fn service_of(method: &str, url: &url::Url) -> Option<bool> {
+    service_in(&crate::runtime_service::active_seed(), method, url)
 }
 
 /// The operator credential of the seed's gateway: `Authorization: Bearer` with `token`, when
@@ -172,7 +187,7 @@ pub async fn header_for(agent: &AgentContext, method: &str, url: &str, body: &[u
     ) {
         return Membrane::Unsigned;
     }
-    let Some(is_gateway) = service_of(&url) else {
+    let Some(is_gateway) = service_of(method, &url) else {
         return Membrane::Unsigned;
     };
     if let Some(credential) =
@@ -469,39 +484,80 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_host_the_seed_names_is_a_service_and_any_other_is_not() {
+    /// A seed whose identity store is `https://ids.example`.
+    fn seed_with_store() -> crate::runtime_service::BootstrapSeed {
         let mut seed = crate::runtime_service::active_seed();
         seed.bootstrap_store_gateway = "https://gw.example".into();
-        seed.link_server = "https://link.example:8443".into();
-        seed.identity_store.url = "https://ids.example/v1".into();
+        seed.link_server = "https://link.example".into();
+        seed.identity_store.url = "https://ids.example".into();
         seed.hosting_index = "https://hosting.example".into();
         seed.identity_services = Some("https://services.example".into());
-        let of = |seed: &crate::runtime_service::BootstrapSeed, url: &str| {
-            service_in(seed, &url::Url::parse(url).unwrap())
-        };
-        assert_eq!(of(&seed, "https://gw.example/object/k"), Some(true));
-        assert_eq!(of(&seed, "https://link.example:8443/x"), Some(false));
+        seed
+    }
+
+    #[test]
+    fn an_unvouched_identity_attaches_a_note_without_a_pass() {
+        let url = url::Url::parse("https://ids.example/v1/notes/EKYabc").unwrap();
+        assert_eq!(service_in(&seed_with_store(), "POST", &url), None);
+    }
+
+    #[test]
+    fn an_unvouched_identity_revokes_a_device_without_a_pass() {
+        let url = url::Url::parse("https://ids.example/v1/logs/EKYabc/events").unwrap();
+        assert_eq!(service_in(&seed_with_store(), "POST", &url), None);
+    }
+
+    #[test]
+    fn only_a_did_key_agent_record_at_the_store_needs_a_pass() {
+        let seed = seed_with_store();
+        let of =
+            |method: &str, url: &str| service_in(&seed, method, &url::Url::parse(url).unwrap());
         assert_eq!(
-            of(&seed, "https://ids.example/v1/agents/did:key:z6Mk"),
+            of("PUT", "https://ids.example/v1/agents/did:key:z6Mkabc"),
             Some(false)
         );
-        assert_eq!(of(&seed, "https://hosting.example/"), Some(false));
-        assert_eq!(of(&seed, "https://services.example/api/x"), Some(false));
+        assert_eq!(
+            of("put", "https://ids.example/v1/agents/did%3Akey%3Az6Mkabc"),
+            Some(false)
+        );
+        assert_eq!(
+            of("PUT", "https://ids.example/v1/agents/did:scid:EKYabc"),
+            None
+        );
+        assert_eq!(
+            of("POST", "https://ids.example/v1/agents/did:key:z6Mkabc"),
+            None
+        );
+        assert_eq!(of("POST", "https://ids.example/v1/offers/EKYabc"), None);
+    }
+
+    #[test]
+    fn every_write_to_the_gateway_and_the_link_server_needs_a_pass_and_no_other_service() {
+        let seed = seed_with_store();
+        let of = |url: &str| service_in(&seed, "POST", &url::Url::parse(url).unwrap());
+        assert_eq!(of("https://gw.example/object/k"), Some(true));
+        assert_eq!(of("https://link.example/rooms/r/auth"), Some(false));
+        // The identity services' vouch routes are for people without a pass; the index checks none.
+        assert_eq!(of("https://services.example/api/vouch"), None);
+        assert_eq!(of("https://hosting.example/hosts"), None);
         // Another port or host is another service.
-        assert_eq!(of(&seed, "https://link.example/x"), None);
-        assert_eq!(of(&seed, "https://elsewhere.example/v1/agents/x"), None);
-        // A seed without identity services covers no host for them.
-        seed.identity_services = None;
-        assert_eq!(of(&seed, "https://services.example/api/x"), None);
+        assert_eq!(of("https://link.example:8443/x"), None);
+        assert_eq!(
+            of("https://elsewhere.example/v1/agents/did:key:z6Mkabc"),
+            None
+        );
     }
 
     #[test]
     fn a_non_http_seed_entry_is_no_service() {
-        let mut seed = crate::runtime_service::active_seed();
-        seed.hosting_index = "ws://hosting.example".into();
+        let mut seed = seed_with_store();
+        seed.bootstrap_store_gateway = "ws://gw.example".into();
         assert_eq!(
-            service_in(&seed, &url::Url::parse("http://hosting.example/").unwrap()),
+            service_in(
+                &seed,
+                "POST",
+                &url::Url::parse("http://gw.example/").unwrap()
+            ),
             None
         );
     }
