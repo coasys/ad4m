@@ -8091,6 +8091,8 @@ mod tests {
             })
             .await;
 
+        // Active, so only the missing status keeps it off the roster.
+        crate::presence::note_main_agent_activity_at(chrono::Utc::now().timestamp());
         let agents = perspective.online_agents().await.expect("a roster");
         assert!(
             !agents.iter().any(|a| a.did == main_did),

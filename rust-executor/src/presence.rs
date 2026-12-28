@@ -64,13 +64,13 @@ pub fn is_online(last_seen: Option<i64>, now: i64) -> bool {
 }
 
 /// The main agent's last activity, the counterpart of `users.last_seen` for a
-/// managed user: the newest `now` [`note_main_agent_activity_at`] recorded.
+/// managed user: the newest request [`note_main_agent_activity`] recorded.
 /// In memory only — after a restart the main agent is offline until its next
 /// request, as `hosted_status` is empty then too. `i64::MIN` marks "never".
 static MAIN_AGENT_LAST_ACTIVE: AtomicI64 = AtomicI64::new(i64::MIN);
 
 /// Record the request `session` made as its agent's activity: for a session
-/// acting as the main agent, [`note_main_agent_activity_at`] with `now`. Only
+/// acting as the main agent, the current time. Only
 /// a session holding a grant counts — an app's session on the main agent, the
 /// same caller `track_last_seen` tracks for a managed agent. The operator, the
 /// custody service and an anonymous caller are not the agent's activity, and
@@ -81,13 +81,15 @@ pub fn note_main_agent_activity(session: &crate::agent::session::Session) {
     if session.grant().is_some()
         && matches!(&session.principal, Principal::Agent(agent) if agent.is_main_agent())
     {
-        note_main_agent_activity_at(chrono::Utc::now().timestamp());
+        // Concurrent requests can store in another order than they read the
+        // clock: a request never moves the recorded time backwards.
+        MAIN_AGENT_LAST_ACTIVE.fetch_max(chrono::Utc::now().timestamp(), Ordering::Relaxed);
     }
 }
 
-/// Record the main agent's activity at `now` — the write side the request
-/// paths share, and the hook a test sets the stored time through instead of
-/// sleeping a window.
+/// Set the main agent's recorded activity to `now`, also backwards: the hook a
+/// test uses instead of sleeping a window.
+#[cfg(test)]
 pub fn note_main_agent_activity_at(now: i64) {
     MAIN_AGENT_LAST_ACTIVE.store(now, Ordering::Relaxed);
 }
