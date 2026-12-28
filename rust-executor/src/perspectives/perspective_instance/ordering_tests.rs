@@ -948,6 +948,236 @@ async fn a_local_add_chains_after_a_local_member_too() {
     );
 }
 
+/// Two Shared adds in one batch, while the local signer's cached head is
+/// older than `ADMIT_FRESHNESS`.
+///
+/// The first add stages `a`. The ordinary check of that staged link is
+/// `cantCheck`, so a later add that keeps only counting links chains `b` as
+/// if `a` were absent. Both ordering entries then follow the head, and the
+/// higher pid (`b`) is read first. Commit signs the staged additions again,
+/// so the committed order has to be `[a, b]`, every member reachable from
+/// the head.
+#[tokio::test]
+async fn two_shared_adds_in_one_batch_keep_order_on_a_stale_local_head() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/stale-two-adds";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let _guard = stale_local_head();
+    let batch = perspective.create_batch().await;
+    let first =
+        add_ordered_member_in(&mut perspective, parent, "we://a", Some(batch.clone())).await;
+    assert_eq!(first.links_added, 1, "a is a new member: {first:?}");
+    let (staged, link) = effective_member(&perspective, &batch, parent, "we://a").await;
+    assert!(
+        staged && !link.counts(),
+        "ordinary check must not count the staged member while the local head is stale: {:?}",
+        link.proof
+    );
+    let second =
+        add_ordered_member_in(&mut perspective, parent, "we://b", Some(batch.clone())).await;
+    assert_eq!(second.links_added, 1, "b is a new member: {second:?}");
+    perspective
+        .commit_batch(batch, &AgentContext::main_agent())
+        .await
+        .expect("commit the batch");
+    assert_valid_order(&perspective, parent, &["we://a", "we://b"]).await;
+}
+
+/// Adding the same Shared member twice in one batch, on that stale head.
+///
+/// The first add stages `a`. The second add reads the batch's effective
+/// graph and must write nothing (`already_member`, `links_added` 0). The
+/// ordinary check of the staged link is `cantCheck`, so a check that keeps
+/// only `proof.valid == Some(true)` does not see it and writes `a` again.
+#[tokio::test]
+async fn a_repeated_shared_add_in_one_batch_writes_nothing_on_a_stale_local_head() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/stale-twice";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let _guard = stale_local_head();
+    let batch = perspective.create_batch().await;
+    let first =
+        add_ordered_member_in(&mut perspective, parent, "we://a", Some(batch.clone())).await;
+    assert_eq!(first.links_added, 1, "the first add stages a: {first:?}");
+    let (staged, link) = effective_member(&perspective, &batch, parent, "we://a").await;
+    assert!(
+        staged && !link.counts(),
+        "ordinary check must not count the staged member while the local head is stale: {:?}",
+        link.proof
+    );
+    let second =
+        add_ordered_member_in(&mut perspective, parent, "we://a", Some(batch.clone())).await;
+    assert_eq!(
+        (second.already_member, second.links_added),
+        (true, 0),
+        "a repeated Shared add in the same batch writes nothing: {second:?}"
+    );
+}
+
+/// One member staged through `addLinkExpression` with another key's
+/// signature, then a Shared add in the same batch.
+///
+/// The staged link is the only expression in the batch when the add runs.
+/// The add treats it as a member — a staged link counts for that add — so
+/// `b` follows `a`. Commit signs every plain staged addition again as the
+/// committing agent, so the stored membership is no longer the foreign one.
+#[tokio::test]
+async fn a_shared_add_chains_after_one_staged_foreign_member() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/staged-foreign";
+    create_ordered_parent(&mut perspective, parent).await;
+    let signer = TestSigner::generate();
+    let batch = perspective.create_batch().await;
+    let staged: LinkExpression = signer
+        .sign_at(
+            Link {
+                source: parent.to_string(),
+                predicate: Some("we://children".to_string()),
+                target: "we://a".to_string(),
+            }
+            .normalize(),
+            at("2020-01-01T00:00:00.000Z"),
+        )
+        .into();
+    perspective
+        .add_link_expression(staged, LinkStatus::Shared, Some(batch.clone()))
+        .await
+        .expect("stage the foreign member");
+    {
+        let batches = perspective.batch_store.read().await;
+        let additions = &batches
+            .get(&batch)
+            .expect("batch is still open")
+            .diff
+            .additions;
+        assert_eq!(additions.len(), 1, "one staged foreign expression");
+        assert_eq!(additions[0].author, signer.did);
+    }
+    let (is_staged, link) = effective_member(&perspective, &batch, parent, "we://a").await;
+    assert!(is_staged, "the foreign member is staged");
+    assert_eq!(link.author, signer.did);
+
+    let added =
+        add_ordered_member_in(&mut perspective, parent, "we://b", Some(batch.clone())).await;
+    assert_eq!(added.links_added, 1, "b is a new member: {added:?}");
+    perspective
+        .commit_batch(batch, &AgentContext::main_agent())
+        .await
+        .expect("commit the batch");
+    assert_valid_order(&perspective, parent, &["we://a", "we://b"]).await;
+
+    let stored = perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some("we://children".to_string()),
+            target: Some("we://a".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("stored membership of a");
+    assert_eq!(stored.len(), 1, "one stored membership for a: {stored:?}");
+    assert_eq!(
+        stored[0].author,
+        crate::agent::did(),
+        "commit_batch_if signs the staged addition again; foreign author was {}",
+        signer.did
+    );
+}
+
+/// The local signer's key, listed in a log the store confirmed longer ago than
+/// `ADMIT_FRESHNESS`. Drop restores whatever the key map held for that key.
+fn stale_local_head() -> StaleHeadGuard {
+    use crate::identity::cache::tests::TestLog;
+    use crate::identity::cache::{global_key_map, KeyLookup, TrustedLog};
+    use crate::identity::resolver::{multikey_of, ADMIT_FRESHNESS};
+    use ad4m_identity_core::build::Signer;
+
+    let secret = crate::wallet::wallet_backend()
+        .get_secret_key(crate::wallet::KEY_NAME_MAIN)
+        .expect("the test wallet holds the main key");
+    let device = ed25519_dalek::SigningKey::from_bytes(
+        &secret[..32]
+            .try_into()
+            .expect("the wallet holds a 32-byte ed25519 secret"),
+    );
+    let log = TestLog::with_device(211, device);
+    let main = crate::agent::did();
+    assert_eq!(
+        format!("did:key:{}", log.device.key()),
+        main,
+        "the planted log must list this executor's own device key"
+    );
+    let map = global_key_map();
+    let key = multikey_of(&main).expect("the main agent is a did:key");
+    let now = chrono::Utc::now().timestamp() as u64;
+    let previous = match map.lookup(key) {
+        KeyLookup::Listed { scid, log } => Some(ListedHead {
+            scid: scid.clone(),
+            state: log.state.clone(),
+            trusted: log.trusted,
+            admitted: map.admits(&scid, now, ADMIT_FRESHNESS),
+        }),
+        _ => None,
+    };
+    map.publish(
+        &log.scid(),
+        TrustedLog {
+            state: log.chain().state().clone(),
+            trusted: 0,
+        },
+    );
+    map.note_confirmed(&log.scid(), now - ADMIT_FRESHNESS - 10);
+    assert!(
+        !map.admits(&log.scid(), now, ADMIT_FRESHNESS),
+        "the planted confirmation must be outside the freshness window"
+    );
+    StaleHeadGuard {
+        scid: log.scid(),
+        previous,
+    }
+}
+
+struct ListedHead {
+    scid: String,
+    state: ad4m_identity_core::KeyState,
+    trusted: u64,
+    admitted: bool,
+}
+
+struct StaleHeadGuard {
+    scid: String,
+    previous: Option<ListedHead>,
+}
+
+impl Drop for StaleHeadGuard {
+    fn drop(&mut self) {
+        use crate::identity::cache::{global_key_map, TrustedLog};
+        use crate::identity::resolver::ADMIT_FRESHNESS;
+
+        let map = global_key_map();
+        map.forget(&self.scid);
+        let Some(previous) = self.previous.take() else {
+            return;
+        };
+        map.publish(
+            &previous.scid,
+            TrustedLog {
+                state: previous.state,
+                trusted: previous.trusted,
+            },
+        );
+        let now = chrono::Utc::now().timestamp() as u64;
+        let at = if previous.admitted {
+            now
+        } else {
+            now.saturating_sub(ADMIT_FRESHNESS + 10)
+        };
+        map.note_confirmed(&previous.scid, at);
+    }
+}
+
 fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::parse_from_rfc3339(rfc3339)
         .unwrap()
@@ -1253,6 +1483,15 @@ async fn create_ordered_child(perspective: &mut PerspectiveInstance, id: &str) {
 }
 
 async fn add_ordered_member(perspective: &mut PerspectiveInstance, parent: &str, child: &str) {
+    add_ordered_member_in(perspective, parent, child, None).await;
+}
+
+async fn add_ordered_member_in(
+    perspective: &mut PerspectiveInstance,
+    parent: &str,
+    child: &str,
+    batch_id: Option<String>,
+) -> instances::CollectionItemAdded {
     instances::add_to_collection(
         perspective,
         &AgentContext::main_agent(),
@@ -1261,11 +1500,35 @@ async fn add_ordered_member(perspective: &mut PerspectiveInstance, parent: &str,
             base_uri: parent.to_string(),
             collection: "children".to_string(),
             item_uri: child.to_string(),
-            batch_id: None,
+            batch_id,
         },
     )
     .await
-    .unwrap_or_else(|e| panic!("add {child} to {parent}: {e:?}"));
+    .unwrap_or_else(|e| panic!("add {child} to {parent}: {e:?}"))
+}
+
+async fn effective_member(
+    perspective: &PerspectiveInstance,
+    batch: &str,
+    parent: &str,
+    child: &str,
+) -> (bool, DecoratedLinkExpression) {
+    let links = perspective
+        .get_links_effective(
+            &LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                ..Default::default()
+            },
+            Some(batch),
+        )
+        .await
+        .expect("effective members");
+    let found = links
+        .into_iter()
+        .find(|effective| effective.link.data.target == child)
+        .unwrap_or_else(|| panic!("{child} is not on the batch's effective graph"));
+    (found.staged, found.link)
 }
 
 async fn remove_ordered_member(perspective: &mut PerspectiveInstance, parent: &str, child: &str) {

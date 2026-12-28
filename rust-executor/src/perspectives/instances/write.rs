@@ -18,7 +18,9 @@ use super::{
 use crate::agent::AgentContext;
 use crate::mcp::shacl;
 use crate::perspectives::model_query::existence_predicates;
-use crate::perspectives::perspective_instance::{members_for_append, PerspectiveInstance};
+use crate::perspectives::perspective_instance::{
+    counts_or_staged, members_for_append, PerspectiveInstance,
+};
 use crate::types::{Link, LinkExpression, LinkQuery, LinkStatus};
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
@@ -713,7 +715,8 @@ pub(crate) async fn remove_with(
 
 /// Add an item to a collection property of an instance. Adding an item that is already in the
 /// collection writes nothing (`linksAdded: 0`); membership is read on the batch's effective
-/// graph, so a member the same batch dropped reads as out and one it added reads as in.
+/// graph, so a member the same batch dropped reads as out and one it added reads as in. A
+/// staged link counts for that read even when the ordinary signature check does not.
 /// Add to a collection, with what the earlier ops of the same `mutate` call did.
 pub(crate) async fn add_to_collection_with(
     perspective: &mut PerspectiveInstance,
@@ -791,7 +794,9 @@ pub(crate) async fn add_to_collection_with(
     // an existing membership link first and leave the collection untouched if the item is
     // already in it — on the batch's effective graph, so a member the same batch dropped reads
     // as out and one it added reads as in. Only a link that counts makes the item a member: a
-    // forged or uncheckable membership must not suppress a legitimate add.
+    // forged or uncheckable committed membership must not suppress a legitimate add. A link
+    // this batch staged counts too (`counts_or_staged`): the commit signs it again, and the
+    // ordinary check cannot while the local head is stale.
     let wanted = params.item_uri.trim();
     let spellings = item_spellings(wanted, Some(&coerced));
     let existing = perspective
@@ -814,8 +819,7 @@ pub(crate) async fn add_to_collection_with(
             )
         })?;
     if existing.iter().any(|effective| {
-        effective.link.proof.valid == Some(true)
-            && target_matches(&effective.link.data.target, &spellings)
+        counts_or_staged(effective) && target_matches(&effective.link.data.target, &spellings)
     }) {
         return Ok(CollectionItemAdded {
             class_name,
@@ -855,7 +859,10 @@ pub(crate) async fn add_to_collection_with(
     } else {
         LinkStatus::Shared
     };
-    let member_links: Vec<_> = existing.iter().map(|e| e.link.clone()).collect();
+    let member_links: Vec<_> = existing
+        .iter()
+        .map(|effective| (effective.link.clone(), effective.staged))
+        .collect();
     let members = members_for_append(&member_links, &status);
     // The member and its ordering entry go in one batch: with no caller's, they commit
     // together or not at all.
