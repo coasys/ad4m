@@ -90,6 +90,11 @@ pub const MAX_POW_STRING_LEN: usize = 512;
 
 const POW_SALT_PREFIX: &str = "coasys:host-pow:1";
 
+/// Longest a `start` waits for the run it replaces to drain its workers. A
+/// worker exits within one Argon2 hash of `stop`, so this only bounds a worker
+/// that never got going.
+const POW_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 // ── Contracts ────────────────────────────────────────────────────────────────
 
 /// The challenge the index's `POST /hosts/:id/pow-challenge` answers, passed to
@@ -599,19 +604,40 @@ impl PowSolvers {
 
         {
             let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = runs.get(agent_key) {
-                let running = {
-                    let phase = existing
-                        .shared
-                        .phase
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner());
-                    matches!(*phase, Phase::Running)
-                };
-                if running {
-                    return Err(UnytPowError::Conflict(format!(
-                        "a pow solve is already running for {agent_key}"
-                    )));
+            let deadline = Instant::now() + POW_DRAIN_TIMEOUT;
+            loop {
+                match runs.get(agent_key) {
+                    Some(existing) => {
+                        let running = matches!(
+                            *existing.shared.phase.read().unwrap_or_else(|e| e.into_inner()),
+                            Phase::Running
+                        );
+                        if running {
+                            return Err(UnytPowError::Conflict(format!(
+                                "a pow solve is already running for {agent_key}"
+                            )));
+                        }
+                        if existing.shared.alive.load(Ordering::SeqCst) == 0 {
+                            break;
+                        }
+                        // The run being replaced still has workers in their
+                        // loop, each holding its Argon2 buffer. The new run is
+                        // admitted only once they are out, so the per-run
+                        // memory bound is not overlapped. Bounded wait, out of
+                        // the registry lock.
+                        let existing = existing.clone();
+                        drop(runs);
+                        while existing.shared.alive.load(Ordering::SeqCst) > 0 {
+                            if Instant::now() >= deadline {
+                                return Err(UnytPowError::Conflict(format!(
+                                    "the previous pow run for {agent_key} is still stopping; try again"
+                                )));
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                    None => break,
                 }
             }
             runs.insert(agent_key.to_string(), run.clone());
@@ -1004,6 +1030,45 @@ mod tests {
         let frozen = run.shared.ended_after.get().unwrap().as_millis() as u64;
         assert_eq!(ended, frozen);
         assert_eq!(solvers().status(key).unwrap().elapsed_ms, frozen);
+    }
+
+    /// A cancelled run's workers can still be inside their loop, each holding
+    /// its Argon2 buffer: a replacement run is admitted only once they are out,
+    /// or the per-run memory bound would be doubled.
+    #[test]
+    fn a_start_waits_for_the_previous_workers_to_exit() {
+        let key = "uhCAkDrain";
+        let mut c = challenge();
+        c.agent_key = key.into();
+        c.challenge = "drain-ch".into();
+        c.solutions = 1;
+        c.difficulty = MAX_POW_DIFFICULTY; // does not finish on its own
+        c.memory_kib = MAX_POW_MEMORY_KIB; // a slow hash: the worker is busy at cancel
+        solvers().start_with_threads(key, c.clone(), 1).unwrap();
+        let old = solvers().runs.lock().unwrap().get(key).cloned().unwrap();
+        wait_until(|| old.shared.tries.load(Ordering::Relaxed) > 0);
+        solvers().cancel(key).unwrap();
+
+        let mut next = c;
+        next.challenge = "drain-ch-2".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(solvers().start_with_threads(key, next, 1).map(|_| ()));
+        });
+        while old.shared.alive.load(Ordering::SeqCst) > 0 {
+            assert!(
+                matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+                "a run was replaced while its workers still held their buffers"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("the start did not finish after the workers exited")
+            .expect("the start failed");
+        assert_eq!(solvers().status(key).unwrap().challenge, "drain-ch-2");
+        solvers().cancel(key).unwrap();
+        let new = solvers().runs.lock().unwrap().get(key).cloned().unwrap();
+        wait_until(|| new.shared.alive.load(Ordering::SeqCst) == 0);
     }
 
     /// One run per agent key; a different key may solve at the same time.
