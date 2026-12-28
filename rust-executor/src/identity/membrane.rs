@@ -1,0 +1,471 @@
+//! The membrane header of a language's write to the universe's own services.
+//!
+//! The bootstrap store gateway and the link server take a write only with `X-Coasys-Membrane`
+//! (`ad4m_identity_core::membrane`): a pass that the identity store signed for a vouched
+//! identity, and a request signature by the device key the pass names. A language does not
+//! build the header. The fetch of every language runtime asks [`header_for`] for each write
+//! (`js_core/language_bootstrap.js`), so the bundles of the bootstrap languages stay as they
+//! are.
+//!
+//! Whose key signs:
+//!
+//! - the agent the call runs for, when it speaks for an identity through a device key;
+//! - the main agent (the host), for a guest: a managed agent that speaks for no identity;
+//! - nobody, for an agent bound to an identity whose key cannot get a pass (a sign-in key):
+//!   the write goes out without the header and the service answers `membrane-required`.
+//!
+//! A pass comes from `POST /v1/pass` at the identity store, kept for each signing agent and
+//! asked again [`RENEW_BEFORE_S`] before it ends. When the store refuses (`not-vouched`,
+//! `sign-in-key`, `denied`), the write does not go out: [`Membrane::Refused`] carries the
+//! store's reason and the fetch answers `401 {"error":"membrane-required","reason":...}`, the
+//! answer a service gives, so a caller matches one shape.
+//!
+//! One exception: a write to the gateway carries `Authorization: Bearer` with the gateway's
+//! operator token, in place of a membrane, when [`GATEWAY_TOKEN_ENV`] is set
+//! ([`operator_credential`]). The token never goes into a log.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use ad4m_identity_core::{sign_request, MembranePass, MembraneRequest, REQUEST_MAX_TTL_S};
+use base64::Engine;
+use serde::Deserialize;
+
+use super::device::WalletSigner;
+use super::record::DevicePosition;
+use super::service::{db, now, IdentityService};
+use crate::agent::AgentContext;
+
+/// A pass is asked for again when it ends within this many seconds.
+pub const RENEW_BEFORE_S: u64 = 600;
+/// A write's signature lives this long: more than a slow write needs, under the limit the
+/// services enforce.
+const REQUEST_TTL_S: u64 = REQUEST_MAX_TTL_S / 2;
+const PASS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The environment variable that holds the gateway's operator token (`REPLACE_TOKEN` of
+/// `bootstrap-store-gateway`). When set, a write to the seed's gateway carries it as
+/// `Authorization: Bearer` instead of a membrane.
+pub const GATEWAY_TOKEN_ENV: &str = "AD4M_GATEWAY_TOKEN";
+
+/// A service of the seed that checks the membrane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Service {
+    Gateway,
+    LinkServer,
+}
+
+/// What the fetch of a write does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Membrane {
+    /// Send the write with this `X-Coasys-Membrane` value.
+    Header(String),
+    /// Send the write with this `Authorization` value: the operator credential of the gateway.
+    Authorization(String),
+    /// Send the write as it is: the target is no service of the seed, or this agent has no key
+    /// that can get a pass.
+    Unsigned,
+    /// Do not send the write: the identity store refused a pass for this reason.
+    Refused(String),
+}
+
+#[derive(Clone)]
+struct Held {
+    pass: MembranePass,
+    sig: String,
+}
+
+type Slot = Arc<tokio::sync::Mutex<Option<Held>>>;
+
+/// The passes held, one slot for each signing agent. A slot's lock covers the fetch of its
+/// pass, so concurrent writes of one agent ask the store once.
+fn slots() -> &'static Mutex<HashMap<String, Slot>> {
+    static SLOTS: OnceLock<Mutex<HashMap<String, Slot>>> = OnceLock::new();
+    SLOTS.get_or_init(Default::default)
+}
+
+/// The authority (`host` or `host:port`) of `url`, as a service takes it for `aud`.
+pub fn authority(url: &url::Url) -> Option<String> {
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+/// The service of the active seed that checks the membrane, which `url` belongs to.
+fn service_of(url: &url::Url) -> Option<Service> {
+    let target = authority(url)?;
+    let seed = crate::runtime_service::active_seed();
+    let found = [
+        (Service::Gateway, &seed.bootstrap_store_gateway),
+        (Service::LinkServer, &seed.link_server),
+    ]
+    .into_iter()
+    .find(|(_, service)| {
+        url::Url::parse(service)
+            .ok()
+            .is_some_and(|service| authority(&service).as_deref() == Some(target.as_str()))
+    })
+    .map(|(service, _)| service);
+    found
+}
+
+/// The operator credential of the seed's gateway: `Authorization: Bearer` with `token`, when
+/// `token` is set and `service` is the gateway, else nothing. The gateway takes it in place of a
+/// membrane (its `REPLACE_TOKEN`); the bootstrap publish of a universe signs as its trusted
+/// agent, a `did:key` that can get no pass.
+fn operator_credential(service: Service, token: Option<&str>) -> Option<Membrane> {
+    match (service, token) {
+        (Service::Gateway, Some(token)) if !token.is_empty() => {
+            Some(Membrane::Authorization(format!("Bearer {token}")))
+        }
+        _ => None,
+    }
+}
+
+/// The agent whose key signs for `agent`: itself, or the main agent for a guest.
+fn signing_agent(agent: &AgentContext) -> Result<AgentContext, String> {
+    let Some(did) = agent.managed_did() else {
+        return Ok(AgentContext::main_agent());
+    };
+    let bound = db(|db| db.agent_identity(did)).map_err(|e| e.message)?;
+    Ok(if bound.is_some() {
+        agent.clone()
+    } else {
+        AgentContext::main_agent()
+    })
+}
+
+/// What a write of `agent` to `url` carries. `Unsigned` for any URL that is no service of the
+/// seed, and for a read.
+pub async fn header_for(agent: &AgentContext, method: &str, url: &str, body: &[u8]) -> Membrane {
+    let Ok(url) = url::Url::parse(url) else {
+        return Membrane::Unsigned;
+    };
+    if matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS"
+    ) {
+        return Membrane::Unsigned;
+    }
+    let Some(service) = service_of(&url) else {
+        return Membrane::Unsigned;
+    };
+    if let Some(credential) =
+        operator_credential(service, std::env::var(GATEWAY_TOKEN_ENV).ok().as_deref())
+    {
+        return credential;
+    }
+    let signed = match super::service() {
+        Ok(identity) => sign(&identity, agent, method, &url, body).await,
+        Err(e) => Err(e.message),
+    };
+    match signed {
+        Ok(membrane) => membrane,
+        Err(why) => {
+            log::warn!(
+                "membrane: no header for a write to {}: {why}",
+                url.host_str().unwrap_or("")
+            );
+            Membrane::Unsigned
+        }
+    }
+}
+
+async fn sign(
+    identity: &IdentityService,
+    agent: &AgentContext,
+    method: &str,
+    url: &url::Url,
+    body: &[u8],
+) -> Result<Membrane, String> {
+    let signer = signing_agent(agent)?;
+    let Some(position) = identity
+        .device_position(&signer)
+        .await
+        .map_err(|e| e.message)?
+    else {
+        return Ok(Membrane::Unsigned);
+    };
+    let Some(store) = identity.store_url.clone() else {
+        return Ok(Membrane::Unsigned);
+    };
+    let slot = {
+        let mut slots = slots().lock().unwrap();
+        slots.entry(position.did.clone()).or_default().clone()
+    };
+    let held = {
+        let mut held = slot.lock().await;
+        let fresh = held
+            .as_ref()
+            .filter(|held| held.pass.exp > now() + RENEW_BEFORE_S && held.pass.key == position.key);
+        if fresh.is_none() {
+            match fetch_pass(&store, &position).await? {
+                Fetched::Pass(pass) => *held = Some(pass),
+                Fetched::Refused(reason) => {
+                    *held = None;
+                    return Ok(Membrane::Refused(reason));
+                }
+            }
+        }
+        held.clone().ok_or("no pass")?
+    };
+    let path = ad4m_identity_core::percent_decode(url.path()).ok_or("the URL path is not UTF-8")?;
+    let req = MembraneRequest::new(
+        &authority(url).ok_or("the URL has no host")?,
+        method,
+        &path,
+        body,
+        now() + REQUEST_TTL_S,
+    );
+    let wallet = WalletSigner::new(&position.agent)?;
+    let header = sign_request(held.pass, held.sig, req, |bytes| {
+        ad4m_identity_core::build::Signer::sign(&wallet, bytes)
+    })
+    .map_err(|e| e.to_string())?;
+    wallet.check()?;
+    Ok(Membrane::Header(
+        header.encode().map_err(|e| e.to_string())?,
+    ))
+}
+
+enum Fetched {
+    Pass(Held),
+    Refused(String),
+}
+
+#[derive(Deserialize)]
+struct PassAnswer {
+    pass: MembranePass,
+    sig: String,
+}
+
+#[derive(Deserialize)]
+struct Refusal {
+    error: String,
+}
+
+/// `POST /v1/pass` at `store`, signed by the device key at `position`. `Refused` carries the
+/// store's reason for a 403; a store that does not answer, or answers otherwise, is an `Err`.
+async fn fetch_pass(store: &str, position: &DevicePosition) -> Result<Fetched, String> {
+    let request = position
+        .request("POST", "/v1/pass", b"")
+        .map_err(|e| e.message)?;
+    let value = serde_json::to_value(&request).map_err(|e| e.to_string())?;
+    let text = ad4m_hash_chain::canonical_json(&value).map_err(|e| e.to_string())?;
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(PASS_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = client
+        .post(format!("{}/v1/pass", store.trim_end_matches('/')))
+        .header("X-Coasys-Request", header)
+        .send()
+        .await
+        .map_err(|e| format!("the identity store does not answer: {e}"))?;
+    let status = response.status();
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    if status.is_success() {
+        let answer: PassAnswer = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        return Ok(Fetched::Pass(Held {
+            pass: answer.pass,
+            sig: answer.sig,
+        }));
+    }
+    match serde_json::from_slice::<Refusal>(&bytes) {
+        Ok(refusal) if status == reqwest::StatusCode::FORBIDDEN => {
+            Ok(Fetched::Refused(refusal.error))
+        }
+        _ => Err(format!(
+            "the identity store answered {status} to a pass request"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::record::tests::Bound;
+    use ad4m_identity_core::{sign_pass, verify_header, Expected, MembraneError};
+    use ed25519_dalek::Signer;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A store on loopback that answers every request with `status` and `body`, and keeps the
+    /// `X-Coasys-Request` header of each.
+    async fn mock_store(status: &'static str, body: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 16384];
+                let n = socket.read(&mut buffer).await.unwrap();
+                let request = String::from_utf8_lossy(&buffer[..n]).to_string();
+                let header = request.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("x-coasys-request")
+                        .then(|| value.trim().to_string())
+                });
+                log.lock().unwrap().push(header.unwrap_or_default());
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    fn store_key() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
+    }
+
+    /// `world`'s service with `store_url` as its identity store.
+    fn use_store(world: &mut Bound, store_url: String) {
+        Arc::get_mut(&mut world.service)
+            .expect("the service is not shared")
+            .store_url = Some(store_url);
+    }
+
+    #[tokio::test]
+    async fn a_write_carries_a_pass_that_a_service_verifies_and_the_pass_is_kept() {
+        let mut world = Bound::new(81).await;
+        let position = world.service.bound_position(&world.agent).await.unwrap();
+        let key = store_key();
+        let pass = MembranePass {
+            did: position.did.clone(),
+            key: position.key.clone(),
+            exp: now() + 3300,
+        };
+        let sig = sign_pass(&pass, |bytes| key.sign(bytes).to_bytes()).unwrap();
+        let body = serde_json::json!({ "pass": pass, "sig": sig }).to_string();
+        let (store, seen) = mock_store("200 OK", body).await;
+        use_store(&mut world, store);
+
+        let url = url::Url::parse("http://g.example/rooms/a%3Ab/auth?x=1").unwrap();
+        let payload = br#"{"key":"k","value":"v"}"#;
+        let Membrane::Header(header) = sign(&world.service, &world.agent, "post", &url, payload)
+            .await
+            .unwrap()
+        else {
+            panic!("a vouched agent gets a header");
+        };
+        let store_keys = [ad4m_hash_chain::encode_ed25519_multikey(
+            key.verifying_key().as_bytes(),
+        )];
+        let expected = |aud: &'static str, path: &'static str| Expected {
+            aud,
+            method: "POST",
+            path,
+            body: payload,
+            now: now(),
+            store_keys: &store_keys,
+        };
+        let verified = verify_header(&header, &expected("g.example", "/rooms/a%3Ab/auth")).unwrap();
+        assert_eq!(verified.did, position.did);
+        assert_eq!(verified.key, position.key);
+        // Another service does not take it.
+        assert_eq!(
+            verify_header(&header, &expected("h.example", "/rooms/a%3Ab/auth")).unwrap_err(),
+            MembraneError::Audience
+        );
+        assert_eq!(
+            verify_header(&header, &expected("g.example", "/other")).unwrap_err(),
+            MembraneError::Path
+        );
+
+        // The pass request is a store request for `POST /v1/pass` of the device key.
+        let asked = seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        let sent = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&asked[0])
+            .unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(sent["req"]["method"], "POST");
+        assert_eq!(sent["req"]["path"], "/v1/pass");
+        assert_eq!(sent["req"]["did"], position.did);
+
+        // The next write uses the pass held: the store is not asked again.
+        sign(&world.service, &world.agent, "POST", &url, payload)
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_store_refusal_is_the_answer_and_the_write_does_not_go_out() {
+        let mut world = Bound::new(82).await;
+        let (store, _) = mock_store(
+            "403 Forbidden",
+            r#"{"error":"not-vouched","detail":"no note"}"#.into(),
+        )
+        .await;
+        use_store(&mut world, store);
+        let url = url::Url::parse("http://g.example/").unwrap();
+        let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
+            .await
+            .unwrap();
+        assert_eq!(answer, Membrane::Refused("not-vouched".into()));
+    }
+
+    #[tokio::test]
+    async fn a_guest_signs_as_the_host_and_a_bound_agent_as_itself() {
+        let world = Bound::new(83).await;
+        let guest = AgentContext::managed(crate::test_utils::create_test_user(&format!(
+            "guest-{}@example.org",
+            uuid::Uuid::new_v4().simple()
+        )));
+        assert_eq!(signing_agent(&guest).unwrap(), AgentContext::main_agent());
+        assert_eq!(signing_agent(&world.agent).unwrap(), world.agent);
+        assert_eq!(
+            signing_agent(&AgentContext::main_agent()).unwrap(),
+            AgentContext::main_agent()
+        );
+    }
+
+    #[test]
+    fn authority_keeps_a_port_that_is_not_the_default() {
+        let of = |text: &str| authority(&url::Url::parse(text).unwrap());
+        assert_eq!(of("https://g.example/x").as_deref(), Some("g.example"));
+        assert_eq!(of("https://g.example:443/x").as_deref(), Some("g.example"));
+        assert_eq!(
+            of("http://127.0.0.1:8787/").as_deref(),
+            Some("127.0.0.1:8787")
+        );
+    }
+
+    #[test]
+    fn the_gateway_token_replaces_the_membrane_only_at_the_gateway() {
+        assert_eq!(
+            operator_credential(Service::Gateway, Some("t0k")),
+            Some(Membrane::Authorization("Bearer t0k".into()))
+        );
+        assert_eq!(operator_credential(Service::Gateway, None), None);
+        assert_eq!(operator_credential(Service::Gateway, Some("")), None);
+        assert_eq!(operator_credential(Service::LinkServer, Some("t0k")), None);
+    }
+
+    #[tokio::test]
+    async fn a_read_and_a_foreign_host_get_no_header() {
+        let agent = AgentContext::main_agent();
+        assert_eq!(
+            header_for(&agent, "GET", "https://example.org/x", b"").await,
+            Membrane::Unsigned
+        );
+        assert_eq!(
+            header_for(&agent, "POST", "https://example.org/x", b"{}").await,
+            Membrane::Unsigned
+        );
+        assert_eq!(
+            header_for(&agent, "POST", "not a url", b"{}").await,
+            Membrane::Unsigned
+        );
+    }
+}

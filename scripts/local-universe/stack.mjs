@@ -76,7 +76,10 @@ export function createContext(options = {}) {
   const skip = new Set(options.skip ?? []);
   const log = options.log ?? ((line) => console.log(line));
   const checkouts = {};
-  checkouts['identity-services'] = resolveCheckout('identity-services', { flag: options.identityServices, root });
+  // The identity services checkout is for their Worker, site and captcha page; a caller that starts none of them needs none.
+  if (!['identity-services-worker', 'identity-site', 'captcha-page'].every((name) => skip.has(name))) {
+    checkouts['identity-services'] = resolveCheckout('identity-services', { flag: options.identityServices, root });
+  }
   if (!skip.has('hosting-index')) checkouts['hosting-index'] = resolveCheckout('hosting-index', { flag: options.hostingIndex, root });
   const port = (name, fallback) => ports[name] ?? fallback;
   return {
@@ -489,9 +492,11 @@ export async function startCaptchaPage(ctx) {
  * The command line of the link server. It listens on loopback only, and `--auto-admit` admits every agent that proves its
  * key: the local universe has no operator to approve a DID, and only programs on this computer can reach the server.
  * Without it the server runs in allowlist mode and refuses (403) every agent except the first one of a room.
+ * `--membrane-store-keys` makes a pass of the universe's identity store (`storeKey`, its multikey) necessary to create a room
+ * or to join by auto-admit.
  */
-export function linkServerArgs({ entry, port, dir }) {
-  return [entry, '--port', String(port), '--host', '127.0.0.1', '--data', dir, '--auto-admit'];
+export function linkServerArgs({ entry, port, dir, storeKey }) {
+  return [entry, '--port', String(port), '--host', '127.0.0.1', '--data', dir, '--auto-admit', '--membrane-store-keys', storeKey];
 }
 
 /**
@@ -531,21 +536,28 @@ export async function startLinkServer(ctx) {
   const port = ctx.ports['link-server'];
   // No operator interface: the command line sets none, and settings the shell exports are dropped.
   const operator = { OPERATOR_PORT: undefined, OPERATOR_HOST: undefined, OPERATOR_TOKEN_FILE: undefined, OPERATOR_ORIGINS: undefined };
-  const started = spawnService({ command: process.execPath, args: linkServerArgs({ entry, port, dir }), cwd: dir, env: operator, log: logOf(ctx, 'link-server') });
+  const started = spawnService({ command: process.execPath, args: linkServerArgs({ entry, port, dir, storeKey: ctx.running.store.key }), cwd: dir, env: operator, log: logOf(ctx, 'link-server') });
   return launch(ctx, 'link-server', { port, started, health: `${url(port)}/health` });
 }
 
 /** The bootstrap store gateway (`bootstrap-store-gateway/`) under `wrangler dev --local`, its R2 bucket in the state folder. */
 export async function startGateway(ctx) {
   const dir = dirOf(ctx, 'gateway');
-  const wrangler = wranglerBinary(ctx);
+  // Its own wrangler (a devDependency of the package), so the gateway runs without the identity services checkout.
+  const gatewayPackage = path.join(ctx.root, 'bootstrap-store-gateway');
+  ensureInstalled(ctx, gatewayPackage, path.join('node_modules', '.bin', 'wrangler'), 'bootstrap-store-gateway');
+  const wrangler = path.join(gatewayPackage, 'node_modules', '.bin', 'wrangler');
   const port = ctx.ports.gateway;
+  // The worker checks the membrane with the WASM build of `ad4m-identity-core`.
+  if (!existsSync(path.join(ctx.root, 'identity-wasm', 'pkg', 'identity_bg.wasm'))) {
+    runStep(ctx, 'gateway: pnpm build @coasys/identity-wasm', 'pnpm', ['--filter', '@coasys/identity-wasm', 'build'], { cwd: ctx.root, logFile: logOf(ctx, 'build-identity-wasm') });
+  }
   const attempt = (compatibilityDate) => {
     const started = spawnService({
       command: wrangler,
       args: [
         'dev', '--config', path.join(ctx.root, 'bootstrap-store-gateway', 'wrangler.toml'), '--local', '--ip', '127.0.0.1', '--port', String(port),
-        '--persist-to', path.join(dir, 'state'), ...(compatibilityDate ? ['--compatibility-date', compatibilityDate] : []),
+        '--persist-to', path.join(dir, 'state'), '--var', `STORE_KEYS:${ctx.running.store.key}`, ...(compatibilityDate ? ['--compatibility-date', compatibilityDate] : []),
       ],
       cwd: dir,
       env: { WRANGLER_SEND_METRICS: 'false', CI: 'true' },
@@ -557,7 +569,7 @@ export async function startGateway(ctx) {
   try {
     return await attempt();
   } catch (error) {
-    // The checkout's wrangler may bundle a workerd that is older than the date in wrangler.toml; run at the newest date it knows.
+    // The wrangler may bundle a workerd that is older than the date in wrangler.toml; run at the newest date it knows.
     const newestDate = /newest date supported by this server binary is \\?"(\d{4}-\d\d-\d\d)/.exec(String(error.message))?.[1];
     if (!newestDate) throw error;
     ctx.log(`  gateway: this wrangler supports compatibility dates up to ${newestDate}; starting with that date.`);

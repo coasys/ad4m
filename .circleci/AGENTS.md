@@ -163,7 +163,7 @@ The APK is built with the identity store (`identityStore`: URL and keys) of the
 default universe's seed (`seeds/<universe>.json`; `seeds/default-universe.txt` names it; every
 seed is compiled into every executor, each with bootstrap languages of its own: the languages are
 built and published per universe by `.github/workflows/bootstrap-publish.yml` (a push to `dev`, and the first job of `release.yml`, which releases nothing when it has to bring in a new seed), in the GitHub
-environments `bootstrap-publish-development`, `-staging` and `-production`). Each job belongs to one
+environments `bootstrap-publish-development`, `-staging` and `-production`, each with the secrets `AD4M_BOOTSTRAP_AGENT_JSON`, `AD4M_BOOTSTRAP_PASSPHRASE` and `BOOTSTRAP_GATEWAY_TOKEN`). Each job belongs to one
 universe: the committed default is development's (a build nobody sealed), a staging release
 (`release.yml` on `staging`) first runs `.github/actions/seal-universe`, which writes `staging`
 into `seeds/default-universe.txt`, and a production release (`release.yml` on `main`) writes `production`

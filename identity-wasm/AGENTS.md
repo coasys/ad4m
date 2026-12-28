@@ -6,7 +6,7 @@ log, the cloud-device link (node offer, claim check, `add`), the master-signed w
 "link this browser": a page with the master key (`BrowserLink`, `signRevoke`) gives another
 coasys.id page a device key of its own (the `device` exports).
 There is no Rust and no crypto in this directory: the code is
-`ad4m-identity-core/src/{holder,browser_link,device,site_key,site_record,site_rotation,key_log_file,wasm}.rs` and `src/wasm/site.rs`.
+`ad4m-identity-core/src/{holder,browser_link,device,membrane,site_key,site_record,site_rotation,key_log_file,wasm}.rs` and `src/wasm/site.rs`.
 
 ## Build and test
 
@@ -21,6 +21,10 @@ pnpm --filter @coasys/identity-wasm smoke   # loads pkg/ with init() under Node 
 Node: `ad4m-identity-core/tests/{holder,browser_link,device,wasm_holder,wasm_device,wasm_site}.rs`; the
 record, the rotation and the key log file against a real store and the client library:
 `ad4m-identity-client/tests/site_record.rs` and `tests/site_record/rotation.rs`.
+
+`verifyMembrane` (`wasm.rs`) is the one export that is not for the site: the Worker of
+`bootstrap-store-gateway` imports it to check `X-Coasys-Membrane` (it holds no key). `smoke.mjs`
+runs it over `ad4m-identity-core/vectors/membrane.json`.
 
 ## Rules
 

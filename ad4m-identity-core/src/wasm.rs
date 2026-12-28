@@ -26,6 +26,9 @@
 //!   { signedOffer: object, offerString: string };
 //! signStoreRequest(master, events: object[], store: string, method: string, path: string,
 //!                  body: Uint8Array, nowSeconds: number): string;  // the X-Coasys-Request value
+//! verifyMembrane(header: string, aud: string, method: string, path: string, body: Uint8Array,
+//!                nowSeconds: number, storeKeys: string[]): { did: string, key: string, exp: number };
+//!                // the X-Coasys-Membrane check of a service; throws { code: "membrane-required", reason, detail }
 //! checkClaim(signedOffer: object, claimView: object):
 //!   { matchCode: string, deviceKey: string, encKey: string, canKeepMaster: boolean, hint?: string };
 //! signAdd(master, events: object[], signedOffer: object, claimView: object): object;  // the `add` event
@@ -378,6 +381,42 @@ pub fn sign_store_request(
         &mut rand_core::OsRng,
     )
     .map_err(failed)
+}
+
+/// Checks the `X-Coasys-Membrane` header of a write (`crate::membrane::verify_header`): the
+/// service `aud`, the write's `method`, `path` (as received, without the query) and `body`, the
+/// time `nowSeconds` and the store keys of the universe's seed. Answers the pass `{ did, key,
+/// exp }`; throws `{ code: "membrane-required", reason }` where `reason` names the failed check.
+#[wasm_bindgen(js_name = verifyMembrane)]
+pub fn verify_membrane(
+    header: &str,
+    aud: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    now_seconds: f64,
+    store_keys: Vec<String>,
+) -> Result<JsValue, JsValue> {
+    let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
+    let pass = crate::membrane::verify_header(
+        header,
+        &crate::membrane::Expected {
+            aud,
+            method,
+            path,
+            body,
+            now,
+            store_keys: &store_keys,
+        },
+    )
+    .map_err(|e| {
+        thrown(json!({
+            "code": "membrane-required",
+            "reason": e.name(),
+            "detail": e.to_string(),
+        }))
+    })?;
+    json_of(&pass)
 }
 
 /// Checks the claim the store listed (`claimView`) against `signedOffer`; throws when the

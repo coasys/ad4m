@@ -7,7 +7,7 @@
 //! {"cmd":"connect","url":"http://127.0.0.1:12000","token":""}  -> {"ok":true}
 //! {"cmd":"connect","url":"…","token":"","custody":true}         -> {"ok":true,"enc"}
 //! {"cmd":"prepareDevice"}                                       -> {"sign","enc","device","expires"}
-//! {"cmd":"create","name":"Home","kind":"desktop-app"}           -> {"did","scid","seq","words","record"}
+//! {"cmd":"create","name":"Home","kind":"desktop-app","vouch":"token"?} -> {"did","scid","seq","words","record"}
 //! {"cmd":"open","did":"did:scid:…","store":"http://…","bot":true?} -> {"link","offerString","offerId"}
 //! {"cmd":"scan","did":"…","store":"http://…","device":"coasys:device:1:…"} -> {"offerId"}
 //! {"cmd":"waitClaim"}                                -> {"matchCode","deviceKey","hint","canKeepMaster"}
@@ -221,8 +221,12 @@ async fn create(
     vault: &MemoryVault,
     phrases: &mut Phrases,
     this: DeviceEntry,
+    vouch: Option<&str>,
 ) -> Result<Value, String> {
     let (mut flow, screen) = CreateFlow::start(&RANDOM);
+    if let Some(token) = vouch {
+        flow.vouched_by(token);
+    }
     let CreateScreen::ShowWords(words) = screen else {
         return Err("the flow did not show the words".into());
     };
@@ -313,7 +317,16 @@ async fn main() {
         let answer: Result<Value, String> = match command["cmd"].as_str() {
             Some("create") => {
                 match device_entry(&command, Some("This computer"), DeviceKind::DesktopApp) {
-                    Ok(this) => create(&executor, &vault, &mut phrases, this).await,
+                    Ok(this) => {
+                        create(
+                            &executor,
+                            &vault,
+                            &mut phrases,
+                            this,
+                            command["vouch"].as_str(),
+                        )
+                        .await
+                    }
                     Err(e) => Err(e),
                 }
             }

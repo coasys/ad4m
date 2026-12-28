@@ -79,6 +79,7 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/v1/logs/{scid}/events", post(append))
         .route("/v1/keys/{multikey}", get(key_owner))
         .route("/v1/notes/{scid}", post(attach_note))
+        .route("/v1/pass", post(make_pass))
         .route("/v1/agents/{did}", get(agent).put(put_agent))
         .route("/v1/offers/{scid}", post(open_offer).get(list_offers))
         .route("/v1/offers/{scid}/{offer_id}", delete(cancel_offer))
@@ -265,6 +266,20 @@ async fn attach_note(
         .attach_note(&scid, &incoming(&headers, &method, &uri, &bytes))
         .await?;
     Ok((StatusCode::CREATED, Json(note)).into_response())
+}
+
+/// `POST /v1/pass`: the membrane pass of the signing device key (`pass.rs`).
+async fn make_pass(
+    State(store): Shared,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Answer {
+    let bytes = body(bytes)?;
+    ok(store
+        .make_pass(&incoming(&headers, &method, &uri, &bytes))
+        .await?)
 }
 
 async fn agent(State(store): Shared, Path(did): Path<String>) -> Answer {

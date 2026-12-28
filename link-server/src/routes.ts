@@ -1,7 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest, RequestPayload } from "fastify";
-import { Transform } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { didToPublicKey, hashMessageForVerify, verifyHex, type AuthManager, type ChallengeStore } from "./auth.js";
 import type { LinkServerDB } from "./db.js";
+import { MEMBRANE_HEADER, MembraneError, verifyMembrane, type MembranePass } from "./membrane.js";
 import type { SealedBox } from "./encryption.js";
 import type { SlidingWindowLimiter } from "./rate-limit.js";
 import type { TelepresenceManager } from "./telepresence.js";
@@ -15,6 +16,11 @@ export interface RouteContext {
   ws: WsManager;
   telepresence: TelepresenceManager;
   autoAdmit: boolean;
+  /**
+   * The identity store's multikeys. When not empty, creating a room and joining by auto-admit need a
+   * membrane (header `X-Coasys-Membrane`) from a pass one of these keys signed. Empty: no membrane.
+   */
+  membraneStoreKeys: readonly string[];
   rateLimits: {
     authIp: SlidingWindowLimiter;
     roomJwt: SlidingWindowLimiter;
@@ -135,6 +141,25 @@ async function countBody(request: FastifyRequest, _reply: FastifyReply, payload:
   return payload.pipe(counted);
 }
 
+/** The most bytes an auth request carries: a DID, a challenge and a signature. */
+const AUTH_BODY_MAX_BYTES = 16 * 1024;
+
+/** Keeps the bytes of an auth request's body (`rawBody`), which the membrane's body hash covers, and passes them on to the parser. */
+async function keepBody(request: FastifyRequest, _reply: FastifyReply, payload: RequestPayload): Promise<RequestPayload> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of payload as AsyncIterable<Buffer | string>) {
+    const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    size += buffer.length;
+    if (size > AUTH_BODY_MAX_BYTES) {
+      throw Object.assign(new Error("request body is too large"), { statusCode: 413 });
+    }
+    chunks.push(new Uint8Array(buffer));
+  }
+  request.rawBody = new Uint8Array(Buffer.concat(chunks));
+  return Readable.from([request.rawBody]);
+}
+
 /** The bytes of a request's body, as `countBody` counted them. */
 function bodyBytes(request: FastifyRequest): number {
   return request.receivedBytes ?? 0;
@@ -232,7 +257,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
 
   app.post(
     "/rooms/:roomId/auth",
-    { preHandler: ipRateLimit(ctx.rateLimits.authIp) },
+    { preParsing: keepBody, preHandler: ipRateLimit(ctx.rateLimits.authIp) },
     async (request, reply) => {
       const { roomId } = request.params as RoomParams;
       const body = request.body as {
@@ -274,11 +299,31 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
         return reply.code(401).send({ error: "invalid signature" });
       }
 
+      // Creating a room and joining by auto-admit are the two ways in that need a vouched identity;
+      // a member the ACL lists signs in without a pass.
       const room = ctx.db.getRoom(roomId);
+      const member = room !== undefined && ctx.db.isMember(roomId, body.did);
+      let pass: MembranePass | undefined;
+      if (ctx.membraneStoreKeys.length > 0 && !member && (room === undefined || ctx.autoAdmit)) {
+        try {
+          pass = await verifyMembrane(String(request.headers[MEMBRANE_HEADER] ?? ""), {
+            aud: String(request.headers.host ?? ""),
+            method: request.method,
+            path: request.url.split("?")[0],
+            body: request.rawBody ?? new Uint8Array(0),
+            now: Math.floor(Date.now() / 1000),
+            storeKeys: ctx.membraneStoreKeys,
+          });
+        } catch (e) {
+          if (!(e instanceof MembraneError)) throw e;
+          const reason = request.headers[MEMBRANE_HEADER] === undefined ? "missing" : e.reason;
+          return reply.code(401).send({ error: "membrane-required", reason });
+        }
+      }
       if (!room) {
-        ctx.db.createRoom(roomId, body.did);
+        ctx.db.createRoom(roomId, body.did, pass?.did ?? null);
         ctx.db.addAcl(roomId, body.did);
-      } else if (!ctx.db.isMember(roomId, body.did)) {
+      } else if (!member) {
         if (ctx.autoAdmit) {
           ctx.db.addAcl(roomId, body.did);
         } else {

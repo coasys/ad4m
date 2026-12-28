@@ -20,6 +20,14 @@ test('every service has a place in the start order once', () => {
   assert.ok(SERVICE_ORDER.includes('mail'));
 });
 
+test('createContext: no identity services checkout is needed when none of their services start', () => {
+  const missing = path.join(tmpdir(), 'local-universe-no-such-identity-services');
+  const base = { stateDir: tmpdir(), identityServices: missing, skip: ['hosting-index'] };
+  assert.throws(() => createContext(base), /No identity-services checkout/);
+  const ctx = createContext({ ...base, skip: ['hosting-index', 'identity-services-worker', 'identity-site', 'captcha-page'] });
+  assert.deepEqual(ctx.checkouts, {});
+});
+
 test('createContext: a port option moves a port, the rest come from universes.json', () => {
   const services = mkdtempSync(path.join(tmpdir(), 'local-universe-services-'));
   writeFileSync(path.join(services, 'wrangler.toml'), '');
@@ -65,11 +73,11 @@ test('startGateway retries once with the newest compatibility date its wrangler 
   const { freePort, stopGroup } = await import('./processes.mjs');
   const { startGateway } = await import('./stack.mjs');
   const dir = mkdtempSync(path.join(os.tmpdir(), 'local-universe-gateway-'));
-  const checkout = path.join(dir, 'identity-services');
+  const gatewayPackage = path.join(dir, 'bootstrap-store-gateway');
   const calls = path.join(dir, 'calls');
-  mkdirSync(path.join(checkout, 'node_modules', '.bin'), { recursive: true });
+  mkdirSync(path.join(gatewayPackage, 'node_modules', '.bin'), { recursive: true });
   // A wrangler that refuses the date of wrangler.toml, and serves when it is given a date.
-  const wrangler = path.join(checkout, 'node_modules', '.bin', 'wrangler');
+  const wrangler = path.join(gatewayPackage, 'node_modules', '.bin', 'wrangler');
   writeFileSync(
     wrangler,
     `#!${process.execPath}\n` +
@@ -79,9 +87,12 @@ test('startGateway retries once with the newest compatibility date its wrangler 
       `require('node:http').createServer((q, r) => r.end('ok')).listen(Number(args[args.indexOf('--port') + 1]), '127.0.0.1');\n`,
   );
   chmodSync(wrangler, 0o755);
+  // The worker's WASM verifier is built already.
+  mkdirSync(path.join(dir, 'identity-wasm', 'pkg'), { recursive: true });
+  writeFileSync(path.join(dir, 'identity-wasm', 'pkg', 'identity_bg.wasm'), '');
   const port = await freePort();
   const lines = [];
-  const ctx = { root: dir, stateDir: path.join(dir, 'state'), checkouts: { 'identity-services': checkout }, ports: { gateway: port }, running: {}, skip: new Set(), log: (line) => lines.push(line) };
+  const ctx = { root: dir, stateDir: path.join(dir, 'state'), checkouts: {}, ports: { gateway: port }, running: { store: { key: 'z6MkStore' } }, skip: new Set(), log: (line) => lines.push(line) };
   let service;
   try {
     service = await startGateway(ctx);
@@ -89,6 +100,7 @@ test('startGateway retries once with the newest compatibility date its wrangler 
     const started = readFileSync(calls, 'utf8').trim().split('\n');
     assert.equal(started.length, 2);
     assert.ok(!started[0].includes('--compatibility-date'));
+    assert.ok(started[0].includes('--var STORE_KEYS:z6MkStore'), 'the worker trusts the local identity store');
     assert.ok(started[1].endsWith('--compatibility-date 2026-11-26'));
     assert.ok(lines.some((line) => line.includes('2026-11-26')));
   } finally {
@@ -190,8 +202,9 @@ test('executorLaunch: the admin credential is the only one, whatever the process
   assert.equal(effectiveEnv(given, executorLaunch({ ...launchOptions, custodyCredential: 'c' }).env).AD4M_CUSTODY_CHANNEL, 'true');
 });
 
-test('linkServerArgs: loopback only, and every agent that proves its key is admitted', () => {
-  const args = linkServerArgs({ entry: '/x/dist/index.js', port: 3456, dir: '/state/link-server' });
+test('linkServerArgs: loopback only, every agent that proves its key is admitted, and a room needs a pass of the local store', () => {
+  const args = linkServerArgs({ entry: '/x/dist/index.js', port: 3456, dir: '/state/link-server', storeKey: 'z6MkStore' });
+  assert.equal(flagValue(args, '--membrane-store-keys'), 'z6MkStore');
   assert.equal(args[0], '/x/dist/index.js');
   assert.equal(flagValue(args, '--host'), '127.0.0.1');
   assert.equal(flagValue(args, '--port'), '3456');

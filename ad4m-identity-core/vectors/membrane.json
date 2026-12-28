@@ -1,0 +1,246 @@
+{
+  "cases": [
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbU5Sd05LUENvN3R1ZmlQZjd6QndKaEtkc3d6Rkx5V0hFNWFtNnRBWFA3RWJCIiwiZXhwIjoxODAwMDAwMDYwLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yMS9hdXRoIn0sInNpZyI6InpkZDdzMmNVR0ptM2o3ZzZ2ZWd4bllicVZ5Q2Y3VHVEVnV6ZWhQSDRiak5CTDlFN0pvSDFYOUNVcmVVMm94Q2R3V2UzUEdSSDlFQk5tcTFMOTZ4ajlVOFoifQ",
+      "method": "POST",
+      "name": "a valid write",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "pass": {
+          "did": "did:scid:coasys:1:QmUo6h6HVKhnnKKWKf7foHvuRDq2zs4JPZYcspuebBy8fa",
+          "exp": 1800003600,
+          "key": "z6Mkg8o2311taCjwo62rf2V1xz95ta14pRmnhqJZAsz7ebEa"
+        }
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbU5Sd05LUENvN3R1ZmlQZjd6QndKaEtkc3d6Rkx5V0hFNWFtNnRBWFA3RWJCIiwiZXhwIjoxODAwMDAwMDYwLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yOjEvYXV0aCJ9LCJzaWciOiJ6MlhzZFpiUG9MYzZ4N2RmVEFwZEtQM0ZKUXQ2NTczelVOWFFZNzJTUG45bzFmSFBMUnlEc1BDQzc2M3ZOTnZtWXI3NWlnZnliY1RQUU12Z0cxYWNxckRHZCJ9",
+      "method": "POST",
+      "name": "a path with escapes names the decoded path",
+      "now": 1800000000,
+      "path": "/rooms/r%3A1/auth",
+      "result": {
+        "pass": {
+          "did": "did:scid:coasys:1:QmUo6h6HVKhnnKKWKf7foHvuRDq2zs4JPZYcspuebBy8fa",
+          "exp": 1800003600,
+          "key": "z6Mkg8o2311taCjwo62rf2V1xz95ta14pRmnhqJZAsz7ebEa"
+        }
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbU5Sd05LUENvN3R1ZmlQZjd6QndKaEtkc3d6Rkx5V0hFNWFtNnRBWFA3RWJCIiwiZXhwIjoxODAwMDAwMDYwLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yMS9hdXRoIn0sInNpZyI6InpkZDdzMmNVR0ptM2o3ZzZ2ZWd4bllicVZ5Q2Y3VHVEVnV6ZWhQSDRiak5CTDlFN0pvSDFYOUNVcmVVMm94Q2R3V2UzUEdSSDlFQk5tcTFMOTZ4ajlVOFoifQ",
+      "method": "post",
+      "name": "a method in another case",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "pass": {
+          "did": "did:scid:coasys:1:QmUo6h6HVKhnnKKWKf7foHvuRDq2zs4JPZYcspuebBy8fa",
+          "exp": 1800003600,
+          "key": "z6Mkg8o2311taCjwo62rf2V1xz95ta14pRmnhqJZAsz7ebEa"
+        }
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbU5Sd05LUENvN3R1ZmlQZjd6QndKaEtkc3d6Rkx5V0hFNWFtNnRBWFA3RWJCIiwiZXhwIjoxODAwMDAwMDYwLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yMS9hdXRoIn0sInNpZyI6InpkZDdzMmNVR0ptM2o3ZzZ2ZWd4bllicVZ5Q2Y3VHVEVnV6ZWhQSDRiak5CTDlFN0pvSDFYOUNVcmVVMm94Q2R3V2UzUEdSSDlFQk5tcTFMOTZ4ajlVOFoifQ",
+      "method": "PUT",
+      "name": "another method",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "error": "method"
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbU5Sd05LUENvN3R1ZmlQZjd6QndKaEtkc3d6Rkx5V0hFNWFtNnRBWFA3RWJCIiwiZXhwIjoxODAwMDAwMDYwLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yMS9hdXRoIn0sInNpZyI6InpkZDdzMmNVR0ptM2o3ZzZ2ZWd4bllicVZ5Q2Y3VHVEVnV6ZWhQSDRiak5CTDlFN0pvSDFYOUNVcmVVMm94Q2R3V2UzUEdSSDlFQk5tcTFMOTZ4ajlVOFoifQ",
+      "method": "POST",
+      "name": "another path",
+      "now": 1800000000,
+      "path": "/rooms/r2/auth",
+      "result": {
+        "error": "path"
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoiYm9vdHN0cmFwLmV4YW1wbGUiLCJib2R5SGFzaCI6IlFtTlJ3TktQQ283dHVmaVBmN3pCd0poS2Rzd3pGTHlXSEU1YW02dEFYUDdFYkIiLCJleHAiOjE4MDAwMDAwNjAsIm1ldGhvZCI6IlBPU1QiLCJwYXRoIjoiL3Jvb21zL3IxL2F1dGgifSwic2lnIjoiejJWcDNFeXRWU1ZFVzJSeFRtdTdWazczU29vRlVGWlE5aDN3M1I0eFJoN1I2N1ZUb2t5aXV6eHgzZ3gxV3ZzRlhDRDVTRXR0cDV0S0hlbTk4WXlmVkMybXQifQ",
+      "method": "POST",
+      "name": "another service",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "error": "audience"
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbVdyVGJRaWYxc0RTMjJ6Q1NZeGlDVlFnblVZdHVDUkZvejlwejNSR1lZTEczIiwiZXhwIjoxODAwMDAwMDYwLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yMS9hdXRoIn0sInNpZyI6InpSNVh4QzlKNmlzUk1mcXJUR2o5SGtLTkpiQ0dyall3cHlFRnNDY2haRnNwNVBlN3J0RnZGcGJNeXJpNVVMOG5GTmR5a0YySnlySzRQaUtyRGhFREN0UUsifQ",
+      "method": "POST",
+      "name": "another body",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "error": "body"
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbU5Sd05LUENvN3R1ZmlQZjd6QndKaEtkc3d6Rkx5V0hFNWFtNnRBWFA3RWJCIiwiZXhwIjoxODAwMDAwMDAwLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yMS9hdXRoIn0sInNpZyI6InozVk45UGpHYmpKNTFWalJUM0FWclk1dnYzalgzbVRCR2NyM0d0V1Y0ZjZVbjJ6OFRRd3ZkVm5RTEJpVDVrRkNDbnFKdm5NWXZ5NThvR1VBTFdlV2NIcXRiIn0",
+      "method": "POST",
+      "name": "an expired request",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "error": "request-expired"
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbU5Sd05LUENvN3R1ZmlQZjd6QndKaEtkc3d6Rkx5V0hFNWFtNnRBWFA3RWJCIiwiZXhwIjoxODAwMDAwMTIxLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yMS9hdXRoIn0sInNpZyI6InoyTXdHc3JtM3ZwOTI3U0MybXlCdHg5b2NGRXZrWmphanBHZTRIamUxUXQ4YlBteVBrZTlINE5QY010cFpTZUxmdTN1M0V2eGp5YVc2TTFWRnl4SkdMVU5rIn0",
+      "method": "POST",
+      "name": "a request that lives too long",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "error": "request-too-long"
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDAwMDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejJGd2g4TlZDQTE4SDJKekJZUENrWmMzcmFVTTFVZ2VpUHRuTkhmS3U3Mkx4eUdZWFRUb01iUDdBTWpmZkNFVktWaGpCamJaR2JEMTFQQ3J5QVdVeXJQQVIiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbU5Sd05LUENvN3R1ZmlQZjd6QndKaEtkc3d6Rkx5V0hFNWFtNnRBWFA3RWJCIiwiZXhwIjoxODAwMDAwMDYwLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yMS9hdXRoIn0sInNpZyI6InpkZDdzMmNVR0ptM2o3ZzZ2ZWd4bllicVZ5Q2Y3VHVEVnV6ZWhQSDRiak5CTDlFN0pvSDFYOUNVcmVVMm94Q2R3V2UzUEdSSDlFQk5tcTFMOTZ4ajlVOFoifQ",
+      "method": "POST",
+      "name": "an expired pass",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "error": "pass-expired"
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDEsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejJzdFladXM4QllZWnlITEVhaW9qQ0RkRWJHa2doSlJkdm50amZiV2tHS0xlV0JoWVdSeDRad296VFFNUlNHS2dNaXhRTDd6dWd5ODVaYkw4VlBkS0ROMUsiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbU5Sd05LUENvN3R1ZmlQZjd6QndKaEtkc3d6Rkx5V0hFNWFtNnRBWFA3RWJCIiwiZXhwIjoxODAwMDAwMDYwLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yMS9hdXRoIn0sInNpZyI6InpkZDdzMmNVR0ptM2o3ZzZ2ZWd4bllicVZ5Q2Y3VHVEVnV6ZWhQSDRiak5CTDlFN0pvSDFYOUNVcmVVMm94Q2R3V2UzUEdSSDlFQk5tcTFMOTZ4ajlVOFoifQ",
+      "method": "POST",
+      "name": "a pass that lives too long",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "error": "pass-too-long"
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejIxRUhwVThQNmcyVlRHMnRQbnd6cTFxSkhtaGp4WkZyNTcyVWFHUHY3RXJ0czFGVEVrTTlxOUE2eTliTHBzNUJmQTVicWpUMkdvRE1aSFJKZlJ4U3lBQUQiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbU5Sd05LUENvN3R1ZmlQZjd6QndKaEtkc3d6Rkx5V0hFNWFtNnRBWFA3RWJCIiwiZXhwIjoxODAwMDAwMDYwLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yMS9hdXRoIn0sInNpZyI6InpkZDdzMmNVR0ptM2o3ZzZ2ZWd4bllicVZ5Q2Y3VHVEVnV6ZWhQSDRiak5CTDlFN0pvSDFYOUNVcmVVMm94Q2R3V2UzUEdSSDlFQk5tcTFMOTZ4ajlVOFoifQ",
+      "method": "POST",
+      "name": "a pass of another store",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "error": "pass-signature"
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoibGluay5leGFtcGxlIiwiYm9keUhhc2giOiJRbU5Sd05LUENvN3R1ZmlQZjd6QndKaEtkc3d6Rkx5V0hFNWFtNnRBWFA3RWJCIiwiZXhwIjoxODAwMDAwMDYwLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9yb29tcy9yMS9hdXRoIn0sInNpZyI6InpoTUFnZFVRMmdOUFdnQ1Ezdlc5bndhQ3Y4ZmJhekJtalA5ZE10UGtrMmZVTUp6RUJYRWNITTZpZ21TejFiWVhTWEU5VXFlcjk2ZG5HS0FGVzlyM1VTY1UifQ",
+      "method": "POST",
+      "name": "a request signed by another key than the pass's",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "error": "request-signature"
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "link.example",
+      "body": "{\"a\":1}",
+      "header": "bm90IGpzb24",
+      "method": "POST",
+      "name": "text that is no header",
+      "now": 1800000000,
+      "path": "/rooms/r1/auth",
+      "result": {
+        "error": "malformed"
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    },
+    {
+      "aud": "bootstrap.example",
+      "body": "{\"key\":\"bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e\",\"value\":\"hello world\"}",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoiYm9vdHN0cmFwLmV4YW1wbGUiLCJib2R5SGFzaCI6IlFtUVo2Tlp3aFVHN1ZBTnRFeWpVWmFNd0o2YnNMWHprNW5xZDU2ZE56OEJqTlUiLCJleHAiOjE4MDAwMDAwNjAsIm1ldGhvZCI6IlBPU1QiLCJwYXRoIjoiLyJ9LCJzaWciOiJ6NVRzVm50TUhEbVlKbTRaaTU4N3JqZkJHUG1oUGNCOWdITDhhTkdXQVE4cWJHaXA5SFZIcFpKaVRkYVNRbllueWg4aWdkMUpHU3N1U05ZOEVrcVdFTFR1dyJ9",
+      "method": "POST",
+      "name": "a write to the bootstrap store gateway",
+      "now": 1800000000,
+      "path": "/",
+      "result": {
+        "pass": {
+          "did": "did:scid:coasys:1:QmUo6h6HVKhnnKKWKf7foHvuRDq2zs4JPZYcspuebBy8fa",
+          "exp": 1800003600,
+          "key": "z6Mkg8o2311taCjwo62rf2V1xz95ta14pRmnhqJZAsz7ebEa"
+        }
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
+    }
+  ],
+  "description": "A membrane header (section 18) checked at `now` for the write `method path` with `body` to the service `aud`, against `storeKeys`: `result.pass` for a header that passes, else the name of the failed check in `result.error`."
+}

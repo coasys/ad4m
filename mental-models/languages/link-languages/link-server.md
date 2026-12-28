@@ -20,7 +20,7 @@ The **link server** is a self-hosted Node.js process, separate from the executor
 | `POST /rooms/:id/admin/transfer` | hand over the admin role |
 
 1. The first DID that authenticates to an unknown room id creates the room and becomes its admin.
-2. Other DIDs need an ACL entry (or `--auto-admit`). Removing a DID from the ACL deletes its sessions and closes its sockets.
+2. Other DIDs need an ACL entry (or `--auto-admit`). With `--membrane-store-keys`, creating a room and joining by auto-admit also need a membrane: the header `X-Coasys-Membrane` of the second `auth` step, a pass of the [identity store](../../agents/identity/person-identity/admission.md) for a vouched identity and a request signature by its device key (`401 membrane-required`; the room keeps the identity as `rooms.owner_scid`). A listed member needs none. Removing a DID from the ACL deletes its sessions and closes its sockets.
 3. A commit carries one sealed batch and the hashes it adds and removes; the client computes each hash. The server checks no link signature: it removes a link by its hash for any admitted member. A commit that adds and removes the same hash removes it. Each JWT may send 32 MiB of commit bodies a minute (by the bytes received, not by commits); a commit past that budget gets `429` with `retryAfterSec`, and so does every later commit of that JWT until the refused one fits, so commits keep their order.
 4. A DID that authenticates while it lacks a version of the room key is announced to the room as `key-needed`, so an online member grants the key. `key-needed` is not presence: only a WebSocket connection gives `peer-joined`.
 5. `/render` and `/sync` always answer one page, sized by the server: about 1 MB and at most 5000 items, an entry counted with all its hashes, a larger entry alone (a `limit` parameter is ignored); `next` names the following page, `null` on the last. JSON answers over 1 kB are compressed (br or gzip) when the request sends `Accept-Encoding`.
@@ -34,6 +34,7 @@ The **link server** is a self-hosted Node.js process, separate from the executor
 - [link-server/src/server.ts](../../../link-server/src/server.ts): `buildServer`, wiring.
 - [link-server/src/routes.ts](../../../link-server/src/routes.ts): HTTP routes, `removeMember`, the render cursor.
 - [link-server/src/db.ts](../../../link-server/src/db.ts): schema, `commit`, `liveEntries`, `entriesSince`, `missing`.
+- [link-server/src/membrane.ts](../../../link-server/src/membrane.ts): the membrane check, a port of `ad4m-identity-core`'s `membrane.rs` tested against its vectors.
 - [link-server/src/auth.ts](../../../link-server/src/auth.ts): `did:key` decoding, challenges, `hashMessageForVerify`, JWT sessions.
 - [link-server/src/encryption.ts](../../../link-server/src/encryption.ts), [ws.ts](../../../link-server/src/ws.ts), [telepresence.ts](../../../link-server/src/telepresence.ts), [operator.ts](../../../link-server/src/operator.ts), [operator-page.ts](../../../link-server/src/operator-page.ts).
 - [link-server/src/rate-limit.ts](../../../link-server/src/rate-limit.ts): `SlidingWindowLimiter`, requests or bytes per key and window.

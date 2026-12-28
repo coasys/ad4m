@@ -53,16 +53,17 @@ export class IdentityStore {
     key = "";
     private process: ChildProcess | null = null;
 
-    constructor(readonly dir: string, readonly port: number) {}
+    /** `env` adds settings of the store (`VOUCH_KEYS`, `DENY_DIDS`, ...) to the test defaults. */
+    constructor(readonly dir: string, readonly port: number, private readonly env: Record<string, string> = {}) {}
 
     get dbPath(): string {
         return path.join(this.dir, "store.sqlite");
     }
 
-    static async start(dir: string, port: number): Promise<IdentityStore> {
+    static async start(dir: string, port: number, env: Record<string, string> = {}): Promise<IdentityStore> {
         rmSync(dir, { recursive: true, force: true });
         mkdirSync(dir, { recursive: true });
-        const store = new IdentityStore(dir, port);
+        const store = new IdentityStore(dir, port, env);
         await store.run();
         return store;
     }
@@ -80,6 +81,7 @@ export class IdentityStore {
                 // A suite makes an identity's writes (offers, inbox puts, record writes, posts)
                 // within seconds; the store's per-identity bucket is not under test here.
                 IDENTITY_BURST: "100",
+                ...this.env,
             },
         });
         child.stderr!.on("data", (d) => console.log(`[identity-store] ${d}`));

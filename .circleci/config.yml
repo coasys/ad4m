@@ -1635,8 +1635,9 @@ jobs:
 
   # Identity end to end: a real identity-store and three executors (create, link,
   # first-link refusal, revoke, a store restored behind the cache, cache after restart), then
-  # the web login suite (a master-signed login from identity-wasm, the code and PKCE) and
-  # the custody service's live tests against the same binaries.
+  # the web login suite (a master-signed login from identity-wasm, the code and PKCE), the
+  # membrane suite (identity store, link server and the gateway Worker under wrangler check the
+  # pass of each write) and the custody service's live tests against the same binaries.
   # No Holochain. The suite builds identity-store and the holder example with cargo.
   integration-tests-identity:
     machine: true
@@ -1669,6 +1670,19 @@ jobs:
             mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
             cd ./tests/js && pnpm run test-main-identity 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
+          no_output_timeout: 30m
+      - run:
+          # The gateway Worker runs under the package's own wrangler (a devDependency).
+          name: Install the gateway's wrangler
+          command: pnpm --filter bootstrap-store-gateway install
+      - run:
+          # The membrane of the infra services: a vouching service in the test (tests/js/helpers/vouching.ts),
+          # no identity-services checkout.
+          name: Run membrane integration tests (identity-store, link server, gateway Worker, two executors)
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-main-membrane 2>&1 | tee "$TEST_ARTIFACTS/membrane.log"
           no_output_timeout: 30m
       - run:
           # The custody service end to end (ad4m-custody/tests/live.rs) against the same

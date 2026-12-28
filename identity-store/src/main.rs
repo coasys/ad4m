@@ -83,6 +83,14 @@ fn settings() -> Result<Settings, String> {
                 .collect()
         })
         .unwrap_or_default();
+    let deny_dids = std::env::var("DENY_DIDS")
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let vouch_required = match std::env::var("VOUCH_REQUIRED") {
         Ok(v) => match v.trim() {
             "true" | "1" => true,
@@ -96,6 +104,7 @@ fn settings() -> Result<Settings, String> {
         vouch_credential,
         vouch_keys,
         vouch_required,
+        deny_dids,
         pow_bits: number("POW_BITS", defaults.pow_bits)?,
         feed_token,
         cors_origins,

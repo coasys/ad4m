@@ -33,6 +33,13 @@ export interface ServerOptions {
    */
   autoAdmit?: boolean;
   /**
+   * The identity store's multikeys of the universe (`identityStore.keys` of its seed). When not
+   * empty, creating a room and joining by auto-admit need a membrane: a pass that one of these keys
+   * signed, and a request signature by the device key the pass names. A member the ACL lists joins
+   * without one. Default none: a self-hosted server runs without a membrane.
+   */
+  membraneStoreKeys?: string[];
+  /**
    * Override the sliding-window rate limiter thresholds. Defaults: 100/min
    * per-IP auth, 300/min per-JWT room endpoints (commits included), 32 MiB/min
    * of commit bodies per JWT, 2000/min per-JWT `/missing` calls (a member's
@@ -146,6 +153,7 @@ export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
   const ctx: RouteContext = {
     db, auth, challenges, ws, telepresence, rateLimits,
     autoAdmit: opts.autoAdmit ?? false,
+    membraneStoreKeys: opts.membraneStoreKeys ?? [],
   };
   registerRoutes(app, ctx);
   ws.register(app);
@@ -159,6 +167,10 @@ export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
 
   const admission = opts.autoAdmit ? "auto" : "allowlist";
   app.log.info({ admission }, `admission mode: ${admission}`);
+  app.log.info(
+    { membraneStoreKeys: ctx.membraneStoreKeys.length },
+    ctx.membraneStoreKeys.length > 0 ? "membrane on: room creation and auto-admit need a pass" : "membrane off"
+  );
 
   // Periodic sweep of expired JWT sessions from the DB.
   const sweepInterval = setInterval(() => {

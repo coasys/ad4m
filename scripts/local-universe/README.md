@@ -25,7 +25,7 @@ It is a Node ESM script (Node 22 or later, built-ins only). It is not an `ad4m` 
 | `--executor-port n` | Port of that executor (default: 12000). |
 | `--no-captcha` | `CAPTCHA=off`: the identity services ask for no captcha. |
 | `--turnstile` | Cloudflare Turnstile test keys. Needs the network and a browser. |
-| `--identity-services path` | The identity-services checkout (default `../identity-services`). |
+| `--identity-services path` | The identity-services checkout (default `../identity-services`); needed unless the Worker, the site and the captcha page are all skipped. |
 | `--hosting-index path` | The hosting-index checkout (default `../adam-executor-index`). |
 | `--no-hosting-index`, `--no-link-server`, `--no-gateway` | Do not start that service. |
 | `--port name=n` | Move `store`, `mail`, `captcha-page`, `services-worker`, `link-server`, `gateway`, `hosting-index` or `holochain`. Only the store's new URL reaches a separate executor (through the env file); the other ports are for tests that start no executor. The ports of the identity site and the other services stay as `universes.json` says. |
@@ -39,9 +39,9 @@ The ports of the first block come from `universes.json` (`local`). They are not 
 | identity store | `127.0.0.1:8080` | `identity-store` binary (built by `cargo build -p identity-store` when missing) |
 | hosting index | `127.0.0.1:8081` | `node dist/index.js` of the hosting-index checkout |
 | identity site and `/api` | `127.0.0.1:8082` | built identity site (`vite build`), served by the launcher; `/api/*` goes to the Worker |
-| link server | `127.0.0.1:3456` | `link-server/dist/index.js` (`pnpm --filter @coasys/link-server build`). It syncs the spaces of the seed's server link language. It runs with `--auto-admit`, so every local executor can join a room. |
+| link server | `127.0.0.1:3456` | `link-server/dist/index.js` (`pnpm --filter @coasys/link-server build`). It syncs the spaces of the seed's server link language. It runs with `--auto-admit`, so every local executor can join a room, and with `--membrane-store-keys` set to the local identity store's key: a room is created, and a stranger joins, only with a pass of that store (the executor adds it for a vouched agent). |
 | Holochain bootstrap and relay | `127.0.0.1:4433` | only with `--holochain` |
-| bootstrap store gateway | `127.0.0.1:8787` | `wrangler dev --local` on `bootstrap-store-gateway` |
+| bootstrap store gateway | `127.0.0.1:8787` | `wrangler dev --local` on `bootstrap-store-gateway` (its own `wrangler` devDependency, installed when missing; no identity-services checkout), with `STORE_KEYS` set to the local identity store's key: a write needs a pass of that store. It builds `@coasys/identity-wasm` first when `pkg/` is missing. |
 | web app | `127.0.0.1:5173` | not started (it belongs to WE) |
 
 Launcher services (not in `universes.json`):

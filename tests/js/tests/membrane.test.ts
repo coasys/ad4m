@@ -1,0 +1,246 @@
+/**
+ * The membrane of the infra services, end to end on the `local` universe: the identity store, the
+ * link server and the bootstrap store gateway (wrangler dev, the real Worker) all check the pass
+ * that the executor adds to each write of a language.
+ *
+ * - Agent A holds an identity that a vouching service vouched for: an expression of a test language
+ *   that posts to the gateway is stored there, and its neighbourhood publish makes a room at the
+ *   link server whose `owner_scid` is A's identity.
+ * - Agent B holds an identity that nobody vouched for: the same write is refused and the refusal
+ *   reaches the client as `membrane-required` with the store's reason `not-vouched`.
+ * The local universe's own languages use the host's key-value store, not the gateway, so the suite
+ * publishes a small language that posts to the gateway the way a bootstrap language does.
+ * - A write to the gateway or the link server without the header is refused with `missing`.
+ *
+ * Needs the wrangler of `bootstrap-store-gateway` (`pnpm --filter bootstrap-store-gateway install`),
+ * the built identity-wasm package and link server (this suite builds them when missing). It uses
+ * the `local` universe's own languages, so `prepare-test-local` is not needed. Services run on
+ * free ports; the executors take them from a seed.
+ */
+import { expect } from "chai";
+import { execFileSync } from "child_process";
+import fs from "fs";
+import { createRequire } from "module";
+import path from "path";
+import { fileURLToPath } from "url";
+import { Ad4mClient, LanguageMetaInput, Perspective } from "@coasys/ad4m";
+import { baseUrl, executorBinary, pollUntil } from "../utils/utils";
+import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
+import { buildIdentityTools, Holder, IdentityStore, REPO_ROOT } from "../helpers/identity";
+import { generateKeyPairSync } from "crypto";
+import { base58, VOUCH_CREDENTIAL, VouchingService } from "../helpers/vouching";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const TEST_DIR = path.join(__dirname, "..", "tst-tmp");
+const STACK = path.join(REPO_ROOT, "scripts", "local-universe", "stack.mjs");
+
+/** A `did:key` of a new Ed25519 key. */
+function freshDidKey(): string {
+    const spki = generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" });
+    return "did:key:z" + base58(Buffer.concat([Buffer.from([0xed, 0x01]), spki.subarray(spki.length - 32)]));
+}
+
+describe("The membrane of the infra services", () => {
+    let stack: any;
+    let ctx: any;
+    let vouching: VouchingService;
+    let store: IdentityStore;
+    let holderA: Holder;
+    let holderB: Holder;
+    let clientA: Ad4mClient;
+    let clientB: Ad4mClient;
+    let didA = "";
+    let seed: any;
+    const services: any[] = [];
+    const ports: number[] = [];
+
+    /** A seed that names this suite's gateway and link server, as the local seed of the binary. */
+    function writeSeed(dir: string): void {
+        const scratch = path.join(dir, "init");
+        fs.rmSync(scratch, { recursive: true, force: true });
+        fs.mkdirSync(dir, { recursive: true });
+        execFileSync(executorBinary(), ["init", "--data-path", scratch, "--universe", "local"], { stdio: "inherit" });
+        const builtIn = JSON.parse(fs.readFileSync(path.join(scratch, "mainnet_seed.seed"), "utf8"));
+        seed = {
+            ...builtIn,
+            identityServices: vouching.url,
+            linkServer: `http://127.0.0.1:${ctx.ports["link-server"]}`,
+            bootstrapStoreGateway: `http://127.0.0.1:${ctx.ports.gateway}`,
+        };
+        fs.writeFileSync(path.join(dir, "seed.json"), JSON.stringify(seed));
+        fs.rmSync(scratch, { recursive: true, force: true });
+    }
+
+    /** The executor `name` of the universe, with its own seed file. */
+    async function startAgent(name: string) {
+        writeSeed(path.join(ctx.stateDir, name));
+        const port = (await getFreePorts(1))[0];
+        registerPorts([port]);
+        ports.push(port);
+        const service = await stack.startExecutor(ctx, { name, port, multiUser: false, holochain: false });
+        services.push(service);
+        const client = new Ad4mClient(baseUrl(port), service.adminCredential);
+        const holder = new Holder();
+        await holder.send({ cmd: "connect", url: baseUrl(port), token: service.adminCredential });
+        return { client, holder };
+    }
+
+    before(async () => {
+        fs.mkdirSync(TEST_DIR, { recursive: true });
+        buildIdentityTools();
+        stack = await import(STACK);
+        const picked = await getFreePorts(4);
+        registerPorts(picked);
+        ports.push(...picked);
+        const [storePort, linkPort, gatewayPort, servicesPort] = picked;
+
+        vouching = new VouchingService();
+        await vouching.start();
+        store = await IdentityStore.start(path.join(TEST_DIR, "identity-store-membrane"), storePort, {
+            IDENTITY_SERVICES: vouching.url,
+            VOUCH_CREDENTIAL,
+            VOUCH_KEYS: vouching.multikey,
+            VOUCH_REQUIRED: "false",
+        });
+        ctx = stack.createContext({
+            stateDir: path.join(TEST_DIR, "membrane-universe"),
+            skip: ["hosting-index", "identity-services-worker", "identity-site", "captcha-page"],
+            ports: { store: storePort, "link-server": linkPort, gateway: gatewayPort, "identity-services": servicesPort },
+            log: () => {},
+        });
+        fs.rmSync(ctx.stateDir, { recursive: true, force: true });
+        ctx.running.store = { url: store.url, key: store.key };
+        services.push(await stack.startLinkServer(ctx));
+        services.push(await stack.startGateway(ctx));
+
+        const a = await startAgent("executor-a");
+        const b = await startAgent("executor-b");
+        clientA = a.client;
+        holderA = a.holder;
+        clientB = b.client;
+        holderB = b.holder;
+
+        vouching.give("token-a");
+        const created = await holderA.send({ cmd: "create", vouch: "token-a" });
+        didA = created.did;
+        await holderB.send({ cmd: "create" });
+    });
+
+    after(async () => {
+        await holderA?.stop();
+        await holderB?.stop();
+        clientA?.close();
+        clientB?.close();
+        for (const service of services.reverse()) await service.stop().catch(() => {});
+        await store?.stop();
+        await vouching?.stop();
+        deregisterPorts(ports);
+    });
+
+    /**
+     * A language that stores each expression at the seed's gateway, as the bootstrap languages of a
+     * deployed universe do: a plain POST of `{key, value}` through the language runtime's `fetch`.
+     * The key is the content address of the value. The bootstrap bundles name their gateway when
+     * they are built (https only, with Deno), so the suite brings its own.
+     */
+    const gatewayLanguage = (gateway: string) => `
+import { agentCreateSignedExpression, hash } from "ad4m:host";
+export const name = "membrane-gateway-store";
+export const version = "0.1.0";
+export async function init() {}
+export function interactions() { return []; }
+export async function teardown() {}
+export async function expressionCreate(content) {
+    const value = JSON.stringify(agentCreateSignedExpression(content));
+    const key = hash(value);
+    const response = await fetch(${JSON.stringify(gateway)}, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ key, value }),
+    });
+    const answer = await response.text();
+    if (!response.ok) throw new Error("gateway " + response.status + " " + answer);
+    return key;
+}
+export async function expressionGet(address) {
+    const response = await fetch(${JSON.stringify(gateway)} + "/object/" + address);
+    return response.ok ? JSON.parse(await response.text()) : null;
+}
+`;
+
+    /** Publishes the gateway language at `client`'s executor. */
+    async function publishGatewayLanguage(client: Ad4mClient, name: string): Promise<string> {
+        const file = path.join(ctx.stateDir, `${name}.js`);
+        fs.writeFileSync(file, gatewayLanguage(seed.bootstrapStoreGateway));
+        const meta = new LanguageMetaInput(`membrane-gateway-${name}`, "Stores expressions at the gateway of the universe");
+        return (await client.languages.publish(file, meta)).address;
+    }
+
+    /** The server link language of the seed, as a copy that is this test's own. */
+    const publishLanguage = (client: Ad4mClient, uid: string) =>
+        client.languages.applyTemplateAndPublish(
+            seed.knownLinkLanguages[0],
+            JSON.stringify({ SERVER_URL: seed.linkServer, UID: uid }),
+        );
+
+    /** The `owner_scid` of the room rows of the link server, read from its SQLite file. */
+    function rooms(): Array<{ id: string; owner_scid: string | null }> {
+        const Database = createRequire(path.join(REPO_ROOT, "link-server", "package.json"))("better-sqlite3");
+        const db = new Database(path.join(ctx.stateDir, "link-server", "data.sqlite"), { readonly: true, fileMustExist: true });
+        try {
+            return db.prepare("SELECT id, owner_scid FROM rooms").all();
+        } finally {
+            db.close();
+        }
+    }
+
+    it("lets a vouched agent store an expression at the gateway, which then serves it", async () => {
+        const language = await publishGatewayLanguage(clientA, "a");
+        const address = await clientA.expression.create({ text: "from a vouched agent" }, language);
+        const key = address.split("://").pop()!;
+        const served = await fetch(`${seed.bootstrapStoreGateway}/object/${key}`);
+        expect(served.status).to.equal(200);
+        expect(JSON.parse(await served.text()).data.text).to.equal("from a vouched agent");
+    });
+
+    it("lets a vouched agent publish a neighbourhood, and the room at the link server is owned by its identity", async () => {
+        const language = await publishLanguage(clientA, "membrane-neighbourhood");
+        const perspective = await clientA.perspective.add("membrane space");
+        const url = await clientA.neighbourhood.publishFromPerspective(perspective.uuid, language.address, new Perspective([]));
+        expect(url).to.match(/^neighbourhood:\/\//);
+        await pollUntil(async () => rooms().some((room) => room.owner_scid === didA), {
+            timeoutMs: 60000,
+            label: "a room of the link server owned by the vouched identity",
+        });
+    });
+
+    it("refuses an unvouched agent with membrane-required and the store's reason", async () => {
+        const language = await publishGatewayLanguage(clientB, "b");
+        const refusal = await clientB.expression.create({ text: "from an unvouched agent" }, language).then(
+            () => null,
+            (e: Error) => e,
+        );
+        expect(refusal, "the publish must fail").to.not.be.null;
+        expect(refusal!.message).to.include("membrane-required");
+        expect(refusal!.message).to.include("not-vouched");
+    });
+
+    it("refuses a write with no header at the gateway and at the link server", async () => {
+        const gateway = await fetch(seed.bootstrapStoreGateway, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ key: "membrane-missing", value: "x" }),
+        });
+        expect(gateway.status).to.equal(401);
+        expect(await gateway.json()).to.deep.equal({ error: "membrane-required", reason: "missing" });
+
+        const room = `membrane-no-pass-${Date.now()}`;
+        const first = await fetch(`${seed.linkServer}/rooms/${room}/auth`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ did: freshDidKey() }),
+        });
+        expect(first.status, "step 1 only issues a challenge").to.equal(200);
+        expect(rooms().some((r) => r.id === room)).to.equal(false);
+    });
+});
