@@ -20,9 +20,11 @@
 //! `passes`, `difficulty`, `solutions` and the expected tries of the whole
 //! challenge each have a named `MAX_*` constant, and
 //! a malformed, expired or foreign-key challenge is refused the same way. A run
-//! hashes on `min(cpus, MAX_POW_THREADS)` dedicated threads — never on the async
-//! runtime — bounded so that `threads * memory_kib` stays under
-//! `POW_MEMORY_BUDGET_KIB`. [`solvers`] holds one run per agent key: a second
+//! hashes on dedicated threads — never on the async runtime: `worker_threads`
+//! leaves one core free for the executor, caps the count at `MAX_POW_THREADS`,
+//! and cuts it further so `threads * memory_kib` stays under
+//! `POW_MEMORY_BUDGET_KIB` (one run holds at most 1 GiB of worker buffers).
+//! [`solvers`] holds one run per agent key: a second
 //! start while one runs is refused, and `cancel` drops every worker at its next
 //! nonce.
 
