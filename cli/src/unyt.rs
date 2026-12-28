@@ -971,7 +971,10 @@ impl IndexClient {
             Ok(body) => body,
             // An index without the feature has no such route: that means
             // `required: false`, not a failure.
-            Err(e) if e.downcast_ref::<IndexError>().is_some_and(|i| i.missing_route) => {
+            Err(e)
+                if e.downcast_ref::<IndexError>()
+                    .is_some_and(|i| i.missing_route) =>
+            {
                 return Ok(None)
             }
             Err(e) => return Err(e),
@@ -1208,8 +1211,7 @@ where
                         challenges += 1;
                         proof = match index.pow_challenge(session, key).await? {
                             Some(challenge) => {
-                                let bound =
-                                    challenge.get("agent_key").and_then(Value::as_str);
+                                let bound = challenge.get("agent_key").and_then(Value::as_str);
                                 if bound != Some(key) {
                                     bail!(
                                         "the index's pow challenge is bound to agent key {}, not this executor's {key}",
@@ -1288,8 +1290,7 @@ where
     require_verified(&index, &session, progress).await?;
     progress("Reading the executor Unyt agent key...");
     let key = agent_key().await?;
-    let provision =
-        proof_for_key(&index, &session, session_file, &key, pow, progress).await?;
+    let provision = proof_for_key(&index, &session, session_file, &key, pow, progress).await?;
     progress("Submitting the provision to the executor for verification and installation...");
     join(provision).await
 }
@@ -1483,8 +1484,7 @@ where
 {
     let want = challenge.get("challenge").and_then(Value::as_str);
     let run_for = |status: &Value| {
-        status.get("challenge").and_then(Value::as_str) == want
-            && status.get("challenge").is_some()
+        status.get("challenge").and_then(Value::as_str) == want && status.get("challenge").is_some()
     };
     let mut status = get_status().await?;
     if status.get("state").and_then(Value::as_str) == Some("running") && !run_for(&status) {
@@ -1531,9 +1531,7 @@ where
                     .get("proof")
                     .filter(|p| !p.is_null())
                     .cloned()
-                    .ok_or_else(|| {
-                        anyhow!("the executor's pow run solved without a proof")
-                    });
+                    .ok_or_else(|| anyhow!("the executor's pow run solved without a proof"));
             }
             Some("running") if run_for(&status) => {
                 if !announced {
@@ -1557,7 +1555,9 @@ where
                 bail!("the executor's pow run changed to another challenge while this join waited")
             }
             Some("solved") => {
-                bail!("the executor's pow run for this challenge was replaced by another challenge's")
+                bail!(
+                    "the executor's pow run for this challenge was replaced by another challenge's"
+                )
             }
             Some("cancelled") => bail!("the executor's proof-of-work run was cancelled"),
             Some("expired") => {
@@ -1759,9 +1759,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                     },
                     move |challenge: Value| {
                         let ws = ws.clone();
-                        async move {
-                            executor_pow_solve(&ws, &challenge, &eprint_progress).await
-                        }
+                        async move { executor_pow_solve(&ws, &challenge, &eprint_progress).await }
                     },
                     &eprint_progress,
                 )
@@ -3712,7 +3710,11 @@ mod tests {
     ) -> impl Fn() -> std::future::Ready<Result<Value>> {
         let statuses = std::sync::Mutex::new(std::collections::VecDeque::from(statuses));
         move || {
-            let next = statuses.lock().unwrap().pop_front().expect("a canned status");
+            let next = statuses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("a canned status");
             std::future::ready(next)
         }
     }
@@ -4046,7 +4048,9 @@ mod tests {
                 "pow": { "challenge": "ch-2" }
             })))
             .with_status(400)
-            .with_body(r#"{"error":"Unknown proof of work challenge","code":"pow_unknown_challenge"}"#)
+            .with_body(
+                r#"{"error":"Unknown proof of work challenge","code":"pow_unknown_challenge"}"#,
+            )
             .expect(1)
             .create_async()
             .await;
@@ -4230,7 +4234,10 @@ mod tests {
         .to_string();
         challenge.assert_async().await;
         assert!(err.contains("uhCAkOTHER"), "{err}");
-        assert!(asked.lock().unwrap().is_empty(), "no solve of a foreign key");
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "no solve of a foreign key"
+        );
     }
 
     #[tokio::test]
@@ -4327,8 +4334,14 @@ mod tests {
         assert_eq!(proof["nonces"], json!([7, 8]));
         // The wait line names the commands that watch or stop the run.
         let progress = progress.into_inner().unwrap();
-        assert!(progress.iter().any(|l| l.contains("pow-status")), "{progress:?}");
-        assert!(progress.iter().any(|l| l.contains("pow-cancel")), "{progress:?}");
+        assert!(
+            progress.iter().any(|l| l.contains("pow-status")),
+            "{progress:?}"
+        );
+        assert!(
+            progress.iter().any(|l| l.contains("pow-cancel")),
+            "{progress:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -4347,7 +4360,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(proof["challenge"], "ch-1");
-        assert_eq!(started.lock().unwrap().as_slice(), &[challenge_json("ch-1")]);
+        assert_eq!(
+            started.lock().unwrap().as_slice(),
+            &[challenge_json("ch-1")]
+        );
     }
 
     #[tokio::test]
@@ -4374,13 +4390,11 @@ mod tests {
                 Ok(pow_solved_status("ch-1")),
             ]),
             |_| {
-                std::future::ready(Err(anyhow::Error::new(
-                    ad4m_client::ws_rpc::RpcCallError {
-                        code: 409,
-                        message: "a pow run is already in progress".into(),
-                        data: None,
-                    },
-                )))
+                std::future::ready(Err(anyhow::Error::new(ad4m_client::ws_rpc::RpcCallError {
+                    code: 409,
+                    message: "a pow run is already in progress".into(),
+                    data: None,
+                })))
             },
             &challenge_json("ch-1"),
             &|_| {},
@@ -4398,13 +4412,11 @@ mod tests {
                 Ok(pow_run_status("other", "running")),
             ]),
             |_| {
-                std::future::ready(Err(anyhow::Error::new(
-                    ad4m_client::ws_rpc::RpcCallError {
-                        code: 409,
-                        message: "a pow run is already in progress".into(),
-                        data: None,
-                    },
-                )))
+                std::future::ready(Err(anyhow::Error::new(ad4m_client::ws_rpc::RpcCallError {
+                    code: 409,
+                    message: "a pow run is already in progress".into(),
+                    data: None,
+                })))
             },
             &challenge_json("ch-1"),
             &|_| {},
@@ -4424,9 +4436,7 @@ mod tests {
         ] {
             let err = executor_pow_solve_with(
                 canned_statuses(vec![Ok(pow_run_status("ch-1", state))]),
-                move |_| {
-                    std::future::ready(Ok(pow_run_status("ch-1", state)))
-                },
+                move |_| std::future::ready(Ok(pow_run_status("ch-1", state))),
                 &challenge_json("ch-1"),
                 &|_| {},
             )
