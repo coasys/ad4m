@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
@@ -62,6 +63,20 @@ test('the site serves its pages with the headers of _headers, each once', async 
     assert.equal(response.headers.get('content-security-policy'), "default-src 'self'");
     assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
   }
+});
+
+test('a request target no URL parser takes answers 400, and the site lives on', async () => {
+  const answer = await new Promise((resolve, reject) => {
+    const socket = net.connect(Number(new URL(site.url).port), '127.0.0.1', () =>
+      socket.end('GET http://[ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'),
+    );
+    let text = '';
+    socket.on('data', (chunk) => (text += chunk));
+    socket.on('end', () => resolve(text));
+    socket.on('error', reject);
+  });
+  assert.match(answer, /^HTTP\/1\.1 400/);
+  assert.equal((await fetch(`${site.url}/email`)).status, 200);
 });
 
 test('an unknown path answers 404 with the 404 page', async () => {

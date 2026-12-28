@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -68,6 +69,17 @@ test('tailFiles hands over lines that appear, also in a file that does not exist
   }
 });
 
+/** Sends one request line as is (no URL check on this side) and resolves with the raw answer. */
+function rawRequest(port, requestLine) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, '127.0.0.1', () => socket.end(`${requestLine}\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`));
+    let answer = '';
+    socket.on('data', (chunk) => (answer += chunk));
+    socket.on('end', () => resolve(answer));
+    socket.on('error', reject);
+  });
+}
+
 test('the mail server serves the page and the JSON', async () => {
   const dir = tmp();
   const store = new MailStore(path.join(dir, 'm'));
@@ -82,6 +94,8 @@ test('the mail server serves the page and the JSON', async () => {
     assert.match(await (await fetch(`${base}/`)).text(), /333333/);
     assert.equal((await fetch(`${base}/messages`, { method: 'POST', body: '{}' })).status, 404);
     assert.equal((await fetch(`${base}/nope`)).status, 404);
+    assert.match(await rawRequest(server.address().port, 'GET http://[ HTTP/1.1'), /^HTTP\/1\.1 400/);
+    assert.equal((await fetch(`${base}/health`)).status, 200, 'the server lives on');
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

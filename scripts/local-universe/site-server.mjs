@@ -87,6 +87,11 @@ export function createSiteServer({ dist, upstream }) {
   const rules = existsSync(headersFile) ? parseHeaders(readFileSync(headersFile, 'utf8')) : [];
   const upstreamHost = new URL(upstream).host;
   return http.createServer((request, response) => {
+    // A request target no URL parser takes (`http://[`) gets a 400 instead of ending the server.
+    if (!URL.canParse(request.url ?? '/', 'http://127.0.0.1')) {
+      response.writeHead(400, { 'content-type': 'text/plain' });
+      return response.end('Bad request');
+    }
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return forward(request, response, upstream, upstreamHost);
     const file = resolveFile(dist, url.pathname);

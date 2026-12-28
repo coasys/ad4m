@@ -129,11 +129,13 @@ ${rows || '<p>No mail yet.</p>'}</body></html>`;
  */
 export function createMailServer(store) {
   return http.createServer((request, response) => {
-    const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     const send = (status, body, type = 'application/json') => {
       response.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' });
       response.end(typeof body === 'string' ? body : JSON.stringify(body));
     };
+    // A request target no URL parser takes (`http://[`) gets a 400 instead of ending the server.
+    if (!URL.canParse(request.url ?? '/', 'http://127.0.0.1')) return send(400, 'Bad request', 'text/plain');
+    const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     try {
       if (request.method === 'GET' && url.pathname === '/health') return send(200, 'ok', 'text/plain');
       if (request.method === 'GET' && url.pathname === '/') return send(200, renderMailbox(store.list()), 'text/html; charset=utf-8');
