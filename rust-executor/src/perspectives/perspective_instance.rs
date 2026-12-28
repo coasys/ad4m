@@ -4001,16 +4001,8 @@ impl PerspectiveInstance {
             {
                 continue;
             }
-            // Staged additions are committed as this executor's own writes
-            // (`commit_batch` passes `own`). Judge them that way here. The
-            // ordinary check says `cantCheck` when the local signer's cached
-            // head is older than `ADMIT_FRESHNESS`, and the next save in this
-            // batch would then ignore an entry the commit will count. A signer
-            // that is not local is not exempt, so a foreign or unverifiable
-            // entry still does not count. Persisted links above keep the
-            // verdict the store already holds.
             let status = expr.status.clone().unwrap_or_default();
-            out.push(DecoratedLinkExpression::own(expr.clone(), status));
+            out.push(DecoratedLinkExpression::from((expr.clone(), status)));
         }
         out
     }
@@ -4062,38 +4054,44 @@ impl PerspectiveInstance {
                 include_unverified: None,
             })
             .await?;
-        // Entries this batch has already staged count as prior ordering: without
-        // them a second save in the batch sees no entries at all and takes the
-        // `generate_full` branch, restating the whole chain.
+        // `get_links` returns every verdict. A default model read keeps a link
+        // only when it counts; `reconstruct` and `parse_ordering_entries` do
+        // not filter. That cut applies to persisted links only, before the
+        // batch is folded in. A staged addition is kept whole: `commit_batch_if`
+        // signs every plain staged addition again as the committing agent, so
+        // one always counts in this view, including an entry staged through
+        // `addLinkExpression` under a signature that does not count yet.
+        // Without the staged entries a second save sees none and takes
+        // `generate_full`, restating the whole chain.
+        let counting_persisted: Vec<DecoratedLinkExpression> = persisted_order_links
+            .into_iter()
+            .filter(|link| link.counts())
+            .collect();
         let existing_order_links = self
             .links_including_batch(
-                persisted_order_links,
+                counting_persisted,
                 source,
                 Some(crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE),
                 batch_id.as_deref(),
             )
             .await;
-        // `get_links` returns every verdict. A default model read keeps a link
-        // only when it counts (`proof.valid == Some(true)`); `reconstruct` and
-        // `parse_ordering_entries` do not filter, so the order a query reads
-        // stays on the links that query already kept. The stamp and the diff
-        // both read this list, so the same cut is made once here. A counting
-        // entry whose pid is ahead of the wall clock is kept:
-        // `ordering_timestamp_ms` does not clamp it. A stamp pulled back to
-        // the clock would lose the tie against that entry, and a reader would
-        // ignore the save.
+        // Persisted counting links plus every staged addition. No second
+        // `counts()` cut: that would drop the staged ones. The stamp and the
+        // diff both read this list. An entry whose pid is ahead of the wall
+        // clock stays: `ordering_timestamp_ms` does not clamp it. A stamp
+        // pulled back to the clock would lose the tie against that entry,
+        // and a reader would ignore the save.
         let targets: Vec<String> = existing_order_links
             .iter()
-            .filter(|link| link.counts())
             .map(|link| link.data.target.clone())
             .collect();
         let current_entries =
             crate::perspectives::ordering::parse_ordering_entries(&targets, predicate);
 
         let agent_did = crate::agent::did();
-        // Newer than every counting entry already stored. An append or a save
-        // that landed on the same millisecond would otherwise tie with this
-        // one, and the tie is broken on `after`, not on the write that came last.
+        // Newer than every entry in the list above. An append or a save that
+        // landed on the same millisecond would otherwise tie with this one,
+        // and the tie is broken on `after`, not on the write that came last.
         let now_ms = crate::perspectives::ordering::ordering_timestamp_ms(
             chrono::Utc::now().timestamp_millis().max(0) as u64,
             &current_entries,

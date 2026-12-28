@@ -506,6 +506,117 @@ async fn a_second_setter_in_one_batch_restores_order_on_a_stale_local_head() {
     assert_valid_order(&perspective, parent, &["we://a", "we://b"]).await;
 }
 
+/// An ordering entry staged through `addLinkExpression` carries the caller's
+/// signature. A signature that does not count is dropped when staged additions
+/// are judged with `DecoratedLinkExpression::own` and the list is then filtered
+/// with `counts()`. Commit signs every plain staged addition again as the
+/// committing agent, so that entry counts after the commit and the next save
+/// in the batch has to read it now. The setter's new stamp is one millisecond
+/// past the foreign pid, and the setter does not restate the item that entry
+/// already places.
+#[tokio::test]
+async fn a_foreign_staged_entry_in_the_batch_sets_the_next_save() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/foreign-staged";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let future_ms =
+        (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_add(86_400_000);
+    let ahead = crate::perspectives::ordering::OrderingEntry {
+        predicate: "we://children".to_string(),
+        item: "we://a".to_string(),
+        pid: crate::perspectives::ordering::make_pid(future_ms, 0, "did:key:zForeign"),
+        after: Some(crate::perspectives::ordering::LIST_HEAD.to_string()),
+        position: None,
+    };
+    let planted_pid = ahead.pid.clone();
+    let target =
+        crate::perspectives::ordering::encode_ordering_entry(&ahead).expect("encode foreign entry");
+    let signer = TestSigner::generate();
+    let mut link: LinkExpression = signer
+        .sign_at(
+            Link {
+                source: parent.to_string(),
+                predicate: Some(
+                    crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                ),
+                target: "we://signed-other-target".to_string(),
+            }
+            .normalize(),
+            chrono::Utc::now(),
+        )
+        .into();
+    link.data.target = target;
+    link.status = Some(LinkStatus::Shared);
+    let ordinary = DecoratedLinkExpression::from((link.clone(), LinkStatus::Shared));
+    let own = DecoratedLinkExpression::own(link.clone(), LinkStatus::Shared);
+    assert!(
+        !ordinary.counts() && !own.counts(),
+        "the foreign signature must not count, including under the own-write check: ordinary {ordinary:?}, own {own:?}"
+    );
+
+    let batch_id = perspective.create_batch().await;
+    perspective
+        .add_link_expression(link, LinkStatus::Shared, Some(batch_id.clone()))
+        .await
+        .expect("stage the foreign ordering entry");
+    set_ordered_children(
+        &mut perspective,
+        parent,
+        &["we://a", "we://b"],
+        Some(batch_id.clone()),
+    )
+    .await;
+
+    let staged = staged_order_links(&perspective, &batch_id, parent).await;
+    let entries = crate::perspectives::ordering::parse_ordering_entries(
+        &staged
+            .iter()
+            .map(|link| link.data.target.clone())
+            .collect::<Vec<_>>(),
+        "we://children",
+    );
+    assert!(
+        entries.iter().any(|entry| entry.pid == planted_pid),
+        "the foreign entry must still be staged"
+    );
+    let written: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.pid != planted_pid)
+        .collect();
+    assert!(
+        !written.is_empty(),
+        "the setter wrote no ordering entry of its own"
+    );
+    let stamps: Vec<u64> = written
+        .iter()
+        .map(|entry| {
+            entry
+                .pid
+                .split('_')
+                .next()
+                .and_then(|ms| ms.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("pid {}", entry.pid))
+        })
+        .collect();
+    assert!(
+        stamps.iter().all(|ms| *ms == future_ms + 1),
+        "setter stamps {stamps:?} for items {:?}; the foreign pid {future_ms} must move them",
+        written
+            .iter()
+            .map(|entry| entry.item.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        written.iter().all(|entry| entry.item != "we://a"),
+        "the setter restated we://a, which the foreign entry already places: {:?}",
+        written
+            .iter()
+            .map(|entry| entry.item.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
 /// A raw member has no ordering entry. `add*` after it must put that
 /// member on the chain from the head, then the new members, or the new
 /// entries hang off an address the head cannot reach and a read falls

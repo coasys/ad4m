@@ -187,7 +187,8 @@ pub fn encode_ordering_entry(entry: &OrderingEntry) -> Result<String, Error> {
 /// A pid ahead of the wall clock is not pulled back to it. The next stamp
 /// has to stay strictly newer than every entry the caller passes, or the
 /// tie on `after` keeps the earlier one and a reader ignores the save.
-/// The caller passes counting entries only.
+/// The caller passes the entries that stamp must beat: the counting entries
+/// already stored, and every addition staged in the open batch.
 pub fn ordering_timestamp_ms(now_ms: u64, entries: &[OrderingEntry]) -> u64 {
     match entries
         .iter()
