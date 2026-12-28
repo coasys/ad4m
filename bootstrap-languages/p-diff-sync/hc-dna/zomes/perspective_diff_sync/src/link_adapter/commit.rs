@@ -41,7 +41,7 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
         parent_generations.push(current.generation);
         let mut all = vec![initial.hash.clone()];
         for followed in &initial.pending {
-            if must_get_valid_record(followed.clone()).is_err() {
+            if !Retriever::is_valid_on_dht(followed) {
                 still_pending.push(followed.clone());
                 continue;
             }

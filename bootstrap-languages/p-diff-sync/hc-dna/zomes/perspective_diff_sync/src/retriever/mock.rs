@@ -65,6 +65,13 @@ impl PerspectiveDiffRetreiver for MockPerspectiveGraph {
         Ok(hash)
     }
 
+    fn is_valid_on_dht(hash: &Hash) -> bool {
+        !NOT_YET_ON_DHT
+            .lock()
+            .expect("Could not get lock on NOT_YET_ON_DHT")
+            .contains(hash)
+    }
+
     fn current_revision() -> SocialContextResult<Option<LocalHashReference>> {
         let revision = CURRENT_REVISION
             .lock()
@@ -403,6 +410,9 @@ lazy_static! {
     pub static ref CURRENT_REVISION: Mutex<Option<Hash>> = Mutex::new(None);
     pub static ref PENDING_REVISIONS: Mutex<Vec<Hash>> = Mutex::new(Vec::new());
     pub static ref LATEST_REVISION: Mutex<Option<Hash>> = Mutex::new(None);
+    /// Revisions that `is_valid_on_dht` reports as not valid yet.
+    pub static ref NOT_YET_ON_DHT: Mutex<std::collections::HashSet<Hash>> =
+        Mutex::new(std::collections::HashSet::new());
 }
 
 #[test]
