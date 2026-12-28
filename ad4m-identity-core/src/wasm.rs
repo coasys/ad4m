@@ -440,25 +440,27 @@ pub fn sign_revoke(
     )
 }
 
-const SHOWN_BY: [(ShownBy, &str); 2] = [(ShownBy::SignIn, "sign-in"), (ShownBy::Device, "device")];
+/// A page's word for [`ShownBy`], the name serde already gives it (`"sign-in"`, `"device"`). Any
+/// other word is malformed.
+fn shown_by_of(name: &str) -> Result<ShownBy, JsValue> {
+    serde_json::from_value(Value::String(name.to_string()))
+        .map_err(|_| malformed("expects is \"sign-in\" or \"device\""))
+}
 
-fn shown_by_named(name: &str) -> Option<ShownBy> {
-    SHOWN_BY
-        .iter()
-        .find(|(_, n)| *n == name)
-        .map(|(kind, _)| *kind)
+/// The serde name of `kind` (`"sign-in"` or `"device"`).
+fn shown_by_name(kind: ShownBy) -> Result<String, JsValue> {
+    let value = serde_json::to_value(kind).map_err(|e| malformed(&e.to_string()))?;
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| malformed("the kind has no name"))
 }
 
 /// What shows the scanned `device` (a device string or link), by its own word: `"sign-in"` for a
 /// browser, `"device"` for an app. It opens and sends nothing.
 #[wasm_bindgen(js_name = deviceStringKind)]
 pub fn device_string_kind(device: &str) -> Result<String, JsValue> {
-    let shown = browser_link::shown_by(device).map_err(failed)?;
-    let (_, name) = SHOWN_BY
-        .iter()
-        .find(|(kind, _)| *kind == shown)
-        .expect("both kinds are named");
-    Ok(name.to_string())
+    shown_by_name(browser_link::shown_by(device).map_err(failed)?)
 }
 
 /// One "link this browser" or "link this app" on the page that holds the master key ([`crate::browser_link`]). Kept
@@ -486,8 +488,7 @@ impl BrowserLinkJs {
         expects: &str,
     ) -> Result<BrowserLinkJs, JsValue> {
         let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
-        let expects = shown_by_named(expects)
-            .ok_or_else(|| malformed("expects is \"sign-in\" or \"device\""))?;
+        let expects = shown_by_of(expects)?;
         let (link, requests) = browser_link::BrowserLink::open(
             &master_of(&master)?,
             &events_of(&events)?,
