@@ -851,3 +851,77 @@ mod tests {
         assert!(current.unwrap().unwrap().hash != current_node_hash);
     }
 }
+
+#[cfg(test)]
+mod stall_tests {
+    //! The late stall between two executors. The scribe merges the host's head and the
+    //! remote's head into `3`. The host (not the scribe) can follow `3` only while its head
+    //! is still an ancestor of `3`. Node `1` is the host's head at the time of the merge,
+    //! `2` the remote's commit, `3` the scribe's merge, `4` a host commit made after the
+    //! merge but before the host pulls.
+    use super::pull;
+    use crate::retriever::{
+        node_id_hash, MockPerspectiveGraph, PerspectiveDiffRetreiver, GLOBAL_MOCKED_GRAPH,
+    };
+    use crate::utils::create_link_expression;
+
+    const MERGE_GRAPH: &str = r#"digraph {
+        1 [ label = "1" ]
+        2 [ label = "2" ]
+        3 [ label = "3" ]
+        4 [ label = "4" ]
+        2 -> 1
+        3 -> 1
+        3 -> 2
+        4 -> 1
+    }"#;
+
+    fn node(name: &str) -> crate::Hash {
+        node_id_hash(&dot_structures::Id::Plain(String::from(name)))
+    }
+
+    fn pull_merge_from(current: &str, is_scribe: bool) -> perspective_diff_sync_integrity::PullResult {
+        {
+            let mut graph = GLOBAL_MOCKED_GRAPH.lock().unwrap();
+            *graph = MockPerspectiveGraph::from_dot(MERGE_GRAPH).unwrap();
+        }
+        MockPerspectiveGraph::update_current_revision(node(current), chrono::Utc::now()).unwrap();
+        pull::<MockPerspectiveGraph>(false, node("3"), is_scribe).unwrap()
+    }
+
+    fn remote_link() -> perspective_diff_sync_integrity::LinkExpression {
+        let id = node("2").to_string();
+        create_link_expression(&id, &id)
+    }
+
+    /// The host did not commit since the merge: it fast-forwards to the merge.
+    #[test]
+    fn non_scribe_with_unmoved_head_follows_the_merge() {
+        let res = pull_merge_from("1", false);
+        assert!(res.diff.additions.contains(&remote_link()));
+        assert_eq!(res.current_revision, Some(node("3")));
+    }
+
+    /// Control: the scribe with a moved head merges and receives the remote's link.
+    #[test]
+    fn scribe_with_moved_head_receives_the_remote_link() {
+        let res = pull_merge_from("4", true);
+        assert!(res.diff.additions.contains(&remote_link()));
+    }
+
+    /// Red: the host committed (`4`) after the merge. Its head is no ancestor of the
+    /// merge, it is not the scribe, so the pull applies nothing and the remote's link
+    /// stays unseen for as long as the host keeps committing between two pulls.
+    /// Run with `--ignored`; it fails until the design change in
+    /// `planning/pds-pull-stall-2026-12-28.md` lands.
+    #[test]
+    #[ignore = "red: non-scribe with a moved head cannot follow the scribe's merge"]
+    fn non_scribe_with_moved_head_receives_the_remote_link() {
+        let res = pull_merge_from("4", false);
+        assert!(
+            res.diff.additions.contains(&remote_link()),
+            "the host's pull applied nothing: {:?}",
+            res.diff
+        );
+    }
+}
