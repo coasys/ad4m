@@ -28,6 +28,8 @@ export type SignInRequest = {
   state: string;
   /** `base64url(SHA-256(codeVerifier))`, the PKCE S256 challenge the login statement is bound to. */
   codeChallenge: string;
+  /** The executor the library signed in to last (`ConnectGrant.executor`): sign there without asking. */
+  host?: string;
   /** Aborted when the app calls `disconnect()` during the sign-in: stop asking the person. */
   signal: AbortSignal;
 };
