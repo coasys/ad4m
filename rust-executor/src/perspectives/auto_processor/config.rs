@@ -177,10 +177,11 @@ pub struct AutoProcessorConfig {
     /// Cap on how many items a single pass may include, so a large paste
     /// doesn't blow the LLM context window.
     pub batch_max: usize,
-    /// Safety valve for [`Self::batch_min`]: once the oldest pending item has
-    /// waited this long, a sub-threshold batch drains anyway so it is never
-    /// orphaned. `None` (the default) = pure Flux parity: wait indefinitely
-    /// until `batch_min` items accumulate.
+    /// Safety valve: once the oldest pending item has waited this long, the
+    /// batch drains even while it is below [`Self::batch_min`] or new items
+    /// are still arriving. Later arrivals reset [`Self::debounce_ms`] only.
+    /// `None` (the default) waits until `batch_min` items have arrived and
+    /// the quiet window has elapsed.
     pub max_wait_ms: Option<i64>,
     /// TTL passed to [`super::claim::try_claim`] — how long a Won claim is
     /// treated as authoritative before other peers may re-claim.

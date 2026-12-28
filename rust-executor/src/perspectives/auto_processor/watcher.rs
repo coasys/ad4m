@@ -4,8 +4,8 @@
 //!
 //! Split into two layers so each is trivially testable in isolation:
 //! * [`WatcherState`] — pure observation state: record item arrivals, drain a
-//!   ready batch when the debounce window has elapsed. No I/O; unit-tested
-//!   deterministically.
+//!   ready batch when the debounce window has elapsed or the oldest turn has
+//!   waited `max_wait_ms`. No I/O; unit-tested deterministically with `now_ms`.
 //! * [`run_one_pass`] — the async pass itself: `try_claim`, load shapes,
 //!   interpret the drained [`PendingTurn`] payload (no second SPARQL), run
 //!   `run_interpretation_with_strategy` with the deserialized dedup strategy.
@@ -236,8 +236,8 @@ pub struct ProcessorPending {
     /// for this processor. Used to compare against `debounce_ms`.
     pub last_touched_ms: i64,
     /// Wall-clock (unix millis) of the *oldest* still-pending item — i.e. the
-    /// first `record_item` after the queue was last emptied. Used to compare
-    /// against `max_wait_ms` so a sub-`batch_min` batch is not orphaned.
+    /// first `record_item` after the queue was last emptied. Compared with
+    /// `max_wait_ms`. Later arrivals do not move it.
     pub first_touched_ms: i64,
 }
 
@@ -565,13 +565,14 @@ impl WatcherState {
 
     /// Drain a ready batch, or `None` if the processor should keep waiting.
     ///
-    /// A batch is ready when **all** of:
-    /// 1. pending is non-empty;
-    /// 2. the debounce has settled (`now - last_touched >= debounce_ms`) — no
-    ///    fresh arrival in the quiet window;
-    /// 3. the size threshold is met — either `items.len() >= batch_min` (the
-    ///    Flux "wait for N inputs" rule) **or** the oldest pending item has
-    ///    waited past `max_wait_ms` (the safety valve, when configured).
+    /// Pending must be non-empty, and then either:
+    /// * the oldest pending item has waited at least `max_wait_ms` (when
+    ///   set). That deadline is [`ProcessorPending::first_touched_ms`]: every
+    ///   new item moves `last_touched_ms` and so resets the quiet window, and
+    ///   none of them moves this deadline, so a stream that never pauses for
+    ///   `debounce_ms` still drains; or
+    /// * the quiet window has elapsed (`now - last_touched >= debounce_ms`)
+    ///   and `items.len() >= batch_min`.
     ///
     /// On drain it takes up to `batch_max` ids (FIFO); any overflow stays for
     /// the next window. Draining the queue empty resets the `max_wait_ms`
@@ -585,15 +586,18 @@ impl WatcherState {
         if entry.items.is_empty() {
             return None;
         }
-        if now_ms.saturating_sub(entry.last_touched_ms) < cfg.debounce_ms {
-            return None;
-        }
-        let threshold_met = entry.items.len() >= cfg.batch_min.max(1);
         let wait_expired = cfg
             .max_wait_ms
             .is_some_and(|w| now_ms.saturating_sub(entry.first_touched_ms) >= w);
-        if !threshold_met && !wait_expired {
-            return None;
+        // Checked before the quiet window: a new item resets `last_touched_ms`
+        // and would otherwise postpone this deadline for as long as turns arrive.
+        if !wait_expired {
+            if now_ms.saturating_sub(entry.last_touched_ms) < cfg.debounce_ms {
+                return None;
+            }
+            if entry.items.len() < cfg.batch_min.max(1) {
+                return None;
+            }
         }
         // `batch_max.max(1)`: defence-in-depth against a 0 cap (config loading
         // already rejects it) — a 0 would take nothing, drain nothing, and the
