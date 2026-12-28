@@ -1,252 +1,65 @@
+//! Snapshots: a revision whose `diffs_since_snapshot` is 0 and that has a `Snapshot` link holds
+//! the links of all entries since the previous snapshots, in chunk entries, and names those
+//! snapshots in `previous`. A snapshot costs what is new since them, not the whole perspective;
+//! a reader (`Workspace::collect_only_from_latest`) follows `previous` down to the first one.
 use hdk::prelude::*;
 use perspective_diff_sync_integrity::{
     LinkExpression, LinkTypes, PerspectiveDiffEntryReference, Snapshot,
 };
 
-use crate::errors::{SocialContextError, SocialContextResult};
+use crate::errors::SocialContextResult;
 use crate::link_adapter::chunked_diffs::{load_diff_from_entry, ChunkedDiffs};
+use crate::link_adapter::walk::History;
 use crate::retriever::HolochainRetreiver;
 use crate::utils::get_now;
-use crate::{Hash, CHUNK_SIZE};
+use crate::CHUNK_SIZE;
 
-struct SearchPosition {
-    hash: Hash,
-    is_unseen: bool,
+/// Whether `entry` is a revision that carries a snapshot this agent can see. A snapshot another
+/// agent wrote counts once its link reached this agent; before that the entry is an ordinary one
+/// and the walk goes on below it, which finds the snapshots before it.
+fn carries_snapshot(entry: &PerspectiveDiffEntryReference) -> SocialContextResult<bool> {
+    if entry.diffs_since_snapshot != 0 {
+        return Ok(false);
+    }
+    let query = LinkQuery::try_new(hash_entry(entry)?, LinkTypes::Snapshot)?
+        .tag_prefix(LinkTag::new("snapshot"));
+    Ok(!get_links(query, GetStrategy::Local)?.is_empty())
 }
 
+/// The snapshot for the revision `latest`: the links of every entry that no snapshot below
+/// `latest` holds, and the revisions that carry those snapshots.
 pub fn generate_snapshot(
     latest: HoloHash<holo_hash::hash_type::Action>,
 ) -> SocialContextResult<Snapshot> {
     debug!("===PerspectiveDiffSync.generate_snapshot(): Function start");
     let fn_start = get_now()?.time();
-    let mut search_position = SearchPosition {
-        hash: latest.clone(),
-        is_unseen: false,
-    };
-    let mut seen: HashSet<Hash> = HashSet::new();
-    let mut unseen_parents = vec![];
 
-    let mut all_additions = BTreeSet::new();
-    let mut all_removals = BTreeSet::new();
+    let (new_entries, previous) = History::<HolochainRetreiver>::new()
+        .since_bases(&latest, &mut |_, entry| carries_snapshot(entry))?;
 
-    loop {
-        let diff = get(search_position.hash.clone(), GetOptions::network())?
-            .ok_or(SocialContextError::InternalError(
-                "generate_snapshot(): Could not find entry while populating search",
-            ))?
-            .entry()
-            .to_app_option::<PerspectiveDiffEntryReference>()?
-            .ok_or(SocialContextError::InternalError(
-                "Expected element to contain app entry data",
-            ))?;
-        if diff.diffs_since_snapshot == 0 && search_position.hash != latest {
-            let now = get_now()?.time();
-            let query = LinkQuery::try_new(hash_entry(&diff)?, LinkTypes::Snapshot)?
-                .tag_prefix(LinkTag::new("snapshot"));
-            let mut snapshot_links = get_links(query, GetStrategy::Local)?;
-            let after = get_now()?.time();
-            debug!("===PerspectiveDiffSync.generate_snapshot() - Profiling: Took {} to get the snapshot links", (after - now).num_milliseconds());
-            if snapshot_links.len() == 0 {
-                debug!("===PerspectiveDiffSync.generate_snapshot() - ERROR: Did not find snapshot link where we expected to!");
-                let should_break = handle_parents(
-                    diff,
-                    &mut search_position,
-                    &mut seen,
-                    &mut unseen_parents,
-                    &mut all_additions,
-                    &mut all_removals,
-                )?;
-                if should_break {
-                    break;
-                }
-            } else {
-                let now = get_now()?.time();
-                //get snapshot and add elements to out
-                let snapshot = get(
-                    snapshot_links
-                        .remove(0)
-                        .target
-                        .into_entry_hash()
-                        .expect("Could not get entry_hash"),
-                    GetOptions::network(),
-                )?
-                .ok_or(SocialContextError::InternalError(
-                    "Could not find diff entry for given diff entry reference",
-                ))?
-                .entry()
-                .to_app_option::<Snapshot>()?
-                .ok_or(SocialContextError::InternalError(
-                    "Expected element to contain app entry data",
-                ))?;
-                let after = get_now()?.time();
-                debug!("===PerspectiveDiffSync.generate_snapshot() - Profiling: Took {} to get the snapshot entry", (after - now).num_milliseconds());
-
-                let diff = ChunkedDiffs::from_entries::<HolochainRetreiver>(snapshot.diff_chunks)?
-                    .into_aggregated_diff();
-                for addition in diff.additions.iter() {
-                    all_additions.insert(addition.clone());
-                }
-                for removal in diff.removals.iter() {
-                    all_removals.insert(removal.clone());
-                }
-                for hash in snapshot.included_diffs.iter() {
-                    seen.insert(hash.clone());
-                }
-                //Be careful with break here where there are still unseen parents
-                if unseen_parents.len() == 0 {
-                    // debug!("No more unseen parents within snapshot block");
-                    break;
-                } else {
-                    search_position = unseen_parents.remove(0);
-                }
-            };
-        } else {
-            let should_break = handle_parents(
-                diff,
-                &mut search_position,
-                &mut seen,
-                &mut unseen_parents,
-                &mut all_additions,
-                &mut all_removals,
-            )?;
-            if should_break {
-                break;
-            }
-        }
+    let mut additions: BTreeSet<LinkExpression> = BTreeSet::new();
+    let mut removals: BTreeSet<LinkExpression> = BTreeSet::new();
+    for (_, entry) in &new_entries {
+        let diff = load_diff_from_entry::<HolochainRetreiver>(entry)?;
+        additions.extend(diff.additions);
+        removals.extend(diff.removals);
     }
 
     let mut chunked_diffs = ChunkedDiffs::new(*CHUNK_SIZE);
-
-    chunked_diffs.add_additions(all_additions.into_iter().collect());
-    chunked_diffs.add_removals(all_removals.into_iter().collect());
+    chunked_diffs.add_additions(additions.into_iter().collect());
+    chunked_diffs.add_removals(removals.into_iter().collect());
 
     let snapshot = Snapshot {
         diff_chunks: chunked_diffs.into_entries::<HolochainRetreiver>()?,
-        included_diffs: seen.into_iter().collect(),
+        previous,
     };
 
     let fn_end = get_now()?.time();
-    debug!("===PerspectiveDiffSync.generate_snapshot() - Profiling: Took: {} to complete generate_snapshot function", (fn_end - fn_start).num_milliseconds());
+    debug!(
+        "===PerspectiveDiffSync.generate_snapshot() - Profiling: Took: {} to complete generate_snapshot function, {} entries, {} previous snapshots",
+        (fn_end - fn_start).num_milliseconds(),
+        new_entries.len(),
+        snapshot.previous.len()
+    );
     Ok(snapshot)
-}
-
-fn handle_parents(
-    diff: PerspectiveDiffEntryReference,
-    search_position: &mut SearchPosition,
-    seen: &mut HashSet<Hash>,
-    unseen_parents: &mut Vec<SearchPosition>,
-    all_additions: &mut BTreeSet<LinkExpression>,
-    all_removals: &mut BTreeSet<LinkExpression>,
-) -> SocialContextResult<bool> {
-    //Check if entry is already in graph
-    if !seen.contains(&search_position.hash) {
-        seen.insert(search_position.hash.clone());
-
-        // Load diff handling both inline and chunked storage
-        let loaded_diff = load_diff_from_entry::<HolochainRetreiver>(&diff)?;
-        for addition in loaded_diff.additions.iter() {
-            all_additions.insert(addition.clone());
-        }
-        for removal in loaded_diff.removals.iter() {
-            all_removals.insert(removal.clone());
-        }
-
-        if diff.parents.is_none() {
-            //No parents, we have reached the end of the chain
-            //Now move onto traversing unseen parents, or break if we dont have any other paths to search
-            if unseen_parents.len() == 0 {
-                // debug!("No more unseen items within parent block");
-                Ok(true)
-            } else {
-                // debug!("Moving onto unseen fork items within parent block");
-                *search_position = unseen_parents.remove(0);
-                Ok(false)
-            }
-        } else {
-            //Do the fork traversals
-            let mut parents = diff.parents.unwrap();
-            //Check if all parents have already been seen, if so then break or move onto next unseen parents
-            //TODO; we should use a seen set here versus array iter
-            if parents.iter().all(|val| seen.contains(val)) {
-                if unseen_parents.len() == 0 {
-                    // debug!("Parents of item seen and unseen 0");
-                    return Ok(true);
-                } else {
-                    // debug!("last moving onto unseen");
-                    *search_position = unseen_parents.remove(0);
-                    Ok(false)
-                }
-            } else {
-                *search_position = SearchPosition {
-                    hash: parents.remove(0),
-                    is_unseen: false,
-                };
-                // debug!("Appending parents to look up");
-                unseen_parents.append(
-                    &mut parents
-                        .into_iter()
-                        .map(|val| SearchPosition {
-                            hash: val,
-                            is_unseen: true,
-                        })
-                        .collect(),
-                );
-                Ok(false)
-            }
-        }
-    } else if search_position.is_unseen {
-        //The parent for this branch is already seen so likely already explored and we are part of the main branch
-        if unseen_parents.len() == 0 {
-            // debug!("No more unseen items within parent block");
-            Ok(true)
-        } else {
-            // debug!("Moving onto unseen fork items within parent block");
-            *search_position = unseen_parents.remove(0);
-            Ok(false)
-        }
-    } else {
-        if diff.parents.is_none() {
-            //No parents, we have reached the end of the chain
-            //Now move onto traversing unseen parents, or break if we dont have any other paths to search
-            if unseen_parents.len() == 0 {
-                // debug!("No more unseen items within parent block");
-                Ok(true)
-            } else {
-                // debug!("Moving onto unseen fork items within parent block");
-                *search_position = unseen_parents.remove(0);
-                Ok(false)
-            }
-        } else {
-            //Do the fork traversals
-            let mut parents = diff.parents.unwrap();
-            //Check if all parents have already been seen, if so then break or move onto next unseen parents
-            //TODO; we should use a seen set here versus array iter
-            if parents.iter().all(|val| seen.contains(val)) {
-                if unseen_parents.len() == 0 {
-                    // debug!("Parents of item seen and unseen 0");
-                    Ok(true)
-                } else {
-                    // debug!("last moving onto unseen");
-                    *search_position = unseen_parents.remove(0);
-                    Ok(false)
-                }
-            } else {
-                *search_position = SearchPosition {
-                    hash: parents.remove(0),
-                    is_unseen: false,
-                };
-                // debug!("Appending parents to look up");
-                unseen_parents.append(
-                    &mut parents
-                        .into_iter()
-                        .map(|val| SearchPosition {
-                            hash: val,
-                            is_unseen: true,
-                        })
-                        .collect(),
-                );
-                Ok(false)
-            }
-        }
-    }
 }
