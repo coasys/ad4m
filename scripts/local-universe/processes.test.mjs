@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { ensureNativeModule, ownsGroup, processStart, sameProcess, stopGroup } from './processes.mjs';
+import { bootTime, ensureNativeModule, sameBoot, ownsGroup, processStart, sameProcess, stopGroup } from './processes.mjs';
 
 /** A folder with a module `name` whose code is `code`. */
 function withModule(name, code, run) {
@@ -70,10 +70,19 @@ test('sameProcess: only the process with the recorded start time is ours', () =>
 
 test('ownsGroup: a live leader needs its start time, a gone leader leaves the group ours while it has members', () => {
   const start = 'Mon Dec 28 10:00:00 2026';
-  assert.equal(ownsGroup(start, { leaderStart: start, groupAlive: true }), true);
-  assert.equal(ownsGroup(start, { leaderStart: 'Tue Dec 29 09:00:00 2026', groupAlive: true }), false, 'a reused pid');
-  assert.equal(ownsGroup(start, { leaderStart: null, groupAlive: true }), true, 'leader died, members live');
-  assert.equal(ownsGroup(start, { leaderStart: null, groupAlive: false }), false, 'everything is gone');
+  const now = { sameBoot: true };
+  assert.equal(ownsGroup(start, { ...now, leaderStart: start, groupAlive: true }), true);
+  assert.equal(ownsGroup(start, { ...now, leaderStart: 'Tue Dec 29 09:00:00 2026', groupAlive: true }), false, 'a reused pid');
+  assert.equal(ownsGroup(start, { ...now, leaderStart: null, groupAlive: true }), true, 'leader died, members live');
+  assert.equal(ownsGroup(start, { ...now, leaderStart: null, groupAlive: false }), false, 'everything is gone');
+  assert.equal(ownsGroup(start, { sameBoot: false, leaderStart: null, groupAlive: true }), false, 'a group of a later boot');
+});
+
+test('sameBoot: two readings of one boot match, another boot or a missing reading does not', () => {
+  assert.equal(sameBoot(bootTime(), bootTime()), true);
+  assert.equal(sameBoot(1_000_000, 1_000_030), true);
+  assert.equal(sameBoot(1_000_000, 1_000_600), false);
+  assert.equal(sameBoot(undefined, bootTime()), false);
 });
 
 test('processStart reads this process and nothing for a pid that does not exist', () => {

@@ -120,7 +120,7 @@ The identity needs `AD4M_EXECUTOR` and `AD4M_CUSTODY` (or `AD4M_TARGET_DIR`, or 
 `pnpm local:test` runs the unit tests (no network, no sibling checkout).
 
 CI runs `--captcha off,local --api-only` in `integration-tests-local-universe` and the unit tests in `deploy-scripts`.
-The job checks out the public `coasys/identity-services` at the commit pinned in `IDENTITY_SERVICES_SHA` (a `dev` commit; move it in the job when `dev` has a newer one that passes) into `.ci/identity-services` of its own working folder, passes it with `--identity-services`, and passes `--no-hosting-index`, because
+The job checks out the public `coasys/identity-services` at the commit in `.circleci/identity-services.ref` (a `dev` commit; write a newer one there when it passes the job) into `.ci/identity-services` of its own working folder, passes it with `--identity-services`, and passes `--no-hosting-index`, because
 `adam-executor-index` is private. A job with a read token for that repository clones it beside this one and drops the flag.
 
 ## Use as a module

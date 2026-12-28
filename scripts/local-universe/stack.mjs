@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { alive, ensureNativeModule, freePort, groupAlive, healthy, isListening, isPortFree, ownsGroup, portOwner, processStart, sleep, spawnService, stopGroup, until } from './processes.mjs';
+import { alive, bootTime, ensureNativeModule, freePort, groupAlive, healthy, isListening, isPortFree, ownsGroup, portOwner, processStart, sameBoot, sleep, spawnService, stopGroup, until } from './processes.mjs';
 import { rpcCall } from './rpc.mjs';
 import { ROOT, readLocalUniverse } from './universe.mjs';
 
@@ -161,6 +161,7 @@ async function launch(ctx, name, { port, started, health, tcp = false, extra = {
     pid: started.pid,
     pgid: started.pgid,
     startTime: processStart(started.pid),
+    bootTime: bootTime(),
     log: started.log,
     health: { url: health, tcp },
     exited: started.exited,
@@ -682,8 +683,8 @@ function envFileText(store) {
 
 /** The serializable part of a service (no function, no secret). */
 function publicRecord(service) {
-  const { name, url: serviceUrl, port, pid, pgid, startTime, log, health } = service;
-  return { name, url: serviceUrl, port, pid, pgid, startTime, log, health, ...(service.emailPage ? { emailPage: service.emailPage } : {}) };
+  const { name, url: serviceUrl, port, pid, pgid, startTime, bootTime: booted, log, health } = service;
+  return { name, url: serviceUrl, port, pid, pgid, startTime, bootTime: booted, log, health, ...(service.emailPage ? { emailPage: service.emailPage } : {}) };
 }
 
 /** Writes the state file from the running services. */
@@ -820,7 +821,11 @@ export function isRunning(state) {
  * time its group number may belong to another program, which must not be signalled.
  */
 function isOurs(service) {
-  return ownsGroup(service.startTime, { leaderStart: processStart(service.pid), groupAlive: groupAlive(service.pgid) });
+  return ownsGroup(service.startTime, {
+    leaderStart: processStart(service.pid),
+    groupAlive: groupAlive(service.pgid),
+    sameBoot: sameBoot(service.bootTime, bootTime()),
+  });
 }
 
 /** Stops every service of `state` (reverse start order), then checks that their ports are free. Returns the ports still held. */

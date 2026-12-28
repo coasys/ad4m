@@ -2,6 +2,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { closeSync, mkdirSync, openSync } from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -143,12 +144,22 @@ export function sameProcess(recordedStart, currentStart) {
   return Boolean(currentStart) && recordedStart === currentStart;
 }
 
+/** When this computer booted, in whole seconds since the epoch (it moves by a second or so between reads). */
+export function bootTime() {
+  return Math.round(Date.now() / 1000 - os.uptime());
+}
+
+/** Whether two `bootTime()` readings name one boot. */
+export const sameBoot = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) < 60;
+
 /**
- * Whether a saved service record still names a process group of ours. A live leader is ours only with the recorded
- * start time. A gone leader leaves the group ours while it has members: the kernel does not reuse a pid as a group id
- * while that group exists. `leaderStart` is `processStart(pid)`, `groupAlive` is `groupAlive(pgid)`.
+ * Whether a saved service record still names a process group of ours. Nothing of an earlier boot is ours. A live
+ * leader is ours only with the recorded start time. A gone leader leaves the group ours while it has members: within
+ * one boot the kernel does not reuse a pid as a group id while that group exists. `leaderStart` is
+ * `processStart(pid)`, `groupAlive` is `groupAlive(pgid)`, `sameBoot` compares `bootTime()` with the record's.
  */
-export function ownsGroup(recordedStart, { leaderStart, groupAlive: members }) {
+export function ownsGroup(recordedStart, { leaderStart, groupAlive: members, sameBoot }) {
+  if (!sameBoot) return false;
   return leaderStart ? sameProcess(recordedStart, leaderStart) : Boolean(members);
 }
 
