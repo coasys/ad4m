@@ -154,6 +154,11 @@ async fn neighbourhood_perspective(fake: &Arc<FakeLanguage>) -> PerspectiveInsta
         },
         None,
     );
+    // The agent that writes the test's links is the executor's own.
+    perspective
+        .persisted
+        .update(|h| h.owners = Some(vec!["did:key:alice".to_string()]))
+        .await;
     let fake = fake.clone();
     *perspective.link_language.write().await = Some(Language::with_test_commit(
         "fake-link-language".to_string(),
@@ -2489,4 +2494,141 @@ async fn the_store_copy_of_a_link_matches_the_remote_s_exact_strings() {
 
     assert_eq!(asked.lock().unwrap().len(), 3, "every copy is asked about");
     assert_eq!(fake.attempts(), 0, "{:?}", fake.committed());
+}
+
+/// Store a Shared link of `author` to `target`, written at `timestamp`.
+fn store_shared_written(
+    perspective: &PerspectiveInstance,
+    author: &str,
+    target: &str,
+    timestamp: chrono::DateTime<chrono::Utc>,
+) {
+    perspective
+        .sparql_store
+        .add_link(&LinkExpression {
+            timestamp: timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            status: Some(LinkStatus::Shared),
+            ..link(author, target)
+        })
+        .unwrap();
+}
+
+/// The first pass asks about every local shared link, the next only about the
+/// ones written since the first pass started: the ask costs the writes since
+/// the last pass, not the neighbourhood.
+#[tokio::test(start_paused = true)]
+async fn the_second_fallback_pass_asks_only_links_written_since_the_first_started() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let old = store_many_shared(&perspective, "old", 50);
+    let remote = MissingRemote::holding(old);
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(perspective.ensure_public_links_are_shared().await);
+    assert_eq!(remote.ask_sizes(), vec![50], "the first pass asks all");
+
+    for i in 0..3 {
+        store_shared_written(
+            &perspective,
+            "did:key:alice",
+            &format!("new{i}"),
+            chrono::Utc::now(),
+        );
+    }
+    let asks_before = remote.asks.lock().unwrap().len();
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    let mut asks = remote.asks.lock().unwrap()[asks_before..].to_vec();
+    asks.iter_mut().for_each(|ask| ask.sort());
+    assert_eq!(
+        asks,
+        vec![
+            vec!["new0".to_string(), "new1".to_string(), "new2".to_string()],
+            vec!["new0".to_string(), "new1".to_string(), "new2".to_string()],
+        ],
+        "the second pass asks only about the new links, whatever the neighbourhood holds"
+    );
+}
+
+/// A link another agent wrote is the room's, not this executor's commit's: it
+/// is not asked about, in the first pass or after.
+#[tokio::test(start_paused = true)]
+async fn the_fallback_pass_does_not_ask_about_links_other_agents_wrote() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_shared(&perspective, "mine");
+    store_shared_written(&perspective, "did:key:bob", "theirs", chrono::Utc::now());
+    let remote = MissingRemote::holding(vec![link("did:key:alice", "mine")]);
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    assert!(remote.asked("mine"));
+    assert!(!remote.asked("theirs"));
+    assert_eq!(fake.attempts(), 0, "{:?}", fake.committed());
+}
+
+/// A pass that fails does not move the watermark: the next one asks again
+/// about the links the failed one covered.
+#[tokio::test(start_paused = true)]
+async fn a_failed_fallback_pass_does_not_move_the_watermark() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_many_shared(&perspective, "old", 5);
+    let remote = Arc::new(MissingRemote {
+        null_at: Some(0),
+        ..Default::default()
+    });
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(!perspective.ensure_public_links_are_shared().await);
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    assert_eq!(
+        remote.ask_sizes(),
+        vec![5, 5, 5],
+        "the null answer, then the whole set again"
+    );
+}
+
+/// An import brings links with timestamps older than the watermark: the next
+/// pass asks about all the local links again.
+#[tokio::test(start_paused = true)]
+async fn a_forgotten_watermark_asks_about_every_local_link_again() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_many_shared(&perspective, "old", 4);
+    let remote = MissingRemote::holding(vec![]);
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+    assert!(perspective.ensure_public_links_are_shared().await);
+    let asks_before = remote.asks.lock().unwrap().len();
+
+    perspective.forget_fallback_watermark();
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    assert_eq!(remote.ask_sizes()[asks_before..], [4, 4]);
+}
+
+/// A language without `perspectiveSyncMissing` is compared with its render,
+/// every Shared link, whatever the watermark.
+#[tokio::test(start_paused = true)]
+async fn a_language_without_missing_is_compared_with_its_whole_render_every_pass() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_shared(&perspective, "kept");
+    *perspective.link_language.write().await = Some(rendering_language(
+        &fake,
+        vec![link("did:key:alice", "kept")],
+    ));
+    assert!(perspective.ensure_public_links_are_shared().await);
+    assert!(fake.committed().is_empty());
+
+    // A link with an old timestamp, and one by another agent, both missing from the render.
+    store_shared(&perspective, "old-missing");
+    store_shared_written(&perspective, "did:key:bob", "theirs", chrono::Utc::now());
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    let mut committed = fake.committed();
+    committed.sort();
+    assert_eq!(committed, vec!["+old-missing", "+theirs"]);
 }

@@ -261,3 +261,44 @@ Limits. Numbers are from one conductor, counting the links a snapshot writes, no
 run, where the write was 120k links and the commit 29 s; not re-measured there. A long perspective
 has one snapshot per 100 entries, and `render` reads each. No compaction exists; if that count
 grows too large, compaction can fold `previous` snapshots into one without changing the form.
+
+## Fallback sync cost
+
+Evidence (two-executor run, 200 members with 40 active): every 300 s the executor's fallback sync
+(`ensure_public_links_are_shared`) checked that the link language held each local shared link.
+p-diff-sync has no `perspectiveSyncMissing`, so the pass called `render()`, the whole perspective,
+in the language's one JS isolate: about 50 to 65 us per link, 7 to 11 s at 150k to 220k links,
+18 to 33 s at 275k to 395k. Every sync and commit waited behind it (queue waits up to 31 s), and at
+about 120k links one `render()` hit the isolate's 1 GiB heap and the language stopped.
+
+Cause. The fallback exists to catch the local shared links a commit missed. A link this
+executor's agents wrote went through this executor's own cell, so the room holds it if and only if
+that cell's source chain holds a diff entry with it. Asking the room about every link of the
+neighbourhood answers a question the fallback does not have.
+
+Choice.
+
+- p-diff-sync implements `perspectiveSyncMissing(links)`, backed by the zome extern
+  `missing(links)`. It reads the cell's own `PerspectiveDiffEntryReference` entries (a chunked
+  commit writes its chunks as entries of the same chain, each with its part inline) back from the
+  chain head, in windows of sequence numbers that double until one holds an entry older than the
+  oldest asked timestamp (less 5 minutes), and returns the asked links no entry holds as additions.
+  The cost follows the time the asked links span, not the length of the chain. A link removed
+  later still counts as held (the question is whether it was committed); entries of other agents
+  are not on this chain, so links they carry are never reported as held, and are never asked.
+  It answers null when the zome call fails.
+- The executor asks (batches of `MISSING_BATCH`) only about the Shared links its own agents
+  wrote (the author is an owner of the perspective, `event_recipients`) with a timestamp from 120 s
+  before the start of the last successful pass (the watermark; the first pass after a start: all of
+  them). The watermark is in memory; an import, which adds links with older timestamps, clears it.
+  A language without the capability still compares the whole `render()`.
+
+Cost. A pass asks about the local writes since the previous pass, so its ask is bounded by the
+write rate times 300 s plus the overlap, and the zome reads the chain entries of that span. With
+no writes since the last pass it asks only about the links of the overlap, and `render()` is not called.
+
+Limits. A link written before the watermark whose commit was then lost without queueing is not
+asked again until a restart or an import. The link's timestamp is taken before its commit, so
+the zome's window (the oldest asked timestamp less 5 minutes) covers the entry; clocks that differ
+by more than that hide it. A link of a foreign author that an import put in the store is no
+longer pushed by the fallback (the old pass sent every shared link the room lacked).

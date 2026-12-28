@@ -22,6 +22,7 @@ import {
 } from "@coasys/ad4m-ldk";
 import { getOnlineAgents, singleFlight } from "./online-agents.ts";
 import { refreshedKey, isScribe as isLowestKey } from "./election.ts";
+import { missingLinks, prepareLink } from "./missing.ts";
 
 // =============================================================================
 // Module-level state
@@ -225,14 +226,6 @@ revisions: ${[...revisions].join(', ') || '(none)'}
 ==========`;
 }
 
-function prepareLink(link: any): object {
-    const data = { ...link.data };
-    for (const key of ['source', 'target', 'predicate'] as const) {
-        if (data[key] === "") data[key] = null;
-    }
-    return { ...link, data };
-}
-
 function sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -288,6 +281,13 @@ const language = defineLanguage({
 
         currentRevision() {
             return myRevision;
+        },
+
+        /** The links among `links` this cell never committed; null when unknown (`missing.ts`). */
+        async missing(links: any[]) {
+            return missingLinks(links, (prepared) =>
+                holochainCall(dnaRole, zomeName, "missing", prepared),
+            );
         },
     },
 
@@ -418,6 +418,7 @@ export const {
     perspectiveSyncSync,
     perspectiveSyncRender,
     perspectiveSyncCurrentRevision,
+    perspectiveSyncMissing,
     perspectiveCommit,
     peersRemote,
     peersSetLocal,
