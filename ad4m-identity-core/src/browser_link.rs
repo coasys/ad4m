@@ -117,20 +117,18 @@ impl BrowserLink {
         rng: &mut R,
     ) -> Result<(BrowserLink, Requests), Failure> {
         let device = DeviceString::parse_link(text)?;
-        match (expects, device.kind) {
-            (ShownBy::SignIn, ShownBy::Device) => {
-                return Err(refused(
+        if device.kind != expects {
+            let (reason, detail) = match expects {
+                ShownBy::SignIn => (
                     "NotASignIn",
                     "that code is an app's: the person was asked about a browser",
-                ))
-            }
-            (ShownBy::Device, ShownBy::SignIn) => {
-                return Err(refused(
+                ),
+                ShownBy::Device => (
                     "NotAnApp",
                     "that code is a browser's: the person was asked about an app",
-                ))
-            }
-            (ShownBy::SignIn, ShownBy::SignIn) | (ShownBy::Device, ShownBy::Device) => {}
+                ),
+            };
+            return Err(refused(reason, detail));
         }
         if now >= device.exp {
             return Err(refused("Expired", "the code on the other screen expired"));
