@@ -86,6 +86,8 @@ JOB=feed-scale
 
 WE_DIR="$WORK/we"
 EXECUTOR="$WORK/ad4m-executor"
+IDENTITY_STORE="$WORK/identity-store"
+HOLDER="$WORK/holder"
 DATA="$WORK/tmp"
 RESULTS="$ARTIFACTS/results.json"
 # The same run's metrics alone, as scripts/perf/record reads them ({"metrics": [...]}).
@@ -221,7 +223,10 @@ regex_quote() { printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g'; }
 # whole program name (`@we/e2e` starts it by that path), so a sibling binary with a longer name
 # survives. Then the data dir goes.
 cmd_cleanup() {
-    pkill -u "$(id -u)" -f "^$(regex_quote "$EXECUTOR")( |\$)" 2>/dev/null || true
+    local program
+    for program in "$EXECUTOR" "$IDENTITY_STORE" "$HOLDER"; do
+        pkill -u "$(id -u)" -f "^$(regex_quote "$program")( |\$)" 2>/dev/null || true
+    done
     pkill -u "$(id -u)" -f "$(regex_quote "$DATA/")" 2>/dev/null || true
     empty_data
 }
@@ -297,6 +302,8 @@ cmd_test() {
     trap 'exit 130' INT
     TMPDIR="$DATA" \
     AD4M_EXECUTOR="$EXECUTOR" \
+    AD4M_IDENTITY_STORE="$IDENTITY_STORE" \
+    AD4M_HOLDER="$HOLDER" \
     FEED_SCALE_MESSAGES="$MESSAGES" \
     FEED_SCALE_ARTIFACTS="$ARTIFACTS" \
         setsid -w timeout --kill-after=30 "$TEST_TIMEOUT" bash -c '

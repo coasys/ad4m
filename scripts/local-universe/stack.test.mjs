@@ -1,0 +1,216 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, executorLaunch, linkServerArgs, localCaptcha, readState, reservedPorts, stopFromState } from './stack.mjs';
+
+test('captchaMode: the default is the self-hosted captcha', () => {
+  assert.equal(captchaMode(undefined), 'local');
+  assert.equal(captchaMode(true), 'local');
+  assert.equal(captchaMode(false), 'off');
+  for (const mode of CAPTCHA_MODES) assert.equal(captchaMode(mode), mode);
+  assert.throws(() => captchaMode('recaptcha'), /captcha/i);
+});
+
+test('every service has a place in the start order once', () => {
+  assert.equal(new Set(SERVICE_ORDER).size, SERVICE_ORDER.length);
+  assert.ok(SERVICE_ORDER.includes('mail'));
+});
+
+test('createContext: a port option moves a port, the rest come from universes.json', () => {
+  const services = mkdtempSync(path.join(tmpdir(), 'local-universe-services-'));
+  writeFileSync(path.join(services, 'wrangler.toml'), '');
+  const options = { stateDir: tmpdir(), identityServices: services, skip: ['hosting-index'] };
+  const fixed = createContext(options);
+  assert.equal(fixed.ports['web-app'], fixed.universe['web-app'].port);
+  const moved = createContext({ ...options, ports: { 'web-app': 4100, store: 4101 } });
+  assert.equal(moved.ports['web-app'], 4100);
+  assert.equal(moved.ports.store, 4101);
+  assert.equal(moved.ports.gateway, fixed.ports.gateway);
+  rmSync(services, { recursive: true, force: true });
+});
+
+test('localCaptcha binds the token request to the nonce and the did', async () => {
+  const http = await import('node:http');
+  let received;
+  const server = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (c) => (body += c));
+    request.on('end', () => {
+      received = { url: request.url, body: JSON.parse(body) };
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ token: 'tok', expiresAt: 1 }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { token, nonce } = await localCaptcha(`http://127.0.0.1:${server.address().port}`, 'did:key:z6Mk');
+    const { createHash } = await import('node:crypto');
+    assert.equal(token, 'tok');
+    assert.equal(received.url, '/api/captcha/local/token');
+    assert.equal(received.body.binding, createHash('sha256').update(`coasys:captcha:v1\n${nonce}\ndid:key:z6Mk`).digest('base64url'));
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('startGateway retries once with the newest compatibility date its wrangler knows', async () => {
+  const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { freePort, stopGroup } = await import('./processes.mjs');
+  const { startGateway } = await import('./stack.mjs');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'local-universe-gateway-'));
+  const checkout = path.join(dir, 'identity-services');
+  const calls = path.join(dir, 'calls');
+  mkdirSync(path.join(checkout, 'node_modules', '.bin'), { recursive: true });
+  // A wrangler that refuses the date of wrangler.toml, and serves when it is given a date.
+  const wrangler = path.join(checkout, 'node_modules', '.bin', 'wrangler');
+  writeFileSync(
+    wrangler,
+    `#!${process.execPath}\n` +
+      `const args = process.argv.slice(2);\n` +
+      `require('node:fs').appendFileSync(${JSON.stringify(calls)}, args.join(' ') + '\\n');\n` +
+      `if (!args.includes('--compatibility-date')) { console.log('This Worker requires compatibility date "2026-12-01", but the newest date supported by this server binary is "2026-11-26".'); process.exit(1); }\n` +
+      `require('node:http').createServer((q, r) => r.end('ok')).listen(Number(args[args.indexOf('--port') + 1]), '127.0.0.1');\n`,
+  );
+  chmodSync(wrangler, 0o755);
+  const port = await freePort();
+  const lines = [];
+  const ctx = { root: dir, stateDir: path.join(dir, 'state'), checkouts: { 'identity-services': checkout }, ports: { gateway: port }, running: {}, skip: new Set(), log: (line) => lines.push(line) };
+  let service;
+  try {
+    service = await startGateway(ctx);
+    assert.equal(service.port, port);
+    const started = readFileSync(calls, 'utf8').trim().split('\n');
+    assert.equal(started.length, 2);
+    assert.ok(!started[0].includes('--compatibility-date'));
+    assert.ok(started[1].endsWith('--compatibility-date 2026-11-26'));
+    assert.ok(lines.some((line) => line.includes('2026-11-26')));
+  } finally {
+    if (service) await stopGroup(service.pgid);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readState: a missing record is null, an unreadable one is an error', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'local-universe-state-'));
+  try {
+    assert.equal(readState(dir), null);
+    writeFileSync(path.join(dir, 'universe.json'), '{ not json');
+    assert.throws(() => readState(dir), /not valid JSON/);
+    writeFileSync(path.join(dir, 'universe.json'), '{"services":[]}');
+    assert.deepEqual(readState(dir), { services: [] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stopFromState stops a group whose leader exited while a child of it lives', async () => {
+  const { alive, bootTime, groupAlive, processStart, sleep, spawnService } = await import('./processes.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'local-universe-orphan-'));
+  // The leader starts a child in its group, then exits: the way a wrapper (wrangler) dies with its `workerd` alive.
+  const started = spawnService({ command: 'sh', args: ['-c', 'sleep 60 & sleep 0.5; exit 0'], log: path.join(dir, 'log') });
+  const record = { name: 'mail', port: 1, pid: started.pid, pgid: started.pgid, startTime: processStart(started.pid), bootTime: bootTime() };
+  try {
+    assert.ok(record.startTime);
+    for (let i = 0; i < 50 && alive(started.pid); i++) await sleep(100);
+    assert.ok(!alive(started.pid), 'the leader exited');
+    assert.ok(groupAlive(started.pgid), 'its child lives on in the group');
+    await stopFromState({ stateDir: dir, services: [record] });
+    assert.ok(!groupAlive(started.pgid), 'down stopped the child');
+  } finally {
+    if (groupAlive(started.pgid)) process.kill(-started.pgid, 'SIGKILL');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stopFromState keeps the state record while a recorded port is still held', async () => {
+  const { existsSync } = await import('node:fs');
+  const net = await import('node:net');
+  const dir = mkdtempSync(path.join(tmpdir(), 'local-universe-held-'));
+  const server = net.createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const record = { name: 'mail', port, pid: 2 ** 22 + 99, pgid: 2 ** 22 + 99, startTime: 'x' };
+    writeFileSync(path.join(dir, 'universe.json'), JSON.stringify({ stateDir: dir, services: [record] }));
+    const held = await stopFromState({ stateDir: dir, services: [record] });
+    assert.deepEqual(held.map((h) => h.port), [port]);
+    assert.ok(existsSync(path.join(dir, 'universe.json')), 'the record stays');
+    await new Promise((resolve) => server.close(resolve));
+    assert.deepEqual(await stopFromState({ stateDir: dir, services: [record] }), []);
+    assert.ok(!existsSync(path.join(dir, 'universe.json')), 'the record goes once the ports are free');
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const launchOptions = {
+  data: '/state/executor/data', port: 12345, origin: 'http://127.0.0.1:12345', holochain: false, multiUser: false,
+  adminCredential: 'admin-secret', storageSecretFile: '/state/executor/storage-secret', store: { url: 'http://127.0.0.1:8080', key: 'store-key' },
+};
+
+/** The environment the executor gets: the process environment with the launcher's settings over it (`spawnService`), `undefined` removes a variable. */
+const effectiveEnv = (given, env) => Object.fromEntries(Object.entries({ ...given, ...env }).filter(([, value]) => value !== undefined));
+const flagValue = (args, flag) => args[args.indexOf(flag) + 1];
+
+test('executorLaunch: the executor binds loopback for its API and its SFU, on the universe local', () => {
+  const { args } = executorLaunch(launchOptions);
+  assert.equal(args[0], 'run');
+  assert.equal(flagValue(args, '--universe'), 'local');
+  assert.equal(flagValue(args, '--port'), '12345');
+  assert.equal(flagValue(args, '--public-origin'), 'http://127.0.0.1:12345');
+  assert.equal(flagValue(args, '--run-holochain'), 'false');
+  assert.equal(flagValue(args, '--localhost'), 'true');
+  assert.equal(flagValue(args, '--sfu-bind-addr'), '127.0.0.1');
+  assert.ok(!args.includes('--enable-multi-user'));
+  assert.equal(flagValue(executorLaunch({ ...launchOptions, multiUser: true }).args, '--enable-multi-user'), 'true');
+});
+
+test('executorLaunch: the admin credential is the only one, whatever the process environment holds', () => {
+  const given = { AD4M_LOCALHOST: 'false', AD4M_ADMIN_CREDENTIAL_FILE: '/home/someone/credential', AD4M_ADMIN_CREDENTIAL: 'inherited', AD4M_SFU_BIND_ADDR: '0.0.0.0', PATH: '/usr/bin' };
+  const { args, env } = executorLaunch(launchOptions);
+  const effective = effectiveEnv(given, env);
+  assert.equal(effective.AD4M_ADMIN_CREDENTIAL, 'admin-secret');
+  assert.ok(!('AD4M_ADMIN_CREDENTIAL_FILE' in effective));
+  assert.equal(effective.PATH, '/usr/bin');
+  // A flag beats the environment variable of its setting, so the loopback flags hold against AD4M_LOCALHOST=false.
+  assert.equal(flagValue(args, '--localhost'), 'true');
+  assert.equal(flagValue(args, '--sfu-bind-addr'), '127.0.0.1');
+  assert.equal(effective.AD4M_STORAGE_SECRET_FILE, '/state/executor/storage-secret');
+  assert.equal(effective.AD4M_IDENTITY_STORE_URL, 'http://127.0.0.1:8080');
+  assert.equal(effective.AD4M_IDENTITY_STORE_KEYS, 'store-key');
+  assert.ok(!('AD4M_CUSTODY_CHANNEL' in effective));
+  assert.equal(effectiveEnv(given, executorLaunch({ ...launchOptions, custodyCredential: 'c' }).env).AD4M_CUSTODY_CHANNEL, 'true');
+});
+
+test('linkServerArgs: loopback only, and every agent that proves its key is admitted', () => {
+  const args = linkServerArgs({ entry: '/x/dist/index.js', port: 3456, dir: '/state/link-server' });
+  assert.equal(args[0], '/x/dist/index.js');
+  assert.equal(flagValue(args, '--host'), '127.0.0.1');
+  assert.equal(flagValue(args, '--port'), '3456');
+  assert.equal(flagValue(args, '--data'), '/state/link-server');
+  assert.ok(args.includes('--auto-admit'));
+});
+
+test('reservedPorts: every planned port and the executor port, so the Worker and its inspector take none of them', async () => {
+  const { freePort } = await import('./processes.mjs');
+  const services = mkdtempSync(path.join(tmpdir(), 'local-universe-services-'));
+  writeFileSync(path.join(services, 'wrangler.toml'), '');
+  const ctx = createContext({ stateDir: tmpdir(), identityServices: services, skip: ['hosting-index'], executorPort: 4242, ports: { store: 4101, 'services-worker': 4102 } });
+  rmSync(services, { recursive: true, force: true });
+  const taken = reservedPorts(ctx);
+  for (const port of Object.values(ctx.ports).filter(Number.isInteger)) assert.ok(taken.has(port), `port ${port}`);
+  assert.ok(taken.has(4242));
+  assert.ok(taken.has(4101));
+  const before = taken.size;
+  const inspector = await freePort(taken);
+  assert.ok(!Object.values(ctx.ports).includes(inspector) && inspector !== 4242);
+  assert.equal(taken.size, before + 1);
+});

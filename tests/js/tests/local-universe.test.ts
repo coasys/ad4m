@@ -78,8 +78,21 @@ describe("The local universe", () => {
         }
     });
 
-    it("makes a community from the seed's link language with no store set up", async () => {
-        const [linkLanguage] = seed.knownLinkLanguages;
+    it("lists the server link language first, with the template parameters WE fills for a server", async () => {
+        const [serverLinkLanguage, plainLinkLanguage] = seed.knownLinkLanguages;
+        const templates = await admin.runtime.knownLinkLanguageTemplates();
+        const byAddress = new Map(templates.map((t) => [t.address, t]));
+        expect([...byAddress.keys()]).to.have.members([serverLinkLanguage, plainLinkLanguage]);
+        expect(byAddress.get(serverLinkLanguage)!.possibleTemplateParams).to.have.members(["SERVER_URL", "UID"]);
+        expect(byAddress.get(plainLinkLanguage)!.possibleTemplateParams).to.not.include("SERVER_URL");
+        // The template is the seed's language built for the local link server, and a copy has its own address.
+        const copy = await admin.languages.applyTemplateAndPublish(
+            serverLinkLanguage, JSON.stringify({ SERVER_URL: seed.linkServer, UID: "local-universe-server-copy" }));
+        expect(copy.address).to.not.equal(serverLinkLanguage);
+    });
+
+    it("makes a community from the plain link language, which keeps its links in this executor, with no store set up", async () => {
+        const [, linkLanguage] = seed.knownLinkLanguages;
         const templated = await admin.languages.applyTemplateAndPublish(
             linkLanguage, JSON.stringify({ uid: "local-universe-community", name: "local community" }));
         expect(templated.address).to.not.equal(linkLanguage);

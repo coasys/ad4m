@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-275 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 55, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 24.
+280 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 60, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 26.
 
 | Method | Guard |
 |---|---|
@@ -302,8 +302,13 @@ the guard checked:
 | `host.tenants` | `Operator` |
 | `host.usage` | `Cap(runtime.hosting:READ)` |
 | `hosting.info` | `Cap(runtime.hosting:READ)` |
+| `hosting.payoutConfig` | `Operator` |
+| `hosting.payoutLog` | `Operator` |
+| `hosting.payoutNow` | `Operator`, local only |
+| `hosting.payoutStatus` | `Operator` |
 | `hosting.requestPayment` | `Cap(runtime.hosting:UPDATE)` |
 | `hosting.setHotWallet` | `Cap(agent:UPDATE)` |
+| `hosting.setPayoutConfig` | `Operator`, local only |
 | `hosting.wallet` | `Executor(runtime.hosting:READ)` |
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
 | `identity.acceptJoin` | `Operator`, local only |
