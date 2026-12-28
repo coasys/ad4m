@@ -722,7 +722,15 @@ async fn reset_with(
         remove_alliance_app(&hc).await?;
         *installed = false;
         *ALLIANCE_DNA_HASH.write().await = None;
+        // The outgoing key: a pow solve still running for it belongs to the
+        // wallet being reset.
+        let old_key = crate::db_backend::db_backend()
+            .get_setting("unyt_agent_key")
+            .unwrap_or(None);
         reset_settings_with(write_settings, &key)?;
+        if let Some(old_key) = old_key {
+            let _ = crate::unyt_pow::solvers().cancel(&old_key);
+        }
         clear_install_error();
         Ok(key)
     })
@@ -4110,6 +4118,63 @@ mod tests {
                 "{name} unchanged"
             );
         }
+    }
+
+    /// A wallet reset swaps the Unyt agent key; a proof-of-work solve the
+    /// outgoing key still runs is stopped, not left hashing for a wallet that
+    /// no longer exists.
+    #[tokio::test]
+    async fn reset_cancels_the_old_keys_pow_run() {
+        use holochain::prelude::AgentPubKey;
+
+        let _restore_db = DbRestore(Ad4mDb::global_instance().lock().unwrap().take());
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        crate::db_backend::db_backend()
+            .set_setting("unyt_agent_key", "uhCAkOldPowKey")
+            .unwrap();
+        // A solve for the outgoing key is underway (it never finishes on its own).
+        crate::unyt_pow::solvers()
+            .start(
+                "uhCAkOldPowKey",
+                crate::unyt_pow::UnytPowChallenge {
+                    algorithm: crate::unyt_pow::POW_ALGORITHM.into(),
+                    challenge: "reset-pow-ch".into(),
+                    subject: "index-account:h".into(),
+                    agent_key: "uhCAkOldPowKey".into(),
+                    difficulty: crate::unyt_pow::MAX_POW_DIFFICULTY,
+                    solutions: 1,
+                    memory_kib: 8,
+                    passes: 1,
+                    expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                },
+            )
+            .unwrap();
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let actor = tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                match envelope.request {
+                    HolochainServiceRequest::NewSignKeypair(response) => {
+                        let _ = response.send(HolochainServiceResponse::NewSignKeypair(Ok(
+                            AgentPubKey::from_raw_32(vec![7; 32]),
+                        )));
+                    }
+                    HolochainServiceRequest::GetAppInfo(_, response) => {
+                        let _ = response.send(HolochainServiceResponse::GetAppInfo(Ok(None)));
+                    }
+                    request => panic!("unexpected reset request {}", request.name()),
+                }
+            }
+        });
+        reset().await.unwrap();
+        restore_conductor(running, was_installed).await;
+        actor.await.unwrap();
+        assert_eq!(
+            crate::unyt_pow::solvers()
+                .status("uhCAkOldPowKey")
+                .unwrap()
+                .state,
+            crate::unyt_pow::UnytPowState::Cancelled
+        );
     }
 
     /// Puts the real conductor back after a mock-conductor test.
