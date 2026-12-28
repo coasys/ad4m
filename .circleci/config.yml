@@ -1727,9 +1727,6 @@ jobs:
               cargo build --release -p ad4m-custody --bin ad4m-custody --features ad4m-client/vendored
           no_output_timeout: 30m
       - run:
-          name: Local universe unit tests
-          command: pnpm run local:test
-      - run:
           name: Local universe end to end (identity with the email check, the local captcha, down)
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
@@ -2643,8 +2640,9 @@ jobs:
           command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs scripts/we-build-info.test.cjs
       - run:
           # The local universe launcher's pure parts: arguments, _headers, universes.json, the mail catcher and the site server. No network.
+          # The runner has no pnpm here; the tests import only Node built-ins.
           name: local universe launcher tests
-          command: pnpm run local:test
+          command: node --test scripts/local-universe/*.test.mjs
       - run:
           # The bootstrap store gateway answers as the bootstrap languages call it. No network.
           name: bootstrap-store-gateway test

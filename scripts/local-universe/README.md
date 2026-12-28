@@ -117,7 +117,7 @@ Use `--captcha off,local` to run both, each in its own universe. `--api-only` le
 The identity needs `AD4M_EXECUTOR` and `AD4M_CUSTODY` (or `AD4M_TARGET_DIR`, or builds under `target/`).
 `pnpm local:test` runs the unit tests (no network, no sibling checkout).
 
-CI runs `--captcha off,local --api-only` in `integration-tests-local-universe` and the unit tests in `js-unit-tests`.
+CI runs `--captcha off,local --api-only` in `integration-tests-local-universe` and the unit tests in `deploy-scripts`.
 The job checks out the `dev` branch of the public `coasys/identity-services` and passes `--no-hosting-index`, because
 `adam-executor-index` is private. A job with a read token for that repository clones it beside this one and drops the flag.
 
