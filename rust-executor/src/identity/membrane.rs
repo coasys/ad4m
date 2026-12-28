@@ -26,7 +26,10 @@
 //! `sign-in-key`, `denied`), the write does not go out: [`Membrane::Refused`] carries the
 //! store's reason and the fetch answers `401 {"error":"membrane-required","reason":...}`, the
 //! answer a service gives, so a caller matches one shape. A store that gives no answer it can
-//! read refuses the same way, with [`STORE_UNREACHABLE`]. A write to the link server is the
+//! read refuses the same way, with [`STORE_UNREACHABLE`], unless the agent still holds a pass
+//! that has not ended: that pass serves, and only a refusal drops it. The wait for a pass is at
+//! most [`PASS_TIMEOUT`], and a store that did not answer is not asked again for
+//! [`UNREACHABLE_FOR_S`]. A write to the link server is the
 //! exception ([`without_pass`]): the server asks for a pass only of a newcomer (a new room, an
 //! auto-admit join) and lets a member in without one, so the write goes out bare
 //! ([`Membrane::Bare`]) and the server decides; its `membrane-required` answer gets the store's
@@ -56,7 +59,12 @@ pub const RENEW_BEFORE_S: u64 = 600;
 /// A write's signature lives this long: more than a slow write needs, under the limit the
 /// services enforce.
 const REQUEST_TTL_S: u64 = REQUEST_MAX_TTL_S / 2;
-const PASS_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest wait for a pass. Well under the 10 s that `httpFetch` gives a whole write
+/// (`js_core/host.js`), so a write that goes out bare after it still reaches its service.
+const PASS_TIMEOUT: Duration = Duration::from_secs(3);
+/// After a pass request the store did not answer, the store is not asked again for this many
+/// seconds, so not every write waits for it.
+const UNREACHABLE_FOR_S: u64 = 30;
 
 /// The reason of a write that does not go out because the identity store gave no pass and no
 /// refusal (it did not answer, or answered with something other than a pass or a `403`).
@@ -91,7 +99,14 @@ struct Held {
     sig: String,
 }
 
-type Slot = Arc<tokio::sync::Mutex<Option<Held>>>;
+/// What one signing agent holds: its pass, and until when the store is taken as unreachable.
+#[derive(Default)]
+struct Holding {
+    held: Option<Held>,
+    unreachable_until: u64,
+}
+
+type Slot = Arc<tokio::sync::Mutex<Holding>>;
 
 /// The passes held, one slot for each signing agent. A slot's lock covers the fetch of its
 /// pass, so concurrent writes of one agent ask the store once.
@@ -270,25 +285,34 @@ async fn sign(
         slots.entry(position.did.clone()).or_default().clone()
     };
     let held = {
-        let mut held = slot.lock().await;
-        let fresh = held
+        let mut holding = slot.lock().await;
+        let now = now();
+        // A held pass serves while it outlives a request of this key, also when its renewal fails.
+        holding.held = holding
+            .held
+            .take()
+            .filter(|held| held.pass.key == position.key && held.pass.exp > now + REQUEST_TTL_S);
+        let renew = holding
+            .held
             .as_ref()
-            .filter(|held| held.pass.exp > now() + RENEW_BEFORE_S && held.pass.key == position.key);
-        if fresh.is_none() {
+            .is_none_or(|held| held.pass.exp <= now + RENEW_BEFORE_S);
+        if renew && holding.unreachable_until <= now {
             match fetch_pass(&store, &position).await {
-                Ok(Fetched::Pass(pass)) => *held = Some(pass),
+                Ok(Fetched::Pass(pass)) => holding.held = Some(pass),
                 Ok(Fetched::Refused(reason)) => {
-                    *held = None;
+                    holding.held = None;
                     return Ok(Membrane::Refused(reason));
                 }
                 Err(why) => {
                     log::warn!("membrane: no pass for {}: {why}", position.did);
-                    *held = None;
-                    return Ok(Membrane::Refused(STORE_UNREACHABLE.into()));
+                    holding.unreachable_until = now + UNREACHABLE_FOR_S;
                 }
             }
         }
-        held.clone().ok_or("no pass")?
+        match holding.held.clone() {
+            Some(held) => held,
+            None => return Ok(Membrane::Refused(STORE_UNREACHABLE.into())),
+        }
     };
     let path = ad4m_identity_core::percent_decode(url.path()).ok_or("the URL path is not UTF-8")?;
     let req = MembraneRequest::new(
@@ -503,6 +527,100 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer, Membrane::Refused(STORE_UNREACHABLE.into()));
+    }
+
+    /// A store on loopback that takes each connection and never answers; counts the connections.
+    async fn hanging_store() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                open.push(socket);
+            }
+        });
+        (url, asked)
+    }
+
+    /// A store that answers every pass request with a pass for the agent of `world` until `exp`.
+    async fn store_with_pass(world: &Bound, exp: u64) -> String {
+        let position = world.service.bound_position(&world.agent).await.unwrap();
+        let pass = MembranePass {
+            did: position.did.clone(),
+            key: position.key.clone(),
+            exp,
+        };
+        let sig = sign_pass(&pass, |bytes| store_key().sign(bytes).to_bytes()).unwrap();
+        let body = serde_json::json!({ "pass": pass, "sig": sig }).to_string();
+        mock_store("200 OK", body).await.0
+    }
+
+    #[tokio::test]
+    async fn a_hanging_store_is_given_up_early_and_not_asked_again_for_a_while() {
+        let mut world = Bound::new(84).await;
+        let (store, asked) = hanging_store().await;
+        use_store(&mut world, store);
+        let url = url::Url::parse("http://g.example/").unwrap();
+        let started = std::time::Instant::now();
+        let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
+            .await
+            .unwrap();
+        assert_eq!(answer, Membrane::Refused(STORE_UNREACHABLE.into()));
+        // Well inside the 10 s that `httpFetch` gives the whole write, so a bare write still
+        // has time to reach the link server.
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let again = std::time::Instant::now();
+        let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
+            .await
+            .unwrap();
+        assert_eq!(answer, Membrane::Refused(STORE_UNREACHABLE.into()));
+        assert!(again.elapsed() < Duration::from_millis(500));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_held_pass_still_serves_while_the_store_is_away() {
+        let mut world = Bound::new(85).await;
+        // Inside the renewal window: every write asks the store again.
+        let store = store_with_pass(&world, now() + RENEW_BEFORE_S / 2).await;
+        use_store(&mut world, store);
+        let url = url::Url::parse("http://g.example/").unwrap();
+        let first = sign(&world.service, &world.agent, "POST", &url, b"{}").await;
+        assert!(matches!(first, Ok(Membrane::Header(_))));
+        let (down, _) = mock_store("500 Internal Server Error", "oops".into()).await;
+        use_store(&mut world, down);
+        let second = sign(&world.service, &world.agent, "POST", &url, b"{}").await;
+        assert!(matches!(second, Ok(Membrane::Header(_))), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn a_store_refusal_drops_the_held_pass() {
+        let mut world = Bound::new(86).await;
+        let store = store_with_pass(&world, now() + RENEW_BEFORE_S / 2).await;
+        use_store(&mut world, store);
+        let url = url::Url::parse("http://g.example/").unwrap();
+        let first = sign(&world.service, &world.agent, "POST", &url, b"{}").await;
+        assert!(matches!(first, Ok(Membrane::Header(_))));
+        let (refusing, _) = mock_store(
+            "403 Forbidden",
+            r#"{"error":"denied","detail":"deny list"}"#.into(),
+        )
+        .await;
+        use_store(&mut world, refusing);
+        let refused = sign(&world.service, &world.agent, "POST", &url, b"{}")
+            .await
+            .unwrap();
+        assert_eq!(refused, Membrane::Refused("denied".into()));
+        let (down, _) = mock_store("500 Internal Server Error", "oops".into()).await;
+        use_store(&mut world, down);
+        let after = sign(&world.service, &world.agent, "POST", &url, b"{}")
+            .await
+            .unwrap();
+        assert_eq!(after, Membrane::Refused(STORE_UNREACHABLE.into()));
     }
 
     #[tokio::test]
