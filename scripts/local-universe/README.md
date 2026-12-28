@@ -20,7 +20,7 @@ It is a Node ESM script (Node 22 or later, built-ins only). It is not an `ad4m` 
 
 | Flag | Meaning |
 |---|---|
-| `--holochain` | Also start the Holochain bootstrap and relay server (`kitsune2-bootstrap-srv`, or `AD4M_KITSUNE2_BOOTSTRAP_SRV`). |
+| `--holochain` | Also start the Holochain bootstrap and relay server: `AD4M_KITSUNE2_BOOTSTRAP_SRV`, else the pinned `kitsune2-bootstrap-srv` in `.hc-toolchain/bin` (`bash scripts/install-hc-toolchain.sh`). Another version on `PATH` is not used: its wire protocol can differ from the executor's kitsune2. |
 | `--executor` | Also start one multi-user executor. Its admin credential is in `<state>/secrets.json`. |
 | `--executor-port n` | Port of that executor (default: 12000). |
 | `--no-captcha` | `CAPTCHA=off`: the identity services ask for no captcha. |
