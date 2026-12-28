@@ -22,6 +22,7 @@ use super::ice_servers::IceServerSetting;
 use super::reachability::SfuReachability;
 use super::room::{ParticipantId, RoomError, RoomId, RoomManager, SessionAccess, SfuRoom};
 use super::server::{SfuCommand, SfuPeer, SfuServer, SfuServerConfig};
+use super::turn_grant::TurnGrants;
 use super::types::{
     SfuAnswerRefusal, SfuAnswerResult, SfuMigrateEvent, SfuResumeResult, TrackMapEntry,
 };
@@ -287,6 +288,8 @@ pub struct SfuService {
     cascade_peer_dids: Vec<String>,
     /// The ICE servers (STUN and TURN) this executor gives its callers.
     ice_servers: Vec<IceServerSetting>,
+    /// The relay grants of the identity store, used when `ice_servers` is empty.
+    turn_grants: TurnGrants,
     /// Serialises [`Self::publish_roster`]: a roster read before another
     /// join must not be published after that join's roster. Held across
     /// the rooms lock that takes the next revision.
@@ -369,6 +372,7 @@ impl SfuService {
             preferred_node,
             cascade_peer_dids,
             ice_servers,
+            turn_grants: TurnGrants::default(),
             roster_order: tokio::sync::Mutex::new(()),
             loop_reply_timeout_ms: AtomicU64::new(SFU_LOOP_REPLY_TIMEOUT.as_millis() as u64),
         });
@@ -2216,10 +2220,13 @@ impl SfuService {
 
     // ---- SFU configuration ----
 
-    /// The neighbourhood's call config for `member`: its policy (`mode`,
-    /// `maxMeshParticipants`) from its links, the rest from this executor,
-    /// with TURN credentials of `member`'s own where an ICE server entry has a
-    /// shared secret.
+    /// The neighbourhood's call config for `member`, who acts as `agent`: its
+    /// policy (`mode`, `maxMeshParticipants`) from its links, the rest from
+    /// this executor. The ICE servers are the executor's own
+    /// (`sfu_ice_servers`, with TURN credentials of `member`'s own where an
+    /// entry has a shared secret) when the config sets any. Otherwise they are
+    /// the relay entries the identity store grants `agent`'s identity, and none
+    /// when it grants none or cannot be reached.
     /// Errors when the policy cannot be read and there is no earlier one to
     /// answer (a failed membership check with nothing cached): an "unknown"
     /// never becomes a silent "mesh".
@@ -2227,21 +2234,29 @@ impl SfuService {
         &self,
         neighbourhood_url: &str,
         member: &str,
+        agent: &crate::agent::AgentContext,
     ) -> Result<SfuConfig, String> {
         let now = std::time::SystemTime::now();
+        let policy = config_store::read_policy(neighbourhood_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ice_servers = if self.ice_servers.is_empty() {
+            match crate::identity::service() {
+                Ok(identity) => self.turn_grants.ice_servers(&identity, agent, now).await,
+                Err(_) => Vec::new(),
+            }
+        } else {
+            self.ice_servers
+                .iter()
+                .map(|server| server.for_member(member, now))
+                .collect()
+        };
         Ok(SfuConfig {
             max_participants_per_node: Some(self.gossip.max_participants_per_node()),
             sfu_peers: self.cascade_peer_dids.clone(),
             preferred_sfu_did: self.preferred_node.clone(),
-            ice_servers: self
-                .ice_servers
-                .iter()
-                .map(|server| server.for_member(member, now))
-                .collect(),
-            ..config_store::read_policy(neighbourhood_url)
-                .await
-                .map_err(|e| e.to_string())?
-                .into_config()
+            ice_servers,
+            ..policy.into_config()
         })
     }
 
@@ -2355,6 +2370,7 @@ async fn fresh_test_service_with(gossip: Arc<dyn CascadeGossip>) -> Arc<SfuServi
         preferred_node: None,
         cascade_peer_dids: vec![],
         ice_servers: vec![],
+        turn_grants: TurnGrants::default(),
         roster_order: tokio::sync::Mutex::new(()),
         loop_reply_timeout_ms: AtomicU64::new(SFU_LOOP_REPLY_TIMEOUT.as_millis() as u64),
     })
@@ -4028,12 +4044,16 @@ mod tests {
                 .unwrap()
                 .as_secs()
         };
-        let lifetime = crate::sfu::ice_servers::TURN_CREDENTIAL_LIFETIME.as_secs();
+        let lifetime = ad4m_identity_core::turn::TURN_CREDENTIAL_LIFETIME.as_secs();
 
         // A neighbourhood this node has not joined has the default policy.
         let before = unix_now();
         let config = service
-            .get_config("neighbourhood://ice-servers-config", "did:key:member")
+            .get_config(
+                "neighbourhood://ice-servers-config",
+                "did:key:member",
+                &crate::agent::AgentContext::main_agent(),
+            )
             .await
             .unwrap();
         let after = unix_now();

@@ -4,6 +4,8 @@ import { startCoturn, type Coturn } from "../helpers/sfu/coturn.js";
 import { all, Call } from "../helpers/sfu/e2e/call.js";
 import { CAMERA, wrtc } from "../helpers/sfu/e2e/media.js";
 import { startWorld, type World } from "../helpers/sfu/e2e/world.js";
+import { sfuScenario } from "../helpers/sfu/harness.js";
+import { f3OneWayNat, w5TurnFallback } from "../helpers/sfu/scenarios/index.js";
 
 const SECRET = "ad4m-test-turn-secret";
 const LIFETIME_S = 24 * 60 * 60;
@@ -12,7 +14,8 @@ const LIFETIME_S = 24 * 60 * 60;
 async function iceServersOf(world: World, user: string) {
   const url = world.url("space");
   const perspective = (await world.users[user].client.perspective.all()).find((p) => p.sharedUrl === url)!;
-  return (await perspective.getNeighbourhoodProxy().sfuConfig(url)).iceServers!;
+  // The config leaves the field out when the list is empty.
+  return (await perspective.getNeighbourhoodProxy().sfuConfig(url)).iceServers ?? [];
 }
 
 /** Every candidate a connection that may only use the relay gathers from `iceServers`. */
@@ -37,12 +40,14 @@ async function relayCandidates(iceServers: RTCIceServer[]): Promise<string[]> {
 
 /**
  * A caller whose UDP to the SFU is blocked gets in through a TURN relay, with
- * credentials the executor mints from the relay's shared secret.
+ * credentials the identity store mints from the relay's shared secret for a
+ * vouched identity.
  *
- * A real coturn and one executor whose `sfu_ice_servers` entry holds its
- * secret. Needs Docker, and the test languages prepared in local mode.
+ * A real coturn and a real identity-store (`TURN_URLS`, `TURN_SECRET`, a vouching
+ * service of its own); the executor has no `sfu_ice_servers`. Needs Docker, and
+ * the test languages prepared in local mode.
  */
-describe("SFU: calls through a TURN relay with minted credentials", function () {
+describe("SFU: calls through a TURN relay with credentials from the identity store", function () {
   this.timeout(600_000);
   let coturn: Coturn;
   let world: World;
@@ -52,9 +57,9 @@ describe("SFU: calls through a TURN relay with minted credentials", function () 
     coturn = await startCoturn(SECRET);
     world = await startWorld({
       id: `turn-${Date.now().toString(36)}`,
-      users: [{ name: "ann" }, { name: "ben" }],
-      neighbourhoods: [{ name: "space", owner: "ann", members: ["ann", "ben"], call: { mode: "designated" } }],
-      executorEnv: { AD4M_SFU_ICE_SERVERS: JSON.stringify([{ urls: [coturn.url], secret: SECRET }]) },
+      users: [{ name: "ann", vouched: true }, { name: "ben", vouched: true }, { name: "gus" }],
+      neighbourhoods: [{ name: "space", owner: "ann", members: ["ann", "ben", "gus"], call: { mode: "designated" } }],
+      relay: { urls: [coturn.url], secret: SECRET },
     });
     call = new Call(world, "space", "relay", () => {}, CAMERA);
   });
@@ -65,7 +70,7 @@ describe("SFU: calls through a TURN relay with minted credentials", function () 
     coturn?.stop();
   });
 
-  it("hands each member a pair of their own, and never the secret", async () => {
+  it("hands each vouched member a pair of their own, and never the secret", async () => {
     for (const name of ["ann", "ben"]) {
       const before = Math.floor(Date.now() / 1000);
       const servers = await iceServersOf(world, name);
@@ -76,10 +81,14 @@ describe("SFU: calls through a TURN relay with minted credentials", function () 
       const { urls, username, credential } = servers[0] as { urls: string[]; username: string; credential: string };
       expect(urls).to.deep.equal([coturn.url]);
       const expiry = Number(username.slice(0, username.indexOf(":")));
-      expect(username.slice(username.indexOf(":") + 1)).to.equal(world.users[name].did);
+      expect(username.slice(username.indexOf(":") + 1)).to.equal(world.users[name].didScid);
       expect(expiry).to.be.within(before + LIFETIME_S, after + LIFETIME_S);
       expect(credential).to.equal(createHmac("sha1", SECRET).update(username).digest("base64"));
     }
+  });
+
+  it("hands a member without a vouching note no relay", async () => {
+    expect(await iceServersOf(world, "gus")).to.deep.equal([]);
   });
 
   it("the relay refuses a credential made with another secret", async () => {
@@ -115,8 +124,31 @@ describe("SFU: calls through a TURN relay with minted credentials", function () 
     console.log(`the relay's allocations during the call:\n${allocations.join("\n")}`);
     expect(allocations).not.to.be.empty;
     for (const allocation of allocations) {
-      expect(allocation).to.match(new RegExp(`username=<\\d+:${world.users.ann.did}>`));
+      expect(allocation).to.match(new RegExp(`username=<\\d+:${world.users.ann.didScid}>`));
     }
-    await call.eventually(call.noErrors(), 1, "errors");
+    await call.eventually(call.noErrors(), 10_000, "errors");
+  });
+
+  /**
+   * W5 and F3 of the wind tunnel need a relay and a login for it (`TURN_URL`, `TURN_USERNAME`,
+   * `TURN_CREDENTIAL`): here the login is the one the identity store granted ann.
+   */
+  describe("the relay-only scenarios of the wind tunnel", function () {
+    const names = ["TURN_URL", "TURN_USERNAME", "TURN_CREDENTIAL"] as const;
+
+    before(async () => {
+      const [granted] = (await iceServersOf(world, "ann")) as { urls: string[]; username: string; credential: string }[];
+      expect(granted, "the store's grant for ann").to.exist;
+      process.env.TURN_URL = granted.urls[0];
+      process.env.TURN_USERNAME = granted.username;
+      process.env.TURN_CREDENTIAL = granted.credential;
+    });
+
+    after(() => {
+      for (const name of names) delete process.env[name];
+    });
+
+    sfuScenario(w5TurnFallback, 120_000);
+    sfuScenario(f3OneWayNat);
   });
 });

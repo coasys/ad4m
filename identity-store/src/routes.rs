@@ -98,6 +98,7 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/v1/private/{scid}", get(get_record).put(put_record))
         .route("/v1/requests/{scid}", post(post_request).get(list_requests))
         .route("/v1/requests/{scid}/{id}", delete(delete_request))
+        .route("/v1/turn", post(turn))
         .route("/v1/feed", get(feed))
         .layer(cors)
         .merge(public_reads)
@@ -543,6 +544,12 @@ async fn post_request(
     let post: PostedRequest = json_body(&bytes)?;
     let posted = store.post_request(&scid, &post, &incoming(&headers, &method, &uri, &bytes))?;
     Ok((StatusCode::CREATED, Json(posted)).into_response())
+}
+
+async fn turn(State(store): Shared, method: Method, uri: Uri, headers: HeaderMap) -> Answer {
+    ok(store
+        .turn_grant(&incoming(&headers, &method, &uri, &[]))
+        .await?)
 }
 
 async fn list_requests(

@@ -16,6 +16,7 @@ import { Ad4mClient } from "@coasys/ad4m";
 import { baseUrl, pollUntil, quitExecutor, startExecutor } from "../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "./ports.js";
 import { buildIdentityTools, Holder, IdentityStore } from "./identity";
+import { VouchingService } from "./vouch";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = path.join(__dirname, "..", "tst-tmp");
@@ -27,6 +28,12 @@ const APP = {
     appDomain: "coasys.org",
     capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
 };
+
+/** The relay an identity store hands vouched identities: its URLs and coturn's `static-auth-secret`. */
+export interface TurnRelay {
+    urls: string[];
+    secret: string;
+}
 
 /** The executor that hosts the tenants: its admin client and its API port. */
 export interface TenantHost {
@@ -63,19 +70,26 @@ export class TenantFactory {
         readonly store: IdentityStore,
         readonly seedPath: string,
         private readonly ownsStore = true,
+        private readonly vouching: VouchingService | null = null,
     ) {}
 
     /**
      * Builds the identity tools and starts an identity-store. `name` keeps this suite's files
      * apart from another suite's under `tst-tmp`.
      */
-    static async start(name: string): Promise<TenantFactory> {
+    static async start(name: string, relay?: TurnRelay): Promise<TenantFactory> {
         const seedPath = TenantFactory.writeSeed(name);
         buildIdentityTools();
         const [port] = await getFreePorts(1);
         registerPorts([port]);
-        const store = await IdentityStore.start(path.join(TEST_DIR, `identity-store-${name}`), port);
-        return new TenantFactory(name, store, seedPath);
+        // A store with a relay admits identities by a vouching service of its own: only a tenant
+        // minted `vouched` gets the relay.
+        const vouching = relay ? await VouchingService.start() : null;
+        const env = relay
+            ? { ...vouching!.storeEnv(), TURN_URLS: relay.urls.join(","), TURN_SECRET: relay.secret }
+            : {};
+        const store = await IdentityStore.start(path.join(TEST_DIR, `identity-store-${name}`), port, env);
+        return new TenantFactory(name, store, seedPath, true, vouching);
     }
 
     /** A factory over the identity-store `store` of the suite, which the suite stops itself. */
@@ -130,7 +144,8 @@ export class TenantFactory {
     /**
      * A new tenant of `host`, `label` for the failure messages. Several `mint`s may run at once.
      */
-    async mint(host: TenantHost, label: string): Promise<Tenant> {
+    async mint(host: TenantHost, label: string, vouched = false): Promise<Tenant> {
+        if (vouched && !this.vouching) throw new Error("only a factory started with a relay vouches");
         await this.openSignups(host);
         const index = this.minted++;
         const ports = await getFreePorts(3);
@@ -151,7 +166,9 @@ export class TenantFactory {
             await person.agent.generate(PASSPHRASE);
             holder = new Holder();
             await holder.send({ cmd: "connect", url: baseUrl(ports[0]), token: "" });
-            const didScid: string = (await holder.send({ cmd: "create" })).did;
+            const didScid: string = (
+                await holder.send({ cmd: "create", vouch: vouched ? this.vouching!.token() : undefined })
+            ).did;
 
             const opened = await holder.send({ cmd: "open", did: didScid, store: this.store.url });
             const anonymous = new Ad4mClient(baseUrl(host.port));
@@ -189,6 +206,7 @@ export class TenantFactory {
     /** Closes the tenants' clients and stops the identity-store when the factory started it. */
     async stop(): Promise<void> {
         for (const client of this.clients) client.close();
+        await this.vouching?.stop();
         if (!this.ownsStore) return;
         await this.store.stop();
         deregisterPorts([this.store.port]);

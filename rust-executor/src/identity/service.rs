@@ -196,7 +196,7 @@ pub(super) fn mirror_head(head: &ad4m_ldk::identity::SignedHead) -> Result<Signe
 }
 
 /// Normalises a store base URL for comparison.
-pub(super) fn store_base(url: &str) -> &str {
+pub(crate) fn store_base(url: &str) -> &str {
     url.trim_end_matches('/')
 }
 

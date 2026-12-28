@@ -7,7 +7,7 @@
 //! {"cmd":"connect","url":"http://127.0.0.1:12000","token":""}  -> {"ok":true}
 //! {"cmd":"connect","url":"…","token":"","custody":true}         -> {"ok":true,"enc"}
 //! {"cmd":"prepareDevice"}                                       -> {"sign","enc","device","expires"}
-//! {"cmd":"create","name":"Home","kind":"desktop-app","vouch":"token"?} -> {"did","scid","seq","words","record"}
+//! {"cmd":"create","name":"Home","kind":"desktop-app","vouch":token?} -> {"did","scid","seq","words","record"}
 //! {"cmd":"open","did":"did:scid:…","store":"http://…","bot":true?} -> {"link","offerString","offerId"}
 //! {"cmd":"scan","did":"…","store":"http://…","device":"coasys:device:1:…"} -> {"offerId"}
 //! {"cmd":"waitClaim"}                                -> {"matchCode","deviceKey","hint","canKeepMaster"}
@@ -221,7 +221,7 @@ async fn create(
     vault: &MemoryVault,
     phrases: &mut Phrases,
     this: DeviceEntry,
-    vouch: Option<&str>,
+    vouch: Option<String>,
 ) -> Result<Value, String> {
     let (mut flow, screen) = CreateFlow::start(&RANDOM);
     if let Some(token) = vouch {
@@ -318,14 +318,8 @@ async fn main() {
             Some("create") => {
                 match device_entry(&command, Some("This computer"), DeviceKind::DesktopApp) {
                     Ok(this) => {
-                        create(
-                            &executor,
-                            &vault,
-                            &mut phrases,
-                            this,
-                            command["vouch"].as_str(),
-                        )
-                        .await
+                        let vouch = command["vouch"].as_str().map(str::to_string);
+                        create(&executor, &vault, &mut phrases, this, vouch).await
                     }
                     Err(e) => Err(e),
                 }

@@ -37,6 +37,7 @@ pub mod request;
 pub mod request_box;
 pub mod routes;
 pub mod transfer;
+pub mod turn;
 pub mod vouch;
 
 pub use error::ApiError;
@@ -106,6 +107,11 @@ pub struct Settings {
     /// `DENY_DIDS`: comma-separated `did:scid`s that get no membrane pass (`403 denied`). The
     /// only deny list of the infra membranes: a service holds none.
     pub deny_dids: Vec<String>,
+    /// `TURN_URLS`: the relay URLs `POST /v1/turn` hands a vouched identity (`turn:`, `turns:`).
+    pub turn_urls: Vec<String>,
+    /// `TURN_SECRET`: coturn's `static-auth-secret`. None: the
+    /// route answers `404`. Never logged.
+    pub turn_secret: Option<vouch::Credential>,
 }
 
 impl Default for Settings {
@@ -123,6 +129,8 @@ impl Default for Settings {
             vouch_keys: Vec::new(),
             vouch_required: false,
             deny_dids: Vec::new(),
+            turn_urls: Vec::new(),
+            turn_secret: None,
         }
     }
 }
