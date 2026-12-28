@@ -723,10 +723,38 @@ pub async fn handle_perspective_diff_from_link_language_impl(
 /// Stores a diff from a link language and reports whether it was stored. The
 /// language waits for this before it moves its revision past the diff
 /// (p-diff-sync `confirm_revision`), so a diff that fails here is pulled again.
-pub async fn apply_perspective_diff_from_link_language(
+///
+/// Like [`handle_perspective_diff_from_link_language`], the apply is queued on
+/// the language's host queue when this is called: the order the calls come in
+/// is the order the diffs apply in, awaited or not — a removal always follows
+/// its add even while the add's ingest waits on a key-log fetch. The returned
+/// future settles with the queued apply's result; `Err` means the diff was
+/// not stored (the apply failed, or the executor's runtime ended first).
+pub fn apply_perspective_diff_from_link_language(
     diff: PerspectiveDiff,
     language_address: String,
-) -> Result<(), deno_core::error::AnyError> {
+) -> impl std::future::Future<Output = Result<(), anyhow::Error>> + Send {
+    let (stored, settled) = futures_channel::oneshot::channel();
+    crate::languages::language_runtime_handle::spawn_host_task(async move {
+        let _ = stored
+            .send(apply_perspective_diff_from_link_language_impl(diff, language_address).await);
+    });
+    async move {
+        match settled.await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "the executor's runtime ended before the diff was stored"
+            )),
+        }
+    }
+}
+
+/// The queued apply [`apply_perspective_diff_from_link_language`] reports on:
+/// looks up the perspective the link language serves and ingests its diff.
+async fn apply_perspective_diff_from_link_language_impl(
+    diff: PerspectiveDiff,
+    language_address: String,
+) -> Result<(), anyhow::Error> {
     let perspective = perspective_by_link_language(language_address.clone())
         .await
         .ok_or_else(|| {

@@ -736,6 +736,148 @@ mod tests {
         );
     }
 
+    /// The awaited form of a synced diff
+    /// (`perspectives::apply_perspective_diff_from_link_language`, behind
+    /// `perspectiveDiffApplied`) keeps the same emit order: the language does
+    /// not await the promise — the two applies are in flight at once — and the
+    /// add's ingest waits on the fetch of its signer's key log. The removal
+    /// must still apply after it, or the store keeps a link the language
+    /// removed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_applied_diff_keeps_emit_order_for_a_language_that_does_not_await() {
+        use crate::identity::cache::tests::{store_key, FakeStore, TestLog};
+        use crate::identity::cache::{global_key_map, KelCache};
+        use crate::identity::resolver::Resolver;
+        use crate::perspectives::sparql_store::EvalStop;
+        use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus, PerspectiveDiff};
+        use ad4m_identity_core::build::Signer;
+        use tokio::sync::Notify;
+
+        let (perspective, _, _) =
+            crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+        // Route the language's applies to it, as a neighbourhood's join does.
+        crate::perspectives::register_perspective(perspective.uuid.clone(), perspective.clone());
+        crate::perspectives::register_link_language_perspective(
+            "apply-order-language".to_string(),
+            (*perspective.persisted.load()).clone(),
+        );
+        // The signer's key log is not in the key map: the ingest of its link fetches it, and
+        // the store holds the fetch until the test releases it.
+        let log = TestLog::new(211);
+        global_key_map().forget(&log.scid());
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let (fetching, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *store.pause_store.lock().unwrap() = Some((fetching.clone(), release.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let cache = KelCache::open(
+            dir.path().join("ad4m_db.sqlite"),
+            vec![store_key().multikey()],
+        )
+        .unwrap();
+        let resolver = Arc::new(Resolver::new(Arc::new(cache), store, None, false));
+
+        let key = log.device.key();
+        let data = Link {
+            source: "apply-order://s".into(),
+            predicate: Some("apply-order://p".into()),
+            target: "apply-order://t".into(),
+        }
+        .normalize();
+        let at = chrono::Utc::now();
+        let bytes = crate::agent::signatures::hash_data_and_timestamp(&data, &at);
+        let link = LinkExpression {
+            author: format!("did:key:{key}"),
+            timestamp: at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            data,
+            proof: ExpressionProof {
+                key: format!("did:key:{key}#{key}"),
+                signature: hex::encode(log.device.sign(&bytes)),
+                anchor: None,
+            },
+            status: Some(LinkStatus::Shared),
+        };
+
+        let host = tokio::runtime::Handle::current();
+        let (added, add_has_run) = oneshot::channel::<Result<(), String>>();
+        let (removed, removal_has_run) = oneshot::channel::<()>();
+        let (finish, finished) = oneshot::channel::<()>();
+        // A language thread: it emits the two diffs without awaiting the
+        // applies, as a linkSyncAddCallback that is not awaited does.
+        let language = std::thread::spawn(move || {
+            let rt = Builder::new_current_thread().enable_all().build().unwrap();
+            run_host_tasks_on(&host, "apply-order-language");
+            rt.block_on(async move {
+                let applying_add = crate::identity::with_test_resolver(
+                    resolver,
+                    crate::perspectives::apply_perspective_diff_from_link_language(
+                        PerspectiveDiff::from_additions(vec![link.clone()]),
+                        "apply-order-language".to_string(),
+                    ),
+                );
+                let applying_removal =
+                    crate::perspectives::apply_perspective_diff_from_link_language(
+                        PerspectiveDiff::from_removals(vec![link]),
+                        "apply-order-language".to_string(),
+                    );
+                host.spawn(async move {
+                    let _ = added.send(applying_add.await.map_err(|e| e.to_string()));
+                });
+                host.spawn(async move {
+                    let _ = applying_removal.await;
+                    let _ = removed.send(());
+                });
+                let _ = finished.await;
+            });
+        });
+
+        // The first milestone: the add parked at its key-log fetch (its apply
+        // ran straight through beside the removal's), or the removal's apply
+        // already settled — which the ordered queue lets happen only after the
+        // add it follows.
+        let mut removal_has_run = std::pin::pin!(removal_has_run);
+        let add_parked = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = fetching.notified() => true,
+                settled = removal_has_run.as_mut() => {
+                    settled.expect("the removal's apply ran");
+                    false
+                }
+            }
+        })
+        .await
+        .expect("the add's fetch parks or the removal settles");
+        if add_parked {
+            // The add's apply waits in the key-log fetch while the removal's
+            // runs free: the removal's write must already be through before
+            // the released add resumes.
+            tokio::time::timeout(Duration::from_secs(10), removal_has_run.as_mut())
+                .await
+                .expect("the removal's apply settles")
+                .unwrap();
+        }
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), add_has_run)
+            .await
+            .expect("the add's apply settles")
+            .unwrap()
+            .expect("the add's apply reports stored");
+        finish.send(()).unwrap();
+        tokio::task::spawn_blocking(move || language.join().unwrap())
+            .await
+            .unwrap();
+
+        let stored = perspective
+            .sparql_store
+            .get_all_links(&EvalStop::none())
+            .unwrap();
+        global_key_map().forget(&log.scid());
+        crate::perspectives::unregister_perspective(&perspective.uuid);
+        assert!(
+            stored.iter().all(|l| l.data.source != "apply-order://s"),
+            "the removal applied after the add: {stored:?}"
+        );
+    }
+
     /// When a language's thread ends, its queued host tasks still run, in order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_language_threads_queued_host_tasks_run_after_it_ends() {

@@ -60,16 +60,26 @@ fn perspective_diff_received(
 /// Like `perspective_diff_received`, but resolves once the diff is stored, and
 /// rejects if it was not. A link language that moves its own revision past a
 /// diff awaits this first.
+///
+/// `fn -> impl Future`, not `async fn`: the body up to the returned future
+/// runs when the language's call is dispatched, in the order of those calls —
+/// the apply is queued on the language's host queue then
+/// (`apply_perspective_diff_from_link_language` documents why). An `async fn`
+/// body would not run until the first poll, which the op driver may do after a
+/// later call's, so a removal could queue ahead of its add.
 #[op2(async(lazy))]
-async fn perspective_diff_applied(
+fn perspective_diff_applied(
     #[serde] diff: PerspectiveDiff,
     #[string] language_address: String,
-) -> Result<(), AnyhowWrapperError> {
-    let own = own_language(&language_address)?;
-    crate::perspectives::apply_perspective_diff_from_link_language(diff, own)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(())
+) -> impl std::future::Future<Output = Result<(), AnyhowWrapperError>> {
+    let applied = own_language(&language_address)
+        .map(|own| crate::perspectives::apply_perspective_diff_from_link_language(diff, own));
+    async move {
+        match applied {
+            Err(e) => Err(e),
+            Ok(applied) => applied.await.map_err(|e| anyhow::anyhow!("{e}").into()),
+        }
+    }
 }
 
 #[op2]
