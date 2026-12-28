@@ -82,7 +82,8 @@ impl TurnGrants {
         }
         match self.fetch(base, &position).await {
             Ok(None) => {
-                log::debug!("sfu: the identity store at {base} runs no TURN relay");
+                // No URL in a log line: a configured store URL may hold credentials.
+                log::debug!("sfu: the identity store runs no TURN relay");
                 Vec::new()
             }
             Ok(Some(mut grant)) => {
@@ -101,7 +102,7 @@ impl TurnGrants {
                 into_ice_servers(kept.clone())
             }
             Err(cause) => {
-                log::warn!("sfu: no TURN grant from the identity store at {base}: {cause}");
+                log::warn!("sfu: no TURN grant from the identity store: {cause}");
                 Vec::new()
             }
         }
