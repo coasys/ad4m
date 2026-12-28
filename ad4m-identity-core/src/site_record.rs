@@ -635,6 +635,8 @@ fn apply(record: &mut PrivateRecord, chain: &KelChain, change: &SiteChange) -> R
             entry.name = name_or(name, key_id);
             entry.kind = DeviceKind::DesktopApp;
             entry.runs_executor = true;
+            // What it was listed with as a host: no page offers an app for a sign-in.
+            (entry.place, entry.address, entry.operator) = (None, None, None);
         }
         SiteChange::Host {
             name,

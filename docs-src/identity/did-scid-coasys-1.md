@@ -553,7 +553,9 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   it asked about. The live attack above gives more here: the attacker's own app, with a real code.
   Only the words on the page stand against it, as they do on the screen of an app that is the
   holder. A device link holds only a sign-in string, so nobody can send a person a link that opens
-  the page on an app's code: the person has to scan it. The app's claim says `canKeepMaster`, and
+  the page on an app's code: the person has to scan it. This holds only for a page that passes the
+  whole address it was opened with. Its fragment alone reads as a scanned code, so a page never
+  passes that. The app's claim says `canKeepMaster`, and
   the log keeps the co-signature over it: a later holder may send that app the master key when the
   person asks for it there. The page itself never sends it.
 - **The device string commits to its codes.** An attacker who replaces the QR code on its way,

@@ -504,6 +504,16 @@ async fn an_app_is_listed_by_name_and_is_no_host() {
     assert_eq!((entry.name.as_str(), &entry.address), ("A computer", &None));
     assert!(listed.hosts.is_empty() && !listed.unlisted.contains(&id));
 
+    // A key that was listed as a host is none after the person linked it as an app.
+    phone
+        .save(&[host_change(&id, "Home", "https://home.example")])
+        .await;
+    assert_eq!(phone.list().await.unwrap().unwrap().hosts.len(), 1);
+    phone.save(&[app(&id)]).await;
+    let listed = phone.list().await.unwrap().unwrap();
+    let entry = &listed.record.devices[&id];
+    assert!(listed.hosts.is_empty() && entry.address.is_none() && entry.place.is_none());
+
     let computer = Browser::new(&router, &phone.browser.scid, 63, "Firefox", None);
     let browser = phone.link(&computer).await;
     let refused = phone.build(&[app(&browser)]).await;

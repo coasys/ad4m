@@ -608,6 +608,10 @@ fn a_page_opens_only_the_kind_it_asked_the_person_about() {
     // Nobody can send a link that opens the page on an app's code: only a browser's code is one.
     let in_a_link = format!("https://coasys.id/d#{app}");
     assert!(shown_by(&in_a_link).is_err());
+    // The fragment alone is a bare string again: a page that reads only that cannot tell a link
+    // from a scan. So it passes the whole address.
+    let (_, fragment) = in_a_link.split_once('#').unwrap();
+    assert_eq!(shown_by(fragment).unwrap(), ShownBy::Device);
     assert!(open_as(&master, &events, &in_a_link, ShownBy::Device, false).is_err());
     // This page gives no app the master key.
     let opted_in = open_as(&master, &events, &app, ShownBy::Device, true);
