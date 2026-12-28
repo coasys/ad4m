@@ -43,8 +43,10 @@ and a service URL that is not https (only `local` may use loopback http); `deno 
 addresses, `scripts/build-universe-seeds.mjs local` writes `seeds/local.json` from them.
 `local/server-link-language.js` is not plain JS written by hand: it is the build of
 `server-link-language` for the `local` universe (its link server is `universes.json` `local.linkServer`).
-After you change `server-link-language` or that URL, rebuild it (`bootstrap-languages/local/README.md`)
-and rerun the seed script; the seed script refuses a bundle built for another link server.
+After you change `server-link-language`, `ad4m-ldk/js` or that URL, rebuild it, record it
+(`node bootstrap-languages/local/languages.mjs record-server-link`) and rerun the seed script
+(`bootstrap-languages/local/README.md`). The seed script, and so `deploy-scripts` in CI, refuses a
+bundle built for another link server or from sources that have changed since.
 `local/agent-language.js` serves the identity interface by `httpFetch` to the `storeUrl` setting,
 like `centralized-agent-language`; after you change it, rerun the seed script (its address changes)
 and `node --test local/tests/*.test.mjs`.

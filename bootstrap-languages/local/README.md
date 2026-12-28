@@ -36,16 +36,20 @@ The seed lists two known link languages, in this order:
 
 The seed's language-language `BOOTSTRAP` table carries both, so a fresh executor needs no store.
 
-`server-link-language.js` is a build output, not a hand-written file. The seed script refuses a bundle
-that does not name the seed's link server. Rebuild it after you change `server-link-language` or
-`linkServer`:
+`server-link-language.js` is a build output, not a hand-written file. `server-link-language.sources.json`
+records the SHA-256 of the build and of the files it is built from (`SERVER_LINK_SOURCES` in
+`languages.mjs`: `server-link-language`'s `index.ts`, `esbuild.ts`, `package.json` and `src/`, and
+`ad4m-ldk/js`'s `package.json` and `src/`). The seed script refuses to write or check the `local` seed
+when either hash differs, and when the bundle does not name the seed's link server. CI runs that check
+on every pull request (`deploy-scripts`). Rebuild it after you change one of those files or `linkServer`:
 
 ```sh
 pnpm --filter @coasys/ad4m-ldk build
 cd bootstrap-languages/server-link-language
 AD4M_UNIVERSE=local deno run --allow-all esbuild.ts
 cp build/bundle.js ../local/server-link-language.js
-cd ../.. && node scripts/build-universe-seeds.mjs local
+cd ../.. && node bootstrap-languages/local/languages.mjs record-server-link
+node scripts/build-universe-seeds.mjs local
 ```
 
 The link server must admit the executors of the universe: `pnpm local up` starts it with `--auto-admit`

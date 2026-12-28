@@ -17,7 +17,7 @@ import {
   seedPath,
   seedText,
 } from './build-universe-seeds.mjs'
-import { localLanguageFields, readLocalLanguages } from '../bootstrap-languages/local/languages.mjs'
+import { SERVER_LINK_SOURCES, checkServerLinkBuild, localLanguageFields, readLocalLanguages, serverLinkBuild } from '../bootstrap-languages/local/languages.mjs'
 
 const manifest = JSON.parse(fs.readFileSync(UNIVERSES_FILE, 'utf8'))
 const seed = (n) => JSON.parse(fs.readFileSync(seedPath(n), 'utf8'))
@@ -156,4 +156,32 @@ test('a branch publishes for its own universe; any other branch is refused', () 
   assert.strictEqual(universeOfBranch('staging'), 'staging')
   assert.strictEqual(universeOfBranch('main'), 'production')
   for (const b of ['feat/universe-seeds', 'toString', '', undefined]) assert.throws(() => universeOfBranch(b), /no universe/)
+})
+
+test('the committed server link build is the recorded one, built from the sources as they are now', () => {
+  checkServerLinkBuild(path.join(import.meta.dirname, '..'))
+})
+
+test('a changed source or a changed build makes the server link build old', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'server-link-build-'))
+  try {
+    for (const source of SERVER_LINK_SOURCES) {
+      const file = path.extname(source) ? path.join(root, source) : path.join(root, source, 'a.ts')
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, `// ${source}\n`)
+    }
+    const dir = path.join(root, 'local')
+    fs.mkdirSync(dir)
+    fs.writeFileSync(path.join(dir, 'server-link-language.js'), '// build\n')
+    const record = path.join(dir, 'record.json')
+    fs.writeFileSync(record, JSON.stringify(serverLinkBuild(root, dir)))
+    checkServerLinkBuild(root, dir, record)
+    fs.writeFileSync(path.join(root, 'bootstrap-languages/server-link-language/src/b.ts'), 'export {}\n')
+    assert.throws(() => checkServerLinkBuild(root, dir, record), /sources changed/)
+    fs.writeFileSync(record, JSON.stringify(serverLinkBuild(root, dir)))
+    fs.writeFileSync(path.join(dir, 'server-link-language.js'), '// another build\n')
+    assert.throws(() => checkServerLinkBuild(root, dir, record), /not the recorded build/)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

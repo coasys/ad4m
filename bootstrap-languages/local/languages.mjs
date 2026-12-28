@@ -7,9 +7,9 @@
 // dependencies: Docker builds run this without `pnpm install`.
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const LOCAL_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -127,4 +127,57 @@ export function localLanguageFields(dir = LOCAL_DIR) {
         fileStorageLanguage: addresses.fileStorageLanguage,
         languageLanguageBundle: bundles.languageLanguage,
     };
+}
+
+/**
+ * The files `server-link-language.js` is built from, relative to the repository root. A change to one of
+ * them makes the committed build old: `checkServerLinkBuild` then fails until it is rebuilt.
+ */
+export const SERVER_LINK_SOURCES = [
+    "bootstrap-languages/server-link-language/index.ts",
+    "bootstrap-languages/server-link-language/esbuild.ts",
+    "bootstrap-languages/server-link-language/package.json",
+    "bootstrap-languages/server-link-language/src",
+    "ad4m-ldk/js/package.json",
+    "ad4m-ldk/js/src",
+];
+
+/** The record of what the committed `server-link-language.js` was built from. */
+export const SERVER_LINK_RECORD = join(LOCAL_DIR, "server-link-language.sources.json");
+
+/** SHA-256 over every file of `SERVER_LINK_SOURCES` (folders walked), each as its path and its bytes, in path order. */
+export function serverLinkSourceHash(root) {
+    const files = [];
+    const walk = (path) => {
+        if (statSync(path).isDirectory()) for (const name of readdirSync(path)) walk(join(path, name));
+        else files.push(relative(root, path).split("\\").join("/"));
+    };
+    for (const source of SERVER_LINK_SOURCES) walk(join(root, source));
+    const hash = createHash("sha256");
+    for (const file of files.sort()) hash.update(`${file}\0`).update(readFileSync(join(root, file))).update("\0");
+    return hash.digest("hex");
+}
+
+/** `{ sources, bundle }`: the hashes of the sources and of the committed build, as they are now. */
+export function serverLinkBuild(root, dir = LOCAL_DIR) {
+    const bundle = readFileSync(join(dir, "server-link-language.js"));
+    return { sources: serverLinkSourceHash(root), bundle: createHash("sha256").update(bundle).digest("hex") };
+}
+
+/**
+ * Throws unless the committed `server-link-language.js` is the one recorded in `SERVER_LINK_RECORD` and
+ * was built from the sources as they are now. The rebuild steps are in this folder's README.
+ */
+export function checkServerLinkBuild(root, dir = LOCAL_DIR, record = SERVER_LINK_RECORD) {
+    const recorded = JSON.parse(readFileSync(record, "utf8"));
+    const now = serverLinkBuild(root, dir);
+    const rebuild = "rebuild it (bootstrap-languages/local/README.md, \"Link languages of the seed\")";
+    if (recorded.bundle !== now.bundle) throw new Error(`bootstrap-languages/local/server-link-language.js is not the recorded build: ${rebuild}`);
+    if (recorded.sources !== now.sources) throw new Error(`the server link language's sources changed since bootstrap-languages/local/server-link-language.js was built: ${rebuild}`);
+}
+
+// `node bootstrap-languages/local/languages.mjs record-server-link` writes the record after a rebuild.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv[2] === "record-server-link") {
+    writeFileSync(SERVER_LINK_RECORD, `${JSON.stringify(serverLinkBuild(join(LOCAL_DIR, "..", "..")), null, 2)}\n`);
+    console.log(`wrote ${SERVER_LINK_RECORD}`);
 }

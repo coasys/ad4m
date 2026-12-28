@@ -2657,6 +2657,11 @@ jobs:
           name: local universe launcher tests
           command: node --test scripts/local-universe/*.test.mjs
       - run:
+          # The committed seeds match universes.json and their languages; the local seed's server link
+          # build matches its sources (a change to server-link-language or ad4m-ldk/js needs a rebuild). No network.
+          name: universe seed tests and check
+          command: node --test scripts/build-universe-seeds.test.mjs && node scripts/build-universe-seeds.mjs all --check
+      - run:
           # The bootstrap store gateway answers as the bootstrap languages call it. No network.
           name: bootstrap-store-gateway test
           command: node --test bootstrap-store-gateway/src/index.test.mjs

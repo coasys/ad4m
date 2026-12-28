@@ -28,7 +28,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { localLanguageFields } from '../bootstrap-languages/local/languages.mjs'
+import { checkServerLinkBuild, localLanguageFields } from '../bootstrap-languages/local/languages.mjs'
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 export const UNIVERSES = ['development', 'staging', 'production', 'local']
@@ -268,7 +268,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       throw new Error('--languages is for one universe: name it')
     }
     const languages = (universe) => {
-      if (universe === 'local') return localLanguageFields()
+      if (universe === 'local') {
+        // The local seed carries a committed build of the server link language: refuse one that is old.
+        checkServerLinkBuild(ROOT)
+        return localLanguageFields()
+      }
       if (languagesFlag.at >= 0) return JSON.parse(fs.readFileSync(languagesFlag.value, 'utf8'))
       return committedLanguages(universe)
     }
