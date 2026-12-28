@@ -605,40 +605,33 @@ impl PowSolvers {
         {
             let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
             let deadline = Instant::now() + POW_DRAIN_TIMEOUT;
-            loop {
-                match runs.get(agent_key) {
-                    Some(existing) => {
-                        let running = matches!(
-                            *existing.shared.phase.read().unwrap_or_else(|e| e.into_inner()),
-                            Phase::Running
-                        );
-                        if running {
-                            return Err(UnytPowError::Conflict(format!(
-                                "a pow solve is already running for {agent_key}"
-                            )));
-                        }
-                        if existing.shared.alive.load(Ordering::SeqCst) == 0 {
-                            break;
-                        }
-                        // The run being replaced still has workers in their
-                        // loop, each holding its Argon2 buffer. The new run is
-                        // admitted only once they are out, so the per-run
-                        // memory bound is not overlapped. Bounded wait, out of
-                        // the registry lock.
-                        let existing = existing.clone();
-                        drop(runs);
-                        while existing.shared.alive.load(Ordering::SeqCst) > 0 {
-                            if Instant::now() >= deadline {
-                                return Err(UnytPowError::Conflict(format!(
-                                    "the previous pow run for {agent_key} is still stopping; try again"
-                                )));
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-                    }
-                    None => break,
+            while let Some(existing) = runs.get(agent_key) {
+                if matches!(
+                    *existing.shared.phase.read().unwrap_or_else(|e| e.into_inner()),
+                    Phase::Running
+                ) {
+                    return Err(UnytPowError::Conflict(format!(
+                        "a pow solve is already running for {agent_key}"
+                    )));
                 }
+                if existing.shared.alive.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                // The run being replaced still has workers in their loop,
+                // each holding its Argon2 buffer. The new run is admitted
+                // only once they are out, so the per-run memory bound is not
+                // overlapped. Bounded wait, out of the registry lock.
+                let existing = existing.clone();
+                drop(runs);
+                while existing.shared.alive.load(Ordering::SeqCst) > 0 {
+                    if Instant::now() >= deadline {
+                        return Err(UnytPowError::Conflict(format!(
+                            "the previous pow run for {agent_key} is still stopping; try again"
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
             }
             runs.insert(agent_key.to_string(), run.clone());
         }
