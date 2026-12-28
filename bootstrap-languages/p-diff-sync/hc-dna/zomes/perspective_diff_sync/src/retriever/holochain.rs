@@ -97,8 +97,16 @@ impl PerspectiveDiffRetreiver for HolochainRetreiver {
         Ok(latest_hash_revisions.pop())
     }
 
-    fn update_current_revision(hash: Hash, timestamp: DateTime<Utc>) -> SocialContextResult<()> {
-        let hash_ref = LocalHashReference { hash, timestamp };
+    fn update_current_revision_with_pending(
+        hash: Hash,
+        pending: Vec<Hash>,
+        timestamp: DateTime<Utc>,
+    ) -> SocialContextResult<()> {
+        let hash_ref = LocalHashReference {
+            hash,
+            timestamp,
+            pending,
+        };
         create_entry(EntryTypes::LocalHashReference(hash_ref.clone()))?;
         Ok(())
     }

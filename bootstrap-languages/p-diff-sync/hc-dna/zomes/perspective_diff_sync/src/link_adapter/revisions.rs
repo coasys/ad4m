@@ -19,6 +19,16 @@ pub fn update_current_revision<Retriever: PerspectiveDiffRetreiver>(
     res
 }
 
+/// Moves the head to `hash` and keeps `pending` as the revisions the next commit takes as extra
+/// parents.
+pub fn update_current_revision_with_pending<Retriever: PerspectiveDiffRetreiver>(
+    hash: Hash,
+    pending: Vec<Hash>,
+    timestamp: DateTime<Utc>,
+) -> SocialContextResult<()> {
+    Retriever::update_current_revision_with_pending(hash, pending, timestamp)
+}
+
 //Latest revision as seen from our local state
 pub fn current_revision<Retriever: PerspectiveDiffRetreiver>(
 ) -> SocialContextResult<Option<LocalHashReference>> {

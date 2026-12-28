@@ -108,6 +108,12 @@ app_entry!(HashReference);
 pub struct LocalHashReference {
     pub hash: HoloHash<holo_hash::hash_type::Action>,
     pub timestamp: DateTime<Utc>,
+    /// Revisions of other agents that this agent has pulled and applied to its perspective
+    /// but that its head does not descend from yet. Only the scribe may merge, so any other
+    /// agent keeps them here and its next commit takes them as extra parents. Entries
+    /// written before this field existed read as empty.
+    #[serde(default)]
+    pub pending: Vec<HoloHash<holo_hash::hash_type::Action>>,
 }
 
 app_entry!(LocalHashReference);
@@ -322,6 +328,24 @@ mod tests {
     struct OldProof {
         signature: String,
         key: String,
+    }
+
+    /// The head as the DNA before `pending` wrote it.
+    #[derive(Serialize, Deserialize, Debug)]
+    struct OldHead {
+        hash: HoloHash<holo_hash::hash_type::Action>,
+        timestamp: DateTime<Utc>,
+    }
+
+    #[test]
+    fn a_head_written_before_pending_reads_without_pending() {
+        let old = OldHead {
+            hash: ActionHash::from_raw_36(vec![7; 36]),
+            timestamp: Utc::now(),
+        };
+        let read: LocalHashReference = decode(&encode(&old).unwrap()).unwrap();
+        assert_eq!(read.hash, old.hash);
+        assert!(read.pending.is_empty());
     }
 
     fn triple() -> Triple {

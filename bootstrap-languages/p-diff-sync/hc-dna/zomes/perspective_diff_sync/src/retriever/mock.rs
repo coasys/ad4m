@@ -69,9 +69,13 @@ impl PerspectiveDiffRetreiver for MockPerspectiveGraph {
         let revision = CURRENT_REVISION
             .lock()
             .expect("Could not get lock on CURRENT_REVISION");
+        let pending = PENDING_REVISIONS
+            .lock()
+            .expect("Could not get lock on PENDING_REVISIONS");
         Ok(revision.clone().map(|val| LocalHashReference {
             hash: val,
             timestamp: Utc::now(),
+            pending: pending.clone(),
         }))
     }
 
@@ -85,11 +89,19 @@ impl PerspectiveDiffRetreiver for MockPerspectiveGraph {
         }))
     }
 
-    fn update_current_revision(hash: Hash, _timestamp: DateTime<Utc>) -> SocialContextResult<()> {
+    fn update_current_revision_with_pending(
+        hash: Hash,
+        pending_revisions: Vec<Hash>,
+        _timestamp: DateTime<Utc>,
+    ) -> SocialContextResult<()> {
         let mut revision = CURRENT_REVISION
             .lock()
             .expect("Could not get lock on CURRENT_REVISION");
+        let mut pending = PENDING_REVISIONS
+            .lock()
+            .expect("Could not get lock on PENDING_REVISIONS");
         *revision = Some(hash);
+        *pending = pending_revisions;
         Ok(())
     }
 }
@@ -332,6 +344,7 @@ lazy_static! {
             associations: vec![]
         }));
     pub static ref CURRENT_REVISION: Mutex<Option<Hash>> = Mutex::new(None);
+    pub static ref PENDING_REVISIONS: Mutex<Vec<Hash>> = Mutex::new(Vec::new());
     pub static ref LATEST_REVISION: Mutex<Option<Hash>> = Mutex::new(None);
 }
 

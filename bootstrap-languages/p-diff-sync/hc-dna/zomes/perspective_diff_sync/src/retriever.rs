@@ -24,5 +24,14 @@ pub trait PerspectiveDiffRetreiver {
         WasmError: From<E2>;
     fn current_revision() -> SocialContextResult<Option<LocalHashReference>>;
     fn latest_revision() -> SocialContextResult<Option<HashReference>>;
-    fn update_current_revision(hash: Hash, timestamp: DateTime<Utc>) -> SocialContextResult<()>;
+    /// Moves the head to `hash` and clears the pending revisions.
+    fn update_current_revision(hash: Hash, timestamp: DateTime<Utc>) -> SocialContextResult<()> {
+        Self::update_current_revision_with_pending(hash, Vec::new(), timestamp)
+    }
+    /// Moves the head to `hash` and sets the revisions it still has to take as parents.
+    fn update_current_revision_with_pending(
+        hash: Hash,
+        pending: Vec<Hash>,
+        timestamp: DateTime<Utc>,
+    ) -> SocialContextResult<()>;
 }

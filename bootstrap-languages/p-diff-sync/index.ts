@@ -21,6 +21,7 @@ import {
     languageSettings,
 } from "@coasys/ad4m-ldk";
 import { getOnlineAgents, singleFlight } from "./online-agents.ts";
+import { electionKey, isScribe as isLowestKey } from "./election.ts";
 
 // =============================================================================
 // Module-level state
@@ -38,6 +39,8 @@ function hashToHex(hash: any): string | null {
 }
 
 let myDid: string = "";
+// The key peers know this agent by (election.ts): election and `broadcast_author` use it.
+let myKey: string = "";
 let linkCallback: ((diff: any) => void) | null = null;
 let syncStateChangeCallback: ((state: string) => void) | null = null;
 const telepresenceSignalCallbacks: ((signal: any, recipientDid?: string) => void)[] = [];
@@ -75,10 +78,22 @@ async function ensureDidLink(): Promise<void> {
     }
 }
 
+/** Reads the key the cell names for this agent; keeps the last key when the call fails. */
+async function refreshKey(): Promise<void> {
+    try {
+        const status: any = await holochainCall(dnaRole, zomeName, "get_online_status", null);
+        myKey = electionKey(status?.did, myDid);
+    } catch (_) {
+        // The cell has no DID link yet (ensureDidLink has not run): the main agent's DID stands.
+        myKey = electionKey(myKey, myDid);
+    }
+}
+
 async function acquireRevision(): Promise<void> {
     const release = await syncMutex.acquire();
     try {
-        const rev: any = await holochainCall(dnaRole, zomeName, "sync", myDid);
+        await refreshKey();
+        const rev: any = await holochainCall(dnaRole, zomeName, "sync", myKey);
         if (rev) {
             myRevision = hashToHex(rev);
         }
@@ -93,8 +108,9 @@ async function gossip(): Promise<void> {
     gossipRound++;
     const release = await syncMutex.acquire();
     try {
+        await refreshKey();
         try {
-            const syncResult: any = await holochainCall(dnaRole, zomeName, "sync", myDid);
+            const syncResult: any = await holochainCall(dnaRole, zomeName, "sync", myKey);
             if (syncResult) {
                 myRevision = hashToHex(syncResult);
             }
@@ -107,7 +123,7 @@ async function gossip(): Promise<void> {
             if (activeAgents && activeAgents.length > 0) {
                 for (const agent of activeAgents) {
                     const did = agent.did || agent.agent;
-                    if (did && did !== myDid) {
+                    if (did && did !== myKey) {
                         const existing = peers.get(did);
                         peers.set(did, {
                             currentRevision: existing?.currentRevision || null,
@@ -127,8 +143,8 @@ async function gossip(): Promise<void> {
             }
         }
 
-        const allPeers = [...peers.keys(), myDid].sort();
-        const isScribe = allPeers[0] === myDid;
+        const allPeers = [...peers.keys(), myKey].sort();
+        const isScribe = isLowestKey(myKey, peers.keys());
 
         const revisionMap = new Map<string, any>();
         for (const { currentRevision, originalHash } of peers.values()) {
@@ -197,10 +213,10 @@ function gossipSummary(peersList: string[], isScribe: boolean, revisions: Set<st
 ==========
 GOSSIP
 --
-me: ${myDid}
+me: ${myKey} (agent ${myDid})
 is scribe: ${isScribe}
 --
-others: ${peersList.filter(p => p !== myDid).join(', ') || '(none)'}
+others: ${peersList.filter(p => p !== myKey).join(', ') || '(none)'}
 --
 ${[...peers.entries()].map(([did, { currentRevision, lastSeen }]) =>
         `${did}: ${currentRevision} (${lastSeen.toISOString()})`).join('\n')}
@@ -239,6 +255,7 @@ const language = defineLanguage({
         const _settingsJson = languageSettings();
 
         myDid = agentDid();
+        myKey = myDid;
 
         await holochainRegisterDnas([{ nick: dnaRole, bundle: dnaBundle } as any]);
     },
@@ -251,6 +268,7 @@ const language = defineLanguage({
         myRevision = null;
         gossipRound = 0;
         myDid = "";
+        myKey = "";
     },
 
     interactions() { return []; },
@@ -284,7 +302,7 @@ const language = defineLanguage({
                 try {
                     const revision: any = await holochainCall(dnaRole, zomeName, "commit", {
                         diff: prepDiff,
-                        my_did: myDid,
+                        my_did: myKey || myDid,
                     });
                     if (!revision) throw new Error("empty revision");
                     const hex = hashToHex(revision) || "";

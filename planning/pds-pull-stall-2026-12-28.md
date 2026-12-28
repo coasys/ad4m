@@ -1,8 +1,20 @@
 # p-diff-sync: why two executors stall, and the change that removes it
 
-Status: proposal. The red test is `stall_tests::non_scribe_with_moved_head_receives_the_remote_link`
-in `bootstrap-languages/p-diff-sync/hc-dna/zomes/perspective_diff_sync/src/link_adapter/pull.rs`
-(`cargo test -p perspective_diff_sync --lib -- --ignored stall_tests`).
+Status: built (proposal items 1 and the first option of 2). The test
+`stall_tests::non_scribe_with_moved_head_receives_the_remote_link` in
+`bootstrap-languages/p-diff-sync/hc-dna/zomes/perspective_diff_sync/src/link_adapter/pull.rs`
+passes, and two sweettests with two conductors that commit without pause
+(`test_convergence`, both roles) fail on the old zome and pass now.
+
+What was built:
+- `election.ts`: the election key is `get_online_status().did` of the agent's own cell (fallback
+  `myDid`), also used as `my_did` of `commit` and `sync`.
+- `LocalHashReference.pending`: a non-scribe's non-fast-forward pull applies the new diffs once,
+  keeps its head and records the revision. `commit` takes the head and the valid pending
+  revisions as parents. The scribe's merge, `render` and the broadcast fast-forward count them.
+- Limits: a pending revision reaches the graph only at the next commit or scribe merge; the
+  changed integrity code gives a new DNA hash; on a multi-user host the DID of the status can
+  change between members, so peers can hold two keys for one agent for up to 30 s.
 
 ## What happens
 

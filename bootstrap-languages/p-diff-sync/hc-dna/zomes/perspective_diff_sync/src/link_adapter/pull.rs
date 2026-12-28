@@ -1,38 +1,51 @@
 use hdk::prelude::*;
+use std::collections::HashSet;
 use perspective_diff_sync_integrity::{
     EntryTypes, HashBroadcast, PerspectiveDiff, PerspectiveDiffEntryReference, PullResult,
 };
 
 use crate::errors::SocialContextResult;
 use crate::link_adapter::chunked_diffs::load_diff_from_entry;
-use crate::link_adapter::revisions::{current_revision, update_current_revision};
+use crate::link_adapter::revisions::{
+    current_revision, update_current_revision, update_current_revision_with_pending,
+};
 use crate::link_adapter::workspace::{Workspace, NULL_NODE};
 use crate::retriever::PerspectiveDiffRetreiver;
 use crate::utils::get_now;
 use crate::Hash;
 
+/// Merges `latest` and `current`, and the pending revisions `extra_parents` that this agent has
+/// followed but not merged, into one entry. The scribe is the only agent that calls it.
 fn merge<Retriever: PerspectiveDiffRetreiver>(
     latest: Hash,
     current: Hash,
+    extra_parents: Vec<Hash>,
 ) -> SocialContextResult<Hash> {
     debug!("===PerspectiveDiffSync.merge(): Function start");
     let fn_start = get_now()?.time();
 
     let latest_diff = Retriever::get::<PerspectiveDiffEntryReference>(latest.clone())?;
     let current_diff = Retriever::get::<PerspectiveDiffEntryReference>(current.clone())?;
+    let mut diffs_since_snapshot =
+        latest_diff.diffs_since_snapshot + current_diff.diffs_since_snapshot + 1;
+    for extra in &extra_parents {
+        diffs_since_snapshot +=
+            Retriever::get::<PerspectiveDiffEntryReference>(extra.clone())?.diffs_since_snapshot;
+    }
     //Create the merge diff
     let merge_diff = PerspectiveDiff {
         additions: vec![],
         removals: vec![],
     };
 
+    let mut parents = vec![latest, current];
+    parents.extend(extra_parents);
+
     //Create the merge entry reference
     let merge_entry_reference = PerspectiveDiffEntryReference {
-        parents: Some(vec![latest, current]),
+        parents: Some(parents),
         diff: merge_diff.clone(),
-        diffs_since_snapshot: latest_diff.diffs_since_snapshot
-            + current_diff.diffs_since_snapshot
-            + 1,
+        diffs_since_snapshot,
         diff_chunks: None, // Merge entries always have empty inline diff
     };
     let merge_entry_reference_hash = Retriever::create_entry(
@@ -54,6 +67,69 @@ fn merge<Retriever: PerspectiveDiffRetreiver>(
     Ok(merge_entry_reference_hash)
 }
 
+/// What the revision `theirs` holds that the revision `base` does not, and how the two relate.
+struct Gap {
+    /// `theirs` is an ancestor of `base`.
+    base_has_theirs: bool,
+    /// `base` is an ancestor of `theirs`.
+    theirs_has_base: bool,
+    /// The entries of `theirs` that `base` does not hold, oldest first. `base` is not one of them.
+    unseen: Vec<(Hash, PerspectiveDiffEntryReference)>,
+}
+
+fn gap<Retriever: PerspectiveDiffRetreiver>(theirs: &Hash, base: &Hash) -> SocialContextResult<Gap> {
+    let mut workspace = Workspace::new();
+    workspace.build_diffs::<Retriever>(theirs.clone(), base.clone())?;
+
+    let seen = workspace.all_ancestors(base)?;
+    if seen.contains(theirs) {
+        return Ok(Gap {
+            base_has_theirs: true,
+            theirs_has_base: false,
+            unseen: vec![],
+        });
+    }
+    let theirs_has_base = workspace.all_ancestors(theirs)?.contains(base);
+    let unseen = workspace
+        .sorted_diffs
+        .expect("should be unseen diffs after build_diffs() call")
+        .into_iter()
+        .filter(|val| val.0 != NULL_NODE() && val.0 != *base && !seen.contains(&val.0))
+        .collect::<Vec<(Hash, PerspectiveDiffEntryReference)>>();
+    Ok(Gap {
+        base_has_theirs: false,
+        theirs_has_base,
+        unseen,
+    })
+}
+
+fn join_diffs<Retriever: PerspectiveDiffRetreiver>(
+    entries: &[(Hash, PerspectiveDiffEntryReference)],
+) -> SocialContextResult<PerspectiveDiff> {
+    let mut out = PerspectiveDiff {
+        additions: vec![],
+        removals: vec![],
+    };
+    for diff_entry in entries {
+        // Load diff handling both inline and chunked storage
+        let mut loaded_diff = load_diff_from_entry::<Retriever>(&diff_entry.1)?;
+        out.additions.append(&mut loaded_diff.additions);
+        out.removals.append(&mut loaded_diff.removals);
+    }
+    Ok(out)
+}
+
+/// Takes the revision `theirs` of another agent into this agent's perspective.
+///
+/// - Our head is an ancestor of `theirs`: fast-forward.
+/// - The scribe, with diverged heads: merge, and apply the diffs that are new.
+/// - Any other agent, with diverged heads: apply the diffs that are new, keep our head, and
+///   remember `theirs` as pending. The next commit takes the pending revisions as extra
+///   parents (`commit`), so the scribe can fast-forward to that commit. A non-scribe never
+///   writes a merge entry: two agents that merge the same pair never agree on one result.
+///
+/// A diff is applied once: `theirs` and the pending revisions are compared, and only what none of
+/// our head and the pending revisions holds is applied.
 pub fn pull<Retriever: PerspectiveDiffRetreiver>(
     emit: bool,
     theirs: Hash,
@@ -78,9 +154,8 @@ pub fn pull<Retriever: PerspectiveDiffRetreiver>(
         });
     }
 
-    let mut workspace = Workspace::new();
-
     if current.is_none() {
+        let mut workspace = Workspace::new();
         workspace.collect_only_from_latest::<Retriever>(theirs.clone())?;
         let diff = workspace.squashed_diff::<Retriever>()?;
         update_current_revision::<Retriever>(theirs, get_now()?)?;
@@ -92,115 +167,80 @@ pub fn pull<Retriever: PerspectiveDiffRetreiver>(
     }
 
     let current = current.expect("current missing handled above");
+    let nothing_new = || PullResult {
+        diff: PerspectiveDiff::default(),
+        current_revision: Some(current.hash.clone()),
+    };
 
-    workspace.build_diffs::<Retriever>(theirs.clone(), current.hash.clone())?;
+    // We followed this revision already.
+    if current.pending.contains(&theirs) {
+        return Ok(nothing_new());
+    }
+
+    let against_head = gap::<Retriever>(&theirs, &current.hash)?;
 
     // First check if we are actually ahead of them -> we don't have to do anything
     // they will have to merge with / or fast-forward to our current
-    if workspace.all_ancestors(&current.hash)?.contains(&theirs) {
+    if against_head.base_has_theirs {
         debug!("===PerspectiveDiffSync.pull(): We are ahead of them. They will have to pull/fast-forward. Exiting without change...");
-        return Ok(PullResult {
-            diff: PerspectiveDiff::default(),
-            current_revision: Some(current.hash),
-        });
+        return Ok(nothing_new());
     }
 
-    let fast_forward_possible = workspace.all_ancestors(&theirs)?.contains(&current.hash);
-
-    // If we can't fast forward, we have to merge
-    // but if we are not a scribe, we can't merge
-    // so in that case, we can't do anything
-    if !fast_forward_possible && !is_scribe {
-        debug!("===PerspectiveDiffSync.pull(): Have to merge but I'm not a scribe. Exiting without change...");
-        return Ok(PullResult {
-            diff: PerspectiveDiff::default(),
-            current_revision: Some(current.hash),
-        });
+    // The pending revisions: those that `theirs` includes are dropped (theirs becomes their
+    // successor), the others stay. What a pending revision holds was applied when we followed
+    // it, so it is not applied again.
+    let mut unseen = against_head.unseen;
+    let mut pending = vec![];
+    for followed in &current.pending {
+        let against_followed = gap::<Retriever>(&theirs, followed)?;
+        if against_followed.base_has_theirs {
+            debug!("===PerspectiveDiffSync.pull(): A revision we followed holds theirs. Exiting without change...");
+            return Ok(nothing_new());
+        }
+        if !against_followed.theirs_has_base {
+            pending.push(followed.clone());
+        }
+        let new_to_followed = against_followed
+            .unseen
+            .into_iter()
+            .map(|val| val.0)
+            .collect::<HashSet<Hash>>();
+        unseen.retain(|val| new_to_followed.contains(&val.0));
     }
 
-    //Get all the diffs which exist between current and the last ancestor that we got
-    let seen_diffs = workspace.all_ancestors(&current.hash)?;
-    // println!("SEEN DIFFS: {:#?}", seen_diffs);
-
-    //Get all the diffs in the graph which we havent seen
-    let unseen_diffs = if seen_diffs.len() > 0 {
-        let diffs = workspace
-            .sorted_diffs
-            .clone()
-            .expect("should be unseen diffs after build_diffs() call")
-            .into_iter()
-            .filter(|val| {
-                if val.0 == NULL_NODE() {
-                    return false;
-                };
-                if val.0 == current.hash {
-                    return false;
-                };
-                if seen_diffs.contains(&val.0) {
-                    return false;
-                };
-                true
-            })
-            .collect::<Vec<(Hash, PerspectiveDiffEntryReference)>>();
-        diffs
-    } else {
-        workspace
-            .sorted_diffs
-            .expect("should be unseen diffs after build_diffs() call")
-            .into_iter()
-            .filter(|val| val.0 != NULL_NODE() && val.0 != current.hash)
-            .collect::<Vec<(Hash, PerspectiveDiffEntryReference)>>()
-    };
+    let fast_forward_possible = against_head.theirs_has_base;
 
     let (diffs, current_revision) = if fast_forward_possible {
         debug!("===PerspectiveDiffSync.pull(): There are paths between current and latest, lets fast forward the changes we have missed!");
-        let mut out = PerspectiveDiff {
-            additions: vec![],
-            removals: vec![],
-        };
-        for diff_entry in unseen_diffs {
-            // Load diff handling both inline and chunked storage
-            let mut loaded_diff = load_diff_from_entry::<Retriever>(&diff_entry.1)?;
-            out.additions.append(&mut loaded_diff.additions);
-            out.removals.append(&mut loaded_diff.removals);
-        }
-        update_current_revision::<Retriever>(theirs.clone(), get_now()?)?;
-        let fn_end = get_now()?.time();
-        debug!(
-            "===PerspectiveDiffSync.pull() - Profiling: Took: {} to complete pull() function",
-            (fn_end - fn_start).num_milliseconds()
-        );
+        let out = join_diffs::<Retriever>(&unseen)?;
+        update_current_revision_with_pending::<Retriever>(
+            theirs.clone(),
+            pending,
+            get_now()?,
+        )?;
         (out, theirs)
     } else if is_scribe {
         debug!("===PerspectiveDiffSync.pull():There are no paths between current and latest, we must merge current and latest");
-        //Get the entries we missed from unseen diff
-        let mut out = PerspectiveDiff {
-            additions: vec![],
-            removals: vec![],
-        };
-        for diff_entry in unseen_diffs {
-            // Load diff handling both inline and chunked storage
-            let mut loaded_diff = load_diff_from_entry::<Retriever>(&diff_entry.1)?;
-            out.additions.append(&mut loaded_diff.additions);
-            out.removals.append(&mut loaded_diff.removals);
-        }
-
-        let merge_hash = merge::<Retriever>(theirs, current.hash)?;
-        let fn_end = get_now()?.time();
-        debug!(
-            "===PerspectiveDiffSync.pull() - Profiling: Took: {} to complete pull() function",
-            (fn_end - fn_start).num_milliseconds()
-        );
+        let out = join_diffs::<Retriever>(&unseen)?;
+        let merge_hash = merge::<Retriever>(theirs, current.hash.clone(), pending)?;
         (out, merge_hash)
     } else {
-        (
-            PerspectiveDiff {
-                additions: vec![],
-                removals: vec![],
-            },
-            current.hash,
-        )
+        debug!("===PerspectiveDiffSync.pull(): Have to merge but I'm not a scribe. Applying the new diffs and following theirs with my next commit...");
+        let out = join_diffs::<Retriever>(&unseen)?;
+        pending.push(theirs);
+        update_current_revision_with_pending::<Retriever>(
+            current.hash.clone(),
+            pending,
+            get_now()?,
+        )?;
+        (out, current.hash.clone())
     };
+
+    let fn_end = get_now()?.time();
+    debug!(
+        "===PerspectiveDiffSync.pull() - Profiling: Took: {} to complete pull() function",
+        (fn_end - fn_start).num_milliseconds()
+    );
 
     //Emit the signal in case the client connection has a timeout during the zome call
     if emit {
@@ -235,7 +275,11 @@ pub fn handle_broadcast<Retriever: PerspectiveDiffRetreiver>(
             // If loading fails (e.g., chunks not available), we should NOT update current_revision
             let loaded_diff = load_diff_from_entry::<Retriever>(&broadcast.reference)?;
             // Only update current_revision if we successfully loaded the diff
-            update_current_revision::<Retriever>(revision, get_now()?)?;
+            update_current_revision_with_pending::<Retriever>(
+                revision,
+                current_revision.pending.clone(),
+                get_now()?,
+            )?;
             emit_signal(loaded_diff)?;
         };
     };
@@ -909,13 +953,11 @@ mod stall_tests {
         assert!(res.diff.additions.contains(&remote_link()));
     }
 
-    /// Red: the host committed (`4`) after the merge. Its head is no ancestor of the
-    /// merge, it is not the scribe, so the pull applies nothing and the remote's link
-    /// stays unseen for as long as the host keeps committing between two pulls.
-    /// Run with `--ignored`; it fails until the design change in
-    /// `planning/pds-pull-stall-2026-12-28.md` lands.
+    /// The host committed (`4`) after the merge. Its head is no ancestor of the merge and it
+    /// is not the scribe: it applies the remote's link anyway and follows the merge with its
+    /// next commit. Before this was possible the remote's link stayed unseen for as long as
+    /// the host kept committing between two pulls.
     #[test]
-    #[ignore = "red: non-scribe with a moved head cannot follow the scribe's merge"]
     fn non_scribe_with_moved_head_receives_the_remote_link() {
         let res = pull_merge_from("4", false);
         assert!(
@@ -923,5 +965,135 @@ mod stall_tests {
             "the host's pull applied nothing: {:?}",
             res.diff
         );
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    //! A non-scribe that cannot fast-forward applies the new diffs once, keeps its head and
+    //! remembers the revision as pending (`LocalHashReference::pending`); the next commit
+    //! takes it as a parent. `1` is the common ancestor, `4` the host's head, `2` the remote's
+    //! commit and `3` the scribe's merge of `1` and `2`. `5` is a later commit on top of `3`,
+    //! `6` a later commit of the host on top of `4`, `7` the scribe's merge of `6` and `3`, `8`
+    //! another remote head.
+    use super::pull;
+    use crate::link_adapter::revisions::current_revision;
+    use crate::retriever::{
+        node_id_hash, MockPerspectiveGraph, PerspectiveDiffRetreiver, GLOBAL_MOCKED_GRAPH,
+    };
+    use crate::utils::create_link_expression;
+    use crate::Hash;
+    use perspective_diff_sync_integrity::{LinkExpression, PerspectiveDiffEntryReference};
+
+    const GRAPH: &str = r#"digraph {
+        1 [ label = "1" ]
+        2 [ label = "2" ]
+        3 [ label = "3" ]
+        4 [ label = "4" ]
+        5 [ label = "5" ]
+        6 [ label = "6" ]
+        7 [ label = "7" ]
+        8 [ label = "8" ]
+        2 -> 1
+        3 -> 1
+        3 -> 2
+        4 -> 1
+        5 -> 3
+        6 -> 4
+        7 -> 6
+        7 -> 3
+        8 -> 1
+    }"#;
+
+    fn node(name: &str) -> Hash {
+        node_id_hash(&dot_structures::Id::Plain(String::from(name)))
+    }
+
+    fn link(name: &str) -> LinkExpression {
+        let id = node(name).to_string();
+        create_link_expression(&id, &id)
+    }
+
+    fn start_at(head: &str) {
+        {
+            let mut graph = GLOBAL_MOCKED_GRAPH.lock().unwrap();
+            *graph = MockPerspectiveGraph::from_dot(GRAPH).unwrap();
+        }
+        MockPerspectiveGraph::update_current_revision(node(head), chrono::Utc::now()).unwrap();
+    }
+
+    fn pull_as(theirs: &str, is_scribe: bool) -> perspective_diff_sync_integrity::PullResult {
+        pull::<MockPerspectiveGraph>(false, node(theirs), is_scribe).unwrap()
+    }
+
+    fn state() -> (Hash, Vec<Hash>) {
+        let current = current_revision::<MockPerspectiveGraph>().unwrap().unwrap();
+        (current.hash, current.pending)
+    }
+
+    #[test]
+    fn non_scribe_applies_the_merge_once_and_keeps_its_head() {
+        start_at("4");
+        let first = pull_as("3", false);
+        assert!(first.diff.additions.contains(&link("2")));
+        assert_eq!(first.current_revision, Some(node("4")));
+        assert_eq!(state(), (node("4"), vec![node("3")]));
+
+        let again = pull_as("3", false);
+        assert!(again.diff.additions.is_empty() && again.diff.removals.is_empty());
+        assert_eq!(state(), (node("4"), vec![node("3")]));
+    }
+
+    #[test]
+    fn a_descendant_of_a_followed_revision_applies_only_what_is_new() {
+        start_at("4");
+        pull_as("3", false);
+        let res = pull_as("5", false);
+        assert_eq!(res.diff.additions, vec![link("5")]);
+        assert_eq!(state(), (node("4"), vec![node("5")]));
+    }
+
+    #[test]
+    fn an_ancestor_of_a_followed_revision_applies_nothing() {
+        start_at("4");
+        pull_as("5", false);
+        let res = pull_as("3", false);
+        assert!(res.diff.additions.is_empty());
+        assert_eq!(state(), (node("4"), vec![node("5")]));
+    }
+
+    #[test]
+    fn fast_forward_keeps_the_followed_revision_until_a_revision_includes_it() {
+        start_at("4");
+        pull_as("3", false);
+        let ff = pull_as("6", false);
+        assert_eq!(ff.diff.additions, vec![link("6")]);
+        assert_eq!(state(), (node("6"), vec![node("3")]));
+
+        let merged = pull_as("7", false);
+        assert_eq!(merged.diff.additions, vec![link("7")]);
+        assert_eq!(state(), (node("7"), vec![]));
+    }
+
+    #[test]
+    fn two_diverged_remote_heads_are_both_followed() {
+        start_at("4");
+        pull_as("3", false);
+        let res = pull_as("8", false);
+        assert_eq!(res.diff.additions, vec![link("8")]);
+        assert_eq!(state(), (node("4"), vec![node("3"), node("8")]));
+    }
+
+    #[test]
+    fn the_scribe_merges_the_followed_revisions_too() {
+        start_at("4");
+        pull_as("3", false);
+        let res = pull_as("8", true);
+        assert_eq!(res.diff.additions, vec![link("8")]);
+        let (head, pending) = state();
+        assert!(pending.is_empty());
+        assert_eq!(Some(head.clone()), res.current_revision);
+        let merge = MockPerspectiveGraph::get::<PerspectiveDiffEntryReference>(head).unwrap();
+        assert_eq!(merge.parents, Some(vec![node("8"), node("4"), node("3")]));
     }
 }
