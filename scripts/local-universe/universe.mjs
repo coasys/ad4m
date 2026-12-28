@@ -27,7 +27,8 @@ export function loopbackPort(url, what = 'URL') {
     throw new Error(`universes.json: ${what} "${url}" is not a URL.`);
   }
   // `new URL` drops the default port of the scheme, so `http://127.0.0.1:80` has an empty `port`; a URL with no port at all must still fail.
-  const port = parsed.port || (parsed.protocol === 'http:' && /^http:\/\/[^/?#]*:80(?=[/?#]|$)/i.test(url.trim()) ? '80' : '');
+  // Only the literal authority `127.0.0.1:80` counts: a path such as `\app:80` is no port.
+  const port = parsed.port || (/^http:\/\/127\.0\.0\.1:80(?=[/?#]|$)/i.test(url.trim()) ? '80' : '');
   if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1' || !port) {
     throw new Error(`universes.json: ${what} "${url}" must be http://127.0.0.1:<port> in the local universe.`);
   }
