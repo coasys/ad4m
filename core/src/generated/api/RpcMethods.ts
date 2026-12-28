@@ -157,6 +157,10 @@ import type { OnlineAgent } from "./OnlineAgent";
 import type { OpenLinkRequest } from "./OpenLinkRequest";
 import type { OpenOfferParams } from "./OpenOfferParams";
 import type { OverlayView } from "./OverlayView";
+import type { PayoutConfig } from "./PayoutConfig";
+import type { PayoutLogEntry } from "./PayoutLogEntry";
+import type { PayoutLogParams } from "./PayoutLogParams";
+import type { PayoutStatus } from "./PayoutStatus";
 import type { PermitCapabilityRequest } from "./PermitCapabilityRequest";
 import type { PerspectiveAddAutoProcessorParams } from "./PerspectiveAddAutoProcessorParams";
 import type { PerspectiveAddLinkExpressionParams } from "./PerspectiveAddLinkExpressionParams";
@@ -254,6 +258,7 @@ import type { SetHostRatesRequest } from "./SetHostRatesRequest";
 import type { SetHotWalletAddressRequest } from "./SetHotWalletAddressRequest";
 import type { SetLogFilterParams } from "./SetLogFilterParams";
 import type { SetMultiUserRequest } from "./SetMultiUserRequest";
+import type { SetPayoutConfigParams } from "./SetPayoutConfigParams";
 import type { SetStatusRequest } from "./SetStatusRequest";
 import type { SetUnytMembraneProofRequest } from "./SetUnytMembraneProofRequest";
 import type { SetUserFreeAccessRequest } from "./SetUserFreeAccessRequest";
@@ -391,8 +396,13 @@ export interface RpcMethods {
   "host.tenants": { params: Record<string, never>; result: Array<TenantView> };
   "host.usage": { params: Record<string, never>; result: TenantUsage };
   "hosting.info": { params: Record<string, never>; result: HostingInfoResult };
+  "hosting.payoutConfig": { params: Record<string, never>; result: PayoutConfig };
+  "hosting.payoutLog": { params: PayoutLogParams; result: Array<PayoutLogEntry> };
+  "hosting.payoutNow": { params: Record<string, never>; result: PayoutLogEntry };
+  "hosting.payoutStatus": { params: Record<string, never>; result: PayoutStatus };
   "hosting.requestPayment": { params: RequestPaymentRequest; result: HostingRequestPaymentResult };
   "hosting.setHotWallet": { params: SetHotWalletAddressRequest; result: boolean };
+  "hosting.setPayoutConfig": { params: SetPayoutConfigParams; result: PayoutConfig };
   "hosting.wallet": { params: Record<string, never>; result: HostingWalletResult };
   "hosting.walletHistory": { params: Record<string, never>; result: JsonValue };
   "identity.acceptJoin": { params: AcceptJoinParams; result: JoinAccepted };
@@ -615,6 +625,9 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "host.tenants",
   "host.usage",
   "hosting.info",
+  "hosting.payoutConfig",
+  "hosting.payoutLog",
+  "hosting.payoutStatus",
   "hosting.wallet",
   "hosting.walletHistory",
   "identity.custodyStatus",
@@ -707,6 +720,7 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "data.importCommit",
   "host.leave",
   "host.removeTenant",
+  "hosting.payoutNow",
   "language.applyTemplate",
   "language.applyTemplateLocal",
   "language.publish",

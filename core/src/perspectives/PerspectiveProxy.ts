@@ -40,18 +40,6 @@ export interface RegisteredShape {
     hash: string;
 }
 
-/** Extract namespace prefix from a URI (everything up to and including the last / or #) */
-function extractNamespaceFromUri(uri: string): string {
-    const hashIdx = uri.lastIndexOf('#');
-    if (hashIdx >= 0) return uri.substring(0, hashIdx + 1);
-    const slashIdx = uri.lastIndexOf('/');
-    if (slashIdx >= 0) return uri.substring(0, slashIdx + 1);
-    const colonIdx = uri.lastIndexOf(':');
-    if (colonIdx >= 0) return uri.substring(0, colonIdx + 1);
-    return uri;
-}
-
-
 /** Link status argument. The executor accepts either case and returns links
  *  with the upper-case form (`LinkExpression.status`). */
 export type LinkStatus = "shared" | "local" | "SHARED" | "LOCAL"
