@@ -238,17 +238,20 @@ impl BrowserLink {
 
     /// Checks the claim the store lists for this offer: it is the scanned device's own key, its
     /// co-signature covers the claim, and its `reveal` opens the string's `commit`. A browser's claim
-    /// that asks to keep the master key is refused (`AsksForMaster`). An app's claim says so as a
-    /// matter of course: [`Claimant::can_keep_master`] reports it, and nobody is sent anything.
+    /// that asks to keep the master key is refused (`AsksForMaster`, from [`link::check_keep_master`]).
+    /// An app's claim says so as a matter of course: [`Claimant::can_keep_master`] reports it, and
+    /// nobody is sent anything.
     pub fn check_claim(&self, view: &ClaimView, now: u64) -> Result<Claimant, Failure> {
         self.live(now)?;
-        if view.can_keep_master && self.expects == ShownBy::SignIn {
-            return Err(refused(
+        // The shared rule refuses only a sign-in offer. The page's name for that refusal stays
+        // `AsksForMaster`: the site reads it.
+        link::verify_claim_view(&self.offer, view).map_err(|e| match e {
+            LinkError::KeepMaster => refused(
                 "AsksForMaster",
                 "the other browser asks to keep the master key",
-            ));
-        }
-        link::verify_claim_view(&self.offer, view)?;
+            ),
+            other => other.into(),
+        })?;
         link::check_reveal(&self.commit, view.reveal.as_deref())?;
         Ok(Claimant {
             device_key: view.device_key.clone(),
