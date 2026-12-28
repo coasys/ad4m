@@ -1,8 +1,10 @@
 //! The membrane header of a language's write to the universe's own services.
 //!
-//! The bootstrap store gateway and the link server take a write only with `X-Coasys-Membrane`
-//! (`ad4m_identity_core::membrane`): a pass that the identity store signed for a vouched
-//! identity, and a request signature by the device key the pass names. A language does not
+//! A language's write to any HTTP(S) service the active seed names ([`seed_services`]) carries
+//! `X-Coasys-Membrane` (`ad4m_identity_core::membrane`): a pass that the identity store signed
+//! for a vouched identity, and a request signature by the device key the pass names. The
+//! gateway and the link server require it; the identity store requires it for a `did:key`
+//! agent record when its `MEMBRANE_AUD` is set. A language does not
 //! build the header. The fetch of every language runtime asks [`header_for`] for each write
 //! (`js_core/language_bootstrap.js`), so the bundles of the bootstrap languages stay as they
 //! are.
@@ -56,13 +58,6 @@ pub const STORE_UNREACHABLE: &str = "store-unreachable";
 /// `Authorization: Bearer` instead of a membrane.
 pub const GATEWAY_TOKEN_ENV: &str = "AD4M_GATEWAY_TOKEN";
 
-/// A service of the seed that checks the membrane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Service {
-    Gateway,
-    LinkServer,
-}
-
 /// What the fetch of a write does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Membrane {
@@ -70,7 +65,7 @@ pub enum Membrane {
     Header(String),
     /// Send the write with this `Authorization` value: the operator credential of the gateway.
     Authorization(String),
-    /// Send the write as it is: the target is no service of the seed, or this agent has no key
+    /// Send the write as it is: the target is no HTTP(S) service of the seed, or this agent has no key
     /// that can get a pass.
     Unsigned,
     /// Do not send the write: the identity store refused a pass for this reason.
@@ -101,31 +96,51 @@ pub fn authority(url: &url::Url) -> Option<String> {
     })
 }
 
-/// The service of the active seed that checks the membrane, which `url` belongs to.
-fn service_of(url: &url::Url) -> Option<Service> {
-    let target = authority(url)?;
-    let seed = crate::runtime_service::active_seed();
-    let found = [
-        (Service::Gateway, &seed.bootstrap_store_gateway),
-        (Service::LinkServer, &seed.link_server),
-    ]
-    .into_iter()
-    .find(|(_, service)| {
-        url::Url::parse(service)
-            .ok()
-            .is_some_and(|service| authority(&service).as_deref() == Some(target.as_str()))
+/// The HTTP(S) services of `seed`: every base URL it names that a language writes to. A service
+/// that a later seed adds is covered by listing it here once, which is the only place; the
+/// Holochain bootstrap and relay are not among them (the conductor talks to them, not a
+/// language).
+fn seed_services(seed: &crate::runtime_service::BootstrapSeed) -> Vec<&str> {
+    let mut services = vec![
+        seed.bootstrap_store_gateway.as_str(),
+        seed.link_server.as_str(),
+        seed.identity_store.url.as_str(),
+        seed.hosting_index.as_str(),
+    ];
+    services.extend(seed.identity_services.as_deref());
+    services
+}
+
+/// True when `service` is an HTTP(S) URL whose authority is `target`.
+fn names(service: &str, target: &str) -> bool {
+    url::Url::parse(service).ok().is_some_and(|service| {
+        matches!(service.scheme(), "http" | "https")
+            && authority(&service).as_deref() == Some(target)
     })
-    .map(|(service, _)| service);
-    found
+}
+
+/// What `seed` makes of the host of `url`: `None` for a host that is no HTTP(S) service of the
+/// seed, else `Some(is_gateway)`.
+fn service_in(seed: &crate::runtime_service::BootstrapSeed, url: &url::Url) -> Option<bool> {
+    let target = authority(url)?;
+    seed_services(seed)
+        .into_iter()
+        .any(|service| names(service, &target))
+        .then(|| names(&seed.bootstrap_store_gateway, &target))
+}
+
+/// [`service_in`] for the active seed.
+fn service_of(url: &url::Url) -> Option<bool> {
+    service_in(&crate::runtime_service::active_seed(), url)
 }
 
 /// The operator credential of the seed's gateway: `Authorization: Bearer` with `token`, when
-/// `token` is set and `service` is the gateway, else nothing. The gateway takes it in place of a
-/// membrane (its `REPLACE_TOKEN`); the bootstrap publish of a universe signs as its trusted
-/// agent, a `did:key` that can get no pass.
-fn operator_credential(service: Service, token: Option<&str>) -> Option<Membrane> {
-    match (service, token) {
-        (Service::Gateway, Some(token)) if !token.is_empty() => {
+/// `token` is set and the write goes to the gateway (`is_gateway`), else nothing. The gateway
+/// takes it in place of a membrane (its `REPLACE_TOKEN`); the bootstrap publish of a universe
+/// signs as its trusted agent, a `did:key` that can get no pass.
+fn operator_credential(is_gateway: bool, token: Option<&str>) -> Option<Membrane> {
+    match token {
+        Some(token) if is_gateway && !token.is_empty() => {
             Some(Membrane::Authorization(format!("Bearer {token}")))
         }
         _ => None,
@@ -157,11 +172,11 @@ pub async fn header_for(agent: &AgentContext, method: &str, url: &str, body: &[u
     ) {
         return Membrane::Unsigned;
     }
-    let Some(service) = service_of(&url) else {
+    let Some(is_gateway) = service_of(&url) else {
         return Membrane::Unsigned;
     };
     if let Some(credential) =
-        operator_credential(service, std::env::var(GATEWAY_TOKEN_ENV).ok().as_deref())
+        operator_credential(is_gateway, std::env::var(GATEWAY_TOKEN_ENV).ok().as_deref())
     {
         return credential;
     }
@@ -455,6 +470,43 @@ mod tests {
     }
 
     #[test]
+    fn a_host_the_seed_names_is_a_service_and_any_other_is_not() {
+        let mut seed = crate::runtime_service::active_seed();
+        seed.bootstrap_store_gateway = "https://gw.example".into();
+        seed.link_server = "https://link.example:8443".into();
+        seed.identity_store.url = "https://ids.example/v1".into();
+        seed.hosting_index = "https://hosting.example".into();
+        seed.identity_services = Some("https://services.example".into());
+        let of = |seed: &crate::runtime_service::BootstrapSeed, url: &str| {
+            service_in(seed, &url::Url::parse(url).unwrap())
+        };
+        assert_eq!(of(&seed, "https://gw.example/object/k"), Some(true));
+        assert_eq!(of(&seed, "https://link.example:8443/x"), Some(false));
+        assert_eq!(
+            of(&seed, "https://ids.example/v1/agents/did:key:z6Mk"),
+            Some(false)
+        );
+        assert_eq!(of(&seed, "https://hosting.example/"), Some(false));
+        assert_eq!(of(&seed, "https://services.example/api/x"), Some(false));
+        // Another port or host is another service.
+        assert_eq!(of(&seed, "https://link.example/x"), None);
+        assert_eq!(of(&seed, "https://elsewhere.example/v1/agents/x"), None);
+        // A seed without identity services covers no host for them.
+        seed.identity_services = None;
+        assert_eq!(of(&seed, "https://services.example/api/x"), None);
+    }
+
+    #[test]
+    fn a_non_http_seed_entry_is_no_service() {
+        let mut seed = crate::runtime_service::active_seed();
+        seed.hosting_index = "ws://hosting.example".into();
+        assert_eq!(
+            service_in(&seed, &url::Url::parse("http://hosting.example/").unwrap()),
+            None
+        );
+    }
+
+    #[test]
     fn authority_keeps_a_port_that_is_not_the_default() {
         let of = |text: &str| authority(&url::Url::parse(text).unwrap());
         assert_eq!(of("https://g.example/x").as_deref(), Some("g.example"));
@@ -468,12 +520,12 @@ mod tests {
     #[test]
     fn the_gateway_token_replaces_the_membrane_only_at_the_gateway() {
         assert_eq!(
-            operator_credential(Service::Gateway, Some("t0k")),
+            operator_credential(true, Some("t0k")),
             Some(Membrane::Authorization("Bearer t0k".into()))
         );
-        assert_eq!(operator_credential(Service::Gateway, None), None);
-        assert_eq!(operator_credential(Service::Gateway, Some("")), None);
-        assert_eq!(operator_credential(Service::LinkServer, Some("t0k")), None);
+        assert_eq!(operator_credential(true, None), None);
+        assert_eq!(operator_credential(true, Some("")), None);
+        assert_eq!(operator_credential(false, Some("t0k")), None);
     }
 
     #[tokio::test]

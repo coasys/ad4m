@@ -157,6 +157,10 @@ read_env_file() {
   if [[ $SERVICE == link-server && -z $(sed -n 's/^MEMBRANE_STORE_KEYS=//p' "$ENV_FILE" | tail -1) ]]; then
     die "$ENV_FILE: MEMBRANE_STORE_KEYS must name the store keys of the universe (deploy/services/README.md)"
   fi
+  # Likewise a Coasys identity store: a did:key agent record needs a membrane (MEMBRANE_AUD).
+  if [[ $SERVICE == identity-store && -z $(sed -n 's/^MEMBRANE_AUD=//p' "$ENV_FILE" | tail -1) ]]; then
+    die "$ENV_FILE: MEMBRANE_AUD must name the store's own host (deploy/services/README.md)"
+  fi
   # Written outside the repo's reach and removed on exit: the container's own env file.
   CONTAINER_ENV=$(mktemp)
   # sed, not grep -v: a file of only DEPLOY_ lines is fine, and any read error stops the deploy

@@ -1618,7 +1618,7 @@ current master key:
 ## 18. The membrane: writes to the services of a universe
 
 The services of a universe that take a write from anyone (the bootstrap store gateway and the
-link server, for room creation and auto-admit join) take it only from a vouched identity. They
+link server, for room creation and auto-admit join, and the identity store, for the agent record of a `did:key`) take it only from a vouched identity. They
 ask the identity store nothing: the check is two Ed25519 verifications.
 
 **The pass.** `POST /v1/pass` at the identity store, a store request (section 17) signed by a
@@ -1637,7 +1637,7 @@ the upper-case method, the percent-decoded path without the query, `hash_bytes` 
 bytes the client sends), and Unix seconds that lie at most `REQUEST_MAX_TTL_S` (120) ahead. `sig`
 is the proof value of the device key named by `pass.key` over `req` in domain
 `coasys:membrane-request`. A service behind a reverse proxy takes `aud` from the `Host` header
-of the request, so the proxy passes `Host` on.
+of the request, so the proxy passes `Host` on; the identity store takes it from its `MEMBRANE_AUD` setting and asks for a header only when that is set.
 
 **The check** (`ad4m_identity_core::verify_header`; the Worker of the gateway runs it as WASM,
 the link server as a TypeScript port that the same vectors pin): the header parses; the pass

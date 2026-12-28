@@ -108,6 +108,12 @@ pub struct Settings {
     /// relay login (`POST /v1/turn` gives them the empty list). The
     /// only deny list of the infra membranes: a service holds none.
     pub deny_dids: Vec<String>,
+    /// `MEMBRANE_AUD`: the store's own authority (`host` or `host:port` of its public URL, as a
+    /// client computes it for `aud`). Set: `PUT /v1/agents/{did}` of a `did:key` needs a
+    /// membrane of this store's pass for this `aud` (`401 membrane-required`), so a fresh key
+    /// cannot write records on its own. None (default): no membrane is asked, as for a
+    /// self-hosted or test store.
+    pub membrane_aud: Option<String>,
     /// `TURN_URLS`: the relay URLs `POST /v1/turn` hands a vouched identity (`turn:`, `turns:`).
     pub turn_urls: Vec<String>,
     /// `TURN_SECRET`: coturn's `static-auth-secret`. None: the
@@ -130,6 +136,7 @@ impl Default for Settings {
             vouch_keys: Vec::new(),
             vouch_required: false,
             deny_dids: Vec::new(),
+            membrane_aud: None,
             turn_urls: Vec::new(),
             turn_secret: None,
         }

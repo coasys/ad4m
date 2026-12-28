@@ -30,7 +30,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `src/private.rs` | the private details record: one per identity, versioned, wrapped to exactly the log's readers |
 | `src/request_box.rs` | the request box: post, list, delete |
 | `src/limits.rs` | the identity bucket and, inside it, one bucket per writing key (`take_identity_write`) |
-| `src/agents.rs` | agent records under a `did:key` or a `did:scid`; the store checks the record signature and never reads `profile` (the agent language writes a `did:key` agent's signed AD4M expression there) |
+| `src/agents.rs` | agent records under a `did:key` (with `MEMBRANE_AUD`, under a membrane) or a `did:scid`; the store checks the record signature and never reads `profile` (the agent language writes a `did:key` agent's signed AD4M expression there) |
 | `src/turn.rs` | `POST /v1/turn`: the relay entries (`ad4m_identity_core::turn`) for a vouched identity, signed by a device key; an empty list for an identity without a note that verifies |
 | `src/head.rs` | `StoreKey` (key file, `keygen`), `sign_head` (the core's `HeadStatement`; executors verify it with the same type) |
 | `src/routes.rs` | the axum router, body limit, CORS, waits, the feed (token compared in constant time) |
@@ -65,7 +65,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `POST /pass` (signed request, `Signer::Device`: a bot key included, a master key refused) | `200 {pass: {did, key, exp}, sig}` (`sig`: the store key's `coasys:membrane-pass` signature; the pass lasts 3300 s) · `403 signer`/`store` · `403 sign-in-key` · `403 denied` (`DENY_DIDS`) · `403 not-vouched` (no note under a vouching key) · `409 forked` |
 | `POST /notes/{scid}` `{token}` + signed request | `201 VouchNote` · `400 malformed` · `403 signer`/`store` · `403 vouch` · `409 already-vouched` (checked before the redeem, so no token is spent) · `503 vouch-unavailable` |
 | `GET /agents/{did}` | `200 AgentRecord` · `404` |
-| `PUT /agents/{did}` | `200` · `400 malformed`/`anchor`/`version` · `403 signer`/`store` · `409 {version}` · `409 forked` |
+| `PUT /agents/{did}` (a `did:key` record also needs `X-Coasys-Membrane` when `MEMBRANE_AUD` is set) | `200` · `400 malformed`/`anchor`/`version` · `401 membrane-required` (`reason` as at the other services, `missing` without a header, `denied` for a `DENY_DIDS` identity) · `403 signer`/`store` · `409 {version}` · `409 forked` |
 | `POST /offers/{scid}` `SignedOffer` | `201 {offerId}` · `400` · `403 signer` · `404` · `409 {head}` · `409 offer-exists` · `429 identity` (5 open offers, or the identity bucket) |
 | `GET /offers/{scid}?wait=` master-signed | `200 [{offer, state}]` (open and claimed) · `403 signer`/`store` |
 | `DELETE /offers/{scid}/{offerId}` master-signed | `204` · `403 signer`/`store` · `404` |
@@ -534,6 +534,7 @@ tests name them by these names.
 | `VOUCH_CREDENTIAL_FILE` / `VOUCH_CREDENTIAL` | none | the store's bearer credential at the vouching service (the file wins); never logged |
 | `VOUCH_KEYS` | none | comma-separated multikeys a note must verify under; without it the store fetches the service key from `GET /api/vouch/key`, keeps it, and refetches once when a note does not verify |
 | `VOUCH_REQUIRED` | `false` | `true` makes a vouching token necessary for a new log (`403 vouch-required`); needs `IDENTITY_SERVICES`, else `serve` refuses to start |
+| `MEMBRANE_AUD` | none | the store's own authority as the seed's identity store URL gives it (`host` or `host:port`). Set: `PUT /v1/agents/{did}` of a `did:key` needs a membrane (a pass of this store's key, a request signature for this `aud`; the pass's identity may differ from the record's, and must not be in `DENY_DIDS`); a `did:scid` record needs none. Unset: no membrane is asked (self-hosted, tests). **Required for a Coasys store: `deploy/services/deploy.sh` refuses an env file without it** |
 | `DENY_DIDS` | none | comma-separated `did:scid` DIDs that get no membrane pass (`403 denied`) and no relay login (an empty `POST /v1/turn` list); the one deny list of the universe, the services keep none |
 | `CORS_ORIGINS` | none | comma-separated browser origins, or `*` for any (all routes but the public host profile's, which allow any origin) |
 | `FEED_TOKEN` | none | the mirror token; without one the feed answers `401` |

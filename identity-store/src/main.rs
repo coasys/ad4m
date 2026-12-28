@@ -26,6 +26,7 @@
 //! | `VOUCH_KEYS` | none | comma-separated vouching multikeys; empty: the key at `{IDENTITY_SERVICES}/api/vouch/key` |
 //! | `TURN_URLS` | none | comma-separated relay URLs `POST /v1/turn` hands a vouched identity (`turn:host:3478?transport=udp`, `turns:host:443?transport=tcp`) |
 //! | `TURN_SECRET` | none | coturn's `static-auth-secret`, never logged; with `TURN_URLS` it turns the route on (`404` otherwise) |
+//! | `MEMBRANE_AUD` | none | the store's own authority (`id-store.example` or `host:port`, as in the seed's identity store URL): `PUT /v1/agents/{did}` of a `did:key` then needs a membrane (`401 membrane-required`); required for a Coasys store |
 //! | `VOUCH_REQUIRED` | `false` | `true`: a new log needs a vouching token (`403 vouch-required`); needs `IDENTITY_SERVICES` |
 //!
 //! `serve` sweeps expired inbox messages and requests every minute.
@@ -93,6 +94,10 @@ fn settings() -> Result<Settings, String> {
                 .collect()
         })
         .unwrap_or_default();
+    let membrane_aud = std::env::var("MEMBRANE_AUD")
+        .ok()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
     let vouch_required = match std::env::var("VOUCH_REQUIRED") {
         Ok(v) => match v.trim() {
             "true" | "1" => true,
@@ -122,6 +127,7 @@ fn settings() -> Result<Settings, String> {
         vouch_keys,
         vouch_required,
         deny_dids,
+        membrane_aud,
         pow_bits: number("POW_BITS", defaults.pow_bits)?,
         feed_token,
         cors_origins,

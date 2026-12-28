@@ -6,6 +6,7 @@ use std::sync::Arc;
 use ad4m_identity_core::link::{Claim, SignedOffer};
 use ad4m_identity_core::record::SealedRecord;
 use ad4m_identity_core::requests::PostedRequest;
+use ad4m_identity_core::MEMBRANE_HEADER;
 use ad4m_ldk::identity::{AgentRecord, AppendRequest, InboxWrite, PowParams};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -62,6 +63,7 @@ pub fn router(store: Arc<Store>) -> Router {
             header::CONTENT_TYPE,
             header::HeaderName::from_static(REQUEST_HEADER),
             header::HeaderName::from_static(PRE_INBOX_HEADER),
+            header::HeaderName::from_static(MEMBRANE_HEADER),
         ]);
     // The public did:scid host profile: anyone may read a log and its head from any origin,
     // so a browser or another resolver needs no AD4M. Writes keep the configured origins.
@@ -300,7 +302,13 @@ async fn put_agent(
 ) -> Answer {
     let bytes = body(bytes)?;
     let record: AgentRecord = json_body(&bytes)?;
-    store.put_agent(&did, &record, &incoming(&headers, &method, &uri, &bytes))?;
+    let membrane = headers.get(MEMBRANE_HEADER).and_then(|v| v.to_str().ok());
+    store.put_agent(
+        &did,
+        &record,
+        &incoming(&headers, &method, &uri, &bytes),
+        membrane,
+    )?;
     ok(json!({}))
 }
 
