@@ -80,3 +80,61 @@ compared `r` with `o` only, which cannot tell never from ok.
 `m` is the first `Published agent` line, not a logged `myDid`. The match is nine of nine,
 but no log line names the host language's `myDid` or its election set. Log `myDid`,
 `allPeers` and `isScribe` in `gossip` for one run of each outcome to confirm.
+
+## Delay growth under load: the pull walks the whole history
+
+Question: why does the delay of links between two executors grow with the time a space has
+been busy?
+
+Cause. `pull` calls `gap`, which calls `Workspace::build_diffs`. That walk looks for one
+common ancestor of `theirs` and our head, and then for one more for every merge parent it left
+unexplored (`unexplored_side_branches`), each against the last one found. While both agents
+commit without pause, the two histories are rungs of a ladder: every merge and every commit
+that follows a pending revision links the two sides, and no entry exists that all later
+entries pass through. The walk then runs to the first entry. A pull of the 2 to 30 entries
+that are new loads every entry since the start (`loaded` = `sorted` = `seen` below), and every
+entry costs one `get` of about 1 ms (the `get` is a local read: the DHT is full-arc). So the
+cost of a pull grows with the time both agents have committed, and the 3 s sync tick starts
+the next pull later (`syncMutex`), which delays every link.
+
+Evidence (all from this worktree, 2 conductors, host writes 5 links per 500 ms, remote one
+link per 2 s, 3 s tick; logs in `sweep-out-2026-12-29-growth/`):
+
+| Time (s) | Entries loaded by the pull | Walk time (ms) |
+|---|---|---|
+| 3 | 30 to 33 | 4 to 10 |
+| 30 | 284 | 229 to 275 |
+| 60 | 541 to 565 | 383 to 616 |
+| 100 | 846 to 853 | 1003 |
+
+- The entries loaded grow by about 28 per tick, the number of links written in a tick. The
+  pull itself returns 1 to 3 links (host) or 25 to 30 links (remote).
+- One pull runs 14 common-ancestor searches at 47 s (`cas` in `run4.short`) and 21 at 64 s, one
+  for each merge parent the walk left open.
+- The cost drops when a merge makes a single entry that all later entries pass through
+  (a sawtooth: 718 ms at 72.7 s to 56 ms at 76.5 s in `run1.log`).- A unit test with a mock graph (`walk_tests::test_ladder_pull_loads_a_bounded_number_of_entries`,
+  ignored until the walk is bounded) pulls 2 new entries: 215 `get` calls at 50 rounds,
+  1812 at 400.
+- Scale check (arithmetic, not measured): 10 rounds/s for 300 s is about 3000 entries, at 1.2 ms
+  about 3.6 s per pull; the instrumented bundle showed 5 s.
+
+Why it is not a local fix. `unseen = ancestors(theirs) \ ancestors(ours)` is exact only when
+the walk knows an order of the entries (a generation number). The entries have none:
+`diffs_since_snapshot` sums the parents. A bounded walk without an order can wrongly count an
+entry we hold as new, and then the executor receives a link twice.
+
+Options:
+
+| Option | Effect | Cost |
+|---|---|---|
+| A. A `generation` field in `PerspectiveDiffEntryReference` (1 + the highest parent generation). The walk takes the highest generation first and stops when all open entries are held by both. | Exact. A pull visits about the new entries. | Integrity change: a new DNA hash, so a new network. Old entries have no generation: a migration or a fallback to the full walk below the first entry that has one. |
+| B. Order by the action timestamp of the record (needs `Retriever::get` to return it), as git did before generation numbers, with a slop of some entries. | No DNA change. | Not exact under clock skew between agents: a skew larger than the slop gives a link twice or a missed link. Validation does not enforce the order. |
+| C. A local private index of seen revisions (hash, generation), filled by each pull. | Exact for entries the agent saw. | A new private entry type: a DNA change too. Grows with the history. |
+| D. Keep the walk, remove its constant cost: load each entry once per call (2.3 `get` per entry now, 1812 for 801 entries), drop the `Vec::contains` and the `clone` of both searches in each step, drop the `println!` in the walk. | About 2x faster. | The growth stays. |
+| E. Merge more often so that a cut entry exists (the scribe waits for a quiet moment). | Resets the walk now and then. | Needs a pause in the writes; with 20 writers there is none. |
+
+Proposal: A, with D first (D is local and safe, and it halves the slope while A is made).
+Not built: A changes the DNA and needs a decision on the migration.
+
+Limits. The reproduction has two agents, not 21 (20 writers and a remote). The full harness
+was not run: the sweettest shows the cause, and the scale check matches the reported 5 s.

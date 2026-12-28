@@ -26,6 +26,7 @@ impl PerspectiveDiffRetreiver for MockPerspectiveGraph {
     where
         T: TryFrom<SerializedBytes, Error = SerializedBytesError>,
     {
+        GET_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let value = &GLOBAL_MOCKED_GRAPH
             .lock()
             .expect("Could not get lock on graph map")
@@ -336,6 +337,9 @@ impl MockPerspectiveGraph {
         }
     }
 }
+
+/// Number of `get` calls since start; tests read the difference to count the entries a walk loads.
+pub static GET_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 lazy_static! {
     pub static ref GLOBAL_MOCKED_GRAPH: Mutex<MockPerspectiveGraph> =

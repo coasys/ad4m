@@ -1097,3 +1097,83 @@ mod follow_tests {
         assert_eq!(merge.parents, Some(vec![node("8"), node("4"), node("3")]));
     }
 }
+
+/// The walk of `pull` must visit the entries the pull is about, not the whole history.
+#[cfg(test)]
+mod walk_tests {
+    use super::pull;
+    use crate::retriever::{
+        node_id_hash, MockPerspectiveGraph, PerspectiveDiffRetreiver, GET_COUNT,
+        GLOBAL_MOCKED_GRAPH,
+    };
+    use crate::utils::create_link_expression;
+    use std::sync::atomic::Ordering;
+
+    fn node(name: &str) -> crate::Hash {
+        node_id_hash(&dot_structures::Id::Plain(String::from(name)))
+    }
+
+    /// Two agents that commit all the time and follow each other with a lag of two entries:
+    /// ours `1..=n`, theirs `1001..=1000+n`; entry `i` has the parents `i-1` and the entry
+    /// `1000+i-2` of the other agent, and the same the other way round. No entry but the first is
+    /// a common ancestor that all later entries pass through.
+    fn ladder(n: usize) -> String {
+        let mut dot = String::from("digraph {\n 0 [ label = \"0\" ]\n");
+        for i in 1..=n {
+            dot.push_str(&format!(" {i} [ label = \"{i}\" ]\n"));
+            dot.push_str(&format!(" {} [ label = \"{}\" ]\n", 1000 + i, 1000 + i));
+        }
+        dot.push_str(" 1 -> 0\n 1001 -> 0\n");
+        for i in 2..=n {
+            dot.push_str(&format!(" {i} -> {}\n", i - 1));
+            dot.push_str(&format!(" {} -> {}\n", 1000 + i, 1000 + i - 1));
+            if i > 2 {
+                dot.push_str(&format!(" {i} -> {}\n", 1000 + i - 2));
+                dot.push_str(&format!(" {} -> {}\n", 1000 + i, i - 2));
+            }
+        }
+        dot.push('}');
+        dot
+    }
+
+    /// Pulls `1000+n` into the head `n` of the ladder; returns the pull result and the number of
+    /// entries it loaded.
+    fn pull_ladder(n: usize) -> (perspective_diff_sync_integrity::PullResult, usize) {
+        *GLOBAL_MOCKED_GRAPH.lock().unwrap() =
+            MockPerspectiveGraph::from_dot(&ladder(n)).unwrap();
+        MockPerspectiveGraph::update_current_revision(node(&n.to_string()), chrono::Utc::now())
+            .unwrap();
+        let before = GET_COUNT.load(Ordering::Relaxed);
+        let result =
+            pull::<MockPerspectiveGraph>(false, node(&(1000 + n).to_string()), false).unwrap();
+        (result, GET_COUNT.load(Ordering::Relaxed) - before)
+    }
+
+    #[test]
+    fn test_ladder_pull_applies_the_entries_ours_lacks() {
+        let (result, gets) = pull_ladder(30);
+        eprintln!("ladder n=30: {gets} gets");
+        let link = |name: &str| {
+            let id = node(name).to_string();
+            create_link_expression(&id, &id)
+        };
+        // Ours holds theirs up to `1000+n-2` (through its parent link), so two entries are new.
+        assert_eq!(result.diff.additions.len(), 2);
+        assert!(result.diff.additions.contains(&link("1030")));
+        assert!(result.diff.additions.contains(&link("1029")));
+    }
+
+    /// Fails today: the walk loads every entry of the history (about `4n`), so the cost of a pull
+    /// grows with the time the agents have committed, though the pull is about two entries.
+    #[test]
+    #[ignore = "pull walks the whole history while both agents commit: planning/pds-pull-stall-2026-12-28.md"]
+    fn test_ladder_pull_loads_a_bounded_number_of_entries() {
+        let small = pull_ladder(50).1;
+        let large = pull_ladder(400).1;
+        eprintln!("ladder gets: n=50 -> {small}, n=400 -> {large}");
+        assert!(
+            large <= small * 2,
+            "a pull of 2 entries loaded {small} entries at n=50 and {large} at n=400"
+        );
+    }
+}
