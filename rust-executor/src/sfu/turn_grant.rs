@@ -165,22 +165,23 @@ fn into_ice_servers(grant: TurnGrant) -> Vec<IceServer> {
 }
 
 /// The warning at start for an executor that holds a relay secret in `sfu_ice_servers` and also
-/// has an identity store: `sfu_ice_servers` wins, so every member gets a relay login from the
-/// executor and the store's check of the vouched identity never runs. None otherwise.
+/// has an identity store: any entry in that list keeps the store from being asked, so every
+/// member gets a relay login from the executor and the store's check of the vouched identity
+/// never runs. None otherwise. It names no URL: a configured store URL may hold credentials.
 pub fn relay_secret_warning(
     store_url: Option<&str>,
     ice_servers: &[super::ice_servers::IceServerSetting],
 ) -> Option<String> {
-    let store = store_url?;
+    store_url?;
     ice_servers
         .iter()
         .any(|server| server.secret.is_some())
         .then(|| {
-            format!(
-            "sfu: sfu_ice_servers holds a relay secret, so this executor gives every member a TURN \
-             login and the identity store at {store} never checks that the identity is vouched. \
-             Remove the secret entries from sfu_ice_servers to use the store's relay logins."
-        )
+            "sfu: sfu_ice_servers holds a relay secret, so this executor gives every member a \
+             TURN login and the identity store never checks that the identity is vouched. Clear \
+             sfu_ice_servers to use the identity store's relay logins: any entry in it, a STUN \
+             entry too, keeps the store from being asked."
+                .to_string()
         })
 }
 
@@ -239,10 +240,15 @@ mod tests {
             credential: None,
             secret: secret.map(Into::into),
         };
-        let store = Some("https://store.example");
+        let store = Some("https://user:pass@store.example/?token=marker");
         let warning = relay_secret_warning(store, &[setting(None), setting(Some("s3cret"))])
             .expect("a warning");
-        assert!(warning.contains("https://store.example"), "{warning}");
+        for part in ["store.example", "user:pass", "token=marker"] {
+            assert!(
+                !warning.contains(part),
+                "the warning names no store URL: {warning}"
+            );
+        }
         assert!(
             !warning.contains("s3cret"),
             "the warning never quotes the secret"
