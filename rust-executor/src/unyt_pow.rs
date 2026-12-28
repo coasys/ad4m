@@ -477,12 +477,6 @@ struct Run {
 
 impl Run {
     fn status(&self) -> UnytPowStatus {
-        let found = self
-            .shared
-            .found
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len() as u32;
         let phase = self.shared.phase.read().unwrap_or_else(|e| e.into_inner());
         let (state, nonces, error) = match &*phase {
             Phase::Running => (UnytPowState::Running, None, None),
@@ -490,6 +484,17 @@ impl Run {
             Phase::Cancelled => (UnytPowState::Cancelled, None, None),
             Phase::Expired => (UnytPowState::Expired, None, None),
             Phase::Failed(e) => (UnytPowState::Failed, None, Some(e.clone())),
+        };
+        // Solved reports its proof's count: a worker can push into `found`
+        // past the stop flag, so the vector and the phase never move as one.
+        let found = match &*phase {
+            Phase::Solved(nonces) => nonces.len() as u32,
+            _ => self
+                .shared
+                .found
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len() as u32,
         };
         let proof = nonces.map(|nonces| UnytPowProof {
             challenge: self.challenge.challenge.clone(),
@@ -1047,6 +1052,31 @@ mod tests {
             assert!(Instant::now() < deadline, "condition never held");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A solved run's `solutions_found` is the stored proof's length — `found`
+    /// may still be behind it (a worker pushes on past the stop flag).
+    #[test]
+    fn a_solved_status_reports_the_proofs_count() {
+        let shared = RunShared {
+            stop: AtomicBool::new(true),
+            tries: AtomicU64::new(12),
+            found: Mutex::new(vec![1]),
+            phase: RwLock::new(Phase::Solved(vec![7, 8])),
+            started: Instant::now(),
+            ended_after: OnceLock::new(),
+            alive: AtomicUsize::new(0),
+        };
+        let run = Run {
+            agent_key: "uhCAkSolved".into(),
+            challenge: challenge(),
+            shared: Arc::new(shared),
+            threads: 1,
+            started_at: Utc::now(),
+        };
+        let status = run.status();
+        assert_eq!(status.solutions_found, 2);
+        assert_eq!(status.proof.unwrap().nonces, vec![7, 8]);
     }
 
     /// A nonce whose hash finishes after the deadline is no proof the index
