@@ -138,6 +138,9 @@ export const SERVER_LINK_SOURCES = [
     "bootstrap-languages/server-link-language/esbuild.ts",
     "bootstrap-languages/server-link-language/package.json",
     "bootstrap-languages/server-link-language/src",
+    // `esbuild.ts` builds through it: it writes the universe header and replaces the `@ad4m-universe:` tokens.
+    // `universes.json` is not listed: the seed check compares the link server the build names with the seed's.
+    "bootstrap-languages/universe-build.ts",
     "ad4m-ldk/js/package.json",
     "ad4m-ldk/js/src",
 ];
