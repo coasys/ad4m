@@ -75,7 +75,8 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   about 2 min, and its WASM cargo builds can wait up to 10 min, silent, on the host's
   shared `~/.cargo` package-cache lock.
 - `publish-executor` (light pool, after `build`) publishes the stashed executor at
-  `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
+  `https://executor.ad4m.dev/<commit>/manifest.json`, and beside it `identity-store` and the
+  test `holder` (`identity-store.manifest.json`, `holder.manifest.json`). No job requires it.
 - `clippy` starts with the pipeline, beside `build`, and only lints
   (`cargo clippy --all --exclude ad4m-launcher`). It does not restore `build`'s
   artifacts. The Deno snapshot comes from the host-wide cache; a miss writes
@@ -245,7 +246,10 @@ kind `LLAMA_SERVER`, context budget 57344 under the server's 65536-token
 slot) and embeds with Ollama's `nomic-embed-text` on `:11434`. A preflight
 checks `/health` and that `/v1/models` lists the alias, and fails the job
 when the unit is down. Requests share that one slot with staging's own AI
-processing.
+processing. Before the JS model suites, the job runs `prepare-test-local`: those suites mint
+key tenants (`TenantFactory`), which read the agent language that step publishes
+(`scripts/centralized-agent-language-hash`). Without it the job reads a hash that an earlier
+job left on the runner, and the host answers `store-unreachable`.
 
 `coasys-spaces` runs WE's product suite (`pnpm --filter @we/app-web test:spaces`,
 WE `apps/we-web/tests/live/coasys-spaces/`): a Coasys space, a call, its
@@ -266,9 +270,9 @@ already that large is used as it is. The job also sets
 WE's real tier (we#468) registers them on the endpoint. The 900s limit
 includes time queued on the one slot. It uses this commit's executor and SDK:
 
-- The executor is the one the `publish-executor` job published for the commit
-  (`$EXECUTOR_PUBLISH_DIR/<sha>/manifest.json`, sha256 checked). If there is none,
-  the job builds it.
+- The executor, `identity-store` and the test `holder` are the ones the `publish-executor`
+  job published for the commit (`$EXECUTOR_PUBLISH_DIR/<sha>/`, sha256 checked). WE's suites
+  make their tenants with the last two. If one is missing, the job builds all three.
 - `core` and `connect` are built and packed. WE's ad4m pin (root `pnpm.overrides`)
   points at the two tarballs.
 - WE comes from the pipeline parameter `we-ref` (branch, tag or full commit;
@@ -395,7 +399,8 @@ the free path, the 403 "Insufficient compute credits" of a paid host, the paymen
 a payment: `hosting.requestPayment` (proposal), `runtime.unytIncomingProposals` and
 `runtime.unytCommit` on the payer, the host's settlement within its 30 s poll, one credit
 only. It runs the `ad4m` CLI from `target/release` (`AD4M_PATH` overrides) and starts
-`ad4m-executor` through `startExecutor` (`EXECUTOR_PATH` overrides); to test another build, set both. The executor logs are in
+`ad4m-executor` through `startExecutor` (`EXECUTOR_PATH` overrides); to test another build, set both. It mints key tenants, so
+the job runs `prepare-test-local` first, for the same reason as `llm-e2e`. The executor logs are in
 `tests/js/tst-tmp/unyt-billing/`; the job stores them. The mechanics of the payment are in
 `mental-models/agents/executor/services/billing-and-hosting.md`.
 
@@ -417,7 +422,7 @@ with the last lines of `nightly/<job>.jsonl` in the history repository
 | The server link language and the link server: `bootstrap-languages/server-link-language/`, `link-server/` | `link-scale` | in `link-server/`: `pnpm run bench`; then in `tests/js`: `pnpm run prepare-test-local`, `pnpm run test:link-scale` |
 | The AI service and prompts: `rust-executor/src/ai_service/` | `llm-e2e`, `coasys-spaces` | the `llm-e2e` job's commands; at the top level: `bash scripts/coasys-spaces.sh all` (both need a model server) |
 | MCP: `rust-executor/src/mcp/`, `tests/agent-harness/` | `integration-tests-agent-harness` (in no workflow now) | the job's commands (needs Docker) |
-| Hosting and Unyt billing: `rust-executor/src/{unyt_service,unyt_join,unyt_testnet}.rs`, the Unyt methods of `rust-executor/src/api/runtime_ws.rs`, `rust-executor/src/api/hosting_ws.rs`, `check_credits` in `api/perspectives_ws.rs`, `tests/js/tests/unyt-billing.test.ts` | `unyt-billing` | in `tests/js`: `pnpm run test-unyt-billing` (needs `kitsune2-bootstrap-srv`; to test another build, set both `AD4M_PATH` to its `ad4m` binary and `EXECUTOR_PATH` to its `ad4m-executor` binary) |
+| Hosting and Unyt billing: `rust-executor/src/{unyt_service,unyt_join,unyt_testnet}.rs`, the Unyt methods of `rust-executor/src/api/runtime_ws.rs`, `rust-executor/src/api/hosting_ws.rs`, `check_credits` in `api/perspectives_ws.rs`, `tests/js/tests/unyt-billing.test.ts` | `unyt-billing` | in `tests/js`: `pnpm run prepare-test-local`, then `pnpm run test-unyt-billing` (needs `kitsune2-bootstrap-srv`; to test another build, set both `AD4M_PATH` to its `ad4m` binary and `EXECUTOR_PATH` to its `ad4m-executor` binary) |
 | A test in `.config/timing-tests.txt` | `rust-tests-timing` | the job's `cargo nextest` filter |
 
 Two cases the table does not catch by path:

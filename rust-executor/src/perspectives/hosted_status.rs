@@ -122,10 +122,7 @@ fn bundle(
         let signed = LinkExpression::from(create_signed_expression(link, signer)?);
         links.push(DecoratedLinkExpression::from((signed, LinkStatus::Shared)));
     }
-    Ok(PerspectiveExpression::from(create_signed_expression(
-        Perspective { links },
-        signer,
-    )?))
+    PerspectiveExpression::signed(Perspective { links }, signer)
 }
 
 /// One `OnlineAgent` per agent a remote node reported, with every status's
@@ -191,20 +188,16 @@ pub fn unpack(agents: Vec<OnlineAgent>) -> Vec<OnlineAgent> {
 /// (`CantCheck`) is shown, as every display read shows it ([`LinkVerdict::shown`]); only
 /// `proof.valid` stays `false` until the log is known. Presence is a display read: a status
 /// that only counts as `Valid` once the receiver holds the author's log would hide every
-/// tenant of another node. The bundle carries the status as its author signed it, so it is
-/// judged before `verify_signatures` writes the receiver's verdicts into its links: a link
-/// verdict of `cantCheck` is not what the author signed, and `proof.valid` after it is `false`.
+/// tenant of another node. The status is judged on its plain envelope
+/// ([`PerspectiveExpression::envelope`]), the bytes its author signed, so the verdicts
+/// `verify_signatures` writes into its links do not enter it.
 fn is_shown(status: &PerspectiveExpression) -> bool {
     if status.author.is_empty() {
         return false;
     }
-    let expression = crate::types::Expression::<Perspective> {
-        author: status.author.clone(),
-        data: status.data.clone(),
-        proof: status.proof.plain(),
-        timestamp: status.timestamp.clone(),
-    };
-    crate::identity::check_signed(&expression).verdict.shown()
+    crate::identity::check_signed(&status.envelope())
+        .verdict
+        .shown()
 }
 
 fn bundled_status(target: &str) -> Option<PerspectiveExpression> {
@@ -248,13 +241,11 @@ mod tests {
         };
         let signed = LinkExpression::from(create_signed_expression(link, ctx).unwrap());
         let links = vec![DecoratedLinkExpression::from((signed, LinkStatus::Shared))];
-        PerspectiveExpression::from(create_signed_expression(Perspective { links }, ctx).unwrap())
+        PerspectiveExpression::signed(Perspective { links }, ctx).unwrap()
     }
 
     fn empty(ctx: &AgentContext) -> PerspectiveExpression {
-        PerspectiveExpression::from(
-            create_signed_expression(Perspective { links: vec![] }, ctx).unwrap(),
-        )
+        PerspectiveExpression::signed(Perspective { links: vec![] }, ctx).unwrap()
     }
 
     /// What a remote node reads: the link language names the node by one DID.

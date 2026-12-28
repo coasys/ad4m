@@ -553,6 +553,25 @@ pub struct Perspective {
 }
 
 impl Perspective {
+    /// The links in their plain form, the wire form a link language keeps: signature, key and
+    /// anchor in the proof, no verdict, person, bot flag or validity, and no `status` (p-diff-sync's
+    /// zome type has none). A signal's own signature covers exactly this form, so it holds on
+    /// whatever the link language carried the links as ([`PerspectiveExpression::signed`],
+    /// [`PerspectiveExpression::signature_holds`]).
+    pub fn plain(&self) -> crate::types::Perspective {
+        crate::types::Perspective {
+            links: self
+                .links
+                .iter()
+                .cloned()
+                .map(|link| crate::types::LinkExpression {
+                    status: None,
+                    ..link.into()
+                })
+                .collect(),
+        }
+    }
+
     pub fn verify_link_signatures(&mut self) {
         for link in &mut self.links {
             link.verify_signature();
@@ -608,24 +627,50 @@ pub struct PerspectiveExpression {
     pub timestamp: String,
 }
 
-impl From<Expression<Perspective>> for PerspectiveExpression {
-    fn from(expr: Expression<Perspective>) -> Self {
-        PerspectiveExpression {
-            author: expr.author,
-            data: expr.data,
-            proof: DecoratedExpressionProof {
-                key: expr.proof.key,
-                signature: expr.proof.signature,
-                valid: None,
-                invalid: None,
-                anchor: expr.proof.anchor,
-            },
-            timestamp: expr.timestamp,
+impl PerspectiveExpression {
+    /// The one envelope a signal's signature covers: author, timestamp and the links in their
+    /// plain form ([`Perspective::plain`]), whatever verdict or person this executor has put on
+    /// them. The sender signs it ([`PerspectiveExpression::signed`]) and the receiver checks it
+    /// ([`PerspectiveExpression::signature_holds`], [`PerspectiveExpression::verify_signatures`]).
+    pub(crate) fn envelope(&self) -> Expression<crate::types::Perspective> {
+        Expression {
+            author: self.author.clone(),
+            data: self.data.plain(),
+            proof: self.proof.plain(),
+            timestamp: self.timestamp.clone(),
         }
     }
-}
 
-impl PerspectiveExpression {
+    /// `data` signed by `context`: the signature covers the links in their plain form, and the
+    /// signal keeps them decorated.
+    pub fn signed(
+        data: Perspective,
+        context: &crate::agent::AgentContext,
+    ) -> Result<Self, AnyError> {
+        let envelope = crate::agent::create_signed_expression(data.plain(), context)?;
+        Ok(PerspectiveExpression {
+            author: envelope.author,
+            data,
+            proof: DecoratedExpressionProof {
+                key: envelope.proof.key,
+                signature: envelope.proof.signature,
+                valid: None,
+                invalid: None,
+                anchor: envelope.proof.anchor,
+            },
+            timestamp: envelope.timestamp,
+        })
+    }
+
+    /// Whether the signal's own signature (author and proof over its plain envelope, not the
+    /// signatures of its links) holds under the author's `did:key`. Reads no key log, so it
+    /// costs no I/O: a signal that fails it is `invalid` whatever any log says, and must not
+    /// join the queue of the person it names ([`crate::perspectives::signal_queue`]). It does
+    /// not depend on the decoration of the links: one link that holds is no pass.
+    pub fn signature_holds(&self) -> bool {
+        crate::agent::signatures::signature_holds(&self.envelope())
+    }
+
     /// The `(did:key, anchor)` signers of the signal and of its links whose signature holds:
     /// the ones whose verdict only waits for a key log the key map may not hold yet
     /// ([`crate::identity::prepare_signers`]). A signature that fails is `invalid` whatever any
@@ -634,13 +679,7 @@ impl PerspectiveExpression {
         let links: Vec<crate::types::LinkExpression> =
             self.data.links.iter().cloned().map(Into::into).collect();
         let mut signers = crate::identity::signers_to_prepare(&links);
-        let envelope = Expression::<Perspective> {
-            author: self.author.clone(),
-            data: self.data.clone(),
-            proof: self.proof.plain(),
-            timestamp: self.timestamp.clone(),
-        };
-        if crate::agent::signatures::signature_holds(&envelope) {
+        if self.signature_holds() {
             signers.push((self.author.clone(), self.proof.anchor));
         }
         signers
@@ -677,12 +716,7 @@ impl PerspectiveExpression {
             }
         }
 
-        let perspective_expression = Expression::<Perspective> {
-            author: self.author.clone(),
-            data: self.data.clone(),
-            proof: self.proof.plain(),
-            timestamp: self.timestamp.clone(),
-        };
+        let perspective_expression = self.envelope();
 
         let context = "PerspectiveExpression::verify_signatures";
         let valid = if own {
@@ -859,6 +893,9 @@ pub struct RuntimeInfo {
     pub ad4m_executor_commit: Option<String>,
     pub is_initialized: bool,
     pub is_unlocked: bool,
+    /// Optional executor features a client can test for, e.g. `hostingAutoPayout`
+    /// (the `hosting.payout*` RPCs).
+    pub features: Vec<String>,
     /// The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
     /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
     /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `unytBootstrapUrl`,
@@ -890,7 +927,7 @@ pub struct UniverseDescriptor {
     /// The gateway URL the bootstrap store (language bundles) is fetched through.
     pub bootstrap_store_gateway: String,
     /// The base URL (no path) of the universe's identity services, when it has them: the email
-    /// check a new identity needs (`{identityServices}/api/vouch`). The local universe has none.
+    /// check a new identity needs (`{identityServices}/api/vouch`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_services: Option<String>,
     /// The Unyt signers this universe's `unytJoin` accepts.
@@ -917,6 +954,9 @@ pub struct UniverseIdentityStore {
     /// The store keys (multikeys) a signed head must carry.
     pub keys: Vec<String>,
 }
+
+/// The values of [`RuntimeInfo::features`].
+pub const RUNTIME_FEATURES: &[&str] = &["hostingAutoPayout"];
 
 /// Readiness status returned by the `runtimeReadiness` query.
 /// Each field indicates whether a subsystem has completed initialization.

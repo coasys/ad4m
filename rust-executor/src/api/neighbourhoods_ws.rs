@@ -82,9 +82,8 @@ fn build_signed_perspective(
                 WsRpcError::bad_request(format!("Invalid perspective input: {}", e))
             })?;
         let perspective = DomainPerspective::from(perspective_input);
-        let signed = create_signed_expression(perspective, agent_context)
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-        Ok(PerspectiveExpression::from(signed))
+        PerspectiveExpression::signed(perspective, agent_context)
+            .map_err(|e| WsRpcError::internal(e.to_string()))
     } else {
         let unsigned: PerspectiveUnsignedInput =
             serde_json::from_value(payload.clone()).map_err(|e| {
@@ -97,20 +96,16 @@ fn build_signed_perspective(
             .map(|l| create_signed_expression(l, agent_context))
             .filter_map(Result::ok)
             .map(LinkExpression::from)
-            // No `status`: the perspective signature below must cover only
-            // what reaches the receiver, and a link language carries a
-            // signal's links without one (p-diff-sync's zome type has no such
-            // field). Signed with it, every signal from another node failed
-            // verification there.
+            // No `status`: a link language carries a signal's links without one
+            // (p-diff-sync's zome type has no such field).
             .map(|l| DecoratedLinkExpression {
                 status: None,
                 ..DecoratedLinkExpression::own(l, LinkStatus::Shared)
             })
             .collect();
         let perspective = DomainPerspective { links };
-        let signed = create_signed_expression(perspective, agent_context)
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-        Ok(PerspectiveExpression::from(signed))
+        PerspectiveExpression::signed(perspective, agent_context)
+            .map_err(|e| WsRpcError::internal(e.to_string()))
     }
 }
 
@@ -411,6 +406,10 @@ mod tests {
             .unwrap_or_else(|e| panic!("signing failed: {}", e.message));
 
         let mut received = through_link_language(&signal);
+        assert!(
+            received.signature_holds(),
+            "the envelope holds before the links are judged again"
+        );
         received.verify_signatures();
 
         assert_eq!(
