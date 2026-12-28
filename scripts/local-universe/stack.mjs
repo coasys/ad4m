@@ -168,6 +168,11 @@ async function launch(ctx, name, { port, started, health, tcp = false, extra = {
     stop: () => stopGroup(started.pgid),
     ...extra,
   };
+  // Without a start time `down` could not tell this group from a later one: refuse to run it unrecorded.
+  if (!service.startTime && !started.exited()) {
+    await service.stop().catch(() => {});
+    throw new Error(`${name}: cannot read the start time of process ${started.pid} (\`ps -o lstart=\`). The launcher needs \`ps\` on PATH.`);
+  }
   ctx.running[name] = service;
   // Recorded before the health wait: a Ctrl-C during it leaves a detached service that `down` must find.
   writeState(ctx);
