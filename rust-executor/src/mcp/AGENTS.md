@@ -9,8 +9,8 @@ Model Context Protocol server exposing AD4M to LLM agents (`rmcp`). Transport in
 - Each MCP session has a `Caller` (in `McpContext`), which holds the
   `agent::session::Session` its token opened with `Session::open` — the same
   function RPC uses. The token comes from the `Authorization` header (`Bearer x`
-  or raw `x`) or from a login tool (`login_email`, `verify_email_code`,
-  `generate_jwt` → `store_token_and_respond`). A remembered session wins over a
+  or raw `x`) or from a login tool (`generate_jwt` →
+  `store_token_and_respond`). A remembered session wins over a
   later header; a header replaces a session that stopped working.
 - No token: `Session::open("")` again on every call — the operator on a loopback
   listener of an executor without an admin credential, anonymous otherwise. The
@@ -64,7 +64,6 @@ causes no side effect.
 | `get_agent_public_perspective` | `agent.byDid` (a DID), `agent.get` (none) |
 | `set_agent_profile`, `set_agent_public_perspective` | `agent.get` + `agent.updateProfile` |
 | `set_agent_profile_picture` | `expression.create` + `agent.get` + `agent.updateProfile` |
-| `login_email`, `signup`, `request_login_verification`, `verify_email_code` | `user.login`, `user.create`, `user.requestVerification`, `user.verifyEmail` |
 | `request_capability`, `generate_jwt` | `agent.requestCapability` + `agent.permitCapability`, `agent.generateJwt` |
 
 - The login tools and the capability request run as a caller without a token

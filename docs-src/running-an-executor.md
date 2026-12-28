@@ -55,7 +55,7 @@ ad4m-executor init --data-path /path/to/.ad4m
 ```
 
 Creates:
-- `mainnet_seed.seed` — bootstrap configuration (languages, network settings)
+- `mainnet_seed.seed` — bootstrap configuration (languages, universe settings)
 - `last-seen-version` — version tracking
 
 ### Step 2: Run Executor
@@ -142,7 +142,6 @@ WS-RPC (`agent.unlock`), not a REST endpoint.
 
 **Skipping this step is expected to break every other auth path — by design, not by bug.** An executor is only usable once its main operator has unlocked it. The wallet keeps signing keys in memory only; immediately after a restart, before `unlock` runs, the executor holds just the encrypted cipher — it can check that a password/credential is *structurally* valid but cannot actually sign anything, so it fails at key lookup instead. **What's actually wrong here is the error message, not the lockout itself:** a third party trying to authenticate against a not-yet-unlocked executor should fail immediately with a clear "this executor hasn't been unlocked yet" message, not a confusing one that reads like a bad credential:
 
-- `login_email` (multi-user) → `User key not found on executor` — reads like a wrong password. It's actually "nobody has unlocked this executor yet."
 - `request_capability` → `generate_jwt` (capability flow) → `main key not found` — the capability bootstrap is equally blocked until unlock.
 
 If you're the executor's operator and don't have CLI access handy, the same unlock is available over the WebSocket RPC API (`references/setup.md` → "WebSocket RPC API (Fallback)"): `agent.unlock` with the agent's passphrase. If you're a third party hitting either error, this isn't something to retry your way around — someone with operator access needs to unlock the executor first.

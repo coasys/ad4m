@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use ad4m_identity_client::{StageToken, VaultError};
 use zeroize::Zeroizing;
 
-use crate::host::{secret_namespace, Network};
+use crate::host::{secret_namespace, Universe};
 
 /// What an item kept as it is ([`StoreKind::unlocks_itself`]) carries beside its bytes as public
 /// attributes, written in the same store operation as the bytes: its master index, and for a
@@ -2163,7 +2163,7 @@ impl SecretStore for Reconnecting {
     }
 }
 
-/// `inner` with `prefix` in front of every name: two networks' apps over one platform store keep
+/// `inner` with `prefix` in front of every name: two universes' apps over one platform store keep
 /// their items apart (an empty `prefix` changes nothing).
 pub struct Namespaced {
     prefix: &'static str,
@@ -2227,8 +2227,8 @@ impl SecretStore for Namespaced {
 /// to the keychain, unless this build lacks the keychain entitlement (an unsigned or
 /// ad-hoc-signed build), then to that file, sealed under a passphrase; on Linux, to the Secret
 /// Service, else to that file.
-pub fn system_store(fallback_dir: PathBuf, network: Network) -> Box<dyn SecretStore> {
-    let platform = platform_store(&fallback_dir, secret_namespace(network));
+pub fn system_store(fallback_dir: PathBuf, universe: Universe) -> Box<dyn SecretStore> {
+    let platform = platform_store(&fallback_dir, secret_namespace(universe));
     let claim_lock = fallback_dir.join(PLACEMENT_LOCK);
     Box::new(PlacedStore::new(
         Box::new(FileStore::new(fallback_dir)),
@@ -2303,7 +2303,7 @@ fn platform_store(dir: &std::path::Path, namespace: &'static str) -> Option<Box<
 mod tests {
     use super::*;
 
-    /// One platform store (a keychain) both networks' apps on a computer reach.
+    /// One platform store (a keychain) both universes' apps on a computer reach.
     struct Shared(Arc<MemoryStore>);
 
     impl SecretStore for Shared {
@@ -2334,22 +2334,22 @@ mod tests {
     }
 
     #[test]
-    fn two_networks_keep_their_items_apart_in_one_platform_store() {
+    fn two_universes_keep_their_items_apart_in_one_platform_store() {
         let platform = Arc::new(MemoryStore::new());
-        let on = |network: Network| {
+        let on = |universe: Universe| {
             Namespaced::new(
-                secret_namespace(network),
+                secret_namespace(universe),
                 Box::new(Shared(platform.clone())),
             )
         };
         let (production, staging, development) = (
-            on(Network::Production),
-            on(Network::Staging),
-            on(Network::Development),
+            on(Universe::Production),
+            on(Universe::Staging),
+            on(Universe::Development),
         );
         let name = item_name("QmScid");
 
-        // A build made before the networks split kept its key under the bare name: it was a
+        // A build made before the universes split kept its key under the bare name: it was a
         // staging build, so staging finds the key and production does not.
         platform.put(&name, b"key from before the split").unwrap();
         assert_eq!(
@@ -3190,7 +3190,7 @@ mod tests {
                 Some(Box::new(namespaced_reconnecting(
                     StoreKind::SecretService,
                     dir.path().to_path_buf(),
-                    secret_namespace(Network::Production),
+                    secret_namespace(Universe::Production),
                     Box::new(move || {
                         if up.load(std::sync::atomic::Ordering::SeqCst) {
                             Ok(Box::new(Session(items.clone())) as Box<dyn SecretStore>)

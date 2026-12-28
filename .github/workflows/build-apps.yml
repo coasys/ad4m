@@ -1,5 +1,5 @@
-# Every release artefact, built and, when `publish` is set, released. publish_staging.yml and
-# publish.yml call it with a release to upload to; build-we.yml calls it without, for a pull
+# Every release artefact, built and, when `publish` is set, released. release.yml
+# calls it with a release to upload to; build-we.yml calls it without, for a pull
 # request: unsigned, unpublished builds. PRs reuse CircleCI's Linux executor when available.
 # The executor and the custody
 # binary are built once per platform and handed to the desktop app's job as a run artefact.
@@ -18,8 +18,8 @@ on:
         default: false
       channel:
         description: >-
-          The network every release artefact belongs to, staging or production; empty is staging.
-          Unpublished PR checks use the committed development network, matching CircleCI.
+          The universe every release artefact belongs to, staging or production; empty is staging.
+          Unpublished PR checks use the committed development universe, matching CircleCI.
           The seed of the build is sealed to it (a build nobody seals is a development build). production writes the production seed (the repository variables
           PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS) into the build and
           fails without them. Also names the release channel when publishing.
@@ -31,6 +31,9 @@ on:
         default: ''
 
 env:
+  # The image of executor-linux (below) and of bootstrap-publish.yml's executor job; the key of their
+  # shared Rust cache holds it. Keep the three equal.
+  CI_IMAGE: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
   CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
   # Strip symbols from the binaries that ship: the executor drops from ~368 MB to ~293 MB. Local
   # release builds keep theirs, so a developer's panic backtrace still names functions.
@@ -76,7 +79,10 @@ jobs:
   executor-linux:
     needs: fetch-executor-linux
     if: ${{ always() && !cancelled() && (inputs.publish || needs.fetch-executor-linux.result != 'success' || needs.fetch-executor-linux.outputs.reused != 'true') }}
-    runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || 'ubuntu-latest' }}
+    # A release uses the larger GitHub-hosted runner named by the repository variable
+    # RELEASE_RUNNER_LINUX when it is set (coasys/ops, deploy/github-setup.md); the others keep
+    # their runner.
+    runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || (inputs.publish && vars.RELEASE_RUNNER_LINUX) || 'ubuntu-latest' }}
     container:
       image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
     steps:
@@ -87,7 +93,7 @@ jobs:
           persist-credentials: ${{ runner.environment != 'self-hosted' }}
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
+      - uses: ./.github/actions/seal-universe
         with:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
@@ -96,6 +102,20 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           dest: ${{ runner.temp }}/setup-pnpm
+
+      # The dependencies' target/ and ~/.cargo, without the workspace crates. The key is shared with
+      # bootstrap-publish.yml's executor job, which builds the same way (same image, same
+      # CARGO_PROFILE_RELEASE_STRIP). Only a push to dev saves the entry (one of 7.3 GB): a cache is
+      # readable by its own branch and by the default branch, so a release on staging or main
+      # restores dev's entry (by prefix after a Cargo.lock change) and saves nothing of its own,
+      # which also keeps the save out of the release's critical path. The persistent self-hosted
+      # runner keeps its own build and skips it.
+      - name: Cache Rust dependencies
+        if: ${{ runner.environment != 'self-hosted' }}
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-executor-${{ env.CI_IMAGE }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       # Rust toolchain configured via rust-toolchain.toml (auto-detected by rustup)
       - name: Verify Rust toolchain
@@ -116,7 +136,7 @@ jobs:
       - name: Check the headless executor
         run: |
           target/release/ad4m-executor --version
-          node scripts/network-seed.cjs check target/release/ad4m-executor "${{ inputs.publish && (inputs.channel == 'production' && 'production' || 'staging') || 'development' }}"
+          node scripts/universe-seed.cjs check target/release/ad4m-executor "${{ inputs.publish && (inputs.channel == 'production' && 'production' || 'staging') || 'development' }}"
           echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
 
       - name: Release the CLI client
@@ -160,7 +180,9 @@ jobs:
 
   executor-macos:
     if: ${{ inputs.publish || inputs.macos }}
-    runs-on: macos-15
+    # A release uses the larger runner named by the repository variable RELEASE_RUNNER_MACOS when it
+    # is set (an Apple silicon label, like macos-15).
+    runs-on: ${{ (inputs.publish && vars.RELEASE_RUNNER_MACOS) || 'macos-15' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
       # ARM64 B/BL range fix: -ld_classic is set in .cargo/config.toml
@@ -172,7 +194,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
+      - uses: ./.github/actions/seal-universe
         with:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
@@ -196,14 +218,15 @@ jobs:
         with:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
 
-      # The shared key hashes the manifests: env!("CARGO_PKG_VERSION") is baked in at compile
-      # time and would not update from a stale cache.
+      # The cargo workspace and its target/ are the repository root. The cache holds the
+      # dependencies, not the workspace crates, so the version baked in with
+      # env!("CARGO_PKG_VERSION") is always built fresh; the key must not change with it, or every
+      # release would start cold. After a Cargo.lock change the entry of the previous lock comes back.
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust-executor
           cache-all-crates: true
-          shared-key: release-v13-${{ hashFiles('rust-executor/Cargo.toml', 'cli/Cargo.toml') }}
+          shared-key: macos-executor-v14
 
       - name: Install GO
         uses: actions/setup-go@v5
@@ -246,7 +269,7 @@ jobs:
           bin=target/release/ad4m-executor
           [ "$(lipo -archs "$bin")" = arm64 ] || { echo "$bin is $(lipo -archs "$bin"), not arm64"; exit 1; }
           "$bin" --version
-          node scripts/network-seed.cjs check "$bin" "${{ inputs.publish && (inputs.channel == 'production' && 'production' || 'staging') || 'development' }}"
+          node scripts/universe-seed.cjs check "$bin" "${{ inputs.publish && (inputs.channel == 'production' && 'production' || 'staging') || 'development' }}"
           echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
 
       - name: Release the CLI client
@@ -304,7 +327,7 @@ jobs:
           rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
+      - uses: ./.github/actions/seal-universe
         with:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
@@ -366,7 +389,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
+      - uses: ./.github/actions/seal-universe
         with:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
@@ -410,7 +433,7 @@ jobs:
       - name: Check the signature and the notarisation
         if: inputs.publish
         run: |
-          # The app is named for the network ("Coasys Staging.app"): the one electron-builder made.
+          # The app is named for the universe ("Coasys Staging.app"): the one electron-builder made.
           apps=(we/apps/we-electron/dist-electron/mac-arm64/*.app)
           [ "${#apps[@]}" -eq 1 ] && [ -d "${apps[0]}" ] || { echo "::error::expected one app in dist-electron/mac-arm64, found: ${apps[*]}"; exit 1; }
           app="${apps[0]}"
@@ -452,7 +475,7 @@ jobs:
           rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
+      - uses: ./.github/actions/seal-universe
         with:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
@@ -528,67 +551,10 @@ jobs:
         shell: bash
         run: git clean -ffdx
 
+  # The steps live in web.yml, which a push to dev also runs.
   web:
-    runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          clean: true
-          persist-credentials: ${{ runner.environment != 'self-hosted' }}
-
-      - uses: ./.github/actions/setup-we-runner
-        if: runner.environment == 'self-hosted'
-
-      - uses: actions/setup-node@v4
-        if: runner.environment == 'self-hosted'
-        with:
-          node-version: 24
-
-      # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
-        with:
-          channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
-          production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
-          production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
-
-      - name: Require the Netlify secrets
-        if: inputs.publish
-        uses: ./.github/actions/require-secrets
-        env:
-          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
-          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
-        with:
-          names: NETLIFY_AUTH_TOKEN NETLIFY_SITE_ID
-
-      - uses: ./.github/actions/setup-build-we
-
-      - name: Build the Coasys web app
-        env:
-          # Developer features everywhere but production.
-          WE_DEV_FEATURES: ${{ inputs.channel != 'production' }}
-        run: scripts/build-we.sh web
-
-      # Deployed from a folder of its own: inside WE's workspace the Netlify CLI asks which
-      # package is meant. The redirects travel in the build output.
-      - name: Deploy to Netlify
-        if: inputs.publish
-        env:
-          CHANNEL: ${{ inputs.channel }}
-          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
-          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
-        run: |
-          case "$CHANNEL" in
-            production) where=--prod ;;
-            staging) where=--alias=staging ;;
-            *) echo "::error::unknown channel '$CHANNEL'"; exit 1 ;;
-          esac
-          deploy="$(mktemp -d)"
-          cp -R we/apps/we-web/dist "$deploy/dist"
-          cd "$deploy"
-          npx --yes netlify-cli@27.25.0 deploy --dir=dist --no-build "$where"
-
-      - name: Clean persistent checkout
-        if: ${{ always() && runner.environment == 'self-hosted' }}
-        shell: bash
-        run: git clean -ffdx
+    uses: ./.github/workflows/web.yml
+    with:
+      channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
+      deploy: ${{ inputs.publish }}
+    secrets: inherit

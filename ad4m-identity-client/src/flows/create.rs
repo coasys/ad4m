@@ -97,6 +97,8 @@ enum Step {
 pub struct CreateFlow {
     /// `None` only while a step moves the state on.
     step: Option<Step>,
+    /// The vouching token that goes with event #0 ([`CreateFlow::vouched_by`]).
+    vouch_token: Option<String>,
 }
 
 fn random_index(random: &dyn Random, below: usize) -> usize {
@@ -119,9 +121,28 @@ impl CreateFlow {
         (
             CreateFlow {
                 step: Some(Step::Shown(words)),
+                vouch_token: None,
             },
             CreateScreen::ShowWords(Secret::new(shown)),
         )
+    }
+
+    /// The vouching token of the person's checked email, bound to this identity's DID, that
+    /// `finish` sends with event #0, and sends again with a retry that finds the incept kept: a
+    /// send the store did not commit leaves the token good (the vouching service answers the same
+    /// note for the same address and DID, also after it redeemed the token), and a send it did
+    /// not get leaves it unspent.
+    pub fn vouched_by(&mut self, token: impl Into<String>) {
+        self.vouch_token = Some(token.into());
+    }
+
+    /// The DID that `finish` makes on the executor `status` describes, once the words are
+    /// confirmed: what the vouching service binds its token to.
+    pub fn new_did(&self, status: &IdentityStatus) -> Result<String, ClientError> {
+        let Some(Step::Confirmed(seed)) = &self.step else {
+            return Err(ClientError::Step("new_did follows confirm"));
+        };
+        new_did(seed, status)
     }
 
     /// The person wrote the words down: ask for two of them, at random distinct positions.
@@ -177,7 +198,16 @@ impl CreateFlow {
         let Some(Step::Confirmed(seed)) = self.step else {
             return Err(ClientError::Step("finish follows confirm"));
         };
-        create_from_seed(&seed, executor, vault, this_device, clock, random).await
+        create_from_seed(
+            &seed,
+            executor,
+            vault,
+            this_device,
+            clock,
+            random,
+            self.vouch_token.as_deref(),
+        )
+        .await
     }
 }
 
@@ -192,8 +222,9 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     this_device: DeviceEntry,
     clock: &dyn Clock,
     random: &dyn Random,
+    vouch_token: Option<&str>,
 ) -> Result<Created, ClientError> {
-    let (mut created, owed) = publish_from_seed(seed, executor, vault, random).await?;
+    let (mut created, owed) = publish_from_seed(seed, executor, vault, random, vouch_token).await?;
     let installed = owed.as_ref().map(|(epoch, _)| *epoch);
     // The first version installs the recovery key: a master-signed write (only the master
     // attests a recovery key), which master #0 signs. Master #0 also proves this device's
@@ -255,6 +286,29 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     Ok(created)
 }
 
+/// Master #0 of `seed` and the incept it makes with this executor's device key as `d1`. The
+/// incept has no clock or randomness, so the same words on the same executor always make the
+/// same identity.
+fn incept_of(seed: &Seed, status: &IdentityStatus) -> Result<(SigningKey, Event), ClientError> {
+    let master = words::master_key(seed, 0)?;
+    let (next, _) = words::next_commitment(seed, 1)?;
+    let device = DeviceKey {
+        id: "d1".into(),
+        sign: status.device_key.clone(),
+        enc: status.device_enc.clone(),
+        life: KeyLife::Standing,
+    };
+    let incept = incept_human(&master, next, vec![device])?;
+    Ok((master, incept))
+}
+
+/// The DID `create_from_seed` makes of `seed` on the executor `status` describes: known before
+/// anything is published, so the vouching service can bind its token to it.
+pub fn new_did(seed: &Seed, status: &IdentityStatus) -> Result<String, ClientError> {
+    let (_, incept) = incept_of(seed, status)?;
+    Ok(ad4m_identity_core::did_of(&incept.scid))
+}
+
 /// Steps 3 to 5. Beside the identity, the custody epoch this call's store of master #0 moved to
 /// ([`install`]); `None` where it stored none.
 async fn publish_from_seed<R: ExecutorRpc>(
@@ -262,18 +316,11 @@ async fn publish_from_seed<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     random: &dyn Random,
+    vouch_token: Option<&str>,
 ) -> Result<(Created, Option<(u64, CustodyNote)>), ClientError> {
     let status = executor.status().await?;
-    let master = words::master_key(seed, 0)?;
-    let (next, _) = words::next_commitment(seed, 1)?;
     let key_id = "d1";
-    let device = DeviceKey {
-        id: key_id.into(),
-        sign: status.device_key.clone(),
-        enc: status.device_enc.clone(),
-        life: KeyLife::Standing,
-    };
-    let incept = incept_human(&master, next, vec![device])?;
+    let (master, incept) = incept_of(seed, &status)?;
     if let Some(pending) = pending_for(vault, &status.device_key)? {
         if pending.scid != incept.scid {
             return Err(ClientError::CreatePending(ad4m_identity_core::did_of(
@@ -289,7 +336,7 @@ async fn publish_from_seed<R: ExecutorRpc>(
             }
             _ => None,
         };
-        let created = publish_kept(executor, vault, &status, pending).await?;
+        let created = publish_kept(executor, vault, &status, pending, vouch_token).await?;
         return Ok((created, installed));
     }
     if let Some(did) = status.did {
@@ -312,7 +359,7 @@ async fn publish_from_seed<R: ExecutorRpc>(
     // one.
     let installed = install(vault, &chain, key_id, &master, seed, random)?;
     vault.store_pending_incept(&cosigned)?;
-    let created = publish_kept(executor, vault, &status, cosigned).await?;
+    let created = publish_kept(executor, vault, &status, cosigned, vouch_token).await?;
     Ok((created, installed))
 }
 
@@ -355,16 +402,19 @@ fn install(
 
 /// Finishes a `create` whose publish failed or went unanswered: publishes the incept the vault
 /// keeps for this executor again (the executor answers a repeat of a held log with its head).
-/// `None` when the vault keeps no such incept.
+/// `None` when the vault keeps no such incept. `vouch_token` goes with the incept, as in
+/// [`CreateFlow::vouched_by`]: a store that asks for one (`vouch-required`) is answered with a
+/// token for this incept's DID.
 pub async fn resume<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
+    vouch_token: Option<&str>,
 ) -> Result<Option<Created>, ClientError> {
     let status = executor.status().await?;
     let Some(pending) = pending_for(vault, &status.device_key)? else {
         return Ok(None);
     };
-    publish_kept(executor, vault, &status, pending)
+    publish_kept(executor, vault, &status, pending, vouch_token)
         .await
         .map(Some)
 }
@@ -393,6 +443,7 @@ async fn publish_kept<R: ExecutorRpc>(
     vault: &dyn Vault,
     status: &IdentityStatus,
     incept: Event,
+    vouch_token: Option<&str>,
 ) -> Result<Created, ClientError> {
     let did = ad4m_identity_core::did_of(&incept.scid);
     if let Some(held) = &status.did {
@@ -404,7 +455,9 @@ async fn publish_kept<R: ExecutorRpc>(
     let device_key_id = listed_id(&incept, &status.device_key).ok_or_else(|| {
         ClientError::Protocol("the kept incept does not list this executor's key".into())
     })?;
-    let head = executor.publish(std::slice::from_ref(&incept)).await?;
+    let head = executor
+        .publish_vouched(std::slice::from_ref(&incept), vouch_token)
+        .await?;
     vault.incept_published(&incept.scid)?;
     Ok(Created {
         did,

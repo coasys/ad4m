@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::unyt_service::JoiningConfig;
+use ad4m_ldk::universe::Universe;
 
 /// The DB setting that holds the joining config and the membrane proof together.
 pub const PROVISION_SETTING: &str = "unyt_joining_provision";
@@ -90,24 +91,48 @@ pub fn mainnet_network_urls(lookup: impl Fn(&str) -> Option<String>) -> (String,
     )
 }
 
+/// The Unyt network URLs a signer's provisions fall back to, per field. `bootstrap` and
+/// `relay` are required for a join: the provision's `network_config` or this set must
+/// supply them. `auth` may stay `None`: it resolves to an empty auth URL, a network with
+/// no hc-auth server, which only a development or local universe joins.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkUrls {
+    pub bootstrap: Option<String>,
+    pub relay: Option<String>,
+    pub auth: Option<String>,
+}
+
 /// The fallback network URLs for proofs of `signer`. `lookup` reads one variable;
 /// production passes `|k| std::env::var(k).ok()`. The MainNet signer gets
 /// [`mainnet_network_urls`] (pinned, unless that variable is set and non-blank). A test
-/// signer gets the operator's three URLs, or `None` when any is missing or blank. These
-/// fill only a URL the provision leaves out (its `network_config` comes first).
+/// signer gets the operator's three URLs when all are set (`lookup` is already checked:
+/// [`checked_env_lookup`] refuses them outside development/local), else each URL the
+/// universe seed sets (`seed_urls`; a seed may set only some, e.g. just `unytAuthUrl`).
+/// These fill only a field the provision leaves out (its `network_config` comes first).
 pub fn network_urls_for_signer(
     signer: &str,
     lookup: impl Fn(&str) -> Option<String>,
-) -> Option<(String, String, String)> {
+    seed_urls: NetworkUrls,
+) -> NetworkUrls {
     let mainnet = JoiningConfig::mainnet();
     if signer == mainnet.joining_server_signer {
-        return Some(mainnet_network_urls(lookup));
+        let (bootstrap, relay, auth) = mainnet_network_urls(lookup);
+        return NetworkUrls {
+            bootstrap: Some(bootstrap),
+            relay: Some(relay),
+            auth: Some(auth),
+        };
     }
-    Some((
-        nonempty(lookup(TEST_BOOTSTRAP_URL_ENV))?,
-        nonempty(lookup(TEST_RELAY_URL_ENV))?,
-        nonempty(lookup(TEST_AUTH_URL_ENV))?,
-    ))
+    // The environment's three are all-or-nothing: a half-set override cannot half-fill a
+    // provision. Unset, each seed field applies on its own.
+    let env = || {
+        Some(NetworkUrls {
+            bootstrap: Some(nonempty(lookup(TEST_BOOTSTRAP_URL_ENV))?),
+            relay: Some(nonempty(lookup(TEST_RELAY_URL_ENV))?),
+            auth: Some(nonempty(lookup(TEST_AUTH_URL_ENV))?),
+        })
+    };
+    env().unwrap_or(seed_urls)
 }
 
 /// A provision that passed [`authenticate_provision`]: what the install needs, written as one value.
@@ -123,19 +148,96 @@ pub struct StoredProvision {
     pub agent_key: String,
 }
 
-/// The joining-service signers this executor accepts proofs from.
-pub fn trusted_signers() -> Vec<String> {
-    let mut signers = vec![JoiningConfig::mainnet().joining_server_signer];
-    if let Ok(extra) = std::env::var(TRUSTED_SIGNERS_ENV) {
-        signers.extend(
-            extra
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+/// Every environment variable that overrides Unyt trust or network URLs.
+pub const ENV_OVERRIDES: [&str; 7] = [
+    TRUSTED_SIGNERS_ENV,
+    TEST_BOOTSTRAP_URL_ENV,
+    TEST_RELAY_URL_ENV,
+    TEST_AUTH_URL_ENV,
+    MAINNET_BOOTSTRAP_URL_ENV,
+    MAINNET_RELAY_URL_ENV,
+    MAINNET_AUTH_URL_ENV,
+];
+
+/// The Unyt override variables `lookup` sees set (non-blank).
+pub fn set_env_overrides(lookup: &impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    ENV_OVERRIDES
+        .iter()
+        .copied()
+        .filter(|k| nonempty(lookup(k)).is_some())
+        .collect()
+}
+
+/// Whether a build of this universe may take Unyt overrides from the environment. Only a development
+/// build may (with a warning); staging and production refuse to join with any set, so a
+/// released artifact trusts exactly the signers and URLs its seed names.
+pub fn check_env_overrides(universe: Universe, set: &[&str]) -> Result<(), String> {
+    if set.is_empty() {
+        return Ok(());
+    }
+    if universe.accepts_overrides() {
+        log::warn!(
+            "Unyt environment overrides active on a development build: {}",
+            set.join(", ")
         );
+        return Ok(());
+    }
+    Err(format!(
+        "{} set, and this is a {universe} universe: Unyt environment overrides are accepted only \
+         by a development build. Unset them; trust and URLs come from the universe's seed.",
+        set.join(", ")
+    ))
+}
+
+/// The environment as a lookup for this executor's universe: the process environment after
+/// [`check_env_overrides`] passed.
+pub fn checked_env_lookup(universe: Universe) -> Result<impl Fn(&str) -> Option<String>, AnyError> {
+    let lookup = |k: &str| std::env::var(k).ok();
+    check_env_overrides(universe, &set_env_overrides(&lookup)).map_err(|e| anyhow!(e))?;
+    Ok(lookup)
+}
+
+/// A seed entry that is not a real signer: blank, or the development seed's placeholder.
+fn is_placeholder_signer(signer: &str) -> bool {
+    let s = signer.trim();
+    s.is_empty() || s.to_ascii_lowercase().contains("placeholder") || s.starts_with("TODO-")
+}
+
+/// The joining-service signers a build of this universe accepts proofs from: the seed's
+/// `unytTrustedSigners`, replacing the old pinned MainNet signer. Placeholders are dropped, so a
+/// seed naming none (the development seed) trusts no signer and every join fails closed; there
+/// is no fallback to a pinned key. A development build adds [`TRUSTED_SIGNERS_ENV`] signers.
+pub fn trusted_signers_for(
+    universe: Universe,
+    seed_signers: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut signers: Vec<String> = seed_signers
+        .iter()
+        .filter(|s| !is_placeholder_signer(s))
+        .map(|s| s.trim().to_string())
+        .collect();
+    if universe.accepts_overrides() {
+        if let Some(extra) = nonempty(lookup(TRUSTED_SIGNERS_ENV)) {
+            signers.extend(
+                extra
+                    .split(',')
+                    .filter(|s| !is_placeholder_signer(s))
+                    .map(|s| s.trim().to_string()),
+            );
+        }
     }
     signers
+}
+
+/// The joining-service signers this executor accepts proofs from ([`trusted_signers_for`] with
+/// the active seed and the selected universe).
+pub fn trusted_signers() -> Vec<String> {
+    trusted_signers_for(
+        crate::runtime_service::selected_universe(),
+        &crate::runtime_service::active_seed().unyt_trusted_signers,
+        |k| std::env::var(k).ok(),
+    )
 }
 
 /// The decoded parts of a joining-service membrane proof
@@ -288,6 +390,7 @@ fn outside_domain_warning(key: &str, shown: &str) -> String {
 /// index). A URL whose host is not under [`UNYT_DOMAIN`] is used too, with a loud warning.
 /// `urls_for_signer` (see [`network_urls_for_signer`]) fills a URL the provision leaves out.
 pub async fn authenticate_provision<F, Fut, U>(
+    universe: Universe,
     response: &JsonValue,
     agent_key: &str,
     trusted: &[String],
@@ -297,7 +400,7 @@ pub async fn authenticate_provision<F, Fut, U>(
 where
     F: FnOnce(JoiningConfig) -> Fut,
     Fut: std::future::Future<Output = Result<String, AnyError>>,
-    U: FnOnce(&str) -> Option<(String, String, String)>,
+    U: FnOnce(&str) -> NetworkUrls,
 {
     let mut config = JoiningConfig::from_response(response)?;
     if !trusted.iter().any(|t| t == &config.joining_server_signer) {
@@ -308,8 +411,8 @@ where
         ));
     }
     // URLs: the joining service's `network_config` wins (Nico 2026-12-10: trust what Unyt
-    // sends). The pinned URLs of the signer fill only a field it leaves out.
-    let pinned = urls_for_signer(&config.joining_server_signer);
+    // sends). Per field, the signer's URLs (env or seed) fill only a field it leaves out.
+    let fallback = urls_for_signer(&config.joining_server_signer);
     let given = |key: &str| {
         response
             .get("network_config")
@@ -319,21 +422,52 @@ where
             .filter(|v| !v.is_empty())
             .map(str::to_string)
     };
-    let pick = |key: &str, fallback: Option<&String>| -> Result<String, AnyError> {
+    // (url, given by the provision): a provision URL is checked now; a fallback URL is used
+    // as the seed or the operator wrote it — checked below only where it carries credentials.
+    let pick = |key: &str, fallback: Option<&String>| -> Result<(String, bool), AnyError> {
         if let Some(url) = given(key) {
             check_network_url(key, &url)?;
-            return Ok(url);
+            return Ok((url, true));
         }
-        fallback.cloned().ok_or_else(|| {
+        fallback.cloned().map(|url| (url, false)).ok_or_else(|| {
             anyhow!(
-                "the provision has no network_config.{key} and no {key} is configured for signer {} (set {TEST_BOOTSTRAP_URL_ENV}, {TEST_RELAY_URL_ENV}, {TEST_AUTH_URL_ENV})",
+                "the provision has no network_config.{key} and no {key} is configured for signer {} (the universe seed sets no unytBootstrapUrl/unytRelayUrl; in development set {TEST_BOOTSTRAP_URL_ENV}, {TEST_RELAY_URL_ENV}, {TEST_AUTH_URL_ENV})",
                 config.joining_server_signer
             )
         })
     };
-    let bootstrap = pick("bootstrap_url", pinned.as_ref().map(|p| &p.0))?;
-    let relay = pick("relay_url", pinned.as_ref().map(|p| &p.1))?;
-    let auth = pick("auth_server_url", pinned.as_ref().map(|p| &p.2))?;
+    let (bootstrap, bootstrap_given) = pick("bootstrap_url", fallback.bootstrap.as_ref())?;
+    let (relay, relay_given) = pick("relay_url", fallback.relay.as_ref())?;
+    // Auth is optional: with no auth URL in the provision nor in the signer's set, the
+    // config keeps an empty auth URL and no auth material is made. The MainNet signer's
+    // fallback always names its pinned auth URL, so it never resolves to one.
+    let auth = match given("auth_server_url") {
+        Some(url) => {
+            check_network_url("auth_server_url", &url)?;
+            url
+        }
+        None => fallback.auth.clone().unwrap_or_default(),
+    };
+    // No auth (no hc-auth material) only in a development/local universe, whichever signer
+    // or seed supplied the empty value (the development seed sets none:
+    // bootstrap.ad4m.dev needs no hc-auth). A custom staging or production seed trusting
+    // a non-MainNet signer must not join without auth.
+    if auth.is_empty() && !universe.accepts_unyt_no_auth() {
+        return Err(anyhow!(
+            "the provision resolves to no Unyt auth server URL (neither network_config.auth_server_url nor the seed's unytAuthUrl names one), and the {universe} universe joins only authenticated Unyt networks; an empty auth URL is accepted only in a development or local universe",
+        ));
+    }
+    // With an auth URL the transport is credential-bearing: a bootstrap or relay URL that
+    // came from the seed or the environment must satisfy the provision URL's own scheme
+    // rule (https, or http to loopback). The auth-free path keeps plain http.
+    if !auth.is_empty() {
+        if !bootstrap_given {
+            check_network_url("bootstrap_url", &bootstrap)?;
+        }
+        if !relay_given {
+            check_network_url("relay_url", &relay)?;
+        }
+    }
     config.bootstrap_url = bootstrap;
     config.relay_url = relay;
     config.auth_server_url = auth;
@@ -563,13 +697,17 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
     }
     // One join at a time from the plan to the end of its install and rollback: the install
     // reads the stored provision, so an overlapping join would swap it underneath.
+    let universe = crate::runtime_service::selected_universe();
+    let lookup = checked_env_lookup(universe)?;
+    let seed_urls = crate::runtime_service::active_seed().unyt_network_urls();
     let join_guard = JOIN_LOCK.clone().lock_owned().await;
     let agent_key = crate::unyt_service::get_or_create_agent_key().await?;
     let provision = authenticate_provision(
+        universe,
         response,
         &agent_key,
         &trusted_signers(),
-        |signer| network_urls_for_signer(signer, |k| std::env::var(k).ok()),
+        |signer| network_urls_for_signer(signer, &lookup, seed_urls),
         |c| async move { crate::unyt_service::alliance_dna_hash(&c).await },
     )
     .await?;
@@ -845,6 +983,7 @@ mod tests {
     ) -> Result<StoredProvision, AnyError> {
         let dna = f.dna.to_string();
         authenticate_provision(
+            Universe::Development,
             resp,
             &f.agent.to_string(),
             trusted,
@@ -854,12 +993,12 @@ mod tests {
         .await
     }
 
-    fn test_urls(_signer: &str) -> Option<(String, String, String)> {
-        Some((
-            "https://bs.test".into(),
-            "https://relay.test".into(),
-            "https://auth.test".into(),
-        ))
+    fn test_urls(_signer: &str) -> NetworkUrls {
+        NetworkUrls {
+            bootstrap: Some("https://bs.test".into()),
+            relay: Some("https://relay.test".into()),
+            auth: Some("https://auth.test".into()),
+        }
     }
 
     /// The provision's network URLs are used, also outside unyt.co (with a warning); a URL it
@@ -907,51 +1046,294 @@ mod tests {
         let m = JoiningConfig::mainnet();
         let unset = |_: &str| None;
         assert_eq!(
-            network_urls_for_signer(&m.joining_server_signer, unset),
-            Some((
-                m.bootstrap_url.clone(),
-                m.relay_url.clone(),
-                m.auth_server_url.clone(),
-            ))
+            network_urls_for_signer(&m.joining_server_signer, unset, NetworkUrls::default()),
+            NetworkUrls {
+                bootstrap: Some(m.bootstrap_url.clone()),
+                relay: Some(m.relay_url.clone()),
+                auth: Some(m.auth_server_url.clone()),
+            }
         );
-        assert_eq!(network_urls_for_signer("uhCAkSomeTestSigner", unset), None);
+        assert_eq!(
+            network_urls_for_signer("uhCAkSomeTestSigner", unset, NetworkUrls::default()),
+            NetworkUrls::default()
+        );
 
-        let urls = network_urls_for_signer(&m.joining_server_signer, |key| match key {
-            MAINNET_RELAY_URL_ENV => Some("  https://relay.override  ".to_string()),
-            MAINNET_AUTH_URL_ENV => Some("   ".to_string()),
-            _ => None,
-        });
+        let urls = network_urls_for_signer(
+            &m.joining_server_signer,
+            |key| match key {
+                MAINNET_RELAY_URL_ENV => Some("  https://relay.override  ".to_string()),
+                MAINNET_AUTH_URL_ENV => Some("   ".to_string()),
+                _ => None,
+            },
+            NetworkUrls::default(),
+        );
         assert_eq!(
             urls,
-            Some((
-                m.bootstrap_url.clone(),
-                "https://relay.override".to_string(),
-                m.auth_server_url,
-            ))
+            NetworkUrls {
+                bootstrap: Some(m.bootstrap_url.clone()),
+                relay: Some("https://relay.override".to_string()),
+                auth: Some(m.auth_server_url.clone()),
+            }
         );
 
         // One missing operator URL is the same as none: the provision cannot be half-filled.
         assert_eq!(
-            network_urls_for_signer("uhCAkSomeTestSigner", |key| match key {
-                TEST_BOOTSTRAP_URL_ENV => Some("https://bs.test".to_string()),
-                TEST_RELAY_URL_ENV => Some("https://relay.test".to_string()),
-                _ => None,
-            }),
-            None
+            network_urls_for_signer(
+                "uhCAkSomeTestSigner",
+                |key| match key {
+                    TEST_BOOTSTRAP_URL_ENV => Some("https://bs.test".to_string()),
+                    TEST_RELAY_URL_ENV => Some("https://relay.test".to_string()),
+                    _ => None,
+                },
+                NetworkUrls::default()
+            ),
+            NetworkUrls::default()
         );
         assert_eq!(
-            network_urls_for_signer("uhCAkSomeTestSigner", |key| match key {
-                TEST_BOOTSTRAP_URL_ENV => Some("https://bs.test".to_string()),
-                TEST_RELAY_URL_ENV => Some(" https://relay.test ".to_string()),
-                TEST_AUTH_URL_ENV => Some("https://auth.test".to_string()),
-                _ => None,
-            }),
-            Some((
-                "https://bs.test".to_string(),
-                "https://relay.test".to_string(),
-                "https://auth.test".to_string(),
-            ))
+            network_urls_for_signer(
+                "uhCAkSomeTestSigner",
+                |key| match key {
+                    TEST_BOOTSTRAP_URL_ENV => Some("https://bs.test".to_string()),
+                    TEST_RELAY_URL_ENV => Some(" https://relay.test ".to_string()),
+                    TEST_AUTH_URL_ENV => Some("https://auth.test".to_string()),
+                    _ => None,
+                },
+                NetworkUrls::default()
+            ),
+            NetworkUrls {
+                bootstrap: Some("https://bs.test".to_string()),
+                relay: Some("https://relay.test".to_string()),
+                auth: Some("https://auth.test".to_string()),
+            }
         );
+    }
+
+    /// A test signer with no env URLs takes the universe seed's URLs (the development seed sets
+    /// them); env URLs, where the universe accepts them, win over the seed; a provision's own
+    /// `network_config` wins over both; the MainNet signer ignores the seed.
+    #[test]
+    fn a_test_signer_takes_the_seed_urls_and_env_overrides_them() {
+        let seed: crate::runtime_service::BootstrapSeed =
+            serde_json::from_str(crate::runtime_service::embedded_seed(Universe::Development))
+                .unwrap();
+        let dev = seed.unyt_network_urls();
+        assert_eq!(
+            dev,
+            NetworkUrls {
+                bootstrap: Some("http://bootstrap.ad4m.dev:4433".to_string()),
+                relay: Some("http://bootstrap.ad4m.dev:4433".to_string()),
+                auth: None,
+            }
+        );
+        let signer = &seed.unyt_trusted_signers[0];
+        let unset = |_: &str| None;
+        assert_eq!(
+            network_urls_for_signer(signer, unset, dev.clone()),
+            dev.clone()
+        );
+        let env = |key: &str| match key {
+            TEST_BOOTSTRAP_URL_ENV => Some("https://bs.test".to_string()),
+            TEST_RELAY_URL_ENV => Some("https://relay.test".to_string()),
+            TEST_AUTH_URL_ENV => Some("https://auth.test".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            network_urls_for_signer(signer, env, dev.clone()),
+            NetworkUrls {
+                bootstrap: Some("https://bs.test".to_string()),
+                relay: Some("https://relay.test".to_string()),
+                auth: Some("https://auth.test".to_string()),
+            }
+        );
+        let m = JoiningConfig::mainnet();
+        assert_eq!(
+            network_urls_for_signer(&m.joining_server_signer, unset, dev).auth,
+            Some(m.auth_server_url)
+        );
+        // Staging, production and local seeds set no Unyt URLs, and refuse env overrides.
+        for universe in [Universe::Staging, Universe::Production, Universe::Local] {
+            let other: crate::runtime_service::BootstrapSeed =
+                serde_json::from_str(crate::runtime_service::embedded_seed(universe)).unwrap();
+            assert_eq!(
+                other.unyt_network_urls(),
+                NetworkUrls::default(),
+                "{universe}"
+            );
+        }
+        assert!(check_env_overrides(Universe::Staging, &[TEST_BOOTSTRAP_URL_ENV]).is_err());
+        assert!(check_env_overrides(Universe::Development, &[TEST_BOOTSTRAP_URL_ENV]).is_ok());
+    }
+
+    /// End to end through `authenticate_provision`: a provision without `network_config` from the
+    /// development signer joins with the seed URLs.
+    #[tokio::test]
+    async fn a_development_provision_without_network_config_takes_the_seed_urls() {
+        let seed: crate::runtime_service::BootstrapSeed =
+            serde_json::from_str(crate::runtime_service::embedded_seed(Universe::Development))
+                .unwrap();
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &f.dna);
+        let mut resp = index_response(&f, &proof, &f.signer);
+        resp.as_object_mut().unwrap().remove("network_config");
+        let dna = f.dna.to_string();
+        let urls = seed.unyt_network_urls();
+        let p = authenticate_provision(
+            Universe::Development,
+            &resp,
+            &f.agent.to_string(),
+            std::slice::from_ref(&f.signer),
+            |signer| network_urls_for_signer(signer, |_| None, urls),
+            |_c| async move { Ok(dna) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.config.bootstrap_url, "http://bootstrap.ad4m.dev:4433");
+        assert_eq!(p.config.relay_url, "http://bootstrap.ad4m.dev:4433");
+        assert_eq!(p.config.auth_server_url, "");
+
+        // A provision's own auth URL still wins over "no auth" — but auth material never
+        // binds to a plain-http transport, so the seed's http bootstrap is refused once
+        // the provision names an https auth URL.
+        let mut with_auth = resp.clone();
+        with_auth["network_config"] = json!({ "auth_server_url": "https://auth.unyt.co" });
+        let dna = f.dna.to_string();
+        let urls = seed.unyt_network_urls();
+        let err = authenticate_provision(
+            Universe::Development,
+            &with_auth,
+            &f.agent.to_string(),
+            std::slice::from_ref(&f.signer),
+            |signer| network_urls_for_signer(signer, |_| None, urls),
+            |_c| async move { Ok(dna) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("bootstrap_url"), "{err}");
+        // With the provision's own https transport, its auth URL applies.
+        with_auth["network_config"] = json!({
+            "bootstrap_url": "https://bs.unyt.co",
+            "relay_url": "https://relay.unyt.co",
+            "auth_server_url": "https://auth.unyt.co"
+        });
+        let dna = f.dna.to_string();
+        let urls = seed.unyt_network_urls();
+        let p = authenticate_provision(
+            Universe::Development,
+            &with_auth,
+            &f.agent.to_string(),
+            std::slice::from_ref(&f.signer),
+            |signer| network_urls_for_signer(signer, |_| None, urls),
+            |_c| async move { Ok(dna) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.config.auth_server_url, "https://auth.unyt.co");
+        assert_eq!(p.config.bootstrap_url, "https://bs.unyt.co");
+
+        // Without seed URLs and env (staging/production for a test signer): refused.
+        let dna = f.dna.to_string();
+        let err = authenticate_provision(
+            Universe::Development,
+            &resp,
+            &f.agent.to_string(),
+            std::slice::from_ref(&f.signer),
+            |signer| network_urls_for_signer(signer, |_| None, NetworkUrls::default()),
+            |_c| async move { Ok(dna) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no bootstrap_url"), "{err}");
+    }
+
+    /// A custom staging/production seed that trusts a non-MainNet signer must not join
+    /// without auth. Empty auth is refused there for both URL sources: the provision's
+    /// network_config and the seed's URLs. Development and local still accept it.
+    #[tokio::test]
+    async fn no_auth_is_refused_outside_development() {
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &f.dna);
+        let seed_no_auth = NetworkUrls {
+            bootstrap: Some("https://bs.test".to_string()),
+            relay: Some("https://relay.test".to_string()),
+            auth: None,
+        };
+        // Source 1: seed URLs, provision without network_config.
+        let mut from_seed = index_response(&f, &proof, &f.signer);
+        from_seed.as_object_mut().unwrap().remove("network_config");
+        // Source 2: provision network_config with bootstrap/relay, no auth, no seed URLs.
+        let mut from_provision = index_response(&f, &proof, &f.signer);
+        from_provision["network_config"] =
+            json!({ "bootstrap_url": "https://bs.test", "relay_url": "https://relay.test" });
+        for (resp, seed) in [
+            (&from_seed, seed_no_auth.clone()),
+            (&from_provision, NetworkUrls::default()),
+        ] {
+            let seeded = seed.bootstrap.is_some();
+            for universe in [Universe::Staging, Universe::Production] {
+                let dna = f.dna.to_string();
+                let seed = seed.clone();
+                let err = authenticate_provision(
+                    universe,
+                    resp,
+                    &f.agent.to_string(),
+                    std::slice::from_ref(&f.signer),
+                    |signer| network_urls_for_signer(signer, |_| None, seed),
+                    |_c| async move { Ok(dna) },
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("joins only authenticated Unyt networks"),
+                    "{universe} seeded={seeded}: {err}"
+                );
+                assert!(err.to_string().contains(&universe.to_string()), "{err}");
+            }
+            for universe in [Universe::Development, Universe::Local] {
+                let dna = f.dna.to_string();
+                let seed = seed.clone();
+                let p = authenticate_provision(
+                    universe,
+                    resp,
+                    &f.agent.to_string(),
+                    std::slice::from_ref(&f.signer),
+                    |signer| network_urls_for_signer(signer, |_| None, seed),
+                    |_c| async move { Ok(dna) },
+                )
+                .await
+                .unwrap();
+                assert_eq!(p.config.auth_server_url, "", "{universe} seeded={seeded}");
+            }
+        }
+    }
+
+    /// A seed that sets only `unytAuthUrl` still supplies it: provision bootstrap and relay
+    /// merge with the seed's auth — each seed field fills independently.
+    #[tokio::test]
+    async fn a_seed_auth_url_applies_without_seed_transport() {
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &f.dna);
+        let mut resp = index_response(&f, &proof, &f.signer);
+        resp["network_config"] = json!({ "bootstrap_url": "https://bs.provision", "relay_url": "https://relay.provision" });
+        let seed = crate::runtime_service::BootstrapSeed {
+            unyt_auth_url: Some("https://auth.seed".to_string()),
+            ..Default::default()
+        }
+        .unyt_network_urls();
+        let dna = f.dna.to_string();
+        let p = authenticate_provision(
+            Universe::Staging,
+            &resp,
+            &f.agent.to_string(),
+            std::slice::from_ref(&f.signer),
+            |signer| network_urls_for_signer(signer, |_| None, seed),
+            |_c| async move { Ok(dna) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.config.bootstrap_url, "https://bs.provision");
+        assert_eq!(p.config.relay_url, "https://relay.provision");
+        assert_eq!(p.config.auth_server_url, "https://auth.seed");
     }
 
     /// Each MainNet URL can be replaced. A blank value keeps the pinned one.
@@ -1246,15 +1628,14 @@ mod tests {
             .await
             .unwrap();
         let stored = authenticate_provision(
+            Universe::Development,
             &provision,
             &agent,
             std::slice::from_ref(&signer),
-            |_| {
-                Some((
-                    "http://127.0.0.1:1".to_string(),
-                    "http://127.0.0.1:1".to_string(),
-                    "http://127.0.0.1:2".to_string(),
-                ))
+            |_| NetworkUrls {
+                bootstrap: Some("http://127.0.0.1:1".to_string()),
+                relay: Some("http://127.0.0.1:1".to_string()),
+                auth: Some("http://127.0.0.1:2".to_string()),
             },
             |c| async move { crate::unyt_service::alliance_dna_hash(&c).await },
         )
@@ -1275,15 +1656,14 @@ mod tests {
             .await
             .unwrap();
         let err = authenticate_provision(
+            Universe::Development,
             &for_other,
             &agent,
             std::slice::from_ref(&signer),
-            |_| {
-                Some((
-                    "http://127.0.0.1:1".into(),
-                    "http://127.0.0.1:1".into(),
-                    "http://127.0.0.1:2".into(),
-                ))
+            |_| NetworkUrls {
+                bootstrap: Some("http://127.0.0.1:1".into()),
+                relay: Some("http://127.0.0.1:1".into()),
+                auth: Some("http://127.0.0.1:2".into()),
             },
             |c| async move { crate::unyt_service::alliance_dna_hash(&c).await },
         )
@@ -1306,5 +1686,54 @@ mod tests {
         assert!(testnet_provision(&signing, "", &agent, &agent)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn env_overrides_only_on_development_and_local() {
+        let set = [TRUSTED_SIGNERS_ENV];
+        assert!(check_env_overrides(Universe::Development, &set).is_ok());
+        assert!(check_env_overrides(Universe::Local, &set).is_ok());
+        assert!(check_env_overrides(Universe::Staging, &set).is_err());
+        let err = check_env_overrides(Universe::Production, &set).unwrap_err();
+        assert!(err.contains(TRUSTED_SIGNERS_ENV));
+        for n in Universe::ALL {
+            assert!(check_env_overrides(n, &[]).is_ok());
+        }
+    }
+
+    #[test]
+    fn set_env_overrides_ignores_blank() {
+        let lookup = |k: &str| match k {
+            MAINNET_RELAY_URL_ENV => Some("https://r".to_string()),
+            TEST_AUTH_URL_ENV => Some("   ".to_string()),
+            _ => None,
+        };
+        assert_eq!(set_env_overrides(&lookup), vec![MAINNET_RELAY_URL_ENV]);
+    }
+
+    #[test]
+    fn trusted_signers_replace_pinned_and_fail_closed() {
+        let env = |k: &str| (k == TRUSTED_SIGNERS_ENV).then(|| "uhCAkExtra, ,".to_string());
+        let pinned = JoiningConfig::mainnet().joining_server_signer;
+        let seed = vec!["uhCAkSeed".to_string()];
+        assert_eq!(
+            trusted_signers_for(Universe::Production, &seed, env),
+            vec!["uhCAkSeed".to_string()]
+        );
+        assert!(!trusted_signers_for(Universe::Production, &seed, env).contains(&pinned));
+        // Development placeholder: trusts nothing, no pinned fallback.
+        let placeholder = vec![
+            "PLACEHOLDER-unyt-signer".to_string(),
+            "TODO-development-unyt-signer".to_string(),
+            "".to_string(),
+        ];
+        assert!(trusted_signers_for(Universe::Staging, &placeholder, |_| None).is_empty());
+        assert!(trusted_signers_for(Universe::Development, &placeholder, |_| None).is_empty());
+        // Only development takes env signers.
+        assert_eq!(
+            trusted_signers_for(Universe::Development, &placeholder, env),
+            vec!["uhCAkExtra".to_string()]
+        );
+        assert!(trusted_signers_for(Universe::Staging, &placeholder, env).is_empty());
     }
 }

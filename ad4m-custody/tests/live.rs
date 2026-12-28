@@ -273,7 +273,7 @@ impl World {
         init.current_dir(&js)
             .args(["init", "--data-path"])
             .arg(&data)
-            .arg("--network-bootstrap-seed")
+            .arg("--bootstrap-seed")
             .arg(&self.seed);
         if let Some(did) = operator {
             init.args(["--operator", did]);
@@ -779,6 +779,7 @@ async fn make_link_and_revoke_through_the_custody_service() {
         can_keep,
         own_name,
         bot: false,
+        browser: false,
     } = matched
     else {
         panic!("no match: {matched:?}")

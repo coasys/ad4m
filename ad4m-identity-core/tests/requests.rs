@@ -261,6 +261,26 @@ fn verify_posted_needs_a_device_key_of_the_log_without_the_bot_mark() {
     }
 }
 
+/// The reader's own check, whatever store took the request.
+#[test]
+fn verify_posted_refuses_a_sign_in_keys_request() {
+    let mut log = devices_log();
+    let id = log.add(ad4m_identity_core::KeyLife::SignIn);
+    let key = dev(id[1..].parse().unwrap());
+    for body in [
+        DeviceRequestBody::SendMaster {},
+        DeviceRequestBody::ConfirmRevoke {
+            key_ids: vec!["d1".into()],
+            rotate: false,
+        },
+    ] {
+        assert_eq!(
+            verify_posted(&boxed(&log, &id, &key, body), &log.chain),
+            Err(RequestError::Signer(id.clone()))
+        );
+    }
+}
+
 #[test]
 fn verify_posted_refuses_a_key_revoked_since_and_waits_for_a_log_behind_the_request() {
     let mut log = devices_log();

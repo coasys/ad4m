@@ -15,7 +15,37 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_INDEX: &str = "https://hosting.ad4m.dev";
+/// The hosting index of the universe this CLI runs in: the `hostingIndex` of the compiled-in seed
+/// of the selected universe (the build's own unless one was selected). `--index` overrides it.
+pub fn default_index() -> String {
+    index_of_seed(rust_executor::runtime_service::embedded_seed(
+        rust_executor::runtime_service::selected_universe(),
+    ))
+    .expect("the compiled-in seed names its hosting index")
+}
+
+/// The hosting index of the universe the connected executor runs in (`runtime.info`'s
+/// `universe.hostingIndex`), else [`default_index`] (an executor that will not say).
+pub async fn executor_index(client: &ad4m_client::Ad4mClient) -> String {
+    let info = client.runtime.info().await.ok();
+    index_of_universe_info(info.as_ref().map(|i| &i.universe)).unwrap_or_else(default_index)
+}
+
+/// `hostingIndex` of a `runtime.info` universe descriptor, without a trailing slash.
+fn index_of_universe_info(
+    universe: Option<&ad4m_client::types::UniverseDescriptor>,
+) -> Option<String> {
+    let index = universe?.hosting_index.trim_end_matches('/');
+    (!index.is_empty()).then(|| index.to_string())
+}
+
+/// A seed's `hostingIndex`, without a trailing slash; `None` when the seed does not parse or
+/// names none.
+fn index_of_seed(seed: &str) -> Option<String> {
+    let seed = serde_json::from_str::<rust_executor::runtime_service::BootstrapSeed>(seed).ok()?;
+    let index = seed.hosting_index.trim_end_matches('/').to_string();
+    (!index.is_empty()).then_some(index)
+}
 const PASSWORD_ENV: &str = "AD4M_HOSTING_PASSWORD";
 const SESSION_ENV: &str = "AD4M_HOSTING_SESSION";
 
@@ -32,7 +62,7 @@ pub enum UnytFunctions {
         /// Accept the displayed beta terms without an interactive prompt.
         #[arg(long)]
         accept_terms: bool,
-        #[arg(long, default_value = DEFAULT_INDEX)]
+        #[arg(long, default_value_t = default_index())]
         index: String,
     },
     /// Enter the 6-digit code from the verification email, or send a new one.
@@ -48,7 +78,7 @@ pub enum UnytFunctions {
     Login {
         #[arg(long)]
         email: String,
-        #[arg(long, default_value = DEFAULT_INDEX)]
+        #[arg(long, default_value_t = default_index())]
         index: String,
     },
     /// Advanced/debug: fetch and save a provision, then print it. Normally use join.
@@ -1730,7 +1760,7 @@ mod tests {
         save_session(
             &path,
             &HostSession {
-                index: DEFAULT_INDEX.into(),
+                index: default_index(),
                 host_id: "h1".into(),
                 auth_token: "tok".into(),
                 email: "a@b.c".into(),
@@ -2273,7 +2303,7 @@ mod tests {
     #[test]
     fn proof_cache_name_stays_short_for_real_identities() {
         let s = HostSession {
-            index: DEFAULT_INDEX.into(),
+            index: default_index(),
             host_id: "0f8fad5b-d9cb-469f-a165-70867728950e".into(),
             auth_token: "t".into(),
             email: "a@x".into(),
@@ -2971,5 +3001,55 @@ mod tests {
         let mut expected: Vec<_> = (0..8).map(|i| format!("a.{i}")).collect();
         expected.sort();
         assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn the_default_index_is_the_selected_universes_seed_index() {
+        let seed = rust_executor::runtime_service::embedded_seed(
+            rust_executor::runtime_service::selected_universe(),
+        );
+        let named: Value = serde_json::from_str(seed).unwrap();
+        assert_eq!(
+            default_index(),
+            named["hostingIndex"]
+                .as_str()
+                .unwrap()
+                .trim_end_matches('/')
+        );
+    }
+
+    #[test]
+    fn every_universe_seed_names_a_hosting_index_of_its_own() {
+        use ad4m_ldk::universe::Universe::*;
+        let indexes: Vec<String> = [Development, Staging, Production]
+            .into_iter()
+            .map(|n| index_of_seed(rust_executor::runtime_service::embedded_seed(n)).unwrap())
+            .collect();
+        for index in &indexes {
+            assert!(index.starts_with("https://"), "{index}");
+        }
+    }
+
+    #[test]
+    fn a_seed_without_a_hosting_index_names_none() {
+        assert_eq!(index_of_seed("{}"), None);
+        assert_eq!(index_of_seed("not json"), None);
+    }
+
+    #[test]
+    fn a_connected_executor_names_the_index_of_its_universe() {
+        let mut universe = ad4m_client::types::UniverseDescriptor {
+            name: "development".to_string(),
+            seed_hash: "sha256:test".to_string(),
+            hosting_index: "https://hosting-dev.coasys.app/".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            index_of_universe_info(Some(&universe)).as_deref(),
+            Some("https://hosting-dev.coasys.app")
+        );
+        assert_eq!(index_of_universe_info(None), None);
+        universe.hosting_index.clear();
+        assert_eq!(index_of_universe_info(Some(&universe)), None);
     }
 }

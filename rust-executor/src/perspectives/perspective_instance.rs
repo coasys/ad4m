@@ -104,6 +104,9 @@ mod expected_links;
 pub use expected_links::{ExpectedLinks, LinksChanged};
 // The ordering entry for members just appended to a collection.
 mod order_appended;
+// Tests of ordered relations written one member at a time through the model API.
+#[cfg(test)]
+mod ordering_tests;
 // A batch's effective view of the graph for the validated write core.
 mod batch_view;
 pub(crate) use batch_view::MergeOutcome;
@@ -115,6 +118,7 @@ mod import;
 mod language_broadcasts;
 // Committing one queued pending-diff row, a batch at a time.
 mod commit_pending_row;
+use commit_pending_row::is_transport_failure;
 // `perspective.status`: the records the loops keep, and the status read.
 mod status;
 pub use status::PerspectiveStatus;
@@ -861,6 +865,45 @@ async fn read_back_logs(stored: &[DecoratedLinkExpression]) -> Result<(), String
     crate::identity::read_logs_of(&people).await
 }
 
+/// Test seam: the thread each `sign_link_batch` signing loop ran on, one entry
+/// per call. A task spawned before the call cannot prove the loop left the
+/// runtime worker — a `spawn_blocking` join finished before its first poll
+/// resolves without yielding, so the beacon may never run — so the loop
+/// reports the thread it ran on. Test builds only.
+#[cfg(test)]
+static SIGNING_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Signs each link's expression off the async workers: every
+/// [`create_signed_expression_anchored`] takes the process-wide wallet lock
+/// several times, and concurrent calls convoy on it — run on a worker, the
+/// waits park it and stall every other task on the runtime for the burst.
+async fn sign_link_batch(
+    links: Vec<Link>,
+    context: &AgentContext,
+    anchor: Option<u64>,
+) -> Result<Vec<LinkExpression>, AnyError> {
+    let context = context.clone();
+    let sign_at = Instant::now();
+    let signed = crate::rt::spawn_blocking(move || {
+        #[cfg(test)]
+        SIGNING_THREADS
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
+        links
+            .into_iter()
+            .map(|l| {
+                create_signed_expression_anchored(l.normalize(), &context, anchor)
+                    .map(LinkExpression::from)
+            })
+            .collect()
+    })
+    .await?;
+    crate::call_diag::phase("sign_batch", sign_at.elapsed());
+    signed
+}
+
 /// The diff a re-check's rewrites (`(old, new)`) make: each old link removed, each new one
 /// added, as [`PerspectiveInstance::update_link`] passes an update on.
 fn rewrite_diff(
@@ -909,7 +952,7 @@ struct PerspectiveShapeResolver<'a> {
 
 impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
     fn has_type_rule(&self, class: &str) -> bool {
-        !self.store.types_dirty()
+        !self.store.class_dirty(class)
             && self
                 .store
                 .type_rules()
@@ -1657,7 +1700,9 @@ impl PerspectiveInstance {
                 // then takes the next row, it is parked before the next row's
                 // checkpoint, so a failed park leaves the next row queued, to go again
                 // after it; if it takes neither, it is down. A failed database write
-                // is not a refusal: it returns.
+                // is not a refusal: it returns. Nor is a second failure without an
+                // answer (`is_transport_failure`): the row stays first, and the next
+                // row is not tried.
                 if let [id] = pending_ids[..] {
                     match self
                         .send_pending_row(&mut link_language, id, &pending_diffs)
@@ -1674,6 +1719,10 @@ impl PerspectiveInstance {
                                 .await
                             {
                                 Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
+                                // No answer is not a refusal: the row stays first.
+                                Err(failure) if is_transport_failure(&failure) => {
+                                    return Err(failure);
+                                }
                                 Err(refusal) => {
                                     let next_diff = crate::db_backend::db_backend()
                                         .get_pending_diffs_among(&uuid, &[next])?;
@@ -1721,8 +1770,9 @@ impl PerspectiveInstance {
                     // of the queue. A failure alone does not prove a permanent
                     // refusal, so it is not deleted; it is not sent again
                     // either, since that would reorder it behind newer diffs.
-                    // If it takes neither, it is down: keep the batch and back
-                    // off.
+                    // If it takes neither, or the oldest alone gets no answer
+                    // (`is_transport_failure`), it is down: keep the batch and
+                    // back off.
                     Err(e) => {
                         let (oldest, oldest_ids) =
                             crate::db_backend::db_backend().get_pending_diffs(&uuid, Some(1))?;
@@ -1731,6 +1781,13 @@ impl PerspectiveInstance {
                             .await
                         {
                             Ok(_) => oldest_ids,
+                            // No answer is not a refusal: the batch stays queued.
+                            Err(failure) if is_transport_failure(&failure) => {
+                                return Err(failure.context(format!(
+                                    "the oldest of a batch of {} diffs",
+                                    pending_ids.len()
+                                )));
+                            }
                             Err(refusal) => {
                                 // The batch's other rows, merged on their own: the
                                 // batch's merge may have cancelled the oldest's links
@@ -2125,12 +2182,15 @@ impl PerspectiveInstance {
         Ok(())
     }
 
+    /// Publishes `signal` to the recipients of this perspective. The caller judged it
+    /// (`verify_signatures`): the telepresence queue after the signers' key logs were read; a
+    /// signal this executor's own agent signed (`sendSignal`, `sendBroadcast`) on that agent's own
+    /// key (`verify_own_signatures`).
     pub async fn telepresence_signal_from_link_language(
         &self,
-        mut signal: PerspectiveExpression,
+        signal: PerspectiveExpression,
         recipient_did: Option<String>,
     ) {
-        signal.verify_signatures();
         let handle = self.persisted.snapshot();
 
         log::debug!("telepresence_signal_from_link_language: perspective={}, recipient_did={:?}, signal_author={}",
@@ -2422,14 +2482,7 @@ impl PerspectiveInstance {
         }
         check_consensus_rule_links(&links)?;
         let anchor = crate::identity::anchor_for(&did_for_context(context)?);
-        let link_expressions: Result<Vec<_>, _> = links
-            .into_iter()
-            .map(|l| {
-                create_signed_expression_anchored(l.normalize(), context, anchor)
-                    .map(LinkExpression::from)
-            })
-            .collect();
-        let link_expressions = link_expressions?;
+        let link_expressions = sign_link_batch(links, context, anchor).await?;
 
         if let Some(batch_id) = batch_id {
             let mut batches = self.batch_store.write().await;
@@ -2526,11 +2579,7 @@ impl PerspectiveInstance {
         }
         check_consensus_rule_links(&addition_links)?;
         let anchor = crate::identity::anchor_for(&did_for_context(context)?);
-        let additions = addition_links
-            .into_iter()
-            .map(|l| create_signed_expression_anchored(l.normalize(), context, anchor))
-            .map(|r| r.map(LinkExpression::from))
-            .collect::<Result<Vec<LinkExpression>, AnyError>>()?;
+        let additions = sign_link_batch(addition_links, context, anchor).await?;
         // `status` applies to the additions. A removal keeps the status of the
         // link as stored, so removing a Local link never reaches the link
         // language, and it commits the stored expression, as `remove_link`
@@ -4024,7 +4073,13 @@ impl PerspectiveInstance {
             crate::perspectives::ordering::parse_ordering_entries(&targets, predicate);
 
         let agent_did = crate::agent::did();
-        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        // Newer than every entry already stored. An append or a save that landed
+        // on the same millisecond would otherwise tie with this one, and the
+        // tie is broken on `after`, not on the write that came last.
+        let now_ms = crate::perspectives::ordering::ordering_timestamp_ms(
+            chrono::Utc::now().timestamp_millis().max(0) as u64,
+            &current_entries,
+        );
 
         let entries = if current_entries.is_empty() {
             // No prior ordering: the first save on an ordered collection, or one
@@ -4122,8 +4177,14 @@ impl PerspectiveInstance {
         classes: &super::model_query::QueryClasses,
         query_json: &str,
     ) -> Result<String, anyhow::Error> {
-        self.run_model_query(stop, classes, query_json, MODEL_QUERY_SHAPE_WAIT)
-            .await
+        self.run_model_query(
+            stop,
+            classes,
+            query_json,
+            MODEL_QUERY_SHAPE_WAIT,
+            runner::RunLane::Interactive,
+        )
+        .await
     }
 
     /// [`Self::model_query`] with the shape-wait budget as a parameter, so
@@ -4136,8 +4197,14 @@ impl PerspectiveInstance {
         shape_wait: Duration,
     ) -> Result<String, anyhow::Error> {
         let classes = super::model_query::QueryClasses::One(class_name.to_string());
-        self.run_model_query(&EvalStop::none(), &classes, query_json, shape_wait)
-            .await
+        self.run_model_query(
+            &EvalStop::none(),
+            &classes,
+            query_json,
+            shape_wait,
+            runner::RunLane::Interactive,
+        )
+        .await
     }
 
     /// [`Self::model_query_within`] over one class or a union of classes
@@ -5304,7 +5371,7 @@ impl PerspectiveInstance {
                 handle.shared_url
             );
             let mut signal = payload;
-            signal.verify_signatures();
+            signal.verify_own_signatures();
             super::publish_telepresence_signal(handle, signal, Some(remote_agent_did));
             return Ok(());
         }
@@ -5340,7 +5407,8 @@ impl PerspectiveInstance {
 
         if loopback {
             // send back to all clients through neighbourhood signal subscription
-            let payload_clone = payload.clone();
+            let mut payload_clone = payload.clone();
+            payload_clone.verify_own_signatures();
             let self_clone = self.clone();
             crate::rt::spawn(async move {
                 self_clone
@@ -5355,7 +5423,7 @@ impl PerspectiveInstance {
         // it, and a client drops its own messages. With `loopback` every owner gets it twice.
         if current_perspective_handle.shared_url.is_some() {
             let mut signal = payload.clone();
-            signal.verify_signatures();
+            signal.verify_own_signatures();
             for recipient in super::event_recipients(&current_perspective_handle) {
                 super::publish_telepresence_signal(
                     current_perspective_handle.clone(),
@@ -6710,7 +6778,32 @@ impl PerspectiveInstance {
             return Err(anyhow!(PROLOG_LIVE_QUERY_UNSUPPORTED));
         }
         let subscribed_query = SubscribedQuery::new(query.clone(), connection_id, subscriber);
-        let first_result = async { self.sparql_query_stopped(stop, &query) };
+        // The first eval runs like a re-check: a synchronous store read on a
+        // blocking thread holding a slot of the subscription share and one
+        // of the run pool — the two permits a subscription model run holds —
+        // not on the caller's worker and not on a connection slot. The
+        // subscribe's deadline covers the wait for both slots too, so an
+        // open whose deadline ends while it is queued ends with the stop.
+        let first_result = {
+            let perspective = self.clone();
+            let stop = stop.clone();
+            let query = query.clone();
+            async move {
+                let eval = subscriptions::run_rechecks(
+                    vec![Box::pin({
+                        let perspective = perspective.clone();
+                        let stop = stop.clone();
+                        async move { perspective.sparql_query_stopped(&stop, &query) }
+                    })],
+                    &subscriptions::SUB_RUN_SLOTS,
+                    &subscriptions::RECHECK_SLOTS,
+                );
+                stop.race("query", eval)
+                    .await?
+                    .pop()
+                    .unwrap_or_else(|| Err(anyhow!("subscription first run never ran")))
+            }
+        };
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
     }
@@ -6766,8 +6859,13 @@ impl PerspectiveInstance {
             connection: connection_id,
             subscriber,
         };
-        let first_result =
-            self.run_model_query(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
+        let first_result = self.run_model_query(
+            stop,
+            &classes,
+            &query_json,
+            MODEL_QUERY_SHAPE_WAIT,
+            runner::RunLane::Subscription,
+        );
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
     }
@@ -6776,8 +6874,9 @@ impl PerspectiveInstance {
         // First, so the queries collected below carry the new class lists.
         let reresolved = self.refresh_abstract_subscriptions().await;
 
-        // SPARQL subscriptions' re-checks, run on the re-check slots here, and
-        // the model subscriptions', whose runs take a slot themselves.
+        // SPARQL subscriptions' re-checks, run on the subscription share of
+        // the re-check slots here, and the model subscriptions', whose runs
+        // take that share through the runner too (see `RunLane`).
         type RecheckOutcome = Option<(Vec<String>, String)>;
         let mut query_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
         let mut model_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
@@ -6885,6 +6984,7 @@ impl PerspectiveInstance {
                             &params.classes,
                             &params.query_json,
                             Duration::ZERO,
+                            runner::RunLane::Subscription,
                         )
                         .await
                     {
@@ -6944,18 +7044,22 @@ impl PerspectiveInstance {
             }));
         }
 
-        // Run the re-checks off the async workers, a bounded number at once
-        // across the executor (the store reads are blocking). No lock is
-        // held meanwhile. Each subscription runs at most once per pass and
-        // passes run one after another, so the results compared below are
-        // the newest.
+        // Run the re-checks off the async workers, the subscription share of
+        // the slots bounded at once across the executor (the store reads are
+        // blocking). No lock is held meanwhile. Each subscription runs at
+        // most once per pass and passes run one after another, so the
+        // results compared below are the newest.
         // Every re-check of the pass, the model ones run by the runner too.
         self.metrics.subscription_rechecks.fetch_add(
             (query_futures.len() + model_futures.len()) as u64,
             Ordering::Relaxed,
         );
         let (results, model_results) = future::join(
-            subscriptions::run_rechecks(query_futures, &subscriptions::RECHECK_SLOTS),
+            subscriptions::run_rechecks(
+                query_futures,
+                &subscriptions::SUB_RUN_SLOTS,
+                &subscriptions::RECHECK_SLOTS,
+            ),
             future::join_all(model_futures),
         )
         .await;
@@ -7807,7 +7911,7 @@ mod tests {
         );
     }
 
-    async fn setup() -> PerspectiveInstance {
+    pub(super) async fn setup() -> PerspectiveInstance {
         setup_wallet();
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
@@ -8090,6 +8194,34 @@ mod tests {
             target: format!("https://{}.org", Faker.fake::<String>()),
             predicate: Some(format!("https://{}.net", Faker.fake::<String>())),
         }
+    }
+
+    /// A batch of link signatures runs off the tokio worker: every
+    /// `create_signed_expression_anchored` takes the process-wide wallet lock
+    /// several times, and a convoy of calls parking on it stalled every other
+    /// task on the runtime for the burst's duration. A beacon spawned before
+    /// the call cannot watch for the yield: a `spawn_blocking` join that
+    /// finishes before its first poll resolves at once, so the beacon may
+    /// never run although the signing did leave the worker. The loop records
+    /// the thread it ran on instead.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sign_link_batch_runs_off_the_runtime_worker() {
+        setup_wallet();
+        let calls = SIGNING_THREADS.lock().unwrap().len();
+        // No key derives this DID, so signing fails on the first link — the
+        // thread the loop ran on is recorded either way.
+        let _ = sign_link_batch(
+            vec![create_link()],
+            &AgentContext::managed("did:test:no-such-key".to_string()),
+            None,
+        )
+        .await;
+        let worker = std::thread::current().id();
+        let threads = SIGNING_THREADS.lock().unwrap();
+        assert!(
+            threads.len() > calls && threads[calls..].iter().all(|t| *t != worker),
+            "sign_link_batch signed on the runtime worker thread"
+        );
     }
 
     /// A removal through `link_mutations` keeps the stored link's status, whatever

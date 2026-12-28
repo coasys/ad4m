@@ -248,7 +248,7 @@ pub(crate) fn unfinished(pending: &PendingRevoke, e: ClientError) -> ClientError
         ClientError::RotatedNotRevoked { .. } => e,
         e => ClientError::RotatedNotRevoked {
             pending: pending.clone(),
-            cause: e.to_string(),
+            cause: Box::new(e),
         },
     }
 }

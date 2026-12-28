@@ -1,6 +1,6 @@
 # Builds the docs site on a pull request that changes it or what it is generated from, and uploads
-# nothing. The release workflows deploy it: publish.yml to docs.ad4m.dev, publish_staging.yml to
-# docs-staging.ad4m.dev. A manual run deploys to GitHub Pages too (see `deploy`).
+# nothing. The release workflow deploys it: to docs.ad4m.dev from main, to
+# docs-staging.ad4m.dev from staging. A manual run deploys to GitHub Pages too (see `deploy`).
 name: Docs
 
 on:
@@ -34,7 +34,7 @@ jobs:
       - uses: ./.github/actions/build-docs
 
   # Only on a manual run (see `workflow_dispatch` above): the same build and deploy as the `docs`
-  # and `docs-deploy` jobs of publish.yml, without a release.
+  # and `docs-deploy` jobs of release.yml on main, without a release.
   deploy:
     name: Deploy to GitHub Pages
     if: github.event_name == 'workflow_dispatch'

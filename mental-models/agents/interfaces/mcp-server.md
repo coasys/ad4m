@@ -10,7 +10,7 @@ The **MCP server** exposes the executor to AI agents over the Model Context Prot
 
 Authentication (per MCP session, `McpContext.caller`, a `Caller`):
 
-1. The client logs in through tools, and the MCP session keeps the `Session` the token opens. The tools are `request_capability` + `generate_jwt` (the capability-request flow of [App grants](../access/app-grants.md)), `login_email`, or `signup` / `request_login_verification` + `verify_email_code` (managed agent).
+1. The client logs in through tools, and the MCP session keeps the `Session` the token opens. The tools are `request_capability` + `generate_jwt` (the capability-request flow of [App grants](../access/app-grants.md)) and `auth_status`; a tenant signs in with a key, not through a tool.
 2. Or the client sends `Authorization: Bearer <admin credential or JWT>` with its requests, `tools/list` included. A token that opens a session is remembered. A remembered session that still works wins over a later header; a header replaces one that stopped working.
 3. With no token, `Session::open("")` runs again on every call: the operator on a loopback listener of an executor without an admin credential, anonymous otherwise. A request with a forwarding header reads as `Network`.
 4. `call_tool` resolves the caller on every call (`Caller::resolve`, which runs `Session::check`). A tool outside `AUTH_TOOLS` needs a working session that is not anonymous.

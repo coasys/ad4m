@@ -14,8 +14,8 @@ A **file storage language** is an expression language whose expressions are file
 | `centralized-file-storage` | Cloudflare Workers KV proxy | one signed expression with the base64 data inline, keyed by the hash of `{name, size, file_type, data_base64}`; reads go through a presigned URL |
 | `local/file-storage-language.js` | `ad4m:host` KV | local seed only |
 
-1. The default seed publishes `file-storage` and `centralized-file-storage` (`alsoPublish`), so executors can install them by address. Neither is a system language and neither has an alias.
-2. The MCP profile tool (`set_agent_profile_picture`) installs one file storage language with `language_by_ref` (trust check) before it uploads a picture. It names that language by a fixed address constant in its source.
+1. The seed's `fileStorageLanguage` is `centralized-file-storage`, built per universe. It is a system language: the executor installs it at unlock and registers the alias `file-storage`, so a client names it `file-storage` in every universe, and an expression created through it has the URL `file-storage://<address>`. The Holochain `file-storage` is published beside it (`alsoPublish`, `holochainFileStorageLanguage`); it is not a system language and has no alias.
+2. The MCP profile tool (`set_agent_profile_picture`) uploads a picture through the alias `file-storage`.
 
 </details>
 

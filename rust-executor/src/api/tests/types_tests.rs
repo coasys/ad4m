@@ -311,13 +311,6 @@ fn parse_link_language_templates_request() {
 // ── Users ──
 
 #[test]
-fn parse_create_user_request() {
-    let json = json!({"email": "user@example.com", "password": "pass123"});
-    let req: CreateUserRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.email, "user@example.com");
-}
-
-#[test]
 fn parse_set_multi_user_request() {
     let json = json!({"enabled": true});
     let req: SetMultiUserRequest = serde_json::from_value(json).unwrap();

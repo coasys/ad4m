@@ -135,7 +135,7 @@ impl Ad4mDb {
             }
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         let rows: Vec<LegacyRow> = {
             let mut stmt = tx.prepare(
                 "SELECT id, name, type, api_base_url, COALESCE(api_key, ''), api_type,

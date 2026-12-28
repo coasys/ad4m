@@ -7,7 +7,7 @@ An **expression** is data signed by an agent: `{author, timestamp, data, proof}`
 **Parent:** [Languages](../README.md)
 
 ## Parts
-- [Language addresses](addresses.md): how the bundle hash is computed, the four aliases (`did`, `lang`, `neighbourhood`, `perspective`), and how the executor parses a URL.
+- [Language addresses](addresses.md): how the bundle hash is computed, the five aliases (`did`, `lang`, `neighbourhood`, `perspective`, `file-storage`), and how the executor parses a URL.
 - [Literal expressions](literals.md): the `literal:` URLs that carry a small value in the URL itself, with no language behind them.
 
 <details><summary>How it works</summary>

@@ -27,11 +27,11 @@ pub mod identity;
 pub mod imports;
 pub mod macros;
 pub mod model;
-pub mod network;
 pub mod state;
 pub mod token;
 pub mod traits;
 pub mod types;
+pub mod universe;
 
 /// `#[derive(Ad4mModel)]` — describe a mounted class's SHACL shape on
 /// its Rust struct, the counterpart of the TS model decorators. See

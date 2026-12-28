@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Deploys a service image, named by digest, to this host: the identity store or the link
-# server, in one environment (staging or production). The Services workflow reaches it
+# Deploys a service image, named by digest, to this host: the identity store, the link
+# server or the hosting index, in one environment (staging or production). The Services workflow reaches it
 # over SSH through the deploy key's forced command (ssh-command.sh); setup, files and rollback
 # by hand:
 # deploy/services/README.md.
@@ -48,12 +48,15 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 declare -A IMAGE_REPO=(
   [identity-store]=ghcr.io/coasys/identity-store
   [link-server]=ghcr.io/coasys/link-server
+  [hosting-index]=ghcr.io/coasys/hosting-index
 )
-declare -A CONTAINER_PORT=([identity-store]=8080 [link-server]=3456)
-declare -A HEALTH_PATH=([identity-store]=/v1/health [link-server]=/health)
+declare -A CONTAINER_PORT=([identity-store]=8080 [link-server]=3456 [hosting-index]=3000)
+declare -A HEALTH_PATH=([identity-store]=/v1/health [link-server]=/health [hosting-index]=/hosts)
 declare -A FIXED_ENV=(
   [identity-store]="IDENTITY_STORE_LISTEN=0.0.0.0:8080 IDENTITY_STORE_DB=/data/identity-store.sqlite IDENTITY_STORE_KEY=/data/store-key"
   [link-server]="PORT=3456 HOST=0.0.0.0 DATA_DIR=/data"
+  # The index keeps ./data of its working directory, which is / in its image: that is /data.
+  [hosting-index]="PORT=3000"
 )
 
 CONFIG=${COASYS_DEPLOY_CONFIG:-$HOME/.config/coasys-deploy}
@@ -80,7 +83,7 @@ SERVICE=$1
 ENVIRONMENT=$2
 IMAGE_ARG=${3:-}
 
-[[ -v IMAGE_REPO[$SERVICE] ]] || die "unknown service '$SERVICE' (identity-store or link-server)"
+[[ -v IMAGE_REPO[$SERVICE] ]] || die "unknown service '$SERVICE' (identity-store, link-server or hosting-index)"
 [[ $ENVIRONMENT =~ ^(staging|production)$ ]] || die "unknown environment '$ENVIRONMENT' (staging or production)"
 REPO=${COASYS_DEPLOY_IMAGE_REPO:-${IMAGE_REPO[$SERVICE]}}
 

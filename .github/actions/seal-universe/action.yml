@@ -1,0 +1,40 @@
+name: Seal the universe
+description: >-
+  Gives the checkout its build's default universe before building. Every seed (seeds/*.json,
+  each with its own bootstrap languages) is compiled in; seeds/default-universe.txt chooses production for production releases,
+  development for unpublished PR checks (matching CircleCI), and staging for other releases.
+  A production seal fills seeds/production.json with the production identity store keys and
+  refuses missing production repository variables. universe-seed.cjs check verifies the binary's
+  default-universe marker.
+
+inputs:
+  channel:
+    description: development for PR checks, production, or anything else for staging.
+    required: true
+  production_store_url:
+    description: The repository variable PRODUCTION_IDENTITY_STORE_URL.
+    required: false
+    default: ''
+  production_store_keys:
+    description: The repository variable PRODUCTION_IDENTITY_STORE_KEYS, comma-separated.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Write the seed of the universe
+      shell: bash
+      env:
+        CHANNEL: ${{ inputs.channel }}
+        PRODUCTION_IDENTITY_STORE_URL: ${{ inputs.production_store_url }}
+        PRODUCTION_IDENTITY_STORE_KEYS: ${{ inputs.production_store_keys }}
+      run: |
+        case "$CHANNEL" in
+          production|development) universe="$CHANNEL" ;;
+          *) universe=staging ;;
+        esac
+        if ! node scripts/universe-seed.cjs "$universe"; then
+          echo "::error::The $universe seed could not be written. A production release needs the repository variables PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS (Settings > Secrets and variables > Actions > Variables)."
+          exit 1
+        fi

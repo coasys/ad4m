@@ -14,7 +14,7 @@ fn sidecar(custody_dir: &std::path::Path) -> Command {
         .args([
             "--executor-port",
             "9",
-            "--network",
+            "--universe",
             "staging",
             "--custody-dir",
         ])
