@@ -123,9 +123,11 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   retry backoff. Then `/sync?since=<cursor>` a page at a time. When the
   room's head is below the request's `since` (the server lost entries: a
   data reset; a push that moved the cursor while the request was out is
-  no loss), the pull drops the cursor and held entries and renders once
-  again; a second time fails the pull. This reset does not make the
-  executor match the rebuilt room: links the room lost get no removal, and
+  no loss), the pull drops the cursor, the held entries and the room key
+  versions those entries named, and renders once again; a second time fails
+  the pull. The new render names the versions the rebuilt room still has.
+  This reset does not make the executor match the rebuilt room: links the
+  room lost get no removal, and
   the executor's fallback sync sends them back to the room (`missing`
   names them). The key ring stays as it is, so a key version the server
   lost and then made again with a different key does not open the new
@@ -195,7 +197,10 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   (`cursor`, `heldEntries`, `waitingForKey`, and once known `roomHead` and
   `lastPullAt`) plus `socketConnected`. `waitingForKey` is 1 when an entry is
   held for a key, the ring lacks the newest room key version this module has
-  seen, or a commit is waiting because the ring has no key. The executor waits
+  seen, or a commit is waiting because the ring has no key. A commit the
+  language refuses before it seals is that wait, and it ends when the ring
+  holds a key. A server reset forgets the versions of the entries it drops.
+  The executor waits
   1 s for it in `perspective.status`,
   so it reads only module state and the store.
 - **A commit is one sealed batch.** `sealBatch` brotli-compresses the JSON

@@ -418,10 +418,10 @@ export async function commit(diff: PerspectiveDiff): Promise<void> {
     // There is no plaintext mode: a diff without a key does not leave. The
     // executor keeps it, so status can say the commit is waiting for a key.
     if (!key) {
-        _commitNeedsKey = true;
+        noteKeylessCommit();
         throw new Error("commit: no room key to encrypt with yet");
     }
-    _commitNeedsKey = false;
+    clearKeylessCommit();
     seeRoomKeyVersion(version);
     const sealed = await sealBatch(diff, key, version);
     const post = () => withToken((token) => api.commitDiff(config, token, sealed));
@@ -525,8 +525,10 @@ async function tail(): Promise<boolean> {
 
 /**
  * One pull: a render when there is no cursor, then the log from the cursor.
- * A room whose head is below the cursor gets the cursor dropped and one
- * render again. While entries are held it re-reads the key ring, then
+ * A room whose head is below the cursor gets the cursor, the held entries
+ * and the room key versions those entries named dropped, and one render
+ * again. The render names the versions the rebuilt room still has. While
+ * entries are held it re-reads the key ring, then
  * retries them against whatever ring it has. It keeps none of the links it
  * emits: a first pull of a large room passes each page's links on and lets
  * them go.
@@ -540,7 +542,11 @@ async function pull(): Promise<void> {
             `[server-link-language] the room's head is below this member's cursor ${store.cursorSequence()}: ` +
             "the server lost entries; rendering the room again",
         );
-        await inOrder(async () => store.resetCursor());
+        await inOrder(async () => {
+            store.resetCursor();
+            // The entries that named the version are gone. The render names the versions the rebuilt room still has.
+            _roomKeyVersion = null;
+        });
     }
 
     const { refreshKeyRing } = deps();
@@ -571,12 +577,23 @@ let _lastPullAt: number | null = null;
 
 /**
  * Highest room key version an applied entry or a sealed commit named.
- * Null until then: a version this module has not seen is not a lack.
+ * Null until then, and after a reset drops the entries that named it: a
+ * version this module has not seen is not a lack.
  */
 let _roomKeyVersion: number | null = null;
 
-/** A commit refused a diff because the ring had no key, until a commit seals one. */
+/** A commit was refused because the ring had no key, until the ring holds one a commit can seal with. */
 let _commitNeedsKey = false;
+
+/** The public commit path refused a diff before `commit`, because the ring is not ready. */
+export function noteKeylessCommit(): void {
+    _commitNeedsKey = true;
+}
+
+/** The ring now holds a key a commit can seal with. */
+export function clearKeylessCommit(): void {
+    _commitNeedsKey = false;
+}
 
 function seeRoomKeyVersion(version: number): void {
     if (Number.isSafeInteger(version) && version > (_roomKeyVersion ?? 0)) _roomKeyVersion = version;

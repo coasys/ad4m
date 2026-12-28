@@ -1168,4 +1168,25 @@ describe("sync: syncStatus (perspectiveSyncStatus)", () => {
 
         assert.equal(syncModule.syncStatus().waitingForKey, 1);
     });
+
+    it("waitingForKey is 0 after a reset drops the entries that named a key version the ring lacks", async () => {
+        const { server } = setup();
+        const newer = generateRoomKey();
+        keyRing = new Map([[1, TEST_KEY]]);
+        await server.commit({ additions: [makeLink()] }, newer, 2);
+        await server.commit({ additions: [makeLink({ source: "also-new" })] }, newer, 2);
+        await syncModule.catchUp();
+        assert.equal(syncModule.syncStatus().waitingForKey, 1);
+        assert.equal(store.cursorSequence(), 2);
+
+        // The server lost those entries. The rebuilt room names only version 1, and its head is below the cursor.
+        server.wipe();
+        await server.commit({ additions: [makeLink({ source: "rebuilt" })] }, TEST_KEY, 1);
+
+        await syncModule.catchUp();
+
+        assert.equal(store.heldEntries().length, 0);
+        assert.equal(store.cursorSequence(), 1);
+        assert.equal(syncModule.syncStatus().waitingForKey, 0);
+    });
 });

@@ -180,6 +180,7 @@ async function setupKeyRing(): Promise<void> {
             return;
         }
         keyRingStatus = "ready";
+        syncModule.clearKeylessCommit();
         const versions = openKeyVersions();
         logKeyRingRefresh(
             before,
@@ -188,6 +189,7 @@ async function setupKeyRing(): Promise<void> {
     } catch (err) {
         if (gen !== lifecycleGen) return;
         ({ status: keyRingStatus, ring: keyRing } = afterFailedKeyRead(keyRingStatus, keyRing));
+        if (keyRingStatus === "ready") syncModule.clearKeylessCommit();
         console.error(
             keyRingStatus === "ready"
                 ? "[server-link-language] key ring refresh failed — keeping the key ring already loaded:"
@@ -489,6 +491,8 @@ const language = defineLanguage({
                 await setupKeyRingCoalesced();
             }
             if (keyRingStatus === "error") {
+                // This throw is before `sync.commit`, which is what records the wait.
+                syncModule.noteKeylessCommit();
                 throw new Error(
                     "server-link-language: cannot commit yet — this room's E2E key ring could not be " +
                     "acquired/decrypted. Retry once connectivity/auth recovers.",
@@ -500,6 +504,7 @@ const language = defineLanguage({
             // key waits for a grant.
             await rotateIfAdminWithoutKey();
             if (keyRingStatus !== "ready") {
+                syncModule.noteKeylessCommit();
                 throw new Error(
                     "server-link-language: cannot commit yet — this agent holds no room key it can open. " +
                     "The admin rotates one in, or a member holding one grants it when it is next online.",
