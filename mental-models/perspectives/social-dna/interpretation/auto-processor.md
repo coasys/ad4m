@@ -13,7 +13,7 @@ An **auto-processor** is an `AutoProcessor` instance in a perspective that makes
 3. Each tick (`run_auto_processor_tick`): load processors, gather turns from the source query minus turns already in an `InterpretationRun.sources` (the cursor), debounce and batch (`WatcherState`).
 4. For a ready batch: `elect_author` picks the first batch author, in message order, who is this agent or online (`online_agents`, where a co-owner managed agent counts as online for the same 600 s window; [Presence and signals](../../neighbourhoods/presence-and-signals.md)). If that is someone else, stand down.
 5. The winner writes a `ProcessingClaim` (shared link) for the batch key, then reads every live claim for that batch: the lowest DID goes on, the others back off (`try_claim`). Claims sync like any link, so a claim that has not arrived yet is not counted. A local win therefore waits up to `CLAIM_SETTLE_MS` (8 s) for a smaller DID's claim before the pass starts (`settle_claim`), and reads the claims again after the pass, before it emits `Processed` (`confirm_claim`). A claim that has not synced by then is still not counted, and both peers run the batch.
-6. Run interpretation (single shot, or the harness when `max_tool_calls > 0`) and its flow passes; emit step events (`auto-processor-event`).
+6. Run interpretation (single shot, or the harness when `max_tool_calls > 0`) and its flow passes; emit step events (`auto-processor-event`). The `Processed` event carries the run's `outcome`.
 
 </details>
 

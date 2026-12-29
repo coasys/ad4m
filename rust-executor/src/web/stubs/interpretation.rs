@@ -65,6 +65,7 @@ pub struct InterpretationOutcome {
     pub bases: Vec<String>,
     pub debug: Option<InterpretationDebug>,
     pub flow_proposals: Vec<String>,
+    pub run_outcome: RunOutcome,
 }
 
 pub async fn gather_transcript_sparql(
@@ -92,7 +93,7 @@ pub async fn run_interpretation_observed(
     _scope: Option<&Scope>,
     _emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     _mint_scopes: &[Scope],
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<InterpretationOutcome> {
     Err(unavailable())
 }
 

@@ -1,6 +1,6 @@
 # Interpretation
 
-**Interpretation** is an executor pass that sends a transcript (a list of text turns) and the perspective's subject classes to an LLM. It writes what the LLM extracts as instances: it creates new ones, updates known ones and links relations. An **interpretation run** (`InterpretationRun`) records each pass. Each instance written gets an **interpretation overlay** that records what the LLM inferred, so a person can accept or reject it.
+**Interpretation** is an executor pass that sends a transcript (a list of text turns) and the perspective's subject classes to an LLM. It writes what the LLM extracts as instances: it creates new ones, updates known ones and links relations. An **interpretation run** (`InterpretationRun`) records each pass, and its `outcome` says how the pass ended: `wrote`, `nothingNew` (the answer held nothing new), `noAnswer` (the answer was empty, also after the retry) or `doesNotFit` (a line did not fit the model window). The lines of the pass count as done for every outcome. A run with no `outcome` is from before the property. Each instance written gets an **interpretation overlay** that records what the LLM inferred, so a person can accept or reject it.
 
 **Why:** Apps such as group chat and calls produce text, while the perspective holds typed data. Extraction in the executor uses the same subject classes and write path as app code, so its output is ordinary data that every app can read. It runs next to the data, so it can read existing instances and avoid duplicates.
 

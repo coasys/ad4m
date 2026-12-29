@@ -19,7 +19,7 @@
 use crate::agent::{did_for_context, AgentContext};
 use crate::perspectives::interpretation::{
     run_interpretation_with_harness_and_model, run_interpretation_with_strategy_and_model_linked,
-    DedupStrategy, InterpretationRunCursor, TranscriptTurn,
+    DedupStrategy, InterpretationRunCursor, RunOutcome, TranscriptTurn,
 };
 use crate::perspectives::model_query::load_shape_from_store;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
@@ -1464,9 +1464,9 @@ pub async fn run_one_pass(
         .await
     );
     #[cfg(not(test))]
-    let stubbed: Option<Vec<String>> = None;
-    let (bases, debug) = match (stubbed, cfg.max_tool_calls) {
-        (Some(bases), _) => (bases, None),
+    let stubbed: Option<(Vec<String>, RunOutcome)> = None;
+    let (bases, debug, run_outcome) = match (stubbed, cfg.max_tool_calls) {
+        (Some((bases, run_outcome)), _) => (bases, None, run_outcome),
         (None, Some(n)) if n > 0 => {
             let outcome = abandon_on_err!(
                 run_interpretation_with_harness_and_model(
@@ -1506,7 +1506,7 @@ pub async fn run_one_pass(
                 )
                 .await
             );
-            (outcome.bases, outcome.debug)
+            (outcome.bases, outcome.debug, outcome.run_outcome)
         }
         (None, _) => {
             let outcome = abandon_on_err!(
@@ -1533,7 +1533,7 @@ pub async fn run_one_pass(
                 )
                 .await
             );
-            (outcome.bases, outcome.debug)
+            (outcome.bases, outcome.debug, outcome.run_outcome)
         }
     };
 
@@ -1623,7 +1623,8 @@ pub async fn run_one_pass(
         .with_agent_did(&me)
         .with_items(&item_ids)
         .with_batch_key(&batch_key_hex)
-        .with_bases(&bases);
+        .with_bases(&bases)
+        .with_outcome(run_outcome);
     emit(ev).await;
     // Neighbourhood-state: pass complete on this executor. Consumers use
     // this to close out the `Claimed` row they showed for the same
@@ -1700,7 +1701,7 @@ pub(crate) mod test_hooks {
         processor_id: &str,
         mint_scopes: &[Scope],
         context: &AgentContext,
-    ) -> anyhow::Result<Option<Vec<String>>> {
+    ) -> anyhow::Result<Option<(Vec<String>, RunOutcome)>> {
         let hooks = hooks();
         let Some(proposals) = hooks.interpret else {
             return Ok(None);
@@ -1713,6 +1714,7 @@ pub(crate) mod test_hooks {
             prompt_examples: Vec::new(),
             ..Default::default()
         };
+        let run_outcome = RunOutcome::of_answer(!ops.is_empty(), proposals.is_empty());
         apply_with_overlay(
             perspective,
             shapes,
@@ -1724,6 +1726,7 @@ pub(crate) mod test_hooks {
             Some(cursor),
             None,
             mint_scopes,
+            run_outcome,
         )
         .await?;
         if hooks.lose_lease_in_interpretation {
@@ -1741,14 +1744,15 @@ pub(crate) mod test_hooks {
             )
             .await?;
         }
-        Ok(Some(
+        Ok(Some((
             ops.iter()
                 .filter_map(|op| match op {
                     InterpretationOp::Create { base, .. } => Some(base.clone()),
                     _ => None,
                 })
                 .collect(),
-        ))
+            run_outcome,
+        )))
     }
 
     pub(super) fn model_available() -> bool {
@@ -3027,5 +3031,63 @@ mod tests {
         let read = fresh.set_transcript(&c, 2, vec![pt("a"), pt("b"), pt("c")], queueable);
         assert_eq!(*merged, *read, "the merge holds what a fresh read holds");
         assert_eq!(reads.transcript(&c), Some((2, merged)));
+    }
+
+    /// Runs one pass with the given interpretation result and returns the
+    /// `outcome` of the `Processed` event the pass emitted.
+    async fn processed_outcome(
+        proposals: Vec<crate::perspectives::interpretation::ProposedInstance>,
+    ) -> Option<crate::perspectives::interpretation::RunOutcome> {
+        use crate::perspectives::interpretation_test_support::TASK_SDNA;
+
+        let (mut p, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        let mut cfg = cfg("proc", 100, 32);
+        cfg.interpretation_classes = vec![shapes[0].target_class.clone()];
+        let items = vec![pt("i1"), pt("i2")];
+        let hooks = test_hooks::PassHooks {
+            interpret: Some(proposals),
+            ..Default::default()
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut rx = super::super::events::subscribe().await;
+
+        test_hooks::HOOKS
+            .scope(
+                hooks,
+                run_one_pass(&mut p, &cfg, &items, now, &ctx, false, 0),
+            )
+            .await
+            .expect("run_one_pass");
+
+        // The pass has ended, so every event it emitted is already queued.
+        super::super::events::next_event_matching(
+            &mut rx,
+            std::time::Duration::from_millis(100),
+            |ev| ev.perspective_uuid == p.uuid && ev.step == AutoProcessorStep::Processed,
+        )
+        .await
+        .expect("the pass emits Processed")
+        .outcome
+    }
+
+    #[tokio::test]
+    async fn processed_carries_wrote_when_the_pass_writes_an_instance() {
+        use crate::perspectives::interpretation::RunOutcome;
+        use crate::perspectives::interpretation_test_support::proposal;
+
+        let outcome = processed_outcome(vec![proposal(
+            "Task",
+            None,
+            &[("title", serde_json::json!("Ship the parser"))],
+        )])
+        .await;
+        assert_eq!(outcome, Some(RunOutcome::Wrote));
+    }
+
+    #[tokio::test]
+    async fn processed_carries_no_answer_when_the_pass_has_no_proposals() {
+        use crate::perspectives::interpretation::RunOutcome;
+
+        assert_eq!(processed_outcome(vec![]).await, Some(RunOutcome::NoAnswer));
     }
 }

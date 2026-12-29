@@ -15,6 +15,7 @@
 //! listening (`broadcast::Sender::send` drops silently with no receivers).
 
 use crate::events::{Audience, Event, Topic};
+use crate::perspectives::interpretation::RunOutcome;
 use crate::pubsub::get_global_pubsub;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -68,7 +69,8 @@ pub enum AutoProcessorStep {
     /// event). Same gating as `ToolCall`.
     ToolResult,
     /// The pass completed and wrote `bases` (the created/updated instance
-    /// URIs; may be empty if the model proposed nothing new).
+    /// URIs; may be empty if the model proposed nothing new). `outcome` says
+    /// how the pass ended, so an empty `bases` is not ambiguous.
     Processed,
     /// Won the claim, but a configured class shape had not synced yet — the
     /// pass was skipped and will retry once the SDNA lands.
@@ -121,6 +123,10 @@ pub struct AutoProcessorEvent {
     /// Instance base URIs written by the pass (present on `Processed`).
     #[serde(default)]
     pub bases: Vec<String>,
+    /// How the pass ended (present on `Processed`): the value stored as
+    /// `outcome` on the pass's `InterpretationRun`.
+    #[serde(default)]
+    pub outcome: Option<RunOutcome>,
     /// Free-form context for the step (a holder/elected DID, an error, …).
     #[serde(default)]
     pub detail: Option<String>,
@@ -170,6 +176,7 @@ impl AutoProcessorEvent {
             item_ids: Vec::new(),
             batch_key: None,
             bases: Vec::new(),
+            outcome: None,
             detail: None,
             llm_input: None,
             llm_output: None,
@@ -197,6 +204,10 @@ impl AutoProcessorEvent {
     }
     pub fn with_bases(mut self, bases: &[String]) -> Self {
         self.bases = bases.to_vec();
+        self
+    }
+    pub fn with_outcome(mut self, outcome: RunOutcome) -> Self {
+        self.outcome = Some(outcome);
         self
     }
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {

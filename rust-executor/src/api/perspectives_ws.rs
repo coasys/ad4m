@@ -1204,7 +1204,7 @@ async fn run_interpretation_handler(
     // `model_query_handler` / `evaluate_getters_handler`, but with a longer
     // budget appropriate for the interpretation pass (see
     // `RUN_INTERPRETATION_TIMEOUT_SECS`).
-    let bases = match crate::rt::time::timeout(
+    let (bases, run_outcome) = match crate::rt::time::timeout(
         Duration::from_secs(RUN_INTERPRETATION_TIMEOUT_SECS),
         crate::perspectives::interpretation::run_interpretation_observed(
             &mut perspective,
@@ -1225,7 +1225,7 @@ async fn run_interpretation_handler(
     )
     .await
     {
-        Ok(Ok(bases)) => bases,
+        Ok(Ok(outcome)) => (outcome.bases, outcome.run_outcome),
         Ok(Err(e)) => {
             // Both failure arms close the row before returning. A consumer that opened one on
             // `Claimed` and never heard again would show a pass running forever — and the two
@@ -1272,7 +1272,7 @@ async fn run_interpretation_handler(
 
     // `Processed` carries the bases; the mint-scope links are in the commit that wrote them.
     if let Some((id, did)) = observe {
-        emit_one_shot_bases(&uuid, id, did, &bases).await;
+        emit_one_shot_bases(&uuid, id, did, &bases, run_outcome).await;
         emit_one_shot_phase(
             &uuid,
             id,
@@ -1500,7 +1500,13 @@ async fn emit_one_shot_step(
 }
 
 /// `Processed`, carrying what the pass wrote.
-async fn emit_one_shot_bases(uuid: &str, observation_id: &str, did: &str, bases: &[String]) {
+async fn emit_one_shot_bases(
+    uuid: &str,
+    observation_id: &str,
+    did: &str,
+    bases: &[String],
+    run_outcome: crate::perspectives::interpretation::RunOutcome,
+) {
     use crate::perspectives::auto_processor::events::{
         emit, AutoProcessorEvent, AutoProcessorStep,
     };
@@ -1508,7 +1514,8 @@ async fn emit_one_shot_bases(uuid: &str, observation_id: &str, did: &str, bases:
         AutoProcessorEvent::new(uuid, observation_id, AutoProcessorStep::Processed)
             .with_agent_did(did)
             .with_batch_key(observation_id)
-            .with_bases(bases),
+            .with_bases(bases)
+            .with_outcome(run_outcome),
     )
     .await;
 }

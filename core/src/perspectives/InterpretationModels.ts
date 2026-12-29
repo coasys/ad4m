@@ -185,6 +185,21 @@ export class InterpretationRun extends Ad4mModel {
   /** Raw LLM response this pass received. Same rules as `debugPrompt`. */
   @Optional({ through: "ad4m://interp/debug_response", resolveLanguage: "literal" })
   debugResponse?: string;
+
+  /**
+   * How the pass ended. The executor sets it on every run it mints:
+   * - `wrote`: the pass created or changed at least one instance.
+   * - `nothingNew`: the model's answer had items, and all were already
+   *   present or changed nothing.
+   * - `noAnswer`: the model's answer was empty, also after the retry.
+   * - `doesNotFit`: a source line did not fit the model window.
+   *
+   * The lines of the pass count as done for every value. A run with no
+   * `outcome` is a run from before this property: a client shows what it
+   * showed for such a run before.
+   */
+  @Optional({ through: "ad4m://interp/outcome" })
+  outcome?: string;
 }
 
 // ── InterpretationOverlay ───────────────────────────────────────────────────

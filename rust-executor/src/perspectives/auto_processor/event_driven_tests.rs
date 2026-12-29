@@ -7,7 +7,7 @@ use super::events::{next_event_matching, subscribe, AutoProcessorStep, EventRece
 use super::watcher::{PendingTurn, WatcherState};
 use crate::perspectives::interpretation::{
     ensure_interpretation_overlay_classes, gather_transcript_sparql, mint_interpretation_run,
-    InterpretationRunCursor, InterpretationRunMeta, BODY_AUTHOR_TIMESTAMP_SCOPE_QUERY,
+    InterpretationRunCursor, InterpretationRunMeta, RunOutcome, BODY_AUTHOR_TIMESTAMP_SCOPE_QUERY,
 };
 use crate::perspectives::interpretation_test_support::{seed_message, setup_perspective_no_llm};
 use crate::perspectives::model_query::types::ModelShape;
@@ -84,6 +84,7 @@ async fn mint_run(
             ran_at: ran_at.to_string(),
             debug_prompt: None,
             debug_response: None,
+            outcome: RunOutcome::Wrote,
         },
         Some(&InterpretationRunCursor {
             processor: processor_node(processor_id),
