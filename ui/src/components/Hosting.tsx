@@ -14,7 +14,7 @@ type HostSession = {
 } | null;
 
 type RegStep = "credentials" | "verify" | "logged-in";
-type MembraneProofStatus = "none" | "fetching" | "done" | "error";
+type MembraneProofStatus = "none" | "fetching" | "done" | "error" | "pow_required";
 
 // Uncontrolled price input that only commits value on blur/Enter
 const PriceInput = ({ initialValue, placeholder, style, onCommit }: {
@@ -335,6 +335,18 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
           });
           setMembraneProofStatus("none");
           membraneProofAttempted.current = false;
+          return;
+        }
+
+        // The index demands a proof of work the launcher does not solve:
+        // the CLI's `unyt join` does it on the executor machine, a retry here
+        // can only fail the same way.
+        if (data.code === "pow_required") {
+          console.log(
+            "Index requires a proof of work; finishing the join needs the CLI",
+          );
+          setMembraneProofError(null);
+          setMembraneProofStatus("pow_required");
           return;
         }
 
@@ -1311,6 +1323,33 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                         </>
                       )}
                     </j-text>
+                  </j-box>
+                </div>
+              ) : membraneProofStatus === "pow_required" ? (
+                <div
+                  style={{
+                    border: "1px solid var(--j-color-ui-200)",
+                    borderRadius: "12px",
+                    padding: "24px",
+                    background: "var(--j-color-ui-50)",
+                    textAlign: "center",
+                  }}
+                >
+                  <j-text size="500" weight="600" color="ui-600">
+                    Earnings
+                  </j-text>
+                  <j-box mt="200">
+                    <j-flex direction="column" a="center" gap="300">
+                      <j-icon name="info-circle" color="ui-500"></j-icon>
+                      <j-text size="400" color="ui-500">
+                        This hosting index asks for a proof of work, which the
+                        launcher does not solve. Finish the join on the executor
+                        machine instead:{" "}
+                        <strong>
+                          {"ad4m --admin-credential <credential> unyt join"}
+                        </strong>
+                      </j-text>
+                    </j-flex>
                   </j-box>
                 </div>
               ) : membraneProofStatus === "error" ? (
