@@ -202,10 +202,10 @@ All fields are optional. In managed mode, credentials are auto-generated during 
 With this, what the agent writes counts as written by *your bot*. You need the desktop app on a computer that keeps your master key, and OpenClaw must know you as an owner (`commands.ownerAllowFrom`): the command refuses everybody else.
 
 1. Once, for the agent's node: `ad4m-executor init --data-path <the node's folder> --operator <your did:scid>`. **This can not be changed later for that folder.** It names whose link the node takes, and lets you log in to that node as its operator.
-2. In external mode, set `adminCredentialFile`: the executor lets no app token join an identity. The node must be on the same machine as OpenClaw.
+2. In external mode, set `adminCredentialFile`: the executor lets no app token join an identity. The node must be on the same machine as OpenClaw. The plugin's `token` must act as that node's main agent: with the token of a user account the command refuses, because the link would add another agent than the one you talk to.
 3. In the app press *Add a bot* and send the agent `/ad4m_bot <link>`. It says whom the link names and does nothing yet.
-4. Send `/ad4m_bot yes` in the same chat. It answers a code. Press *Add* in the app only if the app shows the same one.
-5. The agent tells you when it is confirmed. `/ad4m_bot status` says whose bot it is, `/ad4m_bot no`, from the one who sent the link, stops before the confirmation. If the node does not answer in time, the agent says that it does not know whether the link was taken: send `yes` to ask again or `no` to stop, and do not press *Add* before you have a code.
+4. Send `/ad4m_bot yes` in the same chat, from the same account. In a chat where OpenClaw does not say who writes, the command does nothing. It answers a code. Press *Add* in the app only if the app shows the same one.
+5. The agent tells you when it is confirmed. `/ad4m_bot status` says whose bot it is, `/ad4m_bot no`, from the one who sent the link and in the same chat, stops before the confirmation: the agent does not join with that link any more, also when the node could not cancel it. If the node does not answer in time, the agent says that it does not know whether the link was taken: send `yes` to ask again or `no` to stop, and do not press *Add* before you have a code.
 
 A link lives five minutes. The plugin writes it to no log, and the command runs without the model. What the agent wrote earlier with the same key counts as your bot's too.
 

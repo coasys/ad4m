@@ -114,6 +114,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
         - [Model classes](agents/interfaces/typescript-sdk/model-classes.md)
         - [Client data mirror](agents/interfaces/typescript-sdk/client-mirror.md)
       - [Rust client and CLI](agents/interfaces/rust-client-and-cli.md)
+      - [OpenClaw plugin](agents/interfaces/openclaw-plugin.md)
   - [Languages](languages/README.md)
     - [Expressions and addresses](languages/expressions/README.md)
       - [Language addresses](languages/expressions/addresses.md)
