@@ -2,8 +2,9 @@
   "name": "@coasys/neighbourhood-language",
   "description": "This is a Language for storing AD4M neighbourhood objects",
   "main": "index.js",
+  "type": "module",
   "scripts": {
-    "test-disabled": "echo \"No neighbourhood language integration tests\"",
+    "test": "node --test tests/*.test.ts",
     "build": "deno run --allow-all esbuild.ts"
   },
   "author": "joshuadparkin@gmail.com",
