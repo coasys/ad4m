@@ -45,21 +45,16 @@ async function readStored(http: Http, gateway: string, key: string): Promise<any
 }
 
 /**
- * Store `expression` (a signed expression of `neighbourhood`) under `key` and
+ * Store the signed neighbourhood expression `expression` under `key` and
  * return the expression the gateway holds under it afterwards.
  *
  * A key that already exists counts as stored only when the expression there
- * holds this very neighbourhood; its signature and time are those of the first
- * publish, so they are not compared. Every other failure, and a key that holds
- * something else, throws.
+ * holds the same data. Both data are the signer's (it sorts the keys), so
+ * their JSON compares exactly. The signature and time are those of the first
+ * publish, so they are not compared. Every other failure, and a key that
+ * holds something else, throws.
  */
-export async function storeNeighbourhood(
-    http: Http,
-    gateway: string,
-    key: string,
-    neighbourhood: object,
-    expression: any,
-): Promise<any> {
+export async function storeNeighbourhood(http: Http, gateway: string, key: string, expression: any): Promise<any> {
     let answer: HttpAnswer | null;
     try {
         answer = await http.post(gateway, { key, value: JSON.stringify(expression) });
@@ -73,7 +68,7 @@ export async function storeNeighbourhood(
     }
 
     const stored = await readStored(http, gateway, key);
-    if (JSON.stringify(stored?.data) !== JSON.stringify(neighbourhood)) {
+    if (JSON.stringify(stored?.data) !== JSON.stringify(expression.data)) {
         throw new Error(`Storing neighbourhood ${key} failed: the gateway holds another value under that key`);
     }
     return stored;
