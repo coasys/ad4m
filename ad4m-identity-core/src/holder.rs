@@ -362,7 +362,7 @@ pub struct Checked {
 }
 
 /// Refused unless `offer` is a host's: of kind `node` and bound to no key. A scanned browser's
-/// offer is spent by [`crate::browser_link::BrowserLink::approve`] only, which asks for the code.
+/// offer is spent by [`crate::device_link::DeviceLink::approve`] only, which asks for the code.
 fn for_a_host(offer: &Offer) -> Result<(), Failure> {
     if offer.kind != OfferKind::Node || offer.device_key.is_some() {
         return Err(failure(

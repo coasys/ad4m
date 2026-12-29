@@ -32,12 +32,14 @@
 //! signWebLogin(master, statement: object): { statement: object, sig: string };
 //! ```
 //!
-//! "Link this browser", on the page that holds the master key (`crate::browser_link`):
+//! "Link this browser" and "link this app", on the page that holds the master key
+//! (`crate::device_link`):
 //!
 //! ```ts
-//! class BrowserLink {
+//! deviceStringKind(device: string): "sign-in" | "device";       // a browser's code, or an app's
+//! class DeviceLink {
 //!   static open(master, events: object[], device: string, storeUrl: string, store: string,
-//!               nowSeconds: number, allowKeepMaster?: boolean): BrowserLink;   // default false
+//!               nowSeconds: number, expects: "sign-in" | "device"): DeviceLink;
 //!   requests(): { signedOffer: object, inboxPath: string, inboxBody: string, inboxHeader: string };
 //!   readonly offerId: string; readonly expires: number;
 //!   checkClaim(claimView: object, nowSeconds: number):
@@ -87,10 +89,11 @@ use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
-use crate::browser_link;
 use crate::device::{self, EncKey as Enc};
+use crate::device_link;
 use crate::holder::{self, Failure, MasterKey};
 use crate::inbox::Accept;
+use crate::link::ShownBy;
 use crate::record::Seen;
 use crate::{error_code, KelChain as Chain};
 
@@ -432,24 +435,49 @@ pub fn sign_revoke(
     key_ids: Vec<String>,
 ) -> Result<JsValue, JsValue> {
     json_of(
-        &browser_link::sign_revoke(&master_of(&master)?, &events_of(&events)?, &key_ids)
+        &device_link::sign_revoke(&master_of(&master)?, &events_of(&events)?, &key_ids)
             .map_err(failed)?,
     )
 }
 
-/// One "link this browser" on the page that holds the master key ([`crate::browser_link`]). Kept
-/// in memory only; `approve` ends it, right or wrong.
-#[wasm_bindgen(js_name = BrowserLink)]
-pub struct BrowserLinkJs {
-    link: browser_link::BrowserLink,
-    requests: browser_link::Requests,
+/// A page's word for [`ShownBy`], the name serde already gives it (`"sign-in"`, `"device"`). Any
+/// other word is malformed.
+fn shown_by_of(name: &str) -> Result<ShownBy, JsValue> {
+    serde_json::from_value(Value::String(name.to_string()))
+        .map_err(|_| malformed("expects is \"sign-in\" or \"device\""))
 }
 
-#[wasm_bindgen(js_class = BrowserLink)]
-impl BrowserLinkJs {
+/// The serde name of `kind` (`"sign-in"` or `"device"`).
+fn shown_by_name(kind: ShownBy) -> Result<String, JsValue> {
+    let value = serde_json::to_value(kind).map_err(|e| malformed(&e.to_string()))?;
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| malformed("the kind has no name"))
+}
+
+/// What shows the scanned `device` (a device string or link), by its own word: `"sign-in"` for a
+/// browser, `"device"` for an app. It opens and sends nothing.
+#[wasm_bindgen(js_name = deviceStringKind)]
+pub fn device_string_kind(device: &str) -> Result<String, JsValue> {
+    shown_by_name(device_link::shown_by(device).map_err(failed)?)
+}
+
+/// One "link this browser" or "link this app" on the page that holds the master key ([`crate::device_link`]). Kept
+/// in memory only; `approve` ends it, right or wrong.
+#[wasm_bindgen(js_name = DeviceLink)]
+pub struct DeviceLinkJs {
+    link: device_link::DeviceLink,
+    requests: device_link::Requests,
+}
+
+#[wasm_bindgen(js_class = DeviceLink)]
+impl DeviceLinkJs {
     /// The person scanned `device` (a device string or link): opens an offer bound to it.
-    /// `store` is the `did:key` of the store at `store_url`. `allow_keep_master` is false when
-    /// absent; `true` throws `MasterNotAllowed` while no browser may keep the master key.
+    /// `store` is the `did:key` of the store at `store_url`. `expects` is what the person was asked
+    /// about (`deviceStringKind`): a code of the other kind throws `NotASignIn` or `NotAnApp`.
+    /// Nothing here sends the master key.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         master: JsValue,
         events: JsValue,
@@ -457,21 +485,22 @@ impl BrowserLinkJs {
         store_url: &str,
         store: &str,
         now_seconds: f64,
-        allow_keep_master: Option<bool>,
-    ) -> Result<BrowserLinkJs, JsValue> {
+        expects: &str,
+    ) -> Result<DeviceLinkJs, JsValue> {
         let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
-        let (link, requests) = browser_link::BrowserLink::open(
+        let expects = shown_by_of(expects)?;
+        let (link, requests) = device_link::DeviceLink::open(
             &master_of(&master)?,
             &events_of(&events)?,
             device,
             store_url,
             store,
-            allow_keep_master.unwrap_or(false),
+            expects,
             now,
             &mut rand_core::OsRng,
         )
         .map_err(failed)?;
-        Ok(BrowserLinkJs { link, requests })
+        Ok(DeviceLinkJs { link, requests })
     }
 
     /// What to send, in this order: `signedOffer` as `POST /v1/offers/{scid}`, then `inboxBody`
