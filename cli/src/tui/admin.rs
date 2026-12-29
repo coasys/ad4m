@@ -165,7 +165,7 @@ pub(crate) fn unyt_lines(view: Option<&UnytView>) -> Vec<String> {
             lines.push(format!("  Email verified: {verified}"));
             if view.email_check_required == Some(true) {
                 lines.push(
-                    "  Fresh email check due at join (press e for a code, v to enter it)"
+                    "  Fresh email check due at join, a saved provision skips it (press e for a code, v to enter it)"
                         .to_string(),
                 );
             }

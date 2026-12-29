@@ -5,8 +5,9 @@
 //! for a membrane proof for the executor's Unyt agent key. The executor checks the proof and
 //! joins (`runtime.unytJoin`). Each proof request needs a fresh email check — the index
 //! refuses a stale one `email_check_required` and reports it as `emailCheckRequired` on
-//! `/hosts/me` — so the join mails a code (`resend-verification`) and confirms the operator's
-//! entry (`verify-email`) inside itself. An index that requires a proof of work refuses the
+//! `/hosts/me` — so a join that must request a provision mails a code (`resend-verification`)
+//! and confirms the operator's entry (`verify-email`) inside itself; one reusing the saved
+//! provision asks for none. An index that requires a proof of work refuses the
 //! bare request `pow_required`: the join fetches its challenge, waits on the executor's solve
 //! and resends with `{challenge, nonces}` (`unyt_pow.rs`). The executor never talks to the
 //! joining service itself.
@@ -90,7 +91,7 @@ pub enum UnytFunctions {
     },
     /// Advanced/debug: fetch and save a provision, then print it. Normally use join.
     #[command(
-        long_about = "Advanced/debug step: fetch a provision for this executor and save it locally before printing it. Reuses the saved provision for the same host, index and agent key. Normally use join, which also installs it. An index that requires a proof of work for this key gets the executor's solve of its challenge (that needs the local admin credential) and the proof goes with the request."
+        long_about = "Advanced/debug step: fetch a provision for this executor and save it locally before printing it. Reuses the saved provision for the same host, index and agent key — a reuse runs no fresh email check. Normally use join, which also installs it. An index that requires a proof of work for this key gets the executor's solve of its challenge (that needs the local admin credential) and the proof goes with the request."
     )]
     RequestProof {
         /// Also write the provision to this file.
@@ -99,7 +100,7 @@ pub enum UnytFunctions {
     },
     /// Request a proof (or read one with --provision-file) and join HoloFuel with it.
     #[command(
-        long_about = "Join in one step after host-signup (or login) and verify-email. Checks email verification — when the index requires a fresh email check the join mails a code and asks for it (off a terminal it says to run verify-email --code, then join again), obtains and saves a provision for this executor, then starts installation. An index that requires a proof of work gets the executor's solve of its challenge (progress is shown; interrupting leaves the run going — `unyt pow-status` shows it, `unyt pow-cancel` stops it, and a fresh join uses the solved proof) and the proof goes with the proof request. Retries reuse the saved proof rather than registering the key again. --provision-file bypasses the index flow; --replace destroys the previous cell source chain."
+        long_about = "Join in one step after host-signup (or login) and verify-email. Checks email verification — when the index requires a fresh email check and the join must request a provision it mails a code and asks for it (off a terminal it says to run verify-email --code, then join again), obtains and saves a provision for this executor, then starts installation. An index that requires a proof of work gets the executor's solve of its challenge (progress is shown; interrupting leaves the run going — `unyt pow-status` shows it, `unyt pow-cancel` stops it, and a fresh join uses the solved proof) and the proof goes with the proof request. Retries reuse the saved proof rather than registering the key again — and ask for no fresh check. --provision-file bypasses the index flow; --replace destroys the previous cell source chain."
     )]
     Join {
         #[arg(long)]
@@ -1101,6 +1102,7 @@ async fn proof_for_key<P, PF, R, RF>(
     session: &HostSession,
     session_file: &Path,
     key: &str,
+    me: &Value,
     pow: P,
     read_code: R,
     progress: &(dyn Fn(&str) + Send + Sync),
@@ -1141,9 +1143,14 @@ where
             dir.display()
         )
     })?;
+    let mut read_code = read_code;
+    // A provision that must be requested does the check the index calls due;
+    // a cached one (returned above) asks for none.
+    if me.get("emailCheckRequired").and_then(Value::as_bool) == Some(true) {
+        fresh_email_check(index, session, &mut read_code, progress).await?;
+    }
     progress("Requesting a provision from the hosting index for this agent key...");
     let mut pow = pow;
-    let mut read_code = read_code;
     let provision =
         request_provision(index, session, key, &mut pow, &mut read_code, progress).await?;
     let saved = SavedProof {
@@ -1307,7 +1314,7 @@ fn eprint_progress(message: &str) {
 /// Entries of one emailed code; the index forgives five before a resend.
 const EMAIL_CHECK_TRIES: u32 = 3;
 
-/// The fresh email check the index asks of every join: it mails a code,
+/// The fresh email check the index asks of a provision request: it mails a code,
 /// `read_code` gets the operator's entry and verify-email confirms it — the
 /// confirmation time is what the index then reports to the joining service.
 /// A refused code is asked for again (bounded); a rate limit or outage is not.
@@ -1345,30 +1352,22 @@ where
     bail!("the email check code was refused {EMAIL_CHECK_TRIES} times; run the join again for a new code")
 }
 
-/// The join's email gate. An unverified host gets the verify commands. A
-/// verified one the index's `emailCheckRequired` calls stale does the check
-/// here: a code mailed and confirmed inside this join. An index without the
-/// flag asks only for verified — its proof request's `email_check_required`
-/// refusal still runs the check.
-async fn require_fresh_email_check<R, RF>(
+/// The join's email gate: an unverified host gets the verify commands, a
+/// verified one goes on. The returned `me` lets `proof_for_key` run the fresh
+/// check the index calls due (`emailCheckRequired`) only when it must request
+/// a provision — a cached one needs none. An index without the flag asks only
+/// for verified — the request's `email_check_required` refusal still runs it.
+async fn require_verified_email(
     index: &IndexClient,
     session: &HostSession,
-    read_code: &mut R,
     progress: &(dyn Fn(&str) + Send + Sync),
-) -> Result<()>
-where
-    R: FnMut() -> RF,
-    RF: Future<Output = Result<String>>,
-{
+) -> Result<Value> {
     progress("Checking host email verification...");
     let me = index.me(session).await?;
     if me.get("emailVerified").and_then(Value::as_bool) != Some(true) {
         bail!("host email is not verified; run `ad4m unyt verify-email --code <code>` (or `ad4m unyt verify-email --resend`), then `ad4m --admin-credential <credential> unyt join`");
     }
-    if me.get("emailCheckRequired").and_then(Value::as_bool) == Some(true) {
-        fresh_email_check(index, session, read_code, progress).await?;
-    }
-    Ok(())
+    Ok(me)
 }
 
 /// Save the proof before handing it to the executor; installation failure keeps it for retry.
@@ -1398,8 +1397,7 @@ where
 {
     let session = load_session(session_file)?;
     let index = IndexClient::new(&session.index)?;
-    let mut read_code = read_code;
-    require_fresh_email_check(&index, &session, &mut read_code, progress).await?;
+    let me = require_verified_email(&index, &session, progress).await?;
     progress("Reading the executor Unyt agent key...");
     let key = agent_key().await?;
     let provision = proof_for_key(
@@ -1407,6 +1405,7 @@ where
         &session,
         session_file,
         &key,
+        &me,
         pow,
         read_code,
         progress,
@@ -1865,19 +1864,19 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             let c = need_client()?;
             let key: String = c.ws().call("runtime.unytAgentKey", json!({})).await?;
             let index = IndexClient::new(&s.index)?;
-            let mut read_code = || std::future::ready(read_email_code());
-            require_fresh_email_check(&index, &s, &mut read_code, &eprint_progress).await?;
+            let me = require_verified_email(&index, &s, &eprint_progress).await?;
             let ws = c.ws().clone();
             let provision = proof_for_key(
                 &index,
                 &s,
                 &path,
                 &key,
+                &me,
                 move |challenge: Value| {
                     let ws = ws.clone();
                     async move { executor_pow_solve(&ws, &challenge, &eprint_progress).await }
                 },
-                read_code,
+                || std::future::ready(read_email_code()),
                 &eprint_progress,
             )
             .await
@@ -1943,7 +1942,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                             s.index,
                             me.get("emailVerified").unwrap_or(&Value::Null),
                             if due {
-                                ", fresh email check due at join"
+                                ", fresh email check due at join (a saved provision skips it)"
                             } else {
                                 ""
                             }
@@ -3043,7 +3042,7 @@ mod tests {
         save_session(&path, &s).unwrap();
         let err = join_with(
             &path,
-            || async { panic!("must not request a key") },
+            || async { Ok("uhCAkMe".to_string()) },
             |_| async { panic!("must not install") },
             pow_must_not_run(),
             canned_codes(vec!["111111", "222222", "333333"]),
@@ -3083,7 +3082,7 @@ mod tests {
         save_session(&path, &s).unwrap();
         let err = join_with(
             &path,
-            || async { panic!("must not request a key") },
+            || async { Ok("uhCAkMe".to_string()) },
             |_| async { panic!("must not install") },
             pow_must_not_run(),
             || std::future::ready(Err(anyhow!("no code reader on this run"))),
@@ -3168,6 +3167,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retry_on_a_saved_provision_asks_for_no_fresh_email_check() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true,"emailCheckRequired":true}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        // The first join requests a provision, so it runs the check the index
+        // calls due; the retry reuses the saved provision and asks for none.
+        let resend = server
+            .mock("POST", "/hosts/resend-verification")
+            .expect(1)
+            .create_async()
+            .await;
+        let verify = server
+            .mock("POST", "/hosts/verify-email")
+            .match_body(mockito::Matcher::Json(json!({ "token": "654321" })))
+            .expect(1)
+            .create_async()
+            .await;
+        let request = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .with_body(provision().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let err = join_with(
+            &path,
+            || async { Ok("uhCAkMe".into()) },
+            |_| async { bail!("executor unavailable") },
+            pow_must_not_run(),
+            canned_codes(vec!["654321"]),
+            &|_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("executor unavailable"));
+        let out = join_with(
+            &path,
+            || async { Ok("uhCAkMe".into()) },
+            |p| async move {
+                assert_eq!(p, provision());
+                Ok(json!({"installed":true}))
+            },
+            pow_must_not_run(),
+            code_must_not_run(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, json!({"installed":true}));
+        resend.assert_async().await;
+        verify.assert_async().await;
+        request.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn saved_proofs_are_not_reused_for_another_key_or_account() {
         let mut server = mockito::Server::new_async().await;
         let request = server
@@ -3197,6 +3258,7 @@ mod tests {
                 &s,
                 &path,
                 "key-b",
+                &json!({}),
                 pow_must_not_run(),
                 code_must_not_run(),
                 &|_| {}
@@ -3223,6 +3285,7 @@ mod tests {
             &other,
             &path,
             "key-b",
+            &json!({}),
             pow_must_not_run(),
             code_must_not_run(),
             &|_| {},
