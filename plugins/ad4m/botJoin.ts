@@ -403,6 +403,11 @@ export class BotJoin {
     const stops = _stops;
     const busy = this.busy();
     if (busy) return busy;
+    // A new claim replaces the last one, so a result that the gateway did not take is told here.
+    const untold = _claim?.wake ? _claim : null;
+    if (untold && untold.from.key !== from.key) {
+      return "The result of an earlier link still waits for the one who sent it. They get it with a new link in their chat.";
+    }
     const status: any = await this.call(client.identity.status(), "identity.status");
     if (status.did && status.revoked == null && status.unlinked == null) {
       return `I am a bot of a Coasys ID already: ${status.did}`;
@@ -420,6 +425,7 @@ export class BotJoin {
     // Only now: a "yes" that came meanwhile was not for this link.
     _waiting = { offer, from, agent, since };
     return (
+      (untold ? `About the earlier link: ${untold.wake}\n\n` : "") +
       `This link is of ${name ? `“${name}” (the name in their profile), ` : ""}${offer.did}\n` +
       `If I go on, I become this person's bot: what I write, and what I wrote before with this key, ` +
       `counts as written by their bot. Is this you? Then send: /ad4m_bot yes\n` +
@@ -471,6 +477,7 @@ export class BotJoin {
       }
       // Kept before the call: the node can take the link and its answer be late or lost.
       const claim: Claim = { offerId, did, from, agent, code: "", expires: now() + OFFER_TTL_MS / 1000, state: "asked" };
+      const askedBefore = _claim?.offerId === offerId && _claim.state === "asked";
       _claim = claim;
       this.save(claim);
       let claimed: any;
@@ -479,8 +486,12 @@ export class BotJoin {
       } catch (e: any) {
         if (_stops !== stops) return INTERRUPTED;
         if (_claim !== claim) return STOPPED;
-        // Only a refusal by the node says that there is no claim.
+        // Only a refusal of the first try says that there is no claim: an earlier one may have made it.
         if (/RPC error 4\d\d/.test(String(e?.message ?? e))) {
+          if (askedBefore) {
+            const refusal = explainRefusal(this.warn(e, credential), did);
+            return `${refusal}\nMy node may have taken the link before. Send /ad4m_bot no first: that cancels it.`;
+          }
           _claim = null;
           this.save(null);
           throw e;
@@ -543,7 +554,10 @@ export class BotJoin {
     for (let wait = WAKE_RETRY_MS; _claim === claim; wait = Math.min(wait * 2, WAKE_RETRY_MAX_MS)) {
       const taken = await this.deps.wake(claim.wake!, claim.from.agentId);
       if (_claim !== claim) return;
-      if (taken) return this.save(null);
+      if (taken) {
+        claim.wake = undefined;
+        return this.save(null);
+      }
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }

@@ -644,6 +644,40 @@ describe("the conversation a link came in", () => {
   });
 });
 
+describe("what must not be forgotten", () => {
+  it("a claim whose answer was lost, when the node refuses the second yes", async () => {
+    const { node, say } = commandOf(setup());
+    await say(LINK);
+    node.identity.claimOffer.mockRejectedValueOnce(new Error("connection lost"));
+    expect(await say("yes")).toContain("I do not know");
+    node.identity.claimOffer.mockRejectedValueOnce(new Error("RPC error 410: gone"));
+    expect(await say("yes")).toContain("/ad4m_bot no");
+    expect(saved()).toMatchObject([{ offerId: "o1", state: "asked" }]);
+    expect(await say("no")).toContain("Stopped");
+    expect(node.identity.cancelJoin).toHaveBeenCalledWith("o1");
+  });
+
+  it("a result that the gateway did not take, when a new link comes", async () => {
+    const { node, wake, say } = commandOf(setup());
+    wake.mockResolvedValue(false);
+    node.identity.joinStatus.mockResolvedValue({ state: "cancelled", keyId: null });
+    await say(LINK);
+    await say("yes");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await say(LINK, { senderId: "2" })).toContain("still waits");
+    expect(await say("yes", { senderId: "2" })).toContain("no link");
+    expect(saved()[0].wake).toContain("cancelled");
+    const answer = await say(LINK);
+    expect(answer).toContain("did not work");
+    expect(answer).toContain("/ad4m_bot yes");
+
+    wake.mockResolvedValue(true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await _watchForTests();
+    expect(await say(LINK, { senderId: "2" })).toContain("/ad4m_bot yes");
+  });
+});
+
 describe("the agent that joins", () => {
   const TENANT = "did:key:zTenant";
 
