@@ -349,6 +349,45 @@ impl Drop for TestClock {
     }
 }
 
+/// The test worker gate: [`arm_worker_gate`] makes the next worker to enter
+/// its loop signal `entered` and then wait on `release`, so a test holds one
+/// worker — and the run's `alive` count — exactly where it needs it. Tests
+/// are serial, so one armed gate is enough.
+#[cfg(test)]
+struct WorkerGate {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static WORKER_GATE: Mutex<Option<WorkerGate>> = Mutex::new(None);
+
+/// Arms the next worker's gate. `entered` fires once the worker is inside its
+/// loop; sending on `release` (or dropping it) lets it through.
+#[cfg(test)]
+pub(crate) fn arm_worker_gate() -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *WORKER_GATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(WorkerGate {
+        entered: entered_tx,
+        release: release_rx,
+    });
+    (entered_rx, release_tx)
+}
+
+/// The test drain signal: [`arm_drain_pulse`] makes a start that is waiting
+/// for the run it replaces to finish its workers report each pass of the
+/// wait — the explicit signal that the start is inside the drain.
+#[cfg(test)]
+static DRAIN_PULSE: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn arm_drain_pulse() -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    *DRAIN_PULSE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    rx
+}
+
 // ── One run ──────────────────────────────────────────────────────────────────
 
 /// What a run's workers write to and a status read reports.
@@ -421,6 +460,12 @@ fn worker_loop(
         }
     }
     let _alive = Alive(shared.clone());
+    // A test can pin the worker here through `WORKER_GATE` before it hashes.
+    #[cfg(test)]
+    if let Some(gate) = WORKER_GATE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = gate.entered.send(());
+        let _ = gate.release.recv();
+    }
     let run = || -> Result<(), String> {
         let params = pow_params(challenge.memory_kib, challenge.passes)
             .map_err(|e| format!("pow params: {e}"))?;
@@ -628,6 +673,14 @@ impl PowSolvers {
                 let existing = existing.clone();
                 drop(runs);
                 while existing.shared.alive.load(Ordering::SeqCst) > 0 {
+                    #[cfg(test)]
+                    if let Some(pulse) = DRAIN_PULSE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        let _ = pulse.send(());
+                    }
                     if Instant::now() >= deadline {
                         return Err(UnytPowError::Conflict(format!(
                             "the previous pow run for {agent_key} is still stopping; try again"
@@ -807,7 +860,9 @@ mod tests {
         c.difficulty = 16;
         c.solutions = 3;
         let salt = pow_salt(&c.challenge, &c.subject, &c.agent_key);
-        solvers().start_with_threads("uhCAkKeyC", c, 3).unwrap();
+        solvers()
+            .start_with_threads("uhCAkKeyC", c, 3)
+            .unwrap();
         let status = wait_done("uhCAkKeyC");
         assert_eq!(status.state, UnytPowState::Solved, "{status:?}");
         let nonces = status.proof.unwrap().nonces;
@@ -953,7 +1008,9 @@ mod tests {
     /// A challenge is bound to `agent_key`: it will not run for another key.
     #[test]
     fn a_challenge_for_another_key_is_refused() {
-        let err = solvers().start("uhCAkOtherKey", challenge()).unwrap_err();
+        let err = solvers()
+            .start("uhCAkOtherKey", challenge())
+            .unwrap_err();
         assert!(matches!(err, UnytPowError::BadRequest(_)), "{err}");
     }
 
@@ -966,7 +1023,9 @@ mod tests {
         c.challenge = "progress-ch".into();
         c.difficulty = 8;
         c.solutions = 1;
-        solvers().start_with_threads(key, c.clone(), 2).unwrap();
+        solvers()
+            .start_with_threads(key, c.clone(), 2)
+            .unwrap();
         let status = wait_done(key);
         assert_eq!(status.state, UnytPowState::Solved);
         assert!(status.elapsed_ms < 60_000);
@@ -1040,25 +1099,39 @@ mod tests {
         c.challenge = "drain-ch".into();
         c.solutions = 1;
         c.difficulty = MAX_POW_DIFFICULTY; // does not finish on its own
-        c.memory_kib = MAX_POW_MEMORY_KIB; // a slow hash: the worker is busy at cancel
-        solvers().start_with_threads(key, c.clone(), 1).unwrap();
-        let old = solvers().runs.lock().unwrap().get(key).cloned().unwrap();
-        wait_until(|| old.shared.tries.load(Ordering::Relaxed) > 0);
+                                           // The gate pins the run's worker inside its loop: its `alive` count
+                                           // cannot drop while the test holds it, whatever the timing is.
+        let (entered_rx, release_tx) = arm_worker_gate();
+        solvers()
+            .start_with_threads(key, c.clone(), 1)
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the worker never entered its loop");
         solvers().cancel(key).unwrap();
 
         let mut next = c;
         next.challenge = "drain-ch-2".into();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(solvers().start_with_threads(key, next, 1).map(|_| ()));
-        });
-        while old.shared.alive.load(Ordering::SeqCst) > 0 {
-            assert!(
-                matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
-                "a run was replaced while its workers still held their buffers"
+            let _ = tx.send(
+                solvers()
+                    .start_with_threads(key, next, 1)
+                    .map(|_| ()),
             );
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        });
+        // Explicit signal: the start is inside the drain wait while the gated
+        // worker still holds its buffer, so no run may be admitted.
+        let drain_rx = arm_drain_pulse();
+        drain_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the start never waited for the previous workers");
+        assert!(
+            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "a run was replaced while its workers still held their buffers"
+        );
+        assert_eq!(solvers().status(key).unwrap().challenge, "drain-ch");
+        drop(release_tx);
         rx.recv_timeout(Duration::from_secs(30))
             .expect("the start did not finish after the workers exited")
             .expect("the start failed");
@@ -1077,7 +1150,9 @@ mod tests {
         c.challenge = "busy-ch".into();
         c.solutions = 1;
         c.difficulty = MAX_POW_DIFFICULTY;
-        solvers().start_with_threads(busy, c.clone(), 1).unwrap();
+        solvers()
+            .start_with_threads(busy, c.clone(), 1)
+            .unwrap();
         let err = solvers().start(busy, c).unwrap_err();
         assert!(matches!(err, UnytPowError::Conflict(_)), "{err}");
 
@@ -1086,7 +1161,9 @@ mod tests {
         easy.agent_key = other.into();
         easy.challenge = "other-ch".into();
         easy.difficulty = 4;
-        solvers().start_with_threads(other, easy, 1).unwrap();
+        solvers()
+            .start_with_threads(other, easy, 1)
+            .unwrap();
         assert_eq!(wait_done(other).state, UnytPowState::Solved);
 
         solvers().cancel(busy).unwrap();
@@ -1162,7 +1239,6 @@ mod tests {
         c.challenge = "late-solve-ch".into();
         c.solutions = 1;
         c.difficulty = 1; // every nonce passes
-        c.memory_kib = 64 * 1024; // a slow enough hash to hold `found` across
         let t0 = Utc::now();
         c.expires_at = (t0 + chrono::Duration::minutes(5)).to_rfc3339();
         let expires = DateTime::parse_from_rfc3339(&c.expires_at)
@@ -1170,11 +1246,18 @@ mod tests {
             .with_timezone(&Utc);
 
         let clock = TestClock::freeze(t0);
+        // The gate pins the worker before its first hash: `found` is held
+        // before the worker can finish — no reliance on how long a hash takes.
+        let (entered_rx, release_tx) = arm_worker_gate();
         solvers().start_with_threads(key, c, 1).unwrap();
         let run = solvers().runs.lock().unwrap().get(key).cloned().unwrap();
-        // The one solution's hash is under way; hold `found` so recording it
-        // waits, let the deadline land, then let it through.
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the worker never entered its loop");
         let held = run.shared.found.lock().unwrap();
+        drop(release_tx);
+        // The one solution's hash is under way; its recording waits on `found`
+        // while the deadline lands, then it goes through.
         wait_until(|| run.shared.tries.load(Ordering::Relaxed) >= 1);
         clock.advance(expires + chrono::Duration::seconds(1));
         drop(held);
