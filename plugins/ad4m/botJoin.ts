@@ -589,7 +589,8 @@ export class BotJoin {
       if (_claim !== claim) return;
       if (taken) {
         claim.wake = undefined;
-        return this.save(null);
+        this.save(null);
+        return;
       }
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
