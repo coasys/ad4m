@@ -11,7 +11,9 @@
 // and the server's sqlite holds the room.
 // Flags: --api-only (with `local`: only the captcha checks, no identity), --identity-services <path>,
 // --hosting-index <path>, --no-hosting-index, --no-link-server, --no-gateway, --port <name>=<n> (as `pnpm local up`).
-// Every service and the executor start on a free port of their own (a `--port` fixes one), so parallel runs do not collide.
+// Every service and the executor start on a free port of their own (a `--port` fixes one), so parallel runs do not collide,
+// except the gateway, which keeps its port of universes.json (the seed's languages name it) and so cannot run twice at once.
+// The executors need the gateway: --no-gateway fails the identity and the sync phase.
 // Each universe has a state folder of its own (a fresh `mkdtemp` folder in the system temp dir, deleted after it),
 // so a running `pnpm local up` and a second e2e run are untouched. The identity needs ad4m-executor and ad4m-custody (AD4M_EXECUTOR, AD4M_CUSTODY or AD4M_TARGET_DIR).
 import { randomUUID } from 'node:crypto';
@@ -44,11 +46,15 @@ const ports = Object.assign({}, ...values.port.map(parsePortMove));
 const modes = values.captcha.split(',');
 if (modes.some((m) => m !== 'off' && m !== 'local')) throw new Error(`--captcha is off, local or off,local, not "${values.captcha}".`);
 
-/** `moved` plus a free port for every other service and the executor, all distinct, so parallel runs and other programs on this machine never collide. */
+/**
+ * `moved` plus a free port for every other service and the executor, all distinct, so parallel runs and other programs on this machine never collide.
+ * The gateway keeps the port of `universes.json`: the languages of the seed name it, so an executor reaches it only there
+ * (a second run at the same time fails on that port).
+ */
 async function freePorts(moved) {
   const ports = { ...moved };
   const taken = new Set(Object.values(moved));
-  for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'gateway', 'hosting-index', 'holochain', 'web-app']) {
+  for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'hosting-index', 'holochain', 'web-app']) {
     ports[name] ??= await freePort(taken);
   }
   const executorPort = await freePort(taken);
@@ -91,8 +97,8 @@ const SYNC_TIMEOUT = 90_000;
  * Two executors share a space through the link server: A publishes a perspective as a neighbourhood with the seed's
  * link language (the one that declares `SERVER_URL`, which is what WE picks), B joins it, and a link added on either
  * side reaches the other. The link server must then hold the room, with both agents as members and authors.
- * The two executors read the neighbourhood and the language from the universe's `shared` folder (see `writeLanguageSettings`),
- * which stands in for the stores two machines would reach.
+ * The executors share no folder: B finds the neighbourhood and the language A made only through the universe's gateway,
+ * which the test also reads.
  */
 async function syncPhase(universe) {
   const { ctx } = universe;
@@ -120,6 +126,16 @@ async function syncPhase(universe) {
   const perspective = await call(a, 'perspective.create', { name: 'e2e-sync' });
   const url = await call(a, 'neighbourhood.publish', { perspectiveUuid: perspective.uuid, linkLanguage: language.address, meta: { links: [] } });
   if (!/^neighbourhood:\/\//.test(url)) throw new Error(`neighbourhood.publish answered ${JSON.stringify(url)}`);
+  const gateway = universe.services.gateway.url;
+  const inGateway = async (key) => {
+    const located = await (await fetch(`${gateway}/?key=${encodeURIComponent(key)}`)).json();
+    const object = await fetch(located.url);
+    return object.ok ? object.text() : null;
+  };
+  const neighbourhood = await inGateway(url.slice('neighbourhood://'.length));
+  if (!neighbourhood || !JSON.parse(neighbourhood).data) throw new Error(`the gateway does not hold the neighbourhood ${url}: ${neighbourhood}`);
+  if (!(await inGateway(`meta-${language.address}`))) throw new Error(`the gateway does not hold the meta of the language ${language.address} A made`);
+  if (!(await inGateway(language.address))) throw new Error(`the gateway does not hold the bundle of the language ${language.address} A made`);
   const fromA = { source: 'e2e://sync', predicate: 'e2e://from-a', target: `e2e://a-${randomUUID()}` };
   await call(a, 'perspective.addLink', { uuid: perspective.uuid, link: fromA, status: 'shared' });
 

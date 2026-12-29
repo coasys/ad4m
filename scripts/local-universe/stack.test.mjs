@@ -97,6 +97,52 @@ test('startGateway retries once with the newest compatibility date its wrangler 
   }
 });
 
+test('startGateway puts the local languages in the gateway, and stops it when it refuses them', async () => {
+  const { chmodSync, mkdirSync, readFileSync } = await import('node:fs');
+  const { freePort, stopGroup } = await import('./processes.mjs');
+  const { startGateway } = await import('./stack.mjs');
+  const { readLocalLanguages } = await import('../../bootstrap-languages/local/languages.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'local-universe-gateway-'));
+  const checkout = path.join(dir, 'identity-services');
+  const posts = path.join(dir, 'posts');
+  const refuse = path.join(dir, 'refuse');
+  mkdirSync(path.join(checkout, 'node_modules', '.bin'), { recursive: true });
+  // A gateway that records the key of every POST, and answers 500 to every POST while the file `refuse` exists.
+  const wrangler = path.join(checkout, 'node_modules', '.bin', 'wrangler');
+  writeFileSync(
+    wrangler,
+    `#!${process.execPath}\n` +
+      `const fs = require('node:fs');\n` +
+      `const args = process.argv.slice(2);\n` +
+      `require('node:http').createServer((q, r) => {\n` +
+      `  if (q.method !== 'POST') return r.end('ok');\n` +
+      `  let body = '';\n` +
+      `  q.on('data', (c) => (body += c)).on('end', () => {\n` +
+      `    if (fs.existsSync(${JSON.stringify(refuse)})) { r.writeHead(500); return r.end('no'); }\n` +
+      `    fs.appendFileSync(${JSON.stringify(posts)}, JSON.parse(body).key + '\\n');\n` +
+      `    r.end('Stored');\n` +
+      `  });\n` +
+      `}).listen(Number(args[args.indexOf('--port') + 1]), '127.0.0.1');\n`,
+  );
+  chmodSync(wrangler, 0o755);
+  const context = async () => ({ root: dir, stateDir: path.join(dir, 'state'), checkouts: { 'identity-services': checkout }, ports: { gateway: await freePort() }, running: {}, skip: new Set(), log: () => {} });
+  let service;
+  try {
+    service = await startGateway(await context());
+    const keys = readFileSync(posts, 'utf8').trim().split('\n');
+    assert.deepEqual(keys.sort(), readLocalLanguages().entries.map((entry) => entry.key).sort());
+    await stopGroup(service.pgid);
+    service = undefined;
+    writeFileSync(refuse, '');
+    const refused = await context();
+    await assert.rejects(() => startGateway(refused), /cannot put the local languages in it: .*500 no/);
+    assert.equal(refused.running.gateway, undefined);
+  } finally {
+    if (service) await stopGroup(service.pgid);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('readState: a missing record is null, an unreadable one is an error', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'local-universe-state-'));
   try {
