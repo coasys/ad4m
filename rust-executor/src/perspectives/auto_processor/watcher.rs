@@ -544,11 +544,17 @@ impl WatcherState {
             .or_default();
         let id = QueuedId(turn.id.clone());
         if !entry.ids.contains(&id) {
+            // An insert only ever adds one candidate for the oldest enqueue time, so
+            // it takes a min, not a scan of the queue; full scans stay with removals.
+            entry.first_touched_ms = if entry.enqueued_ms.is_empty() {
+                now_ms
+            } else {
+                entry.first_touched_ms.min(now_ms)
+            };
             entry.ids.insert(id);
             entry.items.push(turn);
             entry.enqueued_ms.push(now_ms);
             entry.last_touched_ms = now_ms;
-            entry.note_oldest_enqueue();
         }
     }
 

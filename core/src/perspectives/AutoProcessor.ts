@@ -175,7 +175,7 @@ export interface AddAutoProcessorConfig {
   batchMin?: number;
   /** Cap on items per pass. */
   batchMax: number;
-  /** Safety flush (ms) for a sub-`batchMin` batch; omit to wait indefinitely. */
+  /** Safety flush (ms) for a sub-`batchMin` batch. Omit for 60 000 (a new processor); `0` flushes at once. Stored processors without it have no deadline. */
   maxWaitMs?: number;
   /** How long a won claim is authoritative before peers may re-claim (ms). */
   claimTtlMs: number;
