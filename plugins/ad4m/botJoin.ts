@@ -195,6 +195,8 @@ interface Claim {
   state: "asked" | "waiting" | "joined" | "ended";
   /** `no` came: nobody follows the claim any more, whether or not the node has cancelled it. */
   unwanted?: boolean;
+  /** The node refused the claim, so it is not still taking it. It may have saved it before. */
+  refused?: boolean;
   /** The result, until the gateway has taken the wake with it. */
   wake?: string;
 }
@@ -241,9 +243,10 @@ const STOPPED =
 const UNKNOWN =
   "My node did not answer, so I do not know whether it took the link. Do not press Add in your app. " +
   "/ad4m_bot yes asks it again, /ad4m_bot no stops it.";
+// Not a promise to stay out: a question the node already has for the claim's state can still bind.
 const NOT_CANCELLED =
-  "My node did not cancel the link. I do not follow it any more, so I do not join. " +
-  "Press Cancel in your app, and send /ad4m_bot no again.";
+  "I could not cancel the link. I stopped asking for it, but I may still join if it is confirmed. " +
+  "Press Cancel in your app too, and send /ad4m_bot no again.";
 const ADDED = "I am added already. Remove me in the list of your devices, in the app that added me.";
 const NO_LINK = "There is no link to go on with. Send /ad4m_bot <link> first.";
 const NO_ASKER =
@@ -297,8 +300,13 @@ export class BotJoin {
       _watch = this.deliver((_claim = claim));
       return;
     }
-    if (claim.state === "asked" || claim.unwanted) {
-      // Nobody saw its code, or somebody said no: nothing to follow, but `no` can still cancel it.
+    if (claim.unwanted) {
+      // Somebody said no, and the node may not know it.
+      _watch = this.settle((_claim = claim));
+      return;
+    }
+    if (claim.state === "asked") {
+      // Nobody saw its code: nothing to follow, but `no` can still cancel it.
       if (over(claim)) this.save(null);
       else _claim = claim;
       return;
@@ -488,13 +496,17 @@ export class BotJoin {
         if (_claim !== claim) return STOPPED;
         // Only a refusal of the first try says that there is no claim: an earlier one may have made it.
         if (/RPC error 4\d\d/.test(String(e?.message ?? e))) {
+          const refusal = explainRefusal(this.warn(e, credential), did);
           if (askedBefore) {
-            const refusal = explainRefusal(this.warn(e, credential), did);
             return `${refusal}\nMy node may have taken the link before. Send /ad4m_bot no first: that cancels it.`;
           }
-          _claim = null;
-          this.save(null);
-          throw e;
+          // The node saves a claim before it asks the store, so the refused one can be there.
+          _waiting = null;
+          claim.refused = true;
+          claim.unwanted = true;
+          this.save(claim);
+          const cancelled = await this.cancel(node, claim);
+          return cancelled === STOPPED ? refusal : `${refusal}\n${cancelled}`;
         }
         this.warn(e, credential);
         return claim.unwanted ? NOT_CANCELLED : UNKNOWN;
@@ -508,12 +520,12 @@ export class BotJoin {
       if (claimed.kind !== "bot") {
         claim.unwanted = true;
         this.save(claim);
-        await this.cancel(node, claim);
+        const cancelled = await this.cancel(node, claim);
         this.deps.logger.warn(`[ad4m-bot] Refused an offer of kind ${claimed.kind}`);
-        return (
+        const refusal =
           "I refuse this link: it would add me as one of your own devices, and I would speak as you. " +
-          "Press Cancel there, and take “Add a bot”."
-        );
+          "Press Cancel there, and take “Add a bot”.";
+        return cancelled === STOPPED ? refusal : `${refusal}\n${cancelled}`;
       }
       if (claimed.needsAccept) {
         await this.call(client.identity.acceptJoin(offerId), "identity.acceptJoin");
@@ -639,6 +651,61 @@ export class BotJoin {
     }
   }
 
+  /**
+   * After a cancel that failed: the node can still bind the agent, by a question for the claim's
+   * state that it already had. Tells when it did, until the offer ends. It asks
+   * `identity.status` only, which binds nothing.
+   */
+  private async settle(claim: Claim): Promise<void> {
+    const { deps } = this;
+    let node: Node;
+    try {
+      node = this.open();
+    } catch (e: any) {
+      this.warn(`Not looking for a late join: ${e?.message ?? e}`);
+      return;
+    }
+    const { client, credential } = node;
+    // A later `no` that cancels the claim drops it.
+    const open = () => _claim === claim && claim.unwanted;
+    let text = "";
+    try {
+      for (let late = false; open() && !late; ) {
+        late = over(claim);
+        try {
+          const status: any = await this.call(client.identity.status(), "identity.status");
+          if (!open()) return;
+          if (status.did === claim.did && status.revoked == null && status.unlinked == null) {
+            const marked = await this.hasBotMark(client);
+            // The agent is compared too: the credential can be of another node by now.
+            if ((await this.agent(client)) !== claim.agent || !open()) return;
+            if (marked && deps.markAsBot) await declareBot(client, deps.logger);
+            if (!open()) return;
+            text =
+              `I could not cancel the link of ${claim.did}, and it was confirmed. ` +
+              (marked ? "You are now a bot of that Coasys ID. " : "Your key is in it but NOT marked as a bot: write nothing. ") +
+              "Tell your person: remove it in the list of their devices if they did not want this.";
+            break;
+          }
+          // Not joined, and the offer is over: there is nothing left to look for.
+          if (late) this.save(null);
+        } catch (e: any) {
+          this.warn(e, credential);
+          if (e instanceof OtherAgent) return;
+        }
+        if (!late) await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+      }
+    } finally {
+      client?.close?.();
+    }
+    if (!text) return;
+    claim.state = "joined";
+    claim.unwanted = false;
+    claim.wake = text;
+    this.save(claim);
+    await this.deliver(claim);
+  }
+
   private async hasBotMark(client: any): Promise<boolean> {
     const devices: any[] = await this.call(client.identity.devices(), "identity.devices");
     return devices.some((d) => d.thisDevice && d.bot);
@@ -662,8 +729,11 @@ export class BotJoin {
         }
         return ADDED;
       }
-      if (!message.includes("not-found")) return NOT_CANCELLED;
-      if (claim.state === "asked") {
+      if (!message.includes("not-found")) {
+        if (_claim === claim) _watch = this.settle(claim);
+        return NOT_CANCELLED;
+      }
+      if (claim.state === "asked" && !claim.refused) {
         // The node may still get to the claim it was asked for.
         return (
           "My node has no claim of that link yet, but I do not know whether it is still taking it. " +

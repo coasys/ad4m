@@ -385,14 +385,36 @@ describe("a claim without an answer", () => {
     expect(saved()).toEqual([]);
   });
 
-  it("a refusal of the node leaves no claim", async () => {
+  it.each([
+    ["had saved it", () => Promise.resolve({ cancelled: true })],
+    ["had saved none", () => Promise.reject(NOT_FOUND)],
+  ])("a refusal of the node leaves no claim, also when the node %s", async (_, cancel) => {
     const { node, join } = setup();
-    node.identity.claimOffer.mockRejectedValue(new Error("RPC error 410: gone"));
+    // The node saves the claim before it asks the store.
+    node.identity.claimOffer.mockRejectedValue(new Error("RPC error 429: rate-limited: Claim, retry after 60 s"));
+    node.identity.cancelJoin.mockImplementation(cancel);
     await join.run(LINK, ME);
-    expect(await join.run("yes", ME)).toContain("used up");
+    const answer = await join.run("yes", ME);
+    expect(answer).toContain("rate-limited");
+    expect(answer).not.toContain("could not cancel");
+    expect(node.identity.cancelJoin).toHaveBeenCalledWith("o1");
     expect(saved()).toEqual([]);
     expect(await join.run("no", ME)).toContain("Nothing was changed");
-    expect(node.identity.cancelJoin).not.toHaveBeenCalled();
+    expect(node.identity.joinStatus).not.toHaveBeenCalled();
+  });
+
+  it("keeps a refused claim to cancel when the cancel failed", async () => {
+    const { node, join } = setup();
+    node.identity.claimOffer.mockRejectedValue(new Error("RPC error 429: rate-limited"));
+    node.identity.cancelJoin.mockRejectedValueOnce(new Error("away"));
+    await join.run(LINK, ME);
+    const answer = await join.run("yes", ME);
+    expect(answer).toContain("rate-limited");
+    expect(answer).toContain("could not cancel");
+    expect(await join.run("no", ME)).toContain("I join nothing");
+    expect(node.identity.cancelJoin).toHaveBeenCalledTimes(2);
+    expect(node.identity.joinStatus).not.toHaveBeenCalled();
+    expect(saved()).toEqual([]);
   });
 });
 
@@ -750,7 +772,7 @@ describe("no is final", () => {
     await say("yes");
     node.identity.cancelJoin.mockRejectedValue(new Error("away"));
     const answer = await say("no");
-    expect(answer).toContain("I do not follow it any more");
+    expect(answer).toContain("I could not cancel");
     expect(answer).not.toContain("Stopped");
     node.identity.joinStatus.mockClear();
     node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
@@ -819,6 +841,92 @@ describe("no is final", () => {
     node.identity.cancelJoin.mockRejectedValue(NOT_FOUND);
     expect(await say("no")).toContain("Stopped");
     expect(saved()).toEqual([]);
+  });
+});
+
+describe("a cancel that did not reach the node", () => {
+  const MEMBER = { did: MIRA, keyId: "d2", revoked: null, unlinked: null };
+
+  /** A claim whose poll the node still works on, and a `no` whose cancel fails. */
+  async function uncancelled() {
+    const world = setup();
+    const poll = later<any>();
+    world.node.identity.joinStatus.mockReturnValue(poll.promise);
+    await world.join.run(LINK, ME);
+    await world.join.run("yes", ME);
+    await vi.advanceTimersByTimeAsync(0);
+    world.node.identity.cancelJoin.mockRejectedValue(new Error("away"));
+    return { ...world, poll, said: await world.join.run("no", ME) };
+  }
+
+  it("does not promise that the agent stays out, and tells when the running poll bound it", async () => {
+    const { node, wake, join, poll, said } = await uncancelled();
+    expect(said).toContain("could not cancel");
+    expect(said).toContain("may still join");
+    expect(said).toContain("Cancel in your app");
+
+    expect(await join.run("no", ME)).toContain("could not cancel");
+
+    // The node ends the poll it had: it binds, and only then says that it is a member.
+    node.identity.status.mockResolvedValue(MEMBER);
+    poll.resolve({ state: "spent", keyId: "d2" });
+    await vi.advanceTimersByTimeAsync(4000);
+    await _watchForTests();
+    expect(wake).toHaveBeenCalledOnce();
+    expect(wake.mock.calls[0][0]).toContain("You are now a bot");
+    expect(wake.mock.calls[0][0]).toContain("could not cancel");
+    expect(node.agent.setKind).toHaveBeenCalledWith(AGENT_KIND_BOT);
+    expect(node.identity.joinStatus).toHaveBeenCalledOnce();
+    expect(saved()).toEqual([]);
+  });
+
+  it("looks for a late join also after a restart, and stops at the offer's end", async () => {
+    await uncancelled();
+    stopBotJoin();
+    const { node, wake, join } = setup();
+    join.resume();
+    await vi.advanceTimersByTimeAsync(700_000);
+    await _watchForTests();
+    const asked = node.identity.status.mock.calls.length;
+    expect(asked).toBeGreaterThan(2);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(node.identity.status.mock.calls.length).toBe(asked);
+    expect(node.identity.joinStatus).not.toHaveBeenCalled();
+    expect(wake).not.toHaveBeenCalled();
+    expect(saved()).toEqual([]);
+  });
+
+  it("tells of a join that came while the gateway was down, also past the offer's end", async () => {
+    await uncancelled();
+    stopBotJoin();
+    await vi.advanceTimersByTimeAsync(700_000);
+    const { node, wake, join } = setup();
+    node.identity.status.mockResolvedValue(MEMBER);
+    join.resume();
+    await _watchForTests();
+    expect(wake.mock.calls[0][0]).toContain("You are now a bot");
+  });
+
+  it("looks no more once a later no cancelled it", async () => {
+    const { node, wake, join } = await uncancelled();
+    node.identity.cancelJoin.mockResolvedValue({ cancelled: true });
+    expect(await join.run("no", ME)).toContain("I join nothing");
+    await vi.advanceTimersByTimeAsync(4000);
+    await _watchForTests();
+    const asked = node.identity.status.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(node.identity.status.mock.calls.length).toBe(asked);
+    expect(wake).not.toHaveBeenCalled();
+  });
+
+  it("says it too for a link that would add it as a device", async () => {
+    const { node, join } = setup();
+    node.identity.claimOffer.mockResolvedValue({ ...CLAIMED, kind: "device" });
+    node.identity.cancelJoin.mockRejectedValue(new Error("away"));
+    await join.run(LINK, ME);
+    const answer = await join.run("yes", ME);
+    expect(answer).toContain("I would speak as you");
+    expect(answer).toContain("could not cancel");
   });
 });
 

@@ -14,7 +14,7 @@ The plugin starts its own executor (managed mode) or uses a running one (externa
 |---|---|
 | `/ad4m_bot <link>` | shows whose identity the link names; claims nothing |
 | `/ad4m_bot yes` | claims the offer ([Joining](../identity/person-identity/joining.md)) and answers the match code |
-| `/ad4m_bot no` | ends it: nobody follows the claim any more, whether or not the executor could cancel it |
+| `/ad4m_bot no` | ends it: nobody follows the claim any more; if the executor could not cancel it, it can still bind |
 | `/ad4m_bot status` | says whose bot the agent is, or that a claim waits |
 
 1. **Loopback only.** One function (`BotJoin.open`) reads the admin credential and connects. It refuses an `executorUrl` that is not on loopback, for a command and for a saved claim.
@@ -23,6 +23,7 @@ The plugin starts its own executor (managed mode) or uses a running one (externa
 4. **Saved claim.** The plugin saves the claim (offer id, identity, asker, agent DID, match code, state) in its state folder before it asks the executor. The file holds neither the link nor the credential.
 5. **Restart.** A stop ends all work and drops a link without a `yes`. The next start follows a saved claim that waits for the person, if the executor is on loopback and the agent is the same. Otherwise the claim stays saved. It does not follow a claim that got no answer from the executor, or one after `no`; `no` can still cancel both.
 6. To follow a claim is to ask `identity.joinStatus`, the call that binds the agent. When the offer is spent and the log lists the key with the bot mark, the plugin wakes the gateway's agent that was asked. It keeps the result until the gateway takes the wake.
+7. **Cancel.** The executor saves a claim before it asks the identity store, so the plugin cancels a claim that was refused. A cancel that did not reach the executor does not stop a `joinStatus` the executor already runs, which can still bind. Then the plugin asks `identity.status`, which binds nothing, until the offer ends, and wakes the agent if it joined.
 
 </details>
 
