@@ -203,6 +203,11 @@ export class BotJoin {
     } catch {
       return;
     }
+    // The admin credential goes to this machine only. The claim stays saved for a later start.
+    if (!isLoopbackEndpoint(this.deps.executorUrl)) {
+      this.deps.logger.warn("[ad4m-bot] Not following the saved claim: executorUrl is not on loopback");
+      return;
+    }
     try {
       _watch = this.follow((_claim = claim), this.deps.credential());
     } catch (e: any) {

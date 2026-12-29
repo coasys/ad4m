@@ -270,6 +270,30 @@ describe("/ad4m_bot", () => {
   });
 });
 
+const saved = () => fs.readdirSync(dir).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
+
+describe("a saved claim and a node that is not on this machine", () => {
+  it("does not read the credential, and keeps the claim for a start with a loopback node", async () => {
+    const first = setup();
+    await first.join.run(LINK, ME);
+    await first.join.run("yes", ME);
+    stopBotJoin();
+    const credential = vi.fn(() => CREDENTIAL);
+    const remote = setup(makeNode(), { executorUrl: "https://node.example", credential });
+    remote.join.resume();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(credential).not.toHaveBeenCalled();
+    expect(remote.connect).not.toHaveBeenCalled();
+    expect(saved()).toHaveLength(1);
+
+    const local = setup();
+    local.node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
+    local.join.resume();
+    await _watchForTests();
+    expect(local.wake).toHaveBeenCalledOnce();
+  });
+});
+
 describe("explainRefusal", () => {
   it("names the one command that gives the node its operator", () => {
     expect(explainRefusal("RPC error 403: no-operator: this executor has no operator", MIRA)).toContain(`--operator ${MIRA}`);
