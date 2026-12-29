@@ -98,6 +98,9 @@ impl PerspectiveInstance {
         // step rebuilds them from the store. The SHACL shapes were
         // flushed with the load itself (`clear_shape_cache`).
         self.mark_prolog_engine_dirty().await;
+        // The file's links keep their own timestamps, older than the fallback
+        // sync's watermark: its next pass asks about all of them.
+        self.forget_fallback_watermark();
         // The store is committed: a failed pool removal must not skip the
         // checks below, so its error is held until they are raised.
         let mut pools = Ok(());

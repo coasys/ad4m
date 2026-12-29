@@ -18,6 +18,7 @@ use crate::db::{commit_batches, link_identity};
 use crate::languages::capability::Capability;
 use crate::languages::language::Language;
 use crate::types::{LinkExpression, LinkStatus, PerspectiveDiff};
+use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::sync::PoisonError;
 
@@ -29,9 +30,54 @@ pub(crate) const FALLBACK_ALWAYS_SENDS: usize = 20;
 /// carries the whole set, and each answer is at most this long.
 pub(crate) const MISSING_BATCH: usize = 500;
 
-/// Whether a pass that finds `missing` of the perspective's `shared` links
-/// absent remotely must send nothing: more than `FALLBACK_ALWAYS_SENDS` links
-/// and more than half the shared set.
+/// A link's timestamp is taken when the agent writes it, before the store write
+/// and the commit. A pass asks from this much before the last pass started, so
+/// a write that was in flight when that pass read the store is asked about too.
+pub(crate) const FALLBACK_OVERLAP: chrono::Duration = chrono::Duration::seconds(120);
+
+/// Where the next fallback pass of a perspective starts asking. In memory: it
+/// starts at the creation of the instance. The pending-diffs table owns the
+/// links written before, so a restart does not ask about them.
+pub(crate) struct FallbackWatermark {
+    /// The start of the last successful pass; before one, the creation of the
+    /// instance. None after `forget`: ask about all.
+    since: Option<DateTime<Utc>>,
+    /// Counts `forget` calls, so a pass that a `forget` overtook does not set `since`.
+    forgotten: u64,
+}
+
+impl Default for FallbackWatermark {
+    fn default() -> Self {
+        Self {
+            since: Some(Utc::now()),
+            forgotten: 0,
+        }
+    }
+}
+
+impl FallbackWatermark {
+    /// Links written before this are not asked about. None: ask about all.
+    fn asks_from(&self) -> Option<DateTime<Utc>> {
+        self.since.map(|since| since - FALLBACK_OVERLAP)
+    }
+}
+
+/// Whether `link` is one that an agent of this executor wrote since `from`
+/// (none: ever). A link whose timestamp does not parse counts as new.
+fn is_local_write(
+    link: &LinkExpression,
+    owners: &HashSet<String>,
+    from: Option<DateTime<Utc>>,
+) -> bool {
+    owners.contains(&link.author)
+        && from.is_none_or(|from| {
+            DateTime::parse_from_rfc3339(&link.timestamp).map_or(true, |written| written >= from)
+        })
+}
+
+/// Whether a pass that finds `missing` of the `shared` links it checked absent
+/// remotely must send nothing: more than `FALLBACK_ALWAYS_SENDS` links and
+/// more than half the checked set.
 pub(crate) fn fallback_push_refused(missing: usize, shared: usize) -> bool {
     missing > FALLBACK_ALWAYS_SENDS && missing * 2 > shared
 }
@@ -128,11 +174,55 @@ impl PerspectiveInstance {
     /// A language with `perspectiveSyncMissing` is asked which links it lacks,
     /// in batches (`ask_missing`), and asked again before the commit; one
     /// without it is compared with its whole `render()`
-    /// (`rendered_remote_links`). Holds `share_links_mutex` for the whole
-    /// pass. False when it sent nothing it should have, so the caller's
-    /// backoff retries; every false return is logged where it is decided.
+    /// (`rendered_remote_links`).
+    ///
+    /// The ask covers only the links this executor's agents wrote since the
+    /// last successful pass started (`FallbackWatermark`; the first pass: since
+    /// the instance was created): those went through this executor's own commit, which is
+    /// what the fallback checks, so the language checks its own record of its
+    /// commits, not the room. The render path compares every Shared link.
+    ///
+    /// Holds `share_links_mutex` for the whole pass. False when it sent nothing
+    /// it should have, so the caller's backoff retries; every false return is
+    /// logged where it is decided.
     pub async fn ensure_public_links_are_shared(&self) -> bool {
         let _sharing = self.share_links_mutex.lock().await;
+        let started = Utc::now();
+        let (from, forgotten) = {
+            let watermark = self
+                .fallback_watermark
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (watermark.asks_from(), watermark.forgotten)
+        };
+        let done = self.fallback_pass(from).await;
+        if done {
+            let mut watermark = self
+                .fallback_watermark
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if watermark.forgotten == forgotten {
+                watermark.since = Some(started);
+            }
+        }
+        done
+    }
+
+    /// Makes the next fallback pass ask about every local shared link again:
+    /// links entered the store with timestamps older than the watermark (an
+    /// import).
+    pub(crate) fn forget_fallback_watermark(&self) {
+        let mut watermark = self
+            .fallback_watermark
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        watermark.since = None;
+        watermark.forgotten += 1;
+    }
+
+    /// One pass of `ensure_public_links_are_shared`, asking about the local
+    /// writes from `from` (none: all). The caller holds `share_links_mutex`.
+    async fn fallback_pass(&self, from: Option<DateTime<Utc>>) -> bool {
         let uuid = self.uuid.clone();
 
         // Clone link_language without holding the lock
@@ -143,7 +233,7 @@ impl PerspectiveInstance {
             );
             return false;
         };
-        let Some(local_links) = self.shared_links("ensure_public_links_are_shared") else {
+        let Some(mut local_links) = self.shared_links("ensure_public_links_are_shared") else {
             return false;
         };
 
@@ -153,6 +243,10 @@ impl PerspectiveInstance {
 
         let asks_missing = link_language.has(Capability::PerspectiveMissing);
         let missing = if asks_missing {
+            let owners: HashSet<String> = super::event_recipients(&self.persisted.snapshot())
+                .into_iter()
+                .collect();
+            local_links.retain(|(link, _)| is_local_write(link, &owners, from));
             let candidates = links_missing_remotely(&local_links, &[], &unsent);
             ask_missing(&mut link_language, &candidates, &uuid).await
         } else {
@@ -168,12 +262,12 @@ impl PerspectiveInstance {
         }
 
         // A fallback sync catches up the few links a commit missed. Most of
-        // the shared set missing means the language's view of the remote is
+        // the checked links missing means the language's view of the remote is
         // wrong (an empty or partial mirror): sending would push the room's
         // whole set again. Send nothing; the caller's backoff retries.
         if fallback_push_refused(links_to_commit.len(), local_links.len()) {
             log::error!(
-                "ensure_public_links_are_shared: refusing to commit {} of {} local shared links for perspective {}: the link language lacks most of them, so its view of the remote is incomplete, not the remote",
+                "ensure_public_links_are_shared: refusing to commit {} of {} checked shared links for perspective {}: the link language lacks most of them, so its view of the remote is incomplete, not the remote",
                 links_to_commit.len(), local_links.len(), uuid
             );
             return false;

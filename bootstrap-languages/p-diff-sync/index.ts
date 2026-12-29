@@ -22,6 +22,7 @@ import {
 } from "@coasys/ad4m-ldk";
 import { getOnlineAgents, singleFlight } from "./online-agents.ts";
 import { refreshedKey, isScribe as isLowestKey } from "./election.ts";
+import { CommittedLinks, prepareLink } from "./missing.ts";
 
 // =============================================================================
 // Module-level state
@@ -30,6 +31,9 @@ import { refreshedKey, isScribe as isLowestKey } from "./election.ts";
 const dnaRole = DNA_ROLE;
 const zomeName = ZOME_NAME;
 const dnaBundle = Buffer.from(BUNDLE, "base64");
+
+/** The links this language instance committed; it answers `missing` from them (`missing.ts`). */
+const committedLinks = new CommittedLinks(Date.now());
 
 function hashToHex(hash: any): string | null {
     if (!hash) return null;
@@ -225,14 +229,6 @@ revisions: ${[...revisions].join(', ') || '(none)'}
 ==========`;
 }
 
-function prepareLink(link: any): object {
-    const data = { ...link.data };
-    for (const key of ['source', 'target', 'predicate'] as const) {
-        if (data[key] === "") data[key] = null;
-    }
-    return { ...link, data };
-}
-
 function sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -289,6 +285,13 @@ const language = defineLanguage({
         currentRevision() {
             return myRevision;
         },
+
+        /** The links among `links` this cell never committed; null when unknown (`missing.ts`). */
+        async missing(links: any[]) {
+            return committedLinks.missing(links, (prepared) =>
+                holochainCall(dnaRole, zomeName, "missing", prepared),
+            );
+        },
     },
 
     commit: {
@@ -307,6 +310,7 @@ const language = defineLanguage({
                     if (!revision) throw new Error("empty revision");
                     const hex = hashToHex(revision) || "";
                     myRevision = hex;
+                    committedLinks.record(diff.additions);
                     return hex;
                 } catch (e) {
                     if (attempt < 4) await sleep(100 * (attempt + 1));
@@ -418,6 +422,7 @@ export const {
     perspectiveSyncSync,
     perspectiveSyncRender,
     perspectiveSyncCurrentRevision,
+    perspectiveSyncMissing,
     perspectiveCommit,
     peersRemote,
     peersSetLocal,

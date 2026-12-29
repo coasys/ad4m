@@ -6,8 +6,9 @@ use inputs::PullArguments;
 use lazy_static::lazy_static;
 
 use perspective_diff_sync_integrity::{
-    CommitInput, HashBroadcast, HashReference, OnlineAgent, OnlineAgentAndAction, Perspective,
-    PerspectiveDiffEntryReference, PerspectiveExpression, PullResult, RoutedSignalPayload,
+    CommitInput, HashBroadcast, HashReference, LinkExpression, OnlineAgent, OnlineAgentAndAction,
+    Perspective, PerspectiveDiffEntryReference, PerspectiveExpression, PullResult,
+    RoutedSignalPayload,
 };
 
 mod errors;
@@ -94,6 +95,20 @@ pub fn pull(args: PullArguments) -> ExternResult<PullResult> {
 pub fn render(_: ()) -> ExternResult<Perspective> {
     link_adapter::render::render::<retriever::HolochainRetreiver>()
         .map_err(|error| utils::err(&format!("{}", error)))
+}
+
+/// Which of `links` this cell's source chain does not hold as additions (see
+/// `link_adapter::missing`). The chain is read back to the oldest timestamp
+/// among `links`, so the cost follows the time the asked links span, not the
+/// length of the chain.
+#[hdk_extern]
+pub fn missing(links: Vec<LinkExpression>) -> ExternResult<Vec<LinkExpression>> {
+    if links.is_empty() {
+        return Ok(links);
+    }
+    let cutoff = link_adapter::missing::chain_cutoff(&links);
+    let entries = retriever::holochain::own_diff_entries_since(cutoff)?;
+    Ok(link_adapter::missing::not_held(links, &entries))
 }
 
 #[hdk_extern]

@@ -771,6 +771,8 @@ pub struct PerspectiveInstance {
     batch_store: Arc<RwLock<HashMap<String, TimestampedBatch>>>,
     // Fallback sync tracking for ensure_public_links_are_shared
     last_successful_fallback_sync: Arc<Mutex<Option<crate::rt::time::TimerInstant>>>,
+    /// Where the next fallback pass starts asking (`FallbackWatermark`).
+    pub(super) fallback_watermark: Arc<std::sync::Mutex<super::fallback_sync::FallbackWatermark>>,
     fallback_sync_interval: Arc<Mutex<Duration>>,
     pub(crate) sparql_store: Arc<crate::perspectives::sparql_store::SparqlStore>,
     /// Held by every write to `sparql_store` ([`Self::persist_link_diff`]), and by
@@ -982,6 +984,7 @@ impl PerspectiveInstance {
             runs: runner::Runs::default(),
             batch_store: Arc::new(RwLock::new(HashMap::new())),
             last_successful_fallback_sync: Arc::new(Mutex::new(None)),
+            fallback_watermark: Arc::default(),
             fallback_sync_interval: Arc::new(Mutex::new(Duration::from_secs(30))),
             sparql_store: Arc::new(
                 crate::perspectives::sparql_store::SparqlStore::new(sparql_data_path.as_deref())
