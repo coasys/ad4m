@@ -40,6 +40,26 @@ setup() {
 }
 
 # Publishes a fake executor and fake identity programs for $SHA as the build job does. $1: zst or gz.
+# A free port for the link server, and a stand-in for link-server/dist/index.js: it records its
+# arguments, serves /health, and exits on TERM.
+free_port() {
+    node -e 'const s=require("net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})'
+}
+
+fake_link_server() {
+    mkdir -p "$TMP/ad4m/link-server/dist"
+    cat >"$TMP/ad4m/link-server/dist/index.js" <<'JS'
+const http = require("http"), fs = require("fs");
+const a = process.argv.slice(2);
+fs.writeFileSync(process.env.LS_ARGS || "/dev/null", a.join(" "));
+const port = Number(a[a.indexOf("--port") + 1]);
+http.createServer((q, r) => { r.statusCode = q.url === "/health" ? 200 : 404; r.end("ok"); }).listen(port, "127.0.0.1");
+JS
+    export LS_ARGS="$TMP/ls-args"
+    COASYS_SPACES_LINK_SERVER_PORT="$(free_port)"
+    export COASYS_SPACES_LINK_SERVER_PORT
+}
+
 publish() {
     publish_one "$1" ad4m-executor manifest.json
     publish_one "$1" identity-store identity-store.manifest.json
@@ -360,7 +380,9 @@ test_test_hands_the_inject_to_the_suite_and_notes_the_exit() {
     : >"$work/ad4m-executor" && chmod 755 "$work/ad4m-executor"
     printf '#!/usr/bin/env bash\n[ "$1" = --version ] && { echo 1.0.0; exit 0; }\necho "${AD4M_DEVTOOLS_INJECT:-none}" >"%s/seen"\nexit "${FAKE_EXIT:-0}"\n' "$TMP" >"$bin/pnpm"
     chmod +x "$bin/pnpm"
+    fake_link_server
     bash "$SCRIPT" test >/dev/null 2>&1 || fail "test failed with a passing suite"
+    [ -z "$(cat "$COASYS_SPACES_WORK/link-server/pid" 2>/dev/null)" ] || fail "the link server was left running after the suite"
     [ "$(cat "$TMP/seen")" = none ] || fail "the suite got an inject that was not built: $(cat "$TMP/seen")"
     [ "$(cat "$COASYS_SPACES_ARTIFACTS/test.exit")" = 0 ] || fail "test.exit of a passing suite"
     : >"$work/inject.js"
@@ -522,6 +544,56 @@ test_llm_context_window() {
     unset COASYS_SPACES_LLM_BASE_URL
 }
 
+# The local universe syncs spaces through a link server on 127.0.0.1:3456; the job starts one for the suite
+# and stops it in every case, with a fresh data folder and --auto-admit.
+test_link_server_starts_and_stops() {
+    fake_link_server
+    bash "$SCRIPT" link-server start >/dev/null 2>&1 || fail "link-server start failed"
+    local pid
+    pid="$(cat "$COASYS_SPACES_WORK/link-server/pid")"
+    kill -0 "$pid" 2>/dev/null || fail "the link server is not running after start"
+    curl -sf "http://127.0.0.1:$COASYS_SPACES_LINK_SERVER_PORT/health" >/dev/null || fail "/health does not answer"
+    grep -qF -- "--auto-admit" "$LS_ARGS" || fail "no --auto-admit: $(cat "$LS_ARGS")"
+    grep -qF -- "--data $COASYS_SPACES_WORK/link-server/data" "$LS_ARGS" || fail "no fresh data folder: $(cat "$LS_ARGS")"
+    bash "$SCRIPT" link-server stop >/dev/null 2>&1 || fail "link-server stop failed"
+    kill -0 "$pid" 2>/dev/null && fail "the link server still runs after stop"
+    bash "$SCRIPT" link-server stop >/dev/null 2>&1 || fail "stop with nothing running is not quiet"
+}
+
+test_link_server_busy_port_names_the_holder() {
+    fake_link_server
+    node -e 'require("http").createServer().listen(Number(process.argv[1]), "127.0.0.1")' "$COASYS_SPACES_LINK_SERVER_PORT" &
+    local holder=$!
+    sleep 0.5
+    out="$(bash "$SCRIPT" link-server start 2>&1)" && fail "start took a port that is held"
+    grep -qF "port $COASYS_SPACES_LINK_SERVER_PORT is not free, held by:" <<<"$out" || fail "the holder is not named: $out"
+    kill "$holder"
+    wait "$holder" 2>/dev/null
+}
+
+test_link_server_needs_a_build() {
+    COASYS_SPACES_LINK_SERVER_PORT="$(free_port)" out="$(COASYS_SPACES_LINK_SERVER_PORT="$(free_port)" bash "$SCRIPT" link-server start 2>&1)" &&
+        fail "start passed without link-server/dist"
+    grep -qF "link-server build" <<<"$out" || fail "the build step is not named: $out"
+}
+
+# A suite that fails still stops the link server.
+test_test_stops_the_link_server_when_the_suite_fails() {
+    local work="$COASYS_SPACES_WORK" bin="$COASYS_SPACES_WORK/pnpm/node_modules/.bin"
+    mkdir -p "$work/we/apps/we-web" "$bin"
+    echo '{"name":"we","packageManager":"pnpm@1.0.0"}' >"$work/we/package.json"
+    echo '{"name":"@we/app-web","scripts":{"test:spaces":"true"}}' >"$work/we/apps/we-web/package.json"
+    : >"$work/ad4m-executor" && chmod 755 "$work/ad4m-executor"
+    printf '#!/usr/bin/env bash\n[ "$1" = --version ] && { echo 1.0.0; exit 0; }\ncurl -sf "http://127.0.0.1:%s/health" >/dev/null || exit 9\nexit 3\n' "$(free_port)" >"$bin/pnpm"
+    chmod +x "$bin/pnpm"
+    fake_link_server
+    # the fake pnpm checks the real port: rewrite it
+    printf '#!/usr/bin/env bash\n[ "$1" = --version ] && { echo 1.0.0; exit 0; }\ncurl -sf "http://127.0.0.1:%s/health" >/dev/null || exit 9\nexit 3\n' "$COASYS_SPACES_LINK_SERVER_PORT" >"$bin/pnpm"
+    bash "$SCRIPT" test >/dev/null 2>&1 && fail "test passed with a failing suite"
+    [ "$(cat "$work/artifacts/test.exit" 2>/dev/null || cat "$COASYS_SPACES_ARTIFACTS/test.exit")" = 3 ] || fail "the suite did not see a link server (exit 9) or did not fail with 3"
+    curl -sf "http://127.0.0.1:$COASYS_SPACES_LINK_SERVER_PORT/health" >/dev/null 2>&1 && fail "the link server still answers after the suite failed"
+}
+
 for t in test_executor_from_zst test_executor_from_gz test_executor_missing \
     test_identity_programs_come_with_the_executor \
     test_executor_checksum_mismatch test_executor_other_commit test_executor_size_mismatch \
@@ -529,7 +601,9 @@ for t in test_executor_from_zst test_executor_from_gz test_executor_missing \
     test_sdk_needs_the_checkout_at_ad4m_sha test_chromium_package test_test_records_llm_registration \
     test_test_needs_the_suite test_check_override_missing_package test_llm_check \
     test_llm_context_window test_devtools_step_never_fails_and_builds_once \
-    test_test_hands_the_inject_to_the_suite_and_notes_the_exit test_rpc_report_and_perf; do
+    test_test_hands_the_inject_to_the_suite_and_notes_the_exit test_rpc_report_and_perf \
+    test_link_server_starts_and_stops test_link_server_busy_port_names_the_holder test_link_server_needs_a_build \
+    test_test_stops_the_link_server_when_the_suite_fails; do
     echo "$t"
     setup
     "$t"
