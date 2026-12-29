@@ -7,13 +7,14 @@
 //   local  first the self-hosted captcha through the Worker's API (no token is refused, a token for another did is
 //          refused, a token is accepted once and not twice), then the same identity. Only the browser page can
 //          send a captcha token: a custody with its own email window fails here, and says so.
-// Then the sync phase (not with --no-link-server): two executors share a space through the link server, links go both ways,
+// Then the sync phase (not with --no-link-server): two executors, each with a vouched identity made as above (the link server
+// takes a room's creator and a joiner only with a pass), share a space through the link server, links go both ways,
 // and the server's sqlite holds the room.
-// Flags: --api-only (with `local`: only the captcha checks, no identity), --identity-services <path>,
+// Flags: --api-only (with `local`: only the captcha checks and the sync phase, no separate identity phase), --identity-services <path>,
 // --hosting-index <path>, --no-hosting-index, --no-link-server, --no-gateway, --port <name>=<n> (as `pnpm local up`).
 // Every service and the executor start on a free port of their own (a `--port` fixes one), so parallel runs do not collide.
 // Each universe has a state folder of its own (a fresh `mkdtemp` folder in the system temp dir, deleted after it),
-// so a running `pnpm local up` and a second e2e run are untouched. The identity needs ad4m-executor and ad4m-custody (AD4M_EXECUTOR, AD4M_CUSTODY or AD4M_TARGET_DIR).
+// so a running `pnpm local up` and a second e2e run are untouched. The identity and the sync phase need ad4m-executor and ad4m-custody (AD4M_EXECUTOR, AD4M_CUSTODY or AD4M_TARGET_DIR).
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -66,22 +67,34 @@ async function checkHealth(universe) {
   return health.map((s) => `${s.name} ${s.url} ${s.state}`);
 }
 
-let custody = null;
+/** The custody services of the running universe; stopped with it. */
+let custodies = [];
 
-async function identityPhase(universe, mode) {
+/**
+ * An executor with its own custody and a vouched identity made through the email check (the flow of `identityPhase`).
+ * The link server takes a room's creator and a joiner by auto-admit only with a pass of the universe's identity store,
+ * and the store gives a pass only to a vouched identity, so an executor that syncs needs one.
+ */
+async function executorWithIdentity(universe, mode, executorOptions) {
   const { services } = universe;
   const credential = randomUUID();
-  const executor = await startExecutor(universe.ctx, { custodyCredential: credential, multiUser: false, holochain: false });
-  custody = new Custody({ binary: findProgram('ad4m-custody'), executorPort: executor.port, credential });
+  const executor = await startExecutor(universe.ctx, { ...executorOptions, custodyCredential: credential, multiUser: false, holochain: false });
+  const custody = new Custody({ binary: findProgram('ad4m-custody'), executorPort: executor.port, credential });
+  custodies.push(custody);
   const identity = await custody.createIdentity({
-    email: `e2e-${Date.now()}@example.test`,
+    email: `e2e-${Date.now()}-${executor.name}@example.test`,
     servicesUrl: services['identity-site'].url,
     codeFor: (address) => codeFor(services.mail.url, address),
     captchaFor: mode === 'local' ? ({ did }) => localCaptcha(services['captcha-page'].url, did) : undefined,
   });
   const log = await readLog(services.store.url, scidOf(identity.did));
   if (log.vouched !== true) throw new Error(`the store holds ${identity.did} with vouched=${JSON.stringify(log.vouched)}, not true`);
-  return { did: identity.did, screens: identity.screens, vouched: log.vouched };
+  return { executor, did: identity.did, screens: identity.screens, vouched: log.vouched };
+}
+
+async function identityPhase(universe, mode) {
+  const { did, screens, vouched } = await executorWithIdentity(universe, mode, {});
+  return { did, screens, vouched };
 }
 
 /** How long a link takes to reach the other executor. */
@@ -94,12 +107,12 @@ const SYNC_TIMEOUT = 90_000;
  * The two executors read the neighbourhood and the language from the universe's `shared` folder (see `writeLanguageSettings`),
  * which stands in for the stores two machines would reach.
  */
-async function syncPhase(universe) {
+async function syncPhase(universe, mode) {
   const { ctx } = universe;
   // Ports picked now, with the universe up: a port that a service holds is not free.
   const taken = new Set();
-  const a = await startExecutor(ctx, { name: 'executor-a', port: await freePort(taken), multiUser: false, holochain: false });
-  const b = await startExecutor(ctx, { name: 'executor-b', port: await freePort(taken), multiUser: false, holochain: false });
+  const { executor: a } = await executorWithIdentity(universe, mode, { name: 'executor-a', port: await freePort(taken) });
+  const { executor: b } = await executorWithIdentity(universe, mode, { name: 'executor-b', port: await freePort(taken) });
   const call = (executor, method, params) => rpcCall(executor.url, executor.adminCredential, method, params, { timeout: 120_000 });
   const linksOf = (executor, uuid, source) => call(executor, 'perspective.queryLinks', { uuid, source });
   const waitForLink = (executor, uuid, link, what) =>
@@ -167,11 +180,12 @@ const results = [];
 const held = [];
 for (const mode of modes) {
   let universe;
-  custody = null;
+  custodies = [];
   const withIdentity = !(mode === 'local' && values['api-only']);
+  const needsCustody = withIdentity || !skip.includes('link-server');
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'ad4m-local-universe-e2e-'));
   try {
-    if (withIdentity && !findProgram('ad4m-custody')) {
+    if (needsCustody && !findProgram('ad4m-custody')) {
       throw new Error('No ad4m-custody found. Set AD4M_CUSTODY or AD4M_TARGET_DIR, or build it: cargo build -p ad4m-custody.');
     }
     const planned = await freePorts(ports);
@@ -186,12 +200,12 @@ for (const mode of modes) {
     });
     const outcome = mode === 'local' ? await captchaPhase(universe) : {};
     if (withIdentity) outcome.identity = await identityPhase(universe, mode);
-    if (!skip.includes('link-server')) outcome.sync = await syncPhase(universe);
+    if (!skip.includes('link-server')) outcome.sync = await syncPhase(universe, mode);
     results.push({ captcha: mode, ...outcome, services: await checkHealth(universe) });
   } catch (error) {
     failure = error;
   }
-  await custody?.stop();
+  for (const custody of custodies) await custody.stop();
   held.push(...((await universe?.stop()) ?? []).map((service) => service.port));
   rmSync(stateDir, { recursive: true, force: true });
   if (failure) break;

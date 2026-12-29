@@ -701,6 +701,20 @@ export function executorLaunch({ data, port, origin, holochain, multiUser, custo
 }
 
 /**
+ * The binary's own local seed with the services of this universe named in it. The executor adds a membrane only to a
+ * write to a service its seed names, and a universe on free ports has its link server and gateway elsewhere than the
+ * built-in seed's default ports.
+ */
+export function universeSeed(builtIn, ports) {
+  return {
+    ...builtIn,
+    identityServices: url(ports['identity-services']),
+    linkServer: url(ports['link-server']),
+    bootstrapStoreGateway: url(ports.gateway),
+  };
+}
+
+/**
  * One executor on `--universe local`, signed to this store (`AD4M_IDENTITY_STORE_URL`, `AD4M_IDENTITY_STORE_KEYS`),
  * with the admin credential of the state folder. Options: `port`, `custodyCredential` (opens the desktop custody channel, the
  * first line of stdin), `multiUser` (default true), `holochain` (default: `ctx.holochain`).
@@ -715,14 +729,14 @@ export async function startExecutor(ctx, { name = 'executor', port = ctx.executo
   if (!(await isPortFree(port))) throw new Error(`The executor port ${port} is taken${portOwner(port) ? ` by ${portOwner(port)}` : ''}. Use --executor-port.`);
   const logFile = logOf(ctx, name);
   // The binary's own local seed (its language bundles must be the ones it was built with), with this universe's
-  // identity services named in it: a binary built before the seed named them gets them here.
+  // identity services, link server and gateway named in it: a binary built before the seed named them gets them here.
   const seedFile = path.join(dir, 'seed.json');
   if (!existsSync(seedFile)) {
     const scratch = path.join(dir, 'init');
     rmSync(scratch, { recursive: true, force: true });
     runStep(ctx, 'executor: init', binary, ['init', '--data-path', scratch, '--universe', 'local'], { cwd: dir, logFile });
     const builtIn = JSON.parse(readFileSync(path.join(scratch, 'mainnet_seed.seed'), 'utf8'));
-    writeFileSync(seedFile, JSON.stringify({ ...builtIn, identityServices: url(ctx.ports['identity-services']) }));
+    writeFileSync(seedFile, JSON.stringify(universeSeed(builtIn, ctx.ports)));
     rmSync(scratch, { recursive: true, force: true });
   }
   if (!existsSync(path.join(data, 'ad4m'))) {

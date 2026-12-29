@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, executorLaunch, linkServerArgs, localCaptcha, readState, reservedPorts, stopFromState } from './stack.mjs';
+import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, executorLaunch, linkServerArgs, localCaptcha, readState, reservedPorts, stopFromState, universeSeed } from './stack.mjs';
 
 test('captchaMode: the default is the self-hosted captcha', () => {
   assert.equal(captchaMode(undefined), 'local');
@@ -226,4 +226,13 @@ test('reservedPorts: every planned port and the executor port, so the Worker and
   const inspector = await freePort(taken);
   assert.ok(!Object.values(ctx.ports).includes(inspector) && inspector !== 4242);
   assert.equal(taken.size, before + 1);
+});
+
+test('universeSeed: the seed names this universe\'s link server and gateway, so the executor adds a membrane to their writes', () => {
+  const builtIn = { linkServer: 'http://127.0.0.1:3456', bootstrapStoreGateway: 'http://127.0.0.1:8787', hostingIndex: 'http://127.0.0.1:8081' };
+  const seed = universeSeed(builtIn, { 'identity-services': 41001, 'link-server': 41002, gateway: 41003 });
+  assert.equal(seed.identityServices, 'http://127.0.0.1:41001');
+  assert.equal(seed.linkServer, 'http://127.0.0.1:41002');
+  assert.equal(seed.bootstrapStoreGateway, 'http://127.0.0.1:41003');
+  assert.equal(seed.hostingIndex, builtIn.hostingIndex);
 });

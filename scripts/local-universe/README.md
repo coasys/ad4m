@@ -114,16 +114,16 @@ starts its own universe in a fresh temporary state folder (`ad4m-local-universe-
 - `off` (default): an executor and the real `ad4m-custody` make an identity with the email check. The test reads the key log from the store and requires `vouched: true`.
 - `local`: checks the self-hosted captcha at the Worker: a request with no token, and with a token for another DID, is refused; a token works once. Then it makes the identity as in `off`, unless `--api-only`. Only a custody with the browser email page passes the captcha; the other stops with a message.
 
-Use `--captcha off,local` to run both, each in its own universe. `--api-only` leaves out the identity of `local`. `--port name=n` moves a port, as in `up`.
+Use `--captcha off,local` to run both, each in its own universe. `--api-only` leaves out the identity phase of `local` (the sync phase still makes the identities of its two executors). `--port name=n` moves a port, as in `up`.
 
 After the identity phase, each universe runs the sync phase, unless `--no-link-server` is set:
 
-1. It starts two executors (`startExecutor` with a `name`, on free ports). They share the language and neighbourhood stores of the universe.
+1. It starts two executors (`startExecutor` with a `name`, on free ports) and gives each a vouched identity through its own custody and the email check (as in `off`, also with `--api-only`): the link server takes a room's creator and a joiner only with a pass of the universe's identity store, which only a vouched identity gets. They share the language and neighbourhood stores of the universe.
 2. Executor A applies the server link language template of the seed. It passes the link server's URL as `SERVER_URL`, as WE does. A creates a perspective, publishes it as a neighbourhood and adds a link.
 3. Executor B joins the neighbourhood URL, waits for `LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED` or `SYNCED`, and reads A's link. B adds a link, and A reads it.
 4. The test opens `<state>/link-server/data.sqlite` read-only. It requires one room with A as admin, both DIDs as members, and the links of both as commits.
 
-The identity needs `AD4M_EXECUTOR` and `AD4M_CUSTODY` (or `AD4M_TARGET_DIR`, or builds under `target/`).
+The identity and the sync phase need `AD4M_EXECUTOR` and `AD4M_CUSTODY` (or `AD4M_TARGET_DIR`, or builds under `target/`).
 `pnpm local:test` runs the unit tests (no network, no sibling checkout).
 
 CI runs `--captcha off,local --api-only --no-gateway` (with the sync phase) in `integration-tests-local-universe` and the unit tests in `deploy-scripts`. The job installs `better-sqlite3` for the link server with `pnpm --filter @coasys/link-server install`.
