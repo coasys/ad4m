@@ -314,13 +314,19 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
           .json()
           .catch(() => ({ error: `HTTP ${res.status}` }));
 
-        // If the API says we need to re-verify email, switch to verify step
-        if (data.code === "reverify_required") {
-          console.log("Email verification expired, prompting re-verification");
+        // If the API says we need to (re-)verify email, switch to verify step
+        if (
+          data.code === "reverify_required" ||
+          data.code === "email_check_required"
+        ) {
+          console.log("Fresh email check required, prompting verification");
           setRegStep("verify");
           setHostRegStatus({
             type: "info",
-            message: "Email verification has expired. Please re-verify and click Resend to get a new code.",
+            message:
+              data.code === "email_check_required"
+                ? "Each join needs a fresh email check. Click Resend for a new code and enter it."
+                : "Email verification has expired. Please re-verify and click Resend to get a new code.",
           });
           setMembraneProofStatus("none");
           membraneProofAttempted.current = false;
@@ -434,7 +440,12 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     try {
       const res = await fetch(`${hostReg.indexUrl}/hosts/verify-email`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(hostSession
+            ? { Authorization: `Bearer ${hostSession.authToken}` }
+            : {}),
+        },
         body: JSON.stringify({ token: verificationCode }),
       });
 

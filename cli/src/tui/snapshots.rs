@@ -143,6 +143,7 @@ fn unyt_model() -> Model {
             email: "op@example.org".to_string(),
         }),
         email_verified: Some(false),
+        email_check_required: None,
         host_error: None,
         executor_status: Some(json!({
             "installed": false,

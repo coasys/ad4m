@@ -115,6 +115,7 @@ pub(crate) fn perspective_detail(
 pub(crate) struct UnytView {
     pub session: Option<HostSession>,
     pub email_verified: Option<bool>,
+    pub email_check_required: Option<bool>,
     pub host_error: Option<String>,
     pub executor_status: Option<Value>,
     pub executor_error: Option<String>,
@@ -125,7 +126,11 @@ pub(crate) async fn fetch_unyt(client: &Ad4mClient) -> UnytView {
     if let Ok(session) = unyt::load_session(&unyt::session_path()) {
         match IndexClient::new(&session.index) {
             Ok(index) => match index.me(&session).await {
-                Ok(me) => view.email_verified = me.get("emailVerified").and_then(Value::as_bool),
+                Ok(me) => {
+                    view.email_verified = me.get("emailVerified").and_then(Value::as_bool);
+                    view.email_check_required =
+                        me.get("emailCheckRequired").and_then(Value::as_bool);
+                }
                 Err(error) => view.host_error = Some(error.to_string()),
             },
             Err(error) => view.host_error = Some(error.to_string()),
@@ -158,6 +163,12 @@ pub(crate) fn unyt_lines(view: Option<&UnytView>) -> Vec<String> {
                 None => "<unknown>".to_string(),
             };
             lines.push(format!("  Email verified: {verified}"));
+            if view.email_check_required == Some(true) {
+                lines.push(
+                    "  Fresh email check due at join (press e for a code, v to enter it)"
+                        .to_string(),
+                );
+            }
             if let Some(error) = &view.host_error {
                 lines.push(format!("  Index error: {error}"));
             }
@@ -534,6 +545,13 @@ async fn perform(
                         };
                         unyt::executor_pow_solve(ws.as_ref(), &challenge, &progress).await
                     }
+                },
+                // A spawned action cannot read a form's answer; the mailed code
+                // goes through the Unyt screen's v instead, then j joins again.
+                || {
+                    std::future::ready(Err(anyhow!(
+                        "the index requires a fresh email check — a code was sent to the host email: press v, enter it, then press j again"
+                    )))
                 },
                 &|message: &str| {
                     let _ = sender.send(ActionResult::Progress(message.to_string()));

@@ -3,10 +3,13 @@
 //! The hosting index (coasys/adam-executor-index, <https://hosting.ad4m.dev>) holds the Unyt
 //! partner API key. A host signs up there with email, verifies the email, and asks the index
 //! for a membrane proof for the executor's Unyt agent key. The executor checks the proof and
-//! joins (`runtime.unytJoin`). An index that requires a proof of work refuses the bare request
-//! `pow_required`: the join fetches its challenge, waits on the executor's solve and resends
-//! with `{challenge, nonces}` (`unyt_pow.rs`). The executor never talks to the joining service
-//! itself.
+//! joins (`runtime.unytJoin`). Each proof request needs a fresh email check — the index
+//! refuses a stale one `email_check_required` and reports it as `emailCheckRequired` on
+//! `/hosts/me` — so the join mails a code (`resend-verification`) and confirms the operator's
+//! entry (`verify-email`) inside itself. An index that requires a proof of work refuses the
+//! bare request `pow_required`: the join fetches its challenge, waits on the executor's solve
+//! and resends with `{challenge, nonces}` (`unyt_pow.rs`). The executor never talks to the
+//! joining service itself.
 //!
 //! Ported from the launcher's `ui/src/components/Hosting.tsx` and `Wallet.tsx`.
 
@@ -96,7 +99,7 @@ pub enum UnytFunctions {
     },
     /// Request a proof (or read one with --provision-file) and join HoloFuel with it.
     #[command(
-        long_about = "Join in one step after host-signup (or login) and verify-email. Checks email verification, obtains and saves a provision for this executor, then starts installation. An index that requires a proof of work gets the executor's solve of its challenge (progress is shown; interrupting leaves the run going — `unyt pow-status` shows it, `unyt pow-cancel` stops it, and a fresh join uses the solved proof) and the proof goes with the proof request. Retries reuse the saved proof rather than registering the key again. --provision-file bypasses the index flow; --replace destroys the previous cell source chain."
+        long_about = "Join in one step after host-signup (or login) and verify-email. Checks email verification — when the index requires a fresh email check the join mails a code and asks for it (off a terminal it says to run verify-email --code, then join again), obtains and saves a provision for this executor, then starts installation. An index that requires a proof of work gets the executor's solve of its challenge (progress is shown; interrupting leaves the run going — `unyt pow-status` shows it, `unyt pow-cancel` stops it, and a fresh join uses the solved proof) and the proof goes with the proof request. Retries reuse the saved proof rather than registering the key again. --provision-file bypasses the index flow; --replace destroys the previous cell source chain."
     )]
     Join {
         #[arg(long)]
@@ -1031,6 +1034,24 @@ fn read_password() -> Result<String> {
     Ok(p)
 }
 
+/// The join's fresh email check: the `read_code` the CLI joins with. On a
+/// terminal it asks for the code the index just mailed; off one it names the
+/// commands that take it (the code is already sent, so they work next).
+fn read_email_code() -> Result<String> {
+    use std::io::IsTerminal;
+    read_email_code_from(std::io::stdin().is_terminal())
+}
+
+fn read_email_code_from(tty: bool) -> Result<String> {
+    if !tty {
+        bail!("the index requires a fresh email check for this join: a code was sent to the host's email — confirm it with `ad4m unyt verify-email --code <code>` (another code: `ad4m unyt verify-email --resend`), then run `ad4m unyt join` again");
+    }
+    eprint!("Email check code: ");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
 /// Reads a line from stdin; on a terminal with echo off (`stty -echo`), restored afterwards.
 fn read_line_no_echo() -> Result<String> {
     use std::io::IsTerminal;
@@ -1075,17 +1096,20 @@ fn accept_beta_terms(terms: &BetaTerms, accept_flag: bool) -> Result<()> {
     Ok(())
 }
 
-async fn proof_for_key<P, PF>(
+async fn proof_for_key<P, PF, R, RF>(
     index: &IndexClient,
     session: &HostSession,
     session_file: &Path,
     key: &str,
     pow: P,
+    read_code: R,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Value>
 where
     P: FnMut(Value) -> PF,
     PF: Future<Output = Result<Value>>,
+    R: FnMut() -> RF,
+    RF: Future<Output = Result<String>>,
 {
     let path = proof_path(session_file, session, key);
     match std::fs::read(&path) {
@@ -1119,7 +1143,9 @@ where
     })?;
     progress("Requesting a provision from the hosting index for this agent key...");
     let mut pow = pow;
-    let provision = request_provision(index, session, key, &mut pow, progress).await?;
+    let mut read_code = read_code;
+    let provision =
+        request_provision(index, session, key, &mut pow, &mut read_code, progress).await?;
     let saved = SavedProof {
         index: session.index.clone(),
         host_id: session.host_id.clone(),
@@ -1170,23 +1196,31 @@ fn pow_refusal(e: anyhow::Error) -> anyhow::Error {
 /// `pow_required`, `pow_expired` or `pow_unknown_challenge` refusal fetches a
 /// challenge and lets `pow` solve it — at most two challenges in all, so a
 /// puzzle that keeps dying cannot loop. A `pow_busy` refusal sends the same
-/// proof again after `Retry-After`, bounded. Every other refusal names its code.
-async fn request_provision<P, PF>(
+/// proof again after `Retry-After`, bounded. An `email_check_required` refusal
+/// runs the fresh check (a code mailed and confirmed) and resends, bounded.
+/// Every other refusal names its code.
+async fn request_provision<P, PF, R, RF>(
     index: &IndexClient,
     session: &HostSession,
     key: &str,
     pow: &mut P,
+    read_code: &mut R,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Value>
 where
     P: FnMut(Value) -> PF,
     PF: Future<Output = Result<Value>>,
+    R: FnMut() -> RF,
+    RF: Future<Output = Result<String>>,
 {
     let mut proof: Option<Value> = None;
     // Challenges 1 and 2: the one `pow_required` buys plus the one refresh a
     // `pow_expired`/`pow_unknown_challenge` may take — never a silent loop.
     let mut challenges = 0;
     let mut busy_resends = 0;
+    // A check confirmed before the join can go stale during a long solve: at
+    // most two checks inside this one request.
+    let mut email_checks = 0;
     loop {
         match index.request_proof(session, key, proof.as_ref()).await {
             Ok(provision) => return Ok(provision),
@@ -1228,6 +1262,10 @@ where
                             None => None,
                         };
                     }
+                    Some("email_check_required") if email_checks < 2 => {
+                        email_checks += 1;
+                        fresh_email_check(index, session, read_code, progress).await?;
+                    }
                     _ => return Err(pow_refusal(e)),
                 }
             }
@@ -1252,29 +1290,86 @@ fn eprint_progress(message: &str) {
     eprintln!("{message}");
 }
 
-async fn require_verified(
+/// Entries of one emailed code; the index forgives five before a resend.
+const EMAIL_CHECK_TRIES: u32 = 3;
+
+/// The fresh email check the index asks of every join: it mails a code,
+/// `read_code` gets the operator's entry and verify-email confirms it — the
+/// confirmation time is what the index then reports to the joining service.
+/// A refused code is asked for again (bounded); a rate limit or outage is not.
+async fn fresh_email_check<R, RF>(
     index: &IndexClient,
     session: &HostSession,
+    read_code: &mut R,
     progress: &(dyn Fn(&str) + Send + Sync),
-) -> Result<()> {
+) -> Result<()>
+where
+    R: FnMut() -> RF,
+    RF: Future<Output = Result<String>>,
+{
+    index.resend_verification(session).await?;
+    progress(&format!(
+        "The index requires a fresh email check: a code was sent to {}.",
+        session.email
+    ));
+    for _ in 0..EMAIL_CHECK_TRIES {
+        let code = read_code().await?;
+        match index.verify_email(session, &code).await {
+            Ok(()) => {
+                progress("Email check confirmed.");
+                return Ok(());
+            }
+            Err(e)
+                if e.downcast_ref::<IndexError>()
+                    .is_some_and(|i| i.status == 400) =>
+            {
+                progress(&format!("{e} Enter the code again."));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    bail!("the email check code was refused {EMAIL_CHECK_TRIES} times; run the join again for a new code")
+}
+
+/// The join's email gate. An unverified host gets the verify commands. A
+/// verified one the index's `emailCheckRequired` calls stale does the check
+/// here: a code mailed and confirmed inside this join. An index without the
+/// flag asks only for verified — its proof request's `email_check_required`
+/// refusal still runs the check.
+async fn require_fresh_email_check<R, RF>(
+    index: &IndexClient,
+    session: &HostSession,
+    read_code: &mut R,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<()>
+where
+    R: FnMut() -> RF,
+    RF: Future<Output = Result<String>>,
+{
     progress("Checking host email verification...");
     let me = index.me(session).await?;
     if me.get("emailVerified").and_then(Value::as_bool) != Some(true) {
         bail!("host email is not verified; run `ad4m unyt verify-email --code <code>` (or `ad4m unyt verify-email --resend`), then `ad4m --admin-credential <credential> unyt join`");
     }
+    if me.get("emailCheckRequired").and_then(Value::as_bool) == Some(true) {
+        fresh_email_check(index, session, read_code, progress).await?;
+    }
     Ok(())
 }
 
 /// Save the proof before handing it to the executor; installation failure keeps it for retry.
-/// `pow` solves a challenge the index demands a proof of work for; `progress`
+/// `pow` solves a challenge the index demands a proof of work for; `read_code`
+/// asks the operator for the code of the fresh email check the index may
+/// require (the CLI reads stdin, the TUI names its verify keys); `progress`
 /// receives each step as a line (the CLI prints to stderr, the TUI shows it in
 /// its status line). A proof that cannot be cached fails with a
 /// [`ProvisionNotSaved`] carrying the provision.
-pub async fn join_with<A, AF, J, JF, P, PF>(
+pub async fn join_with<A, AF, J, JF, P, PF, R, RF>(
     session_file: &Path,
     agent_key: A,
     join: J,
     pow: P,
+    read_code: R,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Value>
 where
@@ -1284,13 +1379,25 @@ where
     JF: Future<Output = Result<Value>>,
     P: FnMut(Value) -> PF,
     PF: Future<Output = Result<Value>>,
+    R: FnMut() -> RF,
+    RF: Future<Output = Result<String>>,
 {
     let session = load_session(session_file)?;
     let index = IndexClient::new(&session.index)?;
-    require_verified(&index, &session, progress).await?;
+    let mut read_code = read_code;
+    require_fresh_email_check(&index, &session, &mut read_code, progress).await?;
     progress("Reading the executor Unyt agent key...");
     let key = agent_key().await?;
-    let provision = proof_for_key(&index, &session, session_file, &key, pow, progress).await?;
+    let provision = proof_for_key(
+        &index,
+        &session,
+        session_file,
+        &key,
+        pow,
+        read_code,
+        progress,
+    )
+    .await?;
     progress("Submitting the provision to the executor for verification and installation...");
     join(provision).await
 }
@@ -1732,7 +1839,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             let c = need_client()?;
             let key: String = c.ws().call("runtime.unytAgentKey", json!({})).await?;
             let index = IndexClient::new(&s.index)?;
-            require_verified(&index, &s, &eprint_progress).await?;
+            let mut read_code = || std::future::ready(read_email_code());
+            require_fresh_email_check(&index, &s, &mut read_code, &eprint_progress).await?;
             let ws = c.ws().clone();
             let provision = proof_for_key(
                 &index,
@@ -1743,6 +1851,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                     let ws = ws.clone();
                     async move { executor_pow_solve(&ws, &challenge, &eprint_progress).await }
                 },
+                read_code,
                 &eprint_progress,
             )
             .await
@@ -1787,6 +1896,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                         let ws = ws.clone();
                         async move { executor_pow_solve(&ws, &challenge, &eprint_progress).await }
                     },
+                    || std::future::ready(read_email_code()),
                     &eprint_progress,
                 )
                 .await
@@ -1798,12 +1908,21 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
         UnytFunctions::Status => {
             match load_session(&path) {
                 Ok(s) => match IndexClient::new(&s.index)?.me(&s).await {
-                    Ok(me) => println!(
-                        "host: {} on {} (email verified: {})",
-                        s.host_id,
-                        s.index,
-                        me.get("emailVerified").unwrap_or(&Value::Null)
-                    ),
+                    Ok(me) => {
+                        let due =
+                            me.get("emailCheckRequired").and_then(Value::as_bool) == Some(true);
+                        println!(
+                            "host: {} on {} (email verified: {}{})",
+                            s.host_id,
+                            s.index,
+                            me.get("emailVerified").unwrap_or(&Value::Null),
+                            if due {
+                                ", fresh email check due at join"
+                            } else {
+                                ""
+                            }
+                        )
+                    }
                     Err(e) => println!("host: {} on {} ({e})", s.host_id, s.index),
                 },
                 Err(e) => println!("host: {e:#}"),
@@ -1894,6 +2013,23 @@ mod tests {
             "roles": { "alliance": { "membrane_proof": "cHJvb2Y=", "dna_modifiers": { "network_seed": "prod-1-0-0" } } },
             "network_config": { "bootstrap_url": "https://bs.test" }
         })
+    }
+
+    /// A `read_code` callback for joins that must not ask for one — calling it fails the join.
+    fn code_must_not_run() -> impl FnMut() -> std::future::Ready<Result<String>> {
+        || std::future::ready(Err(anyhow!("the code reader must not run")))
+    }
+
+    /// A `read_code` that hands out each canned answer, then fails — an
+    /// exhausted queue proves the join stopped asking.
+    fn canned_codes(
+        codes: Vec<&'static str>,
+    ) -> impl FnMut() -> std::future::Ready<Result<String>> {
+        let codes = std::sync::Mutex::new(std::collections::VecDeque::from(codes));
+        move || {
+            let next = codes.lock().unwrap().pop_front().expect("a canned code");
+            std::future::ready(Ok(next.to_string()))
+        }
     }
 
     /// `SESSION_ENV` and `PASSWORD_ENV` are process-global: a test that sets
@@ -2606,6 +2742,7 @@ mod tests {
                 Ok(json!({ "dnaHash": "uhC0k" }))
             },
             pow_must_not_run(),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -2621,6 +2758,7 @@ mod tests {
             || async { panic!("must not contact the executor") },
             |_| async { panic!("must not install") },
             pow_must_not_run(),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -2674,6 +2812,7 @@ mod tests {
             || async { panic!("must not request a key") },
             |_| async { panic!("must not install") },
             pow_must_not_run(),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -2684,6 +2823,260 @@ mod tests {
             "{err}"
         );
         me.assert_async().await;
+    }
+
+    // ── The fresh email check in the join ──────────────────────────────────
+
+    #[tokio::test]
+    async fn join_does_the_email_check_the_index_says_is_due() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true,"emailCheckRequired":true}"#)
+            .create_async()
+            .await;
+        // The check inside the join: the index mails a code, the operator's
+        // entry is confirmed — only then is the proof requested.
+        let resend = server
+            .mock("POST", "/hosts/resend-verification")
+            .expect(1)
+            .create_async()
+            .await;
+        let verify = server
+            .mock("POST", "/hosts/verify-email")
+            .match_body(mockito::Matcher::Json(json!({ "token": "654321" })))
+            .expect(1)
+            .create_async()
+            .await;
+        let request = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .with_body(provision().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let out = join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |p| async move {
+                assert_eq!(p, provision());
+                Ok(json!({"installed": true}))
+            },
+            pow_must_not_run(),
+            canned_codes(vec!["654321"]),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, json!({"installed": true}));
+        resend.assert_async().await;
+        verify.assert_async().await;
+        request.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_stale_check_refusal_during_the_join_rechecks_and_resends() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true,"emailCheckRequired":false}"#)
+            .create_async()
+            .await;
+        // `me` thought the check still fresh, but the proof request is refused
+        // for a stale one (it went stale mid-join): recheck, then send again.
+        // `refused` is created before `ok`: the second send falls through to `ok`.
+        let refused = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .with_status(403)
+            .with_body(
+                r#"{"error":"A fresh email check is required","code":"email_check_required"}"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let resend = server
+            .mock("POST", "/hosts/resend-verification")
+            .expect(1)
+            .create_async()
+            .await;
+        let verify = server
+            .mock("POST", "/hosts/verify-email")
+            .match_body(mockito::Matcher::Json(json!({ "token": "654321" })))
+            .expect(1)
+            .create_async()
+            .await;
+        let ok = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .with_body(provision().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let out = join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |_| async { Ok(json!({"installed": true})) },
+            pow_must_not_run(),
+            canned_codes(vec!["654321"]),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, json!({"installed": true}));
+        refused.assert_async().await;
+        resend.assert_async().await;
+        verify.assert_async().await;
+        ok.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_email_check_code_is_asked_for_again() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true,"emailCheckRequired":true}"#)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/resend-verification")
+            .expect(1)
+            .create_async()
+            .await;
+        let wrong = server
+            .mock("POST", "/hosts/verify-email")
+            .match_body(mockito::Matcher::Json(json!({ "token": "111111" })))
+            .with_status(400)
+            .with_body(r#"{"error":"Invalid verification token"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let right = server
+            .mock("POST", "/hosts/verify-email")
+            .match_body(mockito::Matcher::Json(json!({ "token": "654321" })))
+            .expect(1)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .with_body(provision().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |_| async { Ok(json!({"installed": true})) },
+            pow_must_not_run(),
+            canned_codes(vec!["111111", "654321"]),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        wrong.assert_async().await;
+        right.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_stay_refused_email_check_code_stops_the_join_before_the_request() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true,"emailCheckRequired":true}"#)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/hosts/resend-verification")
+            .expect(1)
+            .create_async()
+            .await;
+        let verify = server
+            .mock("POST", "/hosts/verify-email")
+            .with_status(400)
+            .with_body(r#"{"error":"Invalid verification token"}"#)
+            .expect(3)
+            .create_async()
+            .await;
+        let request = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .expect(0)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let err = join_with(
+            &path,
+            || async { panic!("must not request a key") },
+            |_| async { panic!("must not install") },
+            pow_must_not_run(),
+            canned_codes(vec!["111111", "222222", "333333"]),
+            &|_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        verify.assert_async().await;
+        request.assert_async().await;
+        assert!(err.contains("refused"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_email_check_without_a_code_reader_fails_after_sending_the_code() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true,"emailCheckRequired":true}"#)
+            .create_async()
+            .await;
+        // The code is mailed before the reader runs: a headless caller goes to
+        // `verify-email --code` with it, then joins again.
+        let resend = server
+            .mock("POST", "/hosts/resend-verification")
+            .expect(1)
+            .create_async()
+            .await;
+        let request = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .expect(0)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let err = join_with(
+            &path,
+            || async { panic!("must not request a key") },
+            |_| async { panic!("must not install") },
+            pow_must_not_run(),
+            || std::future::ready(Err(anyhow!("no code reader on this run"))),
+            &|_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        resend.assert_async().await;
+        request.assert_async().await;
+        assert!(err.contains("no code reader"), "{err}");
+    }
+
+    #[test]
+    fn a_join_off_a_terminal_names_the_verify_commands() {
+        let err = read_email_code_from(false).unwrap_err().to_string();
+        for needle in ["verify-email --code", "verify-email --resend", "unyt join"] {
+            assert!(err.contains(needle), "{needle}\n{err}");
+        }
     }
 
     #[tokio::test]
@@ -2717,6 +3110,7 @@ mod tests {
                 bail!("executor unavailable")
             },
             pow_must_not_run(),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -2730,6 +3124,7 @@ mod tests {
                 Ok(json!({"installed":true}))
             },
             pow_must_not_run(),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -2771,9 +3166,17 @@ mod tests {
         .unwrap();
         let index = IndexClient::new(&s.index).unwrap();
         assert_eq!(
-            proof_for_key(&index, &s, &path, "key-b", pow_must_not_run(), &|_| {})
-                .await
-                .unwrap(),
+            proof_for_key(
+                &index,
+                &s,
+                &path,
+                "key-b",
+                pow_must_not_run(),
+                code_must_not_run(),
+                &|_| {}
+            )
+            .await
+            .unwrap(),
             provision()
         );
         let mut other = s.clone();
@@ -2789,10 +3192,18 @@ mod tests {
             proof_path(&path, &other, "key-b"),
         )
         .unwrap();
-        let err = proof_for_key(&index, &other, &path, "key-b", pow_must_not_run(), &|_| {})
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = proof_for_key(
+            &index,
+            &other,
+            &path,
+            "key-b",
+            pow_must_not_run(),
+            code_must_not_run(),
+            &|_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("another account"), "{err}");
         request.assert_async().await;
     }
@@ -2885,6 +3296,7 @@ mod tests {
             || async { Ok("uhCAkMe".into()) },
             |_| async { panic!("must not install an uncached proof") },
             pow_must_not_run(),
+            code_must_not_run(),
             &|m| lines.lock().unwrap().push(m.to_string()),
         )
         .await
@@ -3793,6 +4205,7 @@ mod tests {
                 Ok(json!({"installed": true}))
             },
             recording_pow(asked.clone()),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -3837,6 +4250,7 @@ mod tests {
             || async { Ok("uhCAkMe".to_string()) },
             |_| async { Ok(json!({"installed": true})) },
             pow_must_not_run(),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -3897,6 +4311,7 @@ mod tests {
             || async { Ok("uhCAkMe".to_string()) },
             |_| async { Ok(json!({"installed": true})) },
             recording_pow(asked.clone()),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -3949,6 +4364,7 @@ mod tests {
             || async { Ok("uhCAkMe".to_string()) },
             |_| async { panic!("must not install") },
             recording_pow(std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -4016,6 +4432,7 @@ mod tests {
             || async { Ok("uhCAkMe".to_string()) },
             |_| async { Ok(json!({"installed": true})) },
             recording_pow(asked.clone()),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -4090,6 +4507,7 @@ mod tests {
             || async { Ok("uhCAkMe".to_string()) },
             |_| async { panic!("must not install") },
             recording_pow(asked.clone()),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -4152,6 +4570,7 @@ mod tests {
             || async { Ok("uhCAkMe".to_string()) },
             |_| async { panic!("must not install") },
             recording_pow(asked.clone()),
+            code_must_not_run(),
             &|_| {},
         )
         .await
@@ -4212,6 +4631,7 @@ mod tests {
                 || async { Ok("uhCAkMe".to_string()) },
                 |_| async { panic!("must not install") },
                 recording_pow(std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))),
+                code_must_not_run(),
                 &|_| {},
             )
             .await
@@ -4254,6 +4674,7 @@ mod tests {
             || async { Ok("uhCAkMe".to_string()) },
             |_| async { panic!("must not install") },
             recording_pow(asked.clone()),
+            code_must_not_run(),
             &|_| {},
         )
         .await
