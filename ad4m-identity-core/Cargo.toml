@@ -27,6 +27,11 @@ stored-fold = []
 # wasm-bindgen exports: the `KelChain` class with `fold` and `import`, `KelHandle.didDocument` and
 # the master key holder's steps (`holder`: the coasys.id site).
 wasm = ["dep:wasm-bindgen", "dep:js-sys", "build", "words", "rand_core/getrandom"]
+# `holder::sign_key_statement` and its wasm export `signKeyStatement`: a statement of any client,
+# a native one too, signed by the master key of 12 words. For a test that forges what
+# `sign_web_login` refuses. Never part of `wasm` or of the site's package: only the test build
+# (`identity-wasm/pkg-test/`) enables it.
+test-forgery = ["build", "words"]
 
 [dependencies]
 ad4m-hash-chain = { path = "../ad4m-hash-chain" }

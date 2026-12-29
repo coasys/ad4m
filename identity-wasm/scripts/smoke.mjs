@@ -2,12 +2,16 @@
 // exports answer: run after `pnpm build`. The site's steps: a master, its words, a log, the
 // derived master key (kept; the entropy is dropped), a node offer, a web login signed by the
 // derived key (a native one refused, another log's key refused).
+//
+// `node scripts/smoke.mjs` checks `pkg/`, which must not export `signKeyStatement`;
+// `node scripts/smoke.mjs --test-forgery` checks `pkg-test/` (`pnpm build:test-forgery`), which must.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const pkg = join(dirname(fileURLToPath(import.meta.url)), "..", "pkg");
+const testForgery = process.argv.includes("--test-forgery");
+const pkg = join(dirname(fileURLToPath(import.meta.url)), "..", testForgery ? "pkg-test" : "pkg");
 const identity = await import(join(pkg, "identity.js"));
 await identity.default({ module_or_path: readFileSync(join(pkg, "identity_bg.wasm")) });
 
@@ -49,6 +53,33 @@ const statement = {
 const signed = identity.signWebLogin(held, statement);
 assert.ok(signed.sig.length > 0);
 assert.throws(() => identity.signWebLogin(held, { ...statement, client: { kind: "native" } }));
+
+// The 12 words of a fixed test vector (all-zero entropy) give master key 0, and `signKeyStatement`
+// signs a native statement (which `signWebLogin` refuses) without ever naming a word in an error.
+const vector = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".split(" ");
+const fromWords = identity.masterFromWords(vector);
+assert.equal(fromWords.index, 0);
+assert.equal(fromWords.secret.length, 32);
+assert.equal(identity.masterFromWords(vector, 1).index, 1);
+if (testForgery) {
+  const forged = identity.signKeyStatement(vector, { ...statement, key: undefined, client: { kind: "native" } });
+  assert.ok(forged.statement.key.startsWith("z6Mk") && forged.sig.length > 0);
+  assert.throws(() => identity.signWebLogin(fromWords, forged.statement));
+  assert.throws(() => identity.signKeyStatement(vector, { ...statement, key: "z6MkSomeoneElse" }), (e) => e.reason === "NotMaster");
+  assert.throws(
+    () => identity.signKeyStatement(["gardan", ...vector.slice(1)], statement),
+    (e) => e.code === "words" && !JSON.stringify(e).includes("gardan"),
+  );
+} else {
+  // The package the site ships cannot sign a native login with the master key.
+  assert.equal(identity.signKeyStatement, undefined);
+  assert.equal(typeof identity.masterFromWords, "function");
+  assert.ok(!readFileSync(join(pkg, "identity.d.ts"), "utf8").includes("signKeyStatement"));
+}
+assert.throws(
+  () => identity.masterFromWords(["gardan", ...vector.slice(1)]),
+  (e) => e.code === "words" && !JSON.stringify(e).includes("gardan") && !JSON.stringify(e).includes("abandon"),
+);
 
 // "Link this browser", up to the claim: the phone's page opens a link for the computer's code.
 const enc = identity.EncKey.generate();
