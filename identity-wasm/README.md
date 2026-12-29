@@ -12,7 +12,8 @@ browser", below).
 
 ```ts
 import init, { newMaster, masterWords, masterEntropyFromWords, createLog, currentMaster,
-  openNodeOffer, checkClaim, signAdd, signStoreRequest, signWebLogin, KelChain }
+  openNodeOffer, checkClaim, signAdd, openBotOffer, checkBotClaim, signBotAdd, signStoreRequest,
+  signWebLogin, KelChain }
   from "@coasys/identity-wasm";
 
 await init(); // loads identity_bg.wasm next to the module
@@ -28,8 +29,9 @@ const checked = checkClaim(signedOffer, claimView);   // { matchCode, deviceKey,
 const add = signAdd(master, events, signedOffer, claimView);
 // A bot of the person, the same three steps. Its key joins the log with the bot mark, whatever its claim says:
 const bot = openBotOffer(master, events, storeUrl, nowSeconds); // { signedOffer, offerString, offerLink }: give the link to the bot
-const { matchCode } = checkBotClaim(bot.signedOffer, claimView); // add it only when the bot shows the same code
-const addBot = signBotAdd(master, events, bot.signedOffer, claimView);
+// `botClaimView`: the claim the store lists for this offer; a claim is good for its own offer only.
+const { matchCode } = checkBotClaim(bot.signedOffer, botClaimView); // add it only when the bot shows the same code
+const addBot = signBotAdd(master, events, bot.signedOffer, botClaimView);
 const { statement, sig } = signWebLogin(master, unsignedStatement); // client.kind "web" only
 ```
 
