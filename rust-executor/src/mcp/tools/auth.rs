@@ -266,7 +266,7 @@ impl Ad4mMcpHandler {
 
     /// Check current authentication status
     #[tool(
-        description = "Check the current authentication status of the MCP session: whether its token (the Authorization header, or the one a login tool set) works, who it acts as and which capabilities it holds."
+        description = "Check the current authentication status of the MCP session: whether its token (the Authorization header, or the one a login tool set) works, who it acts as and which capabilities it holds. If its key belongs to a root identity, also identity (did:scid) and bot: whether you are that person's bot."
     )]
     pub async fn auth_status(
         &self,
@@ -285,11 +285,23 @@ impl Ad4mMcpHandler {
             Ok(session) => session.grant().map(|grant| grant.app_name().to_string()),
             Err(_) => None,
         };
-        auth_status_json(
+        let status = auth_status_json(
             caller.as_deref(),
             app_name,
             crate::user_management::executor_is_unlocked(),
-        )
+        );
+        // Whose key the agent's own is: its root identity, and whether it is a bot there.
+        match caller
+            .ok()
+            .filter(|s| s.is_authenticated())
+            .and_then(|s| s.acts_as_did())
+        {
+            Some(did) => match serde_json::from_str(&status) {
+                Ok(answer) => self.with_facts_of(answer, &did).await.to_string(),
+                Err(_) => status,
+            },
+            None => status,
+        }
     }
 }
 

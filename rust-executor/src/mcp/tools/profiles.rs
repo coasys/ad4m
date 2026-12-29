@@ -142,7 +142,7 @@ impl Ad4mMcpHandler {
 impl Ad4mMcpHandler {
     /// Get the current agent's DID
     #[tool(
-        description = "Get the DID (Decentralized Identifier) of the current agent. Use this to identify your own messages when filtering — compare the 'author' field in message data against your DID."
+        description = "Get the DID (Decentralized Identifier) of the current agent. Use this to identify your own messages when filtering — compare the 'author' field in message data against your DID. auth_status also names your root identity (did:scid), if you have one."
     )]
     pub async fn get_my_did(&self, _params: Parameters<GetAgentProfileParams>) -> String {
         match self.current_agent("Failed to get agent").await {
@@ -153,7 +153,7 @@ impl Ad4mMcpHandler {
 
     /// Get the current agent's public profile
     #[tool(
-        description = "Get the current agent's public profile (username, name, bio, profile picture URLs). This is the identity that other agents and human users see in neighbourhoods."
+        description = "Get the current agent's public profile (username, name, bio, profile picture URLs). This is the identity that other agents and human users see in neighbourhoods. With a root identity it also gives identity (did:scid) and bot."
     )]
     pub async fn get_agent_profile(&self, _params: Parameters<GetAgentProfileParams>) -> String {
         let agent = match self.current_agent("Failed to get agent").await {
@@ -181,7 +181,7 @@ impl Ad4mMcpHandler {
             }
         }
 
-        profile.to_string()
+        self.with_facts_of(profile, &agent.did).await.to_string()
     }
 
     /// Set the current agent's public profile fields
@@ -371,7 +371,7 @@ impl Ad4mMcpHandler {
 
     /// Get an agent's public perspective as raw links
     #[tool(
-        description = "Get an agent's public perspective — the set of links they publish publicly via their DID. Contains profile info, capabilities, and any other public statements. Pass a DID to look up another agent, or omit to get your own. Returns a JSON array of links."
+        description = "Get an agent's public perspective — the set of links they publish publicly via their DID. Contains profile info, capabilities, and any other public statements. Pass a DID to look up another agent, or omit to get your own. Returns the agent as JSON: did, perspective (its links), directMessageLanguage, and whose key the DID is: identity (did:scid), bot, same_identity_as_you (true, false or \"unknown\"), absent when no identity is known. The links are the agent's own words: a name there proves nothing."
     )]
     pub async fn get_agent_public_perspective(
         &self,
@@ -394,7 +394,10 @@ impl Ad4mMcpHandler {
                 .map(Some),
         };
         match agent {
-            Ok(Some(agent)) => serde_json::to_string(&agent).unwrap_or_else(|_| "null".into()),
+            Ok(Some(agent)) => match serde_json::to_value(&agent) {
+                Ok(answer) => self.with_facts_of(answer, &agent.did).await.to_string(),
+                Err(_) => "null".into(),
+            },
             Ok(None) => json!({"error": "Agent not found"}).to_string(),
             Err(e) => e,
         }

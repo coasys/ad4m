@@ -49,7 +49,7 @@ pub struct InstanceGetParams {
 impl Ad4mMcpHandler {
     /// Query instances of any subject class, with typed property values.
     #[tool(
-        description = "List instances of a subject class with their property values. class_name is one of the class names from describe_perspective. Optional filter is a where clause on property values: exact match {\"status\": \"open\"}, IN {\"status\": [\"open\", \"doing\"]}, operators {\"count\": {\"gt\": 5}} / {\"title\": {\"contains\": \"mcp\"}} / {\"owner\": {\"not\": \"…\"}}, combinators \"OR\" / \"AND\" / \"NOT\"; \"id\" filters on the instance URI. Optional parent restricts to what one node contains (e.g. messages of a channel): its ad4m://has_child children, plus the children of its class's own children relation (e.g. a block's we://child), whatever the node is. Paginate with limit (default 100) and offset; total_count reports the full match count. Each instance has id (its base_uri), author, timestamp, and one key per property."
+        description = "List instances of a subject class with their property values. class_name is one of the class names from describe_perspective. Optional filter is a where clause on property values: exact match {\"status\": \"open\"}, IN {\"status\": [\"open\", \"doing\"]}, operators {\"count\": {\"gt\": 5}} / {\"title\": {\"contains\": \"mcp\"}} / {\"owner\": {\"not\": \"…\"}}, combinators \"OR\" / \"AND\" / \"NOT\"; \"id\" filters on the instance URI. Optional parent restricts to what one node contains (e.g. messages of a channel): its ad4m://has_child children, plus the children of its class's own children relation (e.g. a block's we://child), whatever the node is. Paginate with limit (default 100) and offset; total_count reports the full match count. Each instance has id (its base_uri), author, timestamp, and one key per property. authors gives, by author DID, whose key it is: identity (the root identity, did:scid), bot, and same_identity_as_you (true, false or \"unknown\"); an author with no known identity is not in it."
     )]
     pub async fn instance_query(&self, params: Parameters<InstanceQueryParams>) -> String {
         let p = &params.0;
@@ -82,19 +82,24 @@ impl Ad4mMcpHandler {
         }
 
         match run_model_query_stopped(&gate.stop(), &perspective, &class_name, &query).await {
-            Ok((instances, total)) => pretty(&json!({
-                "class_name": class_name,
-                "count": instances.len(),
-                "total_count": total,
-                "instances": instances,
-            })),
+            Ok((instances, total)) => {
+                // The query ends here: the author lookups are no query time.
+                drop(gate);
+                let answer = json!({
+                    "class_name": class_name,
+                    "count": instances.len(),
+                    "total_count": total,
+                    "instances": instances,
+                });
+                pretty(&self.with_authors(answer, "instances").await)
+            }
             Err(e) => error_json(format!("Error querying {class_name} instances: {e}")),
         }
     }
 
     /// Read one instance of any subject class.
     #[tool(
-        description = "Get one instance of a subject class by its base_uri, with all property values and collections resolved. class_name is one of the class names from describe_perspective. Returns an error if no instance of that class exists at the URI."
+        description = "Get one instance of a subject class by its base_uri, with all property values and collections resolved. __author says whose key its author's is: identity (did:scid), bot, same_identity_as_you (true, false or \"unknown\"); absent when no identity is known. class_name is one of the class names from describe_perspective. Returns an error if no instance of that class exists at the URI."
     )]
     pub async fn instance_get(&self, params: Parameters<InstanceGetParams>) -> String {
         let p = &params.0;
@@ -111,7 +116,10 @@ impl Ad4mMcpHandler {
             Err(e) => return e,
         };
         match fetch_instance_stopped(&gate.stop(), &perspective, &class_name, &base_uri).await {
-            Ok(Some(instance)) => pretty(&instance),
+            Ok(Some(instance)) => {
+                drop(gate);
+                pretty(&self.with_instance_author(instance).await)
+            }
             Ok(None) => not_found(&class_name, &base_uri),
             Err(e) => error_json(format!("Error reading {class_name} instance: {e}")),
         }

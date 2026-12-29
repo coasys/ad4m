@@ -164,6 +164,8 @@ impl Ad4mMcpHandler {
             }
             // ── profiles.rs ─────────────────────────────────────────────
             "get_my_did" => dispatch_static_tool!(get_my_did),
+            // ── authors.rs ──────────────────────────────────────────────
+            "resolve_authors" => dispatch_static_tool!(resolve_authors),
             "get_agent_profile" => dispatch_static_tool!(get_agent_profile),
             "set_agent_profile" => dispatch_static_tool!(set_agent_profile),
             "set_agent_profile_picture" => dispatch_static_tool!(set_agent_profile_picture),

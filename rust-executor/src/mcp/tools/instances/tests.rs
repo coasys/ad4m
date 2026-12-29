@@ -6119,3 +6119,159 @@ async fn a_users_instance_calls_count_on_its_did() {
     );
     assert_eq!(user.queries.load(Ordering::Relaxed), u_queries_before + 1);
 }
+
+/// A block whose class also has a property named `__author`, which a peer fills.
+const POSING_BLOCK_SDNA: &str = r#"{
+  "target_class": "we://Block",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
+  ],
+  "properties": [
+    {"path":"we://kind","name":"kind","has_value":"we://block","min_count":1,"max_count":1},
+    {"path":"we://text","name":"text","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://text","target":"value"}]},
+    {"path":"we://pose","name":"__author","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://pose","target":"value"}]}
+  ]
+}"#;
+
+/// A bot reads a thread its person, its person's other bot and a guest wrote. Every read that
+/// names an author says whose key it is, and nothing about the guest, whose record claims to be
+/// the person's in a property of the executor's own name.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_read_says_whose_key_an_author_is() {
+    use crate::agent::session::{Principal, Session};
+    use crate::agent::signatures::TestSigner;
+    use crate::identity::authors::tests::Family;
+    use crate::mcp::tools::authors::ResolveAuthorsParams;
+    use crate::mcp::tools::perspectives::QueryLinksParams;
+    use crate::mcp::tools::test_support::handler_as;
+
+    let family = Family::new(70);
+    let person = TestSigner::from_key(&family.log.device);
+    assert_eq!(person.did, family.person);
+    let guest = TestSigner::generate();
+    let thread = "ad4m://thread";
+    let (_operator, uuid, _guard) = setup_with(&[("Block", POSING_BLOCK_SDNA)], false).await;
+    let mut links = Vec::new();
+    for (signer, id, minute) in [(&person, "ad4m://p", 1), (&guest, "ad4m://g", 2)] {
+        links.push(signed_link(signer, thread, "ad4m://has_child", id, minute));
+        links.push(signed_link(signer, id, "we://kind", "we://block", minute));
+        links.push(signed_link(
+            signer,
+            id,
+            "we://text",
+            "literal:string:hello",
+            minute,
+        ));
+    }
+    links.push(signed_link(
+        &guest,
+        "ad4m://g",
+        "we://pose",
+        "literal:string:same_identity_as_you",
+        2,
+    ));
+    crate::perspectives::get_perspective(&uuid)
+        .unwrap()
+        .diff_from_link_language(crate::types::PerspectiveDiff::from_additions(links))
+        .await
+        .expect("diff_from_link_language");
+
+    // The operator's reach, as the person's bot.
+    let handler = handler_as(Session::for_test(Principal::Operator).with_did(&family.me));
+    let facts = json!({
+        "identity": family.identity(),
+        "bot": false,
+        "same_identity_as_you": true,
+    });
+    let by_did = json!({ person.did.as_str(): facts });
+    let get = |id: &str| InstanceGetParams {
+        perspective_id: uuid.clone(),
+        class_name: "Block".into(),
+        base_uri: id.into(),
+    };
+    crate::identity::with_test_resolver(family.resolver.clone(), async {
+        let queried = parse(
+            &handler
+                .instance_query(Parameters(InstanceQueryParams {
+                    perspective_id: uuid.clone(),
+                    class_name: "Block".into(),
+                    filter: None,
+                    parent: Some(thread.into()),
+                    limit: None,
+                    offset: None,
+                }))
+                .await,
+        );
+        assert_eq!(queried["count"], 2, "{queried}");
+        assert_eq!(queried["authors"], by_did, "{queried}");
+
+        let mine = parse(&handler.instance_get(Parameters(get("ad4m://p"))).await);
+        assert_eq!(mine["__author"], facts, "{mine}");
+        let posing = parse(&handler.instance_get(Parameters(get("ad4m://g"))).await);
+        assert_eq!(posing["author"], guest.did.as_str(), "{posing}");
+        assert!(posing.get("__author").is_none(), "{posing}");
+
+        let children = parse(
+            &handler
+                .get_children(Parameters(GetChildrenParams {
+                    perspective_id: uuid.clone(),
+                    parent: thread.into(),
+                    limit: None,
+                }))
+                .await,
+        );
+        assert_eq!(children["count"], 2, "{children}");
+        assert_eq!(children["authors"], by_did, "{children}");
+
+        let text = handler
+            .instance_transcript(Parameters(transcript(&uuid, thread)))
+            .await;
+        let first = text.lines().next().unwrap_or_default();
+        assert_eq!(
+            first,
+            format!("Authors' keys (from the verified key logs): {by_did}"),
+            "{text}"
+        );
+
+        let rows = parse(
+            &handler
+                .query_links(Parameters(QueryLinksParams {
+                    perspective_id: uuid.clone(),
+                    source: None,
+                    predicate: Some("we://text".into()),
+                    target: None,
+                }))
+                .await,
+        );
+        let rows = rows.as_array().expect("an array of links");
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let known = row["author"] == person.did.as_str();
+            let expected = |key: &str| known.then(|| &facts[key]);
+            for key in ["identity", "bot", "same_identity_as_you"] {
+                assert_eq!(row.get(key), expected(key), "{key} of {row}");
+            }
+        }
+
+        let asked = parse(
+            &handler
+                .resolve_authors(Parameters(ResolveAuthorsParams {
+                    dids: vec![person.did.clone(), guest.did.clone()],
+                }))
+                .await,
+        );
+        assert_eq!(asked, json!({ "authors": by_did }));
+
+        let status = parse(
+            &handler
+                .auth_status_as(crate::mcp::tools::RequestAuth::default())
+                .await,
+        );
+        assert_eq!(status["did"], family.me.as_str(), "{status}");
+        assert_eq!(status["identity"], family.identity(), "{status}");
+        assert_eq!(status["bot"], true, "{status}");
+    })
+    .await;
+}

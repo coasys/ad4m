@@ -64,6 +64,7 @@ causes no side effect.
 | `get_agent_public_perspective` | `agent.byDid` (a DID), `agent.get` (none) |
 | `set_agent_profile`, `set_agent_public_perspective` | `agent.get` + `agent.updateProfile` |
 | `set_agent_profile_picture` | `expression.create` + `agent.get` + `agent.updateProfile` |
+| `resolve_authors` | the guard of `identity.resolve` (`admit_method`), then `identity::authors` |
 | `request_capability`, `generate_jwt` | `agent.requestCapability` + `agent.permitCapability`, `agent.generateJwt` |
 
 - The login tools and the capability request run as a caller without a token
@@ -114,6 +115,7 @@ causes no side effect.
 | `instances/template_tools.rs` | `template_read` / `template_update`: a WE template, edited by WE's own rules (`tool_bundles/builtin.rs`). Their descriptions and arguments are the bundle's (`from_bundle`); the record is read and written here, through the class setters, like `instance_update`. The bundle gets the perspective's models (`models`), so a template may query its own classes; `template_update` holds its record's lock (`lock_record`, one per perspective and record, so a slow read holds up no other template) from reading the record to the commit and re-reads the version before writing. Any other tool the bundle declares is named in `NOT_OFFERED` with the reason (`template_create`, until the executor knows which perspective is a caller's library) |
 | `dynamic.rs` | Generates one tool per SHACL class (`query_<Class>`, `create_<Class>`, …) from `mcp/shacl.rs`. Listed over MCP **only** with `dynamicClassTools` (off by default), and the in-process harness surface (`harness_bridge::list_tool_schemas`) applies the same rule: an AI session follows the operator's flag, an interpretation pass sets it on for its pass. The MCP `tools/call` path (`dispatch_non_router_tool`) refuses a hidden name; the in-process `call_tool_by_name` dispatches one either way |
 | `docs.rs` | `get_documentation` — the executor's own agent docs, one `DocTopic` per markdown file, compiled in via `include_str!`; `template` and the topics under it are served by the template tools' bundle |
+| `authors.rs` | `resolve_authors`, and the author facts (`identity::authors`: `identity`, `bot`, `same_identity_as_you`) the other tools give: `with_authors` (a map `authors` by DID beside the rows), `with_link_authors` (on each link), `with_instance_author` (`__author`), `with_facts_of`. One lookup for each answer. Never put a fact under a key a class can name: `with_instance_author` overwrites or removes a property of its name |
 | `flows.rs` | SHACLFlow state/transition tools |
 | `subscriptions.rs` | query subscriptions / wakers |
 | `neighbourhoods.rs`, `profiles.rs`, `languages.rs` | publish/join neighbourhoods, agent profiles, installed languages |

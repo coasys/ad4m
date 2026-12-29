@@ -312,6 +312,7 @@ fn agent_wide_calls() -> Vec<(String, Value)> {
         ("get_agent_profile", json!({})),
         ("get_agent_public_perspective", json!({})),
         ("get_my_did", json!({})),
+        ("resolve_authors", json!({"dids": ["did:key:zPlanted"]})),
         ("language_meta", json!({"address": "QmNone"})),
         ("list_link_language_templates", json!({})),
     ]
