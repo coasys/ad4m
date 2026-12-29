@@ -262,16 +262,21 @@ const USAGE =
 export class BotJoin {
   constructor(private deps: BotJoinDeps) {}
 
-  private save(claim: Claim | null): void {
+  /** `false`: the state folder still holds what it held before. */
+  private save(claim: Claim | null): boolean {
     const dir = this.deps.stateDir();
-    if (!dir) return;
+    if (!dir) return true;
     const file = path.join(dir, STATE_FILE);
     try {
-      if (!claim) return fs.rmSync(file, { force: true });
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(file, JSON.stringify(claim), { mode: 0o600 });
+      if (!claim) fs.rmSync(file, { force: true });
+      else {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(file, JSON.stringify(claim), { mode: 0o600 });
+      }
+      return true;
     } catch (e: any) {
       this.deps.logger.warn(`[ad4m-bot] Could not save the claim: ${e?.message ?? e}`);
+      return false;
     }
   }
 
@@ -355,6 +360,8 @@ export class BotJoin {
     if (!from) return NO_ASKER;
     const word = args.trim();
     let node: Node | undefined;
+    /** Added to the answer when a `no` is not on disk. */
+    let unsaved = "";
     try {
       if (!word || word === "help") return USAGE;
       const offer = readOffer(word);
@@ -372,15 +379,22 @@ export class BotJoin {
         if (!claim) return "Stopped. Nothing was changed.";
         // Before anything that can fail: from here on nobody follows the claim.
         claim.unwanted = true;
-        this.save(claim);
+        // A record without the mark would be followed after a restart, so then it goes.
+        if (!this.save(claim) && !this.save(null)) {
+          unsaved = "\nI could not write that down, so after a restart I may ask for the link again. Press Cancel in your app.";
+        }
       }
       node = this.open();
       if (offer) return await this.look(node, offer, from);
       if (word === "yes") return await this.claim(node, from);
-      if (word === "no") return await this.cancel(node, claim!);
+      if (word === "no") {
+        const said = await this.cancel(node, claim!);
+        // A claim that the node cancelled has nothing left to follow.
+        return said === STOPPED ? said : said + unsaved;
+      }
       return await this.status(node, from);
     } catch (e: any) {
-      return explainRefusal(this.warn(e, node?.credential), _waiting?.offer.did ?? "<did:scid of the person>");
+      return explainRefusal(this.warn(e, node?.credential), _waiting?.offer.did ?? "<did:scid of the person>") + unsaved;
     } finally {
       node?.client?.close?.();
     }

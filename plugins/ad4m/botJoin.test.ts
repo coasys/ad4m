@@ -930,6 +930,41 @@ describe("a cancel that did not reach the node", () => {
   });
 });
 
+describe("a no that can not be written down", () => {
+  const file = () => path.join(dir, "ad4m-bot-claim.json");
+  afterEach(() => fs.chmodSync(dir, 0o700));
+
+  /** `no` to a waiting claim, with a cancel that does not reach the node; then a restart. */
+  async function refused(lock: () => void) {
+    const first = setup();
+    await first.join.run(LINK, ME);
+    await first.join.run("yes", ME);
+    first.node.identity.cancelJoin.mockRejectedValue(new Error("away"));
+    lock();
+    const said = await first.join.run("no", ME);
+    stopBotJoin();
+    await vi.advanceTimersByTimeAsync(5000);
+    return said;
+  }
+
+  it("removes the saved claim, so a restart does not ask for it again", async () => {
+    await refused(() => fs.chmodSync(file(), 0o400));
+    const { node, join } = setup();
+    join.resume();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(node.identity.joinStatus).not.toHaveBeenCalled();
+  });
+
+  it("says that a restart may ask again when the claim can not be removed either", async () => {
+    const said = await refused(() => {
+      fs.chmodSync(file(), 0o400);
+      fs.chmodSync(dir, 0o500);
+    });
+    expect(said).toContain("could not cancel");
+    expect(said).toContain("after a restart I may ask");
+  });
+});
+
 describe("explainRefusal", () => {
   it("names the one command that gives the node its operator", () => {
     expect(explainRefusal("RPC error 403: no-operator: this executor has no operator", MIRA)).toContain(`--operator ${MIRA}`);
