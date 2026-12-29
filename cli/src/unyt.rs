@@ -1097,12 +1097,20 @@ fn accept_beta_terms(terms: &BetaTerms, accept_flag: bool) -> Result<()> {
     Ok(())
 }
 
+/// The target a proof is requested for: the host's index session and the
+/// executor's Unyt agent key, the index's `/hosts/me` answer
+/// (`emailCheckRequired` starts the fresh check) and the session file the
+/// provision is cached beside.
+struct ProofTarget<'a> {
+    index: &'a IndexClient,
+    session: &'a HostSession,
+    session_file: &'a Path,
+    key: &'a str,
+    me: &'a Value,
+}
+
 async fn proof_for_key<P, PF, R, RF>(
-    index: &IndexClient,
-    session: &HostSession,
-    session_file: &Path,
-    key: &str,
-    me: &Value,
+    target: ProofTarget<'_>,
     pow: P,
     read_code: R,
     progress: &(dyn Fn(&str) + Send + Sync),
@@ -1113,6 +1121,13 @@ where
     R: FnMut() -> RF,
     RF: Future<Output = Result<String>>,
 {
+    let ProofTarget {
+        index,
+        session,
+        session_file,
+        key,
+        me,
+    } = target;
     let path = proof_path(session_file, session, key);
     match std::fs::read(&path) {
         Ok(bytes) => {
@@ -1401,11 +1416,13 @@ where
     progress("Reading the executor Unyt agent key...");
     let key = agent_key().await?;
     let provision = proof_for_key(
-        &index,
-        &session,
-        session_file,
-        &key,
-        &me,
+        ProofTarget {
+            index: &index,
+            session: &session,
+            session_file,
+            key: &key,
+            me: &me,
+        },
         pow,
         read_code,
         progress,
@@ -1867,11 +1884,13 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             let me = require_verified_email(&index, &s, &eprint_progress).await?;
             let ws = c.ws().clone();
             let provision = proof_for_key(
-                &index,
-                &s,
-                &path,
-                &key,
-                &me,
+                ProofTarget {
+                    index: &index,
+                    session: &s,
+                    session_file: &path,
+                    key: &key,
+                    me: &me,
+                },
                 move |challenge: Value| {
                     let ws = ws.clone();
                     async move { executor_pow_solve(&ws, &challenge, &eprint_progress).await }
@@ -3254,11 +3273,13 @@ mod tests {
         let index = IndexClient::new(&s.index).unwrap();
         assert_eq!(
             proof_for_key(
-                &index,
-                &s,
-                &path,
-                "key-b",
-                &json!({}),
+                ProofTarget {
+                    index: &index,
+                    session: &s,
+                    session_file: &path,
+                    key: "key-b",
+                    me: &json!({}),
+                },
                 pow_must_not_run(),
                 code_must_not_run(),
                 &|_| {}
@@ -3281,11 +3302,13 @@ mod tests {
         )
         .unwrap();
         let err = proof_for_key(
-            &index,
-            &other,
-            &path,
-            "key-b",
-            &json!({}),
+            ProofTarget {
+                index: &index,
+                session: &other,
+                session_file: &path,
+                key: "key-b",
+                me: &json!({}),
+            },
             pow_must_not_run(),
             code_must_not_run(),
             &|_| {},
