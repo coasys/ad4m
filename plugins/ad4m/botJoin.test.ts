@@ -965,6 +965,25 @@ describe("a no that can not be written down", () => {
   });
 });
 
+describe("no while the link is still looked up", () => {
+  it.each([
+    ["nothing else is open", false],
+    ["another chat's link waits", true],
+  ])("stops that lookup, when %s", async (_what, other) => {
+    const { node, join } = setup();
+    if (other) await join.run(LINK, { key: "telegram|2", agentId: "main" });
+    const profile = later<any>();
+    node.agent.byDID.mockReturnValueOnce(profile.promise);
+    const looked = join.run(LINK, ME);
+    await vi.advanceTimersByTimeAsync(0);
+    await join.run("no", ME);
+    profile.resolve(null);
+    expect(await looked).toContain("Stopped");
+    expect(await join.run("yes", ME)).not.toContain("R7K Q2M");
+    expect(node.identity.claimOffer).not.toHaveBeenCalled();
+  });
+});
+
 describe("explainRefusal", () => {
   it("names the one command that gives the node its operator", () => {
     expect(explainRefusal("RPC error 403: no-operator: this executor has no operator", MIRA)).toContain(`--operator ${MIRA}`);

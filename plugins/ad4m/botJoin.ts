@@ -208,6 +208,8 @@ const over = (claim: Claim): boolean => now() > claim.expires + CONFIRM_GRACE_S;
 let _waiting: Waiting | null = null;
 let _claim: Claim | null = null;
 let _claiming = false;
+/** How often each asker said no: a link that is still looked up then is not taken. */
+const _noes = new Map<string, number>();
 /** Grows with every stop: work that began before the last one commits nothing. */
 let _stops = 0;
 let _watch: Promise<void> = Promise.resolve();
@@ -220,6 +222,7 @@ export function _resetBotJoin(): void {
   _waiting = null;
   _claim = null;
   _claiming = false;
+  _noes.clear();
   _watch = Promise.resolve();
 }
 
@@ -370,6 +373,7 @@ export class BotJoin {
       }
       const claim = this.current();
       if (word === "no") {
+        _noes.set(from.key, (_noes.get(from.key) ?? 0) + 1);
         if (claim?.state === "joined") return ADDED;
         const holder = claim ? claim.from : _waiting?.from;
         if (holder && holder.key !== from.key) {
@@ -423,6 +427,7 @@ export class BotJoin {
   /** Says whom the link names. Claims nothing. */
   private async look({ client }: Node, offer: Offer, from: Asker): Promise<string> {
     const stops = _stops;
+    const noes = _noes.get(from.key);
     const busy = this.busy();
     if (busy) return busy;
     // A new claim replaces the last one, so a result that the gateway did not take is told here.
@@ -442,6 +447,7 @@ export class BotJoin {
     const agent = await this.agent(client);
     const name = await this.nameOf(client, offer.did);
     if (_stops !== stops) return INTERRUPTED;
+    if (_noes.get(from.key) !== noes) return "Stopped. Nothing was changed.";
     const taken = this.busy();
     if (taken) return taken;
     // Only now: a "yes" that came meanwhile was not for this link.
