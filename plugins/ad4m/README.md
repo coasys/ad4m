@@ -205,7 +205,7 @@ With this, what the agent writes counts as written by *your bot*. You need the d
 2. In external mode, set `adminCredentialFile`: the executor lets no app token join an identity. The node must be on the same machine as OpenClaw.
 3. In the app press *Add a bot* and send the agent `/ad4m_bot <link>`. It says whom the link names and does nothing yet.
 4. Send `/ad4m_bot yes` in the same chat. It answers a code. Press *Add* in the app only if the app shows the same one.
-5. The agent tells you when it is confirmed. `/ad4m_bot status` says whose bot it is, `/ad4m_bot no` stops before the confirmation.
+5. The agent tells you when it is confirmed. `/ad4m_bot status` says whose bot it is, `/ad4m_bot no`, from the one who sent the link, stops before the confirmation. If the node does not answer in time, the agent says that it does not know whether the link was taken: send `yes` to ask again or `no` to stop, and do not press *Add* before you have a code.
 
 A link lives five minutes. The plugin writes it to no log, and the command runs without the model. What the agent wrote earlier with the same key counts as your bot's too.
 

@@ -86,7 +86,7 @@ function setup(node = makeNode(), over: object = {}) {
 describe("readOffer", () => {
   it("reads whose link it is, from a link and from its string", () => {
     for (const text of [LINK, ` ${LINK}\n`, `<${LINK}>`, offerString()]) {
-      expect(readOffer(text)).toEqual({ text: offerString(), did: MIRA, store: STORE });
+      expect(readOffer(text)).toEqual({ text: offerString(), offerId: "o1", did: MIRA, store: STORE });
     }
   });
 
@@ -270,7 +270,15 @@ describe("/ad4m_bot", () => {
   });
 });
 
+/** A promise that the test settles. */
+function later<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => (resolve = done));
+  return { promise, resolve };
+}
 const saved = () => fs.readdirSync(dir).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
+const CLAIMED = { did: MIRA, offerId: "o1", matchCode: "R7K Q2M", kind: "bot", expires: 4e9, needsAccept: false };
+const LISTED = { keyId: "d2", thisDevice: true, bot: true };
 
 describe("a saved claim and a node that is not on this machine", () => {
   it("does not read the credential, and keeps the claim for a start with a loopback node", async () => {
@@ -291,6 +299,221 @@ describe("a saved claim and a node that is not on this machine", () => {
     local.join.resume();
     await _watchForTests();
     expect(local.wake).toHaveBeenCalledOnce();
+  });
+});
+
+describe("a claim without an answer", () => {
+  /** `yes`, and the node does not answer in time. */
+  async function unanswered() {
+    const world = setup();
+    const answer = later<any>();
+    world.node.identity.claimOffer.mockReturnValue(answer.promise);
+    await world.join.run(LINK, ME);
+    const yes = world.join.run("yes", ME);
+    await vi.advanceTimersByTimeAsync(20_000);
+    return { ...world, answer, said: await yes };
+  }
+
+  it("says that it does not know, and no cancels the claim", async () => {
+    const { node, join, said } = await unanswered();
+    expect(said).toContain("I do not know");
+    expect(await join.run("status", ME)).toContain("I do not know");
+    expect(await join.run(LINK, ME)).toContain("/ad4m_bot no");
+    expect(await join.run("no", ME)).toContain("I join nothing");
+    expect(node.identity.cancelJoin).toHaveBeenCalledWith("o1");
+    expect(node.identity.joinStatus).not.toHaveBeenCalled();
+    expect(saved()).toEqual([]);
+  });
+
+  it("does not say that nothing was changed when the node knows no such claim yet", async () => {
+    const { node, join } = await unanswered();
+    node.identity.cancelJoin.mockRejectedValueOnce(new Error("RPC error 404: not-found: no claim of this agent"));
+    const answer = await join.run("no", ME);
+    expect(answer).toContain("I do not know");
+    expect(answer).not.toContain("Nothing was changed");
+    expect(await join.run("no", ME)).toContain("I join nothing");
+    expect(node.identity.cancelJoin).toHaveBeenCalledTimes(2);
+  });
+
+  it("is still there to cancel after a restart", async () => {
+    await unanswered();
+    stopBotJoin();
+    const { node, join } = setup();
+    join.resume();
+    await join.run("no", ME);
+    expect(node.identity.cancelJoin).toHaveBeenCalledWith("o1");
+    expect(node.identity.joinStatus).not.toHaveBeenCalled();
+  });
+
+  it("yes asks the node again and gives the code", async () => {
+    const { node, join } = await unanswered();
+    node.identity.claimOffer.mockResolvedValue(CLAIMED);
+    expect(await join.run("yes", ME)).toContain("R7K Q2M");
+  });
+
+  it("is forgotten once its offer is over", async () => {
+    const { node, join } = await unanswered();
+    await vi.advanceTimersByTimeAsync(700_000);
+    expect(await join.run(LINK, ME)).toContain("/ad4m_bot yes");
+    node.identity.cancelJoin.mockRejectedValue(new Error("RPC error 404: not-found: no claim of this agent"));
+    expect(await join.run("no", ME)).toContain("Nothing was changed");
+  });
+
+  it("no during the call cancels, and the late answer follows nothing", async () => {
+    const { node, wake, join } = setup();
+    const answer = later<any>();
+    node.identity.claimOffer.mockReturnValue(answer.promise);
+    await join.run(LINK, ME);
+    const yes = join.run("yes", ME);
+    node.identity.cancelJoin.mockRejectedValueOnce(new Error("RPC error 404: not-found: no claim of this agent"));
+    await join.run("no", ME);
+    answer.resolve(CLAIMED);
+    const said = await yes;
+    expect(said).toContain("Stopped");
+    expect(said).not.toContain("R7K Q2M");
+    expect(node.identity.cancelJoin).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(node.identity.joinStatus).not.toHaveBeenCalled();
+    expect(wake).not.toHaveBeenCalled();
+    expect(saved()).toEqual([]);
+  });
+
+  it("a refusal of the node leaves no claim", async () => {
+    const { node, join } = setup();
+    node.identity.claimOffer.mockRejectedValue(new Error("RPC error 410: gone"));
+    await join.run(LINK, ME);
+    expect(await join.run("yes", ME)).toContain("used up");
+    expect(saved()).toEqual([]);
+    expect(await join.run("no", ME)).toContain("Nothing was changed");
+    expect(node.identity.cancelJoin).not.toHaveBeenCalled();
+  });
+});
+
+describe("work that ends after the stop", () => {
+  it.each(["claimOffer", "acceptJoin"] as const)("a late %s follows nothing", async (call) => {
+    const { node, wake, join } = setup();
+    const answer = later<any>();
+    node.identity.claimOffer.mockResolvedValue({ ...CLAIMED, needsAccept: true });
+    node.identity[call].mockReturnValue(answer.promise);
+    await join.run(LINK, ME);
+    const yes = join.run("yes", ME);
+    await vi.advanceTimersByTimeAsync(0);
+    const before = saved();
+    stopBotJoin();
+    answer.resolve({ ...CLAIMED, needsAccept: true });
+    expect(await yes).not.toContain("R7K Q2M");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(saved()).toEqual(before);
+    expect(node.identity.joinStatus).not.toHaveBeenCalled();
+    expect(wake).not.toHaveBeenCalled();
+  });
+
+  it.each(["devices", "setKind"] as const)("a late %s wakes nobody and keeps the saved claim", async (call) => {
+    const { node, wake, join } = setup();
+    const answer = later<any>();
+    const of = call === "devices" ? node.identity : node.agent;
+    (of as any)[call].mockReturnValue(answer.promise);
+    node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
+    await join.run(LINK, ME);
+    await join.run("yes", ME);
+    await vi.advanceTimersByTimeAsync(0);
+    expect((of as any)[call]).toHaveBeenCalled();
+    stopBotJoin();
+    answer.resolve([LISTED]);
+    await _watchForTests();
+    expect(wake).not.toHaveBeenCalled();
+    expect(saved()).toHaveLength(1);
+
+    const next = setup();
+    next.node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
+    next.join.resume();
+    await _watchForTests();
+    expect(next.wake).toHaveBeenCalledOnce();
+    expect(saved()).toEqual([]);
+  });
+});
+
+describe("a failure that passes", () => {
+  it("asks again for the bot mark when the node did not answer", async () => {
+    const { node, wake, join } = setup();
+    node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
+    node.identity.devices.mockRejectedValueOnce(new Error("away")).mockResolvedValue([LISTED]);
+    await join.run(LINK, ME);
+    await join.run("yes", ME);
+    await vi.advanceTimersByTimeAsync(2000);
+    await _watchForTests();
+    expect(node.identity.devices).toHaveBeenCalledTimes(2);
+    expect(wake).toHaveBeenCalledOnce();
+    expect(wake.mock.calls[0][0]).toContain("You are now a bot");
+  });
+
+  it("asks again for the bot mark also after a restart past the deadline, and not for ever", async () => {
+    const first = setup();
+    await first.join.run(LINK, ME);
+    await first.join.run("yes", ME);
+    stopBotJoin();
+    await vi.advanceTimersByTimeAsync(700_000);
+    const { node, wake, join } = setup();
+    node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
+    node.identity.devices.mockRejectedValue(new Error("away"));
+    join.resume();
+    await vi.advanceTimersByTimeAsync(290_000);
+    expect(node.identity.devices.mock.calls.length).toBeGreaterThan(2);
+    expect(wake).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await _watchForTests();
+    expect(wake.mock.calls[0][0]).toContain("/ad4m_bot status");
+  });
+
+  it("wakes again until the gateway takes it", async () => {
+    const { node, wake, join } = setup();
+    node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
+    wake.mockResolvedValueOnce(false);
+    await join.run(LINK, ME);
+    await join.run("yes", ME);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(wake).toHaveBeenCalledOnce();
+    expect(saved()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await _watchForTests();
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect(wake.mock.calls[1]).toEqual(wake.mock.calls[0]);
+    expect(saved()).toEqual([]);
+  });
+
+  it("sends a refused wake after a restart, without asking the node", async () => {
+    const first = setup();
+    first.node.identity.joinStatus.mockResolvedValue({ state: "cancelled", keyId: null });
+    first.wake.mockResolvedValue(false);
+    await first.join.run(LINK, ME);
+    await first.join.run("yes", ME);
+    await vi.advanceTimersByTimeAsync(0);
+    stopBotJoin();
+
+    const { wake, connect, join } = setup();
+    join.resume();
+    await _watchForTests();
+    expect(wake.mock.calls).toEqual([first.wake.mock.calls[0]]);
+    expect(connect).not.toHaveBeenCalled();
+    expect(saved()).toEqual([]);
+  });
+});
+
+describe("no", () => {
+  it("counts only from the one who sent the link, also after a restart", async () => {
+    const other = "telegram|2";
+    const first = setup();
+    await first.join.run(LINK, ME);
+    expect(await first.join.run("no", other)).toContain("Only the one who sent the link");
+    expect(await first.join.run("yes", ME)).toContain("R7K Q2M");
+    expect(await first.join.run("no", other)).toContain("Only the one who sent the link");
+    stopBotJoin();
+    const { node, join } = setup();
+    join.resume();
+    expect(await join.run("no", other)).toContain("Only the one who sent the link");
+    expect(first.node.identity.cancelJoin).not.toHaveBeenCalled();
+    expect(node.identity.cancelJoin).not.toHaveBeenCalled();
+    expect(await join.run("no", ME)).toContain("I join nothing");
   });
 });
 

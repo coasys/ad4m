@@ -30,6 +30,9 @@ const CONFIRM_GRACE_S = 300;
 const OFFER_TTL_MS = 300_000;
 const POLL_MS = 2000;
 const CALL_TIMEOUT_MS = 20_000;
+/** The gateway did not take a wake: the first wait before the next try, doubled up to the second. */
+const WAKE_RETRY_MS = 30_000;
+const WAKE_RETRY_MAX_MS = 3_600_000;
 const NAME_MAX = 60;
 
 const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -48,6 +51,7 @@ function decodeBase58(text: string): string {
 export interface Offer {
   /** The offer string alone, without the page it came on. */
   text: string;
+  offerId: string;
   /** The `did:scid` of the person the link is of. */
   did: string;
   /** The identity store that holds the offer. */
@@ -66,7 +70,7 @@ export function readOffer(pasted: string): Offer | null {
     const { scid, store, offerId, s } = JSON.parse(decodeBase58(text.slice(at + OFFER_PREFIX.length)));
     if (![scid, store, offerId, s].every((v) => typeof v === "string" && v)) return null;
     if (!/^[A-Za-z0-9]+$/.test(scid)) return null;
-    return { text: text.slice(at), did: `did:scid:coasys:1:${scid}`, store };
+    return { text: text.slice(at), offerId, did: `did:scid:coasys:1:${scid}`, store };
   } catch {
     return null;
   }
@@ -138,16 +142,29 @@ interface Waiting {
 interface Claim {
   offerId: string;
   did: string;
+  /** Who sent the link, and where: only the same one says no to it. */
+  from: string;
+  /** "" while `asked`. */
   code: string;
   /** When the offer expires (unix seconds). */
   expires: number;
-  state: "waiting" | "joined" | "ended";
+  /** `asked`: the node was asked to claim and has not answered, so the claim may exist. */
+  state: "asked" | "waiting" | "joined" | "ended";
+  /** `no` came while the node knew no claim yet: its late answer is cancelled. */
+  unwanted?: boolean;
+  /** The result, until the gateway has taken the wake with it. */
+  wake?: string;
 }
+
+const now = (): number => Date.now() / 1000;
+const over = (claim: Claim): boolean => now() > claim.expires + CONFIRM_GRACE_S;
 
 // Module state: it survives a plugin reload, as index.ts's does.
 let _waiting: Waiting | null = null;
 let _claim: Claim | null = null;
 let _claiming = false;
+/** Grows with every stop: work that began before the last one commits nothing. */
+let _stops = 0;
 let _watch: Promise<void> = Promise.resolve();
 
 /** @internal The watch of the last claim, for tests. */
@@ -161,13 +178,25 @@ export function _resetBotJoin(): void {
   _watch = Promise.resolve();
 }
 
-/** Ends the watch (the plugin's `stop()`). The saved claim is followed again at the next start. */
+/**
+ * Ends the watch and all work that waits for the node (the plugin's `stop()`). The saved claim is
+ * followed again at the next start.
+ */
 export function stopBotJoin(): void {
+  _stops += 1;
+  _claiming = false;
   _claim = null;
 }
 
 /** The claim that waits, so that a restart of the gateway does not lose it. It holds no secret. */
 const STATE_FILE = "ad4m-bot-claim.json";
+
+const STOPPED =
+  "Stopped. I join nothing with that link, also if somebody confirms it now. Press Cancel in your app too.";
+const UNKNOWN =
+  "My node did not answer, so I do not know whether it took the link. Do not press Add in your app. " +
+  "/ad4m_bot yes asks it again, /ad4m_bot no stops it.";
+const INTERRUPTED = "I was stopped before this was done. Send /ad4m_bot status when I run again.";
 
 const USAGE =
   "/ad4m_bot <link>: take the link that “Add a bot” gives\n" +
@@ -197,22 +226,33 @@ export class BotJoin {
    */
   resume(): void {
     if (_claim) return;
+    const { deps } = this;
     let claim: Claim;
     try {
-      claim = JSON.parse(fs.readFileSync(path.join(this.deps.stateDir(), STATE_FILE), "utf8"));
+      claim = JSON.parse(fs.readFileSync(path.join(deps.stateDir(), STATE_FILE), "utf8"));
     } catch {
       return;
     }
+    if (claim.wake) {
+      _watch = this.deliver((_claim = claim));
+      return;
+    }
+    if (claim.state === "asked") {
+      // Nobody saw its code, so nothing is to be followed; `no` can still cancel it.
+      if (over(claim)) this.save(null);
+      else _claim = claim;
+      return;
+    }
     // The admin credential goes to this machine only. The claim stays saved for a later start.
-    if (!isLoopbackEndpoint(this.deps.executorUrl)) {
-      this.deps.logger.warn("[ad4m-bot] Not following the saved claim: executorUrl is not on loopback");
+    if (!isLoopbackEndpoint(deps.executorUrl)) {
+      deps.logger.warn("[ad4m-bot] Not following the saved claim: executorUrl is not on loopback");
       return;
     }
     try {
-      _watch = this.follow((_claim = claim), this.deps.credential());
+      _watch = this.follow((_claim = claim), deps.credential());
     } catch (e: any) {
       _claim = null;
-      this.deps.logger.warn(`[ad4m-bot] Could not follow the saved claim: ${e?.message ?? e}`);
+      deps.logger.warn(`[ad4m-bot] Could not follow the saved claim: ${e?.message ?? e}`);
     }
   }
 
@@ -223,9 +263,16 @@ export class BotJoin {
     let client: any;
     try {
       if (!word || word === "help") return USAGE;
-      if (word === "no" && (!_claim || _claim.state === "ended")) {
-        _waiting = null;
-        return "Stopped. Nothing was changed.";
+      if (word === "no") {
+        const claim = this.current();
+        const holder = claim ? claim.from : _waiting?.from;
+        if (claim?.state !== "joined" && holder !== undefined && holder !== from) {
+          return "Only the one who sent the link can say no to it, in the same chat.";
+        }
+        if (!claim) {
+          _waiting = null;
+          return "Stopped. Nothing was changed.";
+        }
       }
       const offer = readOffer(word);
       if (!offer && !["yes", "no", "status"].includes(word)) {
@@ -255,9 +302,20 @@ export class BotJoin {
     return withTimeout(promise, CALL_TIMEOUT_MS, what);
   }
 
+  /** The claim that is or may be at the node, or that joined; `null` when there is none. */
+  private current(): Claim | null {
+    if (!_claim || _claim.state === "ended") return null;
+    return _claim.state === "asked" && !_claiming && over(_claim) ? null : _claim;
+  }
+
   /** Says whom the link names. Claims nothing. */
   private async look(client: any, offer: Offer, from: string): Promise<string> {
-    if (_claim?.state === "waiting" || _claiming) {
+    const stops = _stops;
+    const claim = this.current();
+    if (claim?.state === "asked") {
+      return "My node did not answer yet whether it took another link. /ad4m_bot no stops that.";
+    }
+    if (claim?.state === "waiting") {
       return "I wait for the confirmation of another link. /ad4m_bot no stops that.";
     }
     const status: any = await this.call(client.identity.status(), "identity.status");
@@ -268,6 +326,7 @@ export class BotJoin {
     if (status.store?.url && base(status.store.url) !== base(offer.store)) {
       return explainRefusal("offer-store", offer.did);
     }
+    if (_stops !== stops) return INTERRUPTED;
     _waiting = { offer, from, since: Date.now() };
     const name = await this.nameOf(client, offer.did);
     return (
@@ -306,17 +365,38 @@ export class BotJoin {
       _waiting = null;
       return explainRefusal("expired", waiting.offer.did);
     }
+    const stops = _stops;
+    const { offerId, did, text } = waiting.offer;
+    // Kept before the call: the node can take the link and its answer be late or lost.
+    const claim: Claim = { offerId, did, from, code: "", expires: now() + OFFER_TTL_MS / 1000, state: "asked" };
     _claiming = true;
+    _claim = claim;
+    this.save(claim);
     try {
-      const claimed: any = await this.call(
-        client.identity.claimOffer(waiting.offer.text, "OpenClaw bot"),
-        "identity.claimOffer",
-      );
+      let claimed: any;
+      try {
+        claimed = await this.call(client.identity.claimOffer(text, "OpenClaw bot"), "identity.claimOffer");
+      } catch (e: any) {
+        if (_stops !== stops) return INTERRUPTED;
+        if (_claim !== claim) return STOPPED;
+        const message = String(e?.message ?? e);
+        // Only a refusal by the node says that there is no claim.
+        if (/RPC error 4\d\d/.test(message)) {
+          _claim = null;
+          this.save(null);
+          throw e;
+        }
+        this.deps.logger.warn(`[ad4m-bot] ${scrub(message, credential)}`);
+        return UNKNOWN;
+      }
+      if (_stops !== stops) return INTERRUPTED;
+      if (_claim !== claim) return STOPPED;
       _waiting = null;
+      if (claim.unwanted) return await this.cancel(client);
       // The kind is not in the link; the claim's answer says it. A device key would speak as the
       // person themselves.
       if (claimed.kind !== "bot") {
-        await this.call(client.identity.cancelJoin(claimed.offerId), "identity.cancelJoin");
+        await this.cancel(client);
         this.deps.logger.warn(`[ad4m-bot] Refused an offer of kind ${claimed.kind}`);
         return (
           "I refuse this link: it would add me as one of your own devices, and I would speak as you. " +
@@ -324,75 +404,101 @@ export class BotJoin {
         );
       }
       if (claimed.needsAccept) {
-        await this.call(client.identity.acceptJoin(claimed.offerId), "identity.acceptJoin");
+        await this.call(client.identity.acceptJoin(offerId), "identity.acceptJoin");
+        if (_stops !== stops) return INTERRUPTED;
+        if (_claim !== claim) return STOPPED;
       }
-      _claim = {
-        offerId: claimed.offerId,
-        did: claimed.did,
-        code: claimed.matchCode,
-        expires: Number(claimed.expires),
-        state: "waiting",
-      };
-      this.save(_claim);
-      _watch = this.follow(_claim, credential);
-      this.deps.logger.info(`[ad4m-bot] Claimed a bot offer of ${claimed.did}; waiting for the confirmation`);
+      claim.code = claimed.matchCode;
+      claim.expires = Number(claimed.expires);
+      claim.state = "waiting";
+      this.save(claim);
+      _watch = this.follow(claim, credential);
+      this.deps.logger.info(`[ad4m-bot] Claimed a bot offer of ${did}; waiting for the confirmation`);
       return (
-        `My code is ${claimed.matchCode}\n` +
+        `My code is ${claim.code}\n` +
         `Your app shows a code too. Only if it is the same, press Add there. If it is another one, press Cancel: ` +
         `then somebody else took the link.\nI wait and tell you when it is done.`
       );
     } finally {
-      _claiming = false;
+      if (_stops === stops) _claiming = false;
     }
   }
 
   /** Follows `claim` until the person confirms or the offer ends, then wakes the agent. */
   private async follow(claim: Claim, credential: string): Promise<void> {
+    const text = await this.outcome(claim, credential);
+    if (!text || _claim !== claim) return;
+    claim.wake = text;
+    this.save(claim);
+    await this.deliver(claim);
+  }
+
+  /** Wakes the agent with the result of `claim`, again until the gateway takes it. */
+  private async deliver(claim: Claim): Promise<void> {
+    for (let wait = WAKE_RETRY_MS; _claim === claim; wait = Math.min(wait * 2, WAKE_RETRY_MAX_MS)) {
+      const taken = await this.deps.wake(claim.wake!);
+      if (_claim !== claim) return;
+      if (taken) return this.save(null);
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+
+  /** Waits for the end of `claim` and says it in the words of the wake; "" when nobody follows it. */
+  private async outcome(claim: Claim, credential: string): Promise<string> {
     const { deps } = this;
     let client: any;
     let end = "The time for it is over. Ask for a new link of “Add a bot”.";
     try {
       client = deps.connect(deps.executorUrl, credential);
+      let until = claim.expires + CONFIRM_GRACE_S;
+      let confirmed = false;
       // Asks once more after the deadline: the person may have confirmed while the gateway was down.
       for (let late = false; _claim === claim && !late; ) {
-        late = Date.now() / 1000 > claim.expires + CONFIRM_GRACE_S;
-        let join: any;
+        late = now() > until;
         try {
-          join = await this.call(client.identity.joinStatus(claim.offerId), "identity.joinStatus");
+          const join: any = await this.call(client.identity.joinStatus(claim.offerId), "identity.joinStatus");
+          if (_claim !== claim) return "";
+          if (join.state === "spent") {
+            if (!confirmed) {
+              // The offer's deadline no longer counts; the check of the mark gets its own time.
+              confirmed = true;
+              late = false;
+              until = Math.max(until, now() + CONFIRM_GRACE_S);
+              end = "The person confirmed, but my node did not say whether the log lists its key as a bot. /ad4m_bot status asks it again.";
+            }
+            const marked = Boolean(join.keyId) && (await this.hasBotMark(client));
+            if (_claim !== claim) return "";
+            if (marked) {
+              claim.state = "joined";
+              if (deps.markAsBot) await declareBot(client, deps.logger);
+              if (_claim !== claim) return "";
+              deps.logger.info(`[ad4m-bot] Joined ${claim.did} as a bot (${join.keyId})`);
+              return (
+                `You are now a bot of the Coasys ID ${claim.did} (key ${join.keyId}). ` +
+                "Tell your person that it is confirmed and works."
+              );
+            }
+            end = "The person confirmed, but the log does not list this node's key as a bot. Check it before you write anything.";
+            break;
+          }
+          if (!["open", "claimed"].includes(join.state)) {
+            end = `The link ended (${join.state}) without a confirmation.`;
+            break;
+          }
         } catch (e: any) {
           // The store or the node can be away for a moment; the deadline ends the wait.
           deps.logger.warn(`[ad4m-bot] ${scrub(String(e?.message ?? e), credential)}`);
         }
-        if (_claim !== claim) return;
-        if (join?.state === "spent") {
-          if (join.keyId && (await this.hasBotMark(client))) {
-            claim.state = "joined";
-            this.save(null);
-            if (deps.markAsBot) await declareBot(client, deps.logger);
-            deps.logger.info(`[ad4m-bot] Joined ${claim.did} as a bot (${join.keyId})`);
-            await deps.wake(
-              `You are now a bot of the Coasys ID ${claim.did} (key ${join.keyId}). ` +
-                "Tell your person that it is confirmed and works.",
-            );
-            return;
-          }
-          end = "The person confirmed, but the log does not list this node's key as a bot. Check it before you write anything.";
-          break;
-        }
-        if (join && !["open", "claimed"].includes(join.state)) {
-          end = `The link ended (${join.state}) without a confirmation.`;
-          break;
-        }
         if (!late) await new Promise((resolve) => setTimeout(resolve, POLL_MS));
       }
-      if (_claim !== claim) return;
+      if (_claim !== claim) return "";
       claim.state = "ended";
-      this.save(null);
       deps.logger.warn(`[ad4m-bot] Not joined: ${end}`);
-      await deps.wake(`Becoming a bot of ${claim.did} did not work. ${end} Tell your person.`);
+      return `Becoming a bot of ${claim.did} did not work. ${end} Tell your person.`;
     } catch (e: any) {
       claim.state = "ended";
       deps.logger.error(`[ad4m-bot] ${scrub(String(e?.message ?? e), credential)}`);
+      return "";
     } finally {
       client?.close?.();
     }
@@ -408,11 +514,25 @@ export class BotJoin {
     if (claim.state === "joined") {
       return "I am added already. Remove me in the list of your devices, in the app that added me.";
     }
-    await this.call(client.identity.cancelJoin(claim.offerId), "identity.cancelJoin");
-    this.save(null);
-    _claim = null;
-    _waiting = null;
-    return "Stopped. I join nothing with that link, also if somebody confirms it now. Press Cancel in your app too.";
+    const stops = _stops;
+    try {
+      await this.call(client.identity.cancelJoin(claim.offerId), "identity.cancelJoin");
+    } catch (e: any) {
+      // The node may still get to the claim it was asked for.
+      if (claim.state !== "asked" || !/not-found/.test(String(e?.message ?? e))) throw e;
+      claim.unwanted = true;
+      return (
+        "My node has no claim of that link yet, but I do not know whether it is still taking it. " +
+        "Press Cancel in your app, and send /ad4m_bot no again in a minute."
+      );
+    }
+    if (_stops !== stops) return INTERRUPTED;
+    if (_claim === claim) {
+      this.save(null);
+      _claim = null;
+      _waiting = null;
+    }
+    return STOPPED;
   }
 
   private async status(client: any): Promise<string> {
@@ -421,7 +541,9 @@ export class BotJoin {
       const mark = (await this.hasBotMark(client)) ? "as a bot" : "but NOT marked as a bot";
       return `I am in the Coasys ID ${status.did} (key ${status.keyId}), ${mark}.`;
     }
-    if (_claim?.state === "waiting") return `I wait for the confirmation. My code is ${_claim.code}`;
+    const claim = this.current();
+    if (claim?.state === "asked") return UNKNOWN;
+    if (claim?.state === "waiting") return `I wait for the confirmation. My code is ${claim.code}`;
     return "I am nobody's bot.";
   }
 }
