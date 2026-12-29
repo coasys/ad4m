@@ -27,7 +27,7 @@ import { baseUrl, executorDataPath, gracefulShutdown, pollUntil, startExecutor }
 import { deregisterPorts, getFreePorts, registerPorts } from "../helpers/ports.js";
 import { cpuPercent, percentile } from "../helpers/agent-scale.js";
 import { activeCount, parseTopology, readTopology, sampleProcs, type Topology } from "../helpers/svc/topology";
-import { TenantDriver, newCallLog, runLoad } from "../helpers/svc/tenants";
+import { TenantDriver, countOf, newCallLog, runLoad } from "../helpers/svc/tenants";
 import { setupSharedSpaces } from "../helpers/svc/shared";
 import { startSweepHost, writePoint, type SweepHost } from "../helpers/svc/sweep";
 
@@ -201,9 +201,14 @@ describe("Svc sweep: remote peer over Holochain", function () {
       if (peer) {
         let hostWritten = LINKS;
         for (const d of active) hostWritten += d.written.get(space(d).uuid) ?? 0;
-        // One read of the whole room: at 275k-395k links it took longer than the default 30 s call
-        // timeout, so it gets the test's timeout and is not repeated more often than every 10 s.
-        const remoteHeld = async () => (await peer.get(new LinkQuery({}), { timeoutMs: TIMEOUT_MS })).length - remoteWrites;
+        // The executor counts the link expressions of the room. The store writes one reifier
+        // (`rdf:reifies`) per link expression, keyed by author, source, predicate, target and time,
+        // so the count is of link expressions, not of distinct triples. Reading the whole room
+        // instead fails at 240k links or more (a reply of 100 MB or more closes the socket, and a
+        // scan passes the 30 s deadline). The remote node's own writes are subtracted. The poll
+        // runs every 10 s.
+        const remoteHeld = async () =>
+          countOf(await peer.querySparql("SELECT (COUNT(*) AS ?n) WHERE { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t }", { timeoutMs: TIMEOUT_MS })) - remoteWrites;
         await pollUntil(async () => (await remoteHeld()) >= hostWritten, { timeoutMs: TIMEOUT_MS, intervalMs: 10_000, label: "the remote node holds every host link" }).catch(() => {});
         body.hostToRemote = { hostWritten, remoteHeld: await remoteHeld() };
       }
