@@ -26,6 +26,10 @@ const { scid, did, events, master } = createLog(entropy); // event 0, no devices
 const { signedOffer, offerString } = openNodeOffer(master, events, storeUrl, nowSeconds);
 const checked = checkClaim(signedOffer, claimView);   // { matchCode, deviceKey, encKey, canKeepMaster, hint? }
 const add = signAdd(master, events, signedOffer, claimView);
+// A bot of the person, the same three steps. Its key joins the log with the bot mark, whatever its claim says:
+const bot = openBotOffer(master, events, storeUrl, nowSeconds); // { signedOffer, offerString, offerLink }: give the link to the bot
+const { matchCode } = checkBotClaim(bot.signedOffer, claimView); // add it only when the bot shows the same code
+const addBot = signBotAdd(master, events, bot.signedOffer, claimView);
 const { statement, sig } = signWebLogin(master, unsignedStatement); // client.kind "web" only
 ```
 
@@ -233,7 +237,7 @@ still checks: it shows the log up to `info.time`, and cannot show that the log g
 
 See `pkg/identity.d.ts`: `newMaster`, `masterWords`, `masterEntropyFromWords`, `createLog`,
 `currentMaster`, `openNodeOffer`, `signStoreRequest` (the `X-Coasys-Request` header value for the store, signed by the
-master at the log's head), `checkClaim`, `signAdd`, `signWebLogin`, `DeviceLink`, `deviceStringKind`, `signRevoke`, the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `listDevices`, `WordsRotation`, `settleRotation`, `sendMaster`, `keyLogFile`, `verifyKeyLogFile`, `KelChain` / `KelHandle` (replay
+master at the log's head), `checkClaim`, `signAdd`, `openBotOffer`, `checkBotClaim`, `signBotAdd`, `signWebLogin`, `DeviceLink`, `deviceStringKind`, `signRevoke`, the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `listDevices`, `WordsRotation`, `settleRotation`, `sendMaster`, `keyLogFile`, `verifyKeyLogFile`, `KelChain` / `KelHandle` (replay
 and read a log), `ed25519Multikey`. A failure throws `{ code, reason, detail }`. A signing step
 throws `NotMaster` unless `master` is the log's current master key at its head.
 

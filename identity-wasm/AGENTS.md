@@ -36,7 +36,7 @@ record, the rotation and the key log file against a real store and the client li
 - `DeviceLink` never answers the match code: the page asks the person to type the code the
   computer shows. One `approve` per link. An app's code
   opens a link only when the page says `expects: "device"`, after it asked the person about an app. `checkClaim` and `signAdd` take a host's `node` offer
-  only, so no path adds a scanned browser without the typed code.
+  only, `checkBotClaim` and `signBotAdd` a `bot` offer only, so no path adds a scanned browser without the typed code.
 - A `CodeChain` belongs to one device string and stays in memory: its `commit` is in the QR code,
   and each claim reveals the next step, so nobody can search for a match code
   (`ad4m-identity-core/src/link.rs`). Never log or store it.

@@ -364,8 +364,18 @@ impl Phone {
 
     /// `hostJoin`: the site's node offer, claimed by a host that runs the client library.
     async fn join_host(&mut self, seed: u8) -> (String, ViaExecutor<ViaStore>) {
+        self.join(seed, false).await
+    }
+
+    /// [`Phone::join_host`], or with `bot` the page's bot offer, claimed the same way.
+    async fn join(&mut self, seed: u8, bot: bool) -> (String, ViaExecutor<ViaStore>) {
         let router = self.browser.router.clone();
-        let opened = holder::open_offer(
+        let open = if bot {
+            holder::open_bot_offer
+        } else {
+            holder::open_offer
+        };
+        let opened = open(
             &self.master,
             &self.events().await,
             STORE_URL,
@@ -391,13 +401,13 @@ impl Phone {
             .find(|l| l["offer"]["offer"]["offerId"] == claimed["offerId"])
             .unwrap();
         let view = serde_json::from_value(ours["state"]["claim"].clone()).unwrap();
-        let add = holder::sign_add(
-            &self.master,
-            &self.events().await,
-            &opened.signed_offer,
-            &view,
-        )
-        .unwrap();
+        let sign = if bot {
+            holder::sign_bot_add
+        } else {
+            holder::sign_add
+        };
+        let events = self.events().await;
+        let add = sign(&self.master, &events, &opened.signed_offer, &view).unwrap();
         self.publish(&add).await;
         let host = app(&router, seed, Some(&self.browser.scid));
         let id = host.status().await.unwrap().key_id.unwrap();
@@ -544,6 +554,40 @@ async fn an_app_is_listed_by_name_and_is_no_host() {
     let browser = phone.link(&computer).await;
     let refused = phone.build(&[app(&browser)]).await;
     assert_eq!(refused.err().unwrap().reason, "NotAnApp");
+}
+
+/// A bot is in the list as the desktop app lists one: by name, no host, and it reads nothing. Its
+/// key takes no other entry, and no other key takes a bot's.
+#[tokio::test]
+async fn a_bot_is_listed_by_name_and_takes_no_other_entry() {
+    let (router, _dir) = store();
+    let mut phone = Phone::created(&router, 71).await;
+    let (host, _) = phone.join_host(72).await;
+    let (id, _) = phone.join(73, true).await;
+    let bot = |key_id: &str| SiteChange::Bot {
+        key_id: key_id.to_string(),
+        name: "Data".into(),
+    };
+    phone.save(&[bot(&id)]).await;
+    let listed = phone.list().await.unwrap().unwrap();
+    let entry = &listed.record.devices[&id];
+    assert_eq!((entry.kind, entry.runs_executor), (DeviceKind::Bot, false));
+    assert_eq!((entry.name.as_str(), &entry.address), ("Data", &None));
+    assert!(listed.hosts.is_empty() && !listed.unlisted.contains(&id));
+
+    let reason = |refused: Result<_, Failure>| refused.err().map(|f| f.reason);
+    assert_eq!(
+        reason(phone.build(&[bot(&host)]).await.map(drop)).as_deref(),
+        Some("NotABot")
+    );
+    let app = SiteChange::App {
+        key_id: id,
+        name: "A computer".into(),
+    };
+    assert_eq!(
+        reason(phone.build(&[app]).await.map(drop)).as_deref(),
+        Some("NotListed")
+    );
 }
 
 /// The record as the client library's recovery path opens it.

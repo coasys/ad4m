@@ -237,6 +237,73 @@ fn the_hosts_claim_is_checked_and_its_add_joins_the_log() {
     assert!(!chain.state().is_bot(&key_id));
 }
 
+/// The kind of an offer is the holder's: a claim, whatever it asks for, adds a bot offer's key with
+/// the bot mark, and the steps for a host take no bot offer, nor the other way round.
+#[test]
+fn a_bot_offer_adds_a_bot_key_and_never_a_device() {
+    let (seed, events) = identity();
+    let opened =
+        holder::open_bot_offer(&seed, &events, "https://s.example", NOW, &mut OsRng).unwrap();
+    let chain = fold_json(&events).unwrap();
+    assert_eq!(
+        link::verify_offer(&opened.signed_offer, &chain, NOW),
+        Ok(())
+    );
+    assert_eq!(opened.signed_offer.offer.kind, OfferKind::Bot);
+    assert_eq!(
+        OfferString::parse_link(&opened.offer_link),
+        OfferString::parse(&opened.offer_string)
+    );
+    let device = SigningKey::from_bytes(&[44; 32]);
+    let string = OfferString::parse(&opened.offer_string).unwrap();
+    let greedy = link::make_claim(
+        &string.scid,
+        &string.offer_id,
+        *link::decode_secret(&string.s).unwrap(),
+        &device,
+        x25519_multikey_of(&X25519Secret::random_from_rng(OsRng)),
+        true,
+        Some("A computer".into()),
+    )
+    .unwrap();
+    let view = link::claim_view(&greedy, NOW);
+    let reason = |f: holder::Failure| f.reason;
+    assert_eq!(
+        holder::check_claim(&opened.signed_offer, &view).map_err(reason),
+        Err("NotAHostOffer".into())
+    );
+    assert_eq!(
+        holder::sign_add(&seed, &events, &opened.signed_offer, &view)
+            .unwrap_err()
+            .reason,
+        "NotAHostOffer"
+    );
+    let checked = holder::check_bot_claim(&opened.signed_offer, &view).unwrap();
+    assert_eq!(checked.device_key, device.key());
+    let add = holder::sign_bot_add(&seed, &events, &opened.signed_offer, &view).unwrap();
+    assert_eq!(
+        link::check_add(&opened.signed_offer, &view, chain.state(), &add, NOW),
+        Ok(())
+    );
+    let mut grown = events.clone();
+    grown.push(serde_json::to_value(&add).unwrap());
+    let grown = fold_json(&grown).unwrap();
+    assert!(grown.state().is_bot(&device.key()));
+
+    let host = holder::open_offer(&seed, &events, "https://s.example", NOW, &mut OsRng).unwrap();
+    let view = claim_of(&host, &device);
+    assert_eq!(
+        holder::check_bot_claim(&host.signed_offer, &view).map_err(reason),
+        Err("NotABotOffer".into())
+    );
+    assert_eq!(
+        holder::sign_bot_add(&seed, &events, &host.signed_offer, &view)
+            .unwrap_err()
+            .reason,
+        "NotABotOffer"
+    );
+}
+
 #[test]
 fn a_claim_the_device_did_not_cosign_is_refused() {
     let (seed, events) = identity();

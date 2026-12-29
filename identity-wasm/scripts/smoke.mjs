@@ -40,6 +40,11 @@ const opened = identity.openNodeOffer(held, created.events, "https://store.examp
 assert.equal(opened.signedOffer.offer.kind, "node");
 assert.ok(opened.offerString.length > 0);
 
+const bot = identity.openBotOffer(held, created.events, "https://store.example", 1_800_000_000);
+assert.equal(bot.signedOffer.offer.kind, "bot");
+assert.ok(bot.offerLink.endsWith(`#${bot.offerString}`));
+assert.throws(() => identity.checkBotClaim(opened.signedOffer, {}));
+
 const statement = {
   v: 1, purpose: "login", scid: created.did, key: master.publicKeyMultibase,
   executor: "did:key:z6MkExecutor", audience: "https://host.example", challenge: "c-1",
