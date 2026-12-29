@@ -111,6 +111,10 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
   const [hostSession, setHostSession] = useState<HostSession>(null);
   const [hostData, setHostData] = useState<any>(null);
   const [regStep, setRegStep] = useState<RegStep>("credentials");
+  // Whether a verification mail went out since the verify step opened: a
+  // stale check opens the form without sending, so "sent" is said only after
+  // a send succeeded (register, or Resend).
+  const [codeSent, setCodeSent] = useState(false);
   const [hostReg, setHostReg] = useState({
     indexUrl: "https://hosting.ad4m.dev",
     email: "",
@@ -321,6 +325,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
         ) {
           console.log("Fresh email check required, prompting verification");
           setRegStep("verify");
+          setCodeSent(false);
           setHostRegStatus({
             type: "info",
             message:
@@ -409,6 +414,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
             "Registration successful! Check your email for a verification code.",
         });
         setRegStep("verify");
+        setCodeSent(true);
       } else {
         setHostRegStatus({
           type: "error",
@@ -504,6 +510,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
       );
       const data = await res.json();
       if (res.ok) {
+        setCodeSent(true);
         setHostRegStatus({
           type: "success",
           message: "Verification code resent. Check your email.",
@@ -568,6 +575,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
           }
         } else if (result === "unverified") {
           setRegStep("verify");
+          setCodeSent(false);
           setHostRegStatus({
             type: "info",
             message:
@@ -914,6 +922,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
           } else if (result === "unverified") {
             setHostSession(session);
             setRegStep("verify");
+            setCodeSent(false);
           } else if (result === "unavailable") {
             // Network/transient failure — keep session, let user retry
             setHostSession(session);
@@ -1288,9 +1297,19 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                   </j-text>
                   <j-box mt="200">
                     <j-text size="400" color="ui-500">
-                      Check your inbox or spam folder for the verification email and paste the
-                      code in the <strong>Host Index Registration</strong> section below to
-                      activate your wallet.
+                      {codeSent ? (
+                        <>
+                          Check your inbox or spam folder for the verification email and paste the
+                          code in the <strong>Host Index Registration</strong> section below to
+                          activate your wallet.
+                        </>
+                      ) : (
+                        <>
+                          Press <strong>Resend</strong> in the <strong>Host Index Registration</strong>{" "}
+                          section below to send yourself a verification code, then paste it there to
+                          activate your wallet.
+                        </>
+                      )}
                     </j-text>
                   </j-box>
                 </div>
@@ -1957,8 +1976,19 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                       style={{ background: "#e7f3ff", borderRadius: "8px" }}
                     >
                       <j-text size="400">
-                        Verification code sent to{" "}
-                        <strong>{hostReg.email}</strong>
+                        {codeSent ? (
+                          <>
+                            Verification code sent to{" "}
+                            <strong>{hostReg.email}</strong>
+                          </>
+                        ) : (
+                          <>
+                            No code sent yet — press{" "}
+                            <strong>Resend</strong> to mail one to{" "}
+                            <strong>{hostReg.email}</strong>, then paste it
+                            below.
+                          </>
+                        )}
                       </j-text>
                     </j-box>
                     <j-box mb="300">
