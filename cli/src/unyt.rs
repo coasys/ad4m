@@ -1107,7 +1107,7 @@ async fn proof_for_key<P, PF, R, RF>(
 ) -> Result<Value>
 where
     P: FnMut(Value) -> PF,
-    PF: Future<Output = Result<Value>>,
+    PF: Future<Output = Result<PowOutcome>>,
     R: FnMut() -> RF,
     RF: Future<Output = Result<String>>,
 {
@@ -1195,7 +1195,9 @@ fn pow_refusal(e: anyhow::Error) -> anyhow::Error {
 /// `request-membrane-proof` with the proof of work the index may demand. A
 /// `pow_required`, `pow_expired` or `pow_unknown_challenge` refusal fetches a
 /// challenge and lets `pow` solve it — at most two challenges in all, so a
-/// puzzle that keeps dying cannot loop. A `pow_busy` refusal sends the same
+/// puzzle that keeps dying cannot loop. A solve that reports its challenge
+/// expired sends the next request bare, so its refusal takes the next of the
+/// two challenges. A `pow_busy` refusal sends the same
 /// proof again after `Retry-After`, bounded. An `email_check_required` refusal
 /// runs the fresh check (a code mailed and confirmed) and resends, bounded.
 /// Every other refusal names its code.
@@ -1209,7 +1211,7 @@ async fn request_provision<P, PF, R, RF>(
 ) -> Result<Value>
 where
     P: FnMut(Value) -> PF,
-    PF: Future<Output = Result<Value>>,
+    PF: Future<Output = Result<PowOutcome>>,
     R: FnMut() -> RF,
     RF: Future<Output = Result<String>>,
 {
@@ -1255,7 +1257,19 @@ where
                                 progress(
                                     "The index requires a proof of work for this agent key; the executor solves it now.",
                                 );
-                                Some(pow(challenge).await?)
+                                match pow(challenge).await? {
+                                    PowOutcome::Solved(proof) => Some(proof),
+                                    // The deadline landed while the executor
+                                    // hashed: nothing to send — the bare
+                                    // request's refusal takes the next
+                                    // challenge.
+                                    PowOutcome::Expired => {
+                                        progress(
+                                            "The pow challenge expired before the executor finished solving it; the join asks the index for a fresh one.",
+                                        );
+                                        None
+                                    }
+                                }
                             }
                             // The index no longer asks for a proof: an earlier
                             // one already stands for this key — resend bare.
@@ -1378,7 +1392,7 @@ where
     J: FnOnce(Value) -> JF,
     JF: Future<Output = Result<Value>>,
     P: FnMut(Value) -> PF,
-    PF: Future<Output = Result<Value>>,
+    PF: Future<Output = Result<PowOutcome>>,
     R: FnMut() -> RF,
     RF: Future<Output = Result<String>>,
 {
@@ -1585,6 +1599,17 @@ async fn executor_pow_start(ws: &WsRpcClient, challenge: Value) -> Result<Value>
         })
 }
 
+/// How a solve of the index's challenge ended: the run's proof, or a solve
+/// that crossed the challenge's deadline. The expiry is typed, not an error,
+/// so the join's challenge-fetch can take a fresh one instead of dying on it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum PowOutcome {
+    /// The `{challenge, nonces}` proof body for `request-membrane-proof`.
+    Solved(Value),
+    /// The run's status went `expired`: the deadline landed before it solved.
+    Expired,
+}
+
 /// The join's `pow`: run the executor's solve of `challenge` to its proof. A
 /// run already going or solved for this same challenge is used as it stands; a
 /// running one for another challenge is an error, not a second run.
@@ -1592,7 +1617,7 @@ pub(crate) async fn executor_pow_solve(
     ws: &WsRpcClient,
     challenge: &Value,
     progress: &(dyn Fn(&str) + Send + Sync),
-) -> Result<Value> {
+) -> Result<PowOutcome> {
     executor_pow_solve_with(
         || executor_pow_status(ws),
         |c| executor_pow_start(ws, c),
@@ -1608,7 +1633,7 @@ async fn executor_pow_solve_with<St, StF, P, PF>(
     start: P,
     challenge: &Value,
     progress: &(dyn Fn(&str) + Send + Sync),
-) -> Result<Value>
+) -> Result<PowOutcome>
 where
     St: Fn() -> StF,
     StF: Future<Output = Result<Value>>,
@@ -1664,6 +1689,7 @@ where
                     .get("proof")
                     .filter(|p| !p.is_null())
                     .cloned()
+                    .map(PowOutcome::Solved)
                     .ok_or_else(|| anyhow!("the executor's pow run solved without a proof"));
             }
             Some("running") if run_for(&status) => {
@@ -1693,9 +1719,9 @@ where
                 )
             }
             Some("cancelled") => bail!("the executor's proof-of-work run was cancelled"),
-            Some("expired") => {
-                bail!("the pow challenge expired before the executor finished solving it")
-            }
+            // The deadline landed while the executor hashed: no proof left to
+            // send, but a fresh challenge is a normal answer, not a dead join.
+            Some("expired") => return Ok(PowOutcome::Expired),
             Some("failed") => bail!(
                 "the executor's proof-of-work run failed: {}",
                 status
@@ -4073,7 +4099,7 @@ mod tests {
     // ── The proof of work in the join ─────────────────────────────────────
 
     /// A `pow` callback for joins that must not solve — calling it fails the join.
-    fn pow_must_not_run() -> impl FnMut(Value) -> std::future::Ready<Result<Value>> {
+    fn pow_must_not_run() -> impl FnMut(Value) -> std::future::Ready<Result<PowOutcome>> {
         |_| std::future::ready(Err(anyhow!("the pow solver must not run")))
     }
 
@@ -4081,11 +4107,13 @@ mod tests {
     /// `{challenge: <id>, nonces: [7, 8]}`.
     fn recording_pow(
         asked: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
-    ) -> impl FnMut(Value) -> std::future::Ready<Result<Value>> {
+    ) -> impl FnMut(Value) -> std::future::Ready<Result<PowOutcome>> {
         move |challenge: Value| {
             asked.lock().unwrap().push(challenge.clone());
             let id = challenge["challenge"].clone();
-            std::future::ready(Ok(json!({ "challenge": id, "nonces": [7, 8] })))
+            std::future::ready(Ok(PowOutcome::Solved(
+                json!({ "challenge": id, "nonces": [7, 8] }),
+            )))
         }
     }
 
@@ -4140,6 +4168,14 @@ mod tests {
         status["solutionsFound"] = json!(2);
         status["proof"] = json!({ "challenge": id, "nonces": [7, 8] });
         status
+    }
+
+    /// The proof a `PowOutcome` is expected to carry: `Expired` is a test bug here.
+    fn solved(outcome: PowOutcome) -> Value {
+        match outcome {
+            PowOutcome::Solved(proof) => proof,
+            PowOutcome::Expired => panic!("expected a solved proof, got Expired"),
+        }
     }
 
     /// `executor_pow_solve_with`'s status call: pops one canned answer per call —
@@ -4441,6 +4477,86 @@ mod tests {
         ch2.assert_async().await;
         expired.assert_async().await;
         ok.assert_async().await;
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0]["challenge"], "ch-1");
+        assert_eq!(asked[1]["challenge"], "ch-2");
+    }
+
+    /// The executor can end a run `expired` without a proof: the deadline
+    /// crossed while it hashed. That is no dead join — the next bare request
+    /// is refused and its refusal takes the second of the two challenges.
+    #[tokio::test]
+    async fn a_solve_that_expires_buys_the_fresh_challenge() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        // The bare request before the first solve and the bare resend the
+        // expiry leaves are both refused.
+        let bare = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkMe" })))
+            .with_status(403)
+            .with_body(r#"{"error":"A proof of work is required.","code":"pow_required"}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let ch1 = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-1"))
+            .expect(1)
+            .create_async()
+            .await;
+        let ch2 = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_body(required_pow_challenge(&s, "uhCAkMe", "ch-2"))
+            .expect(1)
+            .create_async()
+            .await;
+        let with_pow = server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "pow": { "challenge": "ch-2", "nonces": [7, 8] }
+            })))
+            .with_body(provision().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &s).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked2 = asked.clone();
+        join_with(
+            &path,
+            || async { Ok("uhCAkMe".to_string()) },
+            |p| async move {
+                assert_eq!(p, provision());
+                Ok(json!({"installed": true}))
+            },
+            // ch-1's deadline lands mid-solve; ch-2 solves.
+            move |challenge: Value| {
+                asked2.lock().unwrap().push(challenge.clone());
+                let id = challenge["challenge"].clone();
+                std::future::ready(Ok(if id == "ch-1" {
+                    PowOutcome::Expired
+                } else {
+                    PowOutcome::Solved(json!({ "challenge": id, "nonces": [7, 8] }))
+                }))
+            },
+            code_must_not_run(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        bare.assert_async().await;
+        ch1.assert_async().await;
+        ch2.assert_async().await;
+        with_pow.assert_async().await;
         let asked = asked.lock().unwrap();
         assert_eq!(asked.len(), 2);
         assert_eq!(asked[0]["challenge"], "ch-1");
@@ -4754,31 +4870,35 @@ mod tests {
 
     #[tokio::test]
     async fn a_solved_run_for_this_challenge_gives_its_proof() {
-        let proof = executor_pow_solve_with(
-            canned_statuses(vec![Ok(pow_solved_status("ch-1"))]),
-            |_| std::future::ready(Err(anyhow!("unytPowStart must not run"))),
-            &challenge_json("ch-1"),
-            &|_| {},
-        )
-        .await
-        .unwrap();
+        let proof = solved(
+            executor_pow_solve_with(
+                canned_statuses(vec![Ok(pow_solved_status("ch-1"))]),
+                |_| std::future::ready(Err(anyhow!("unytPowStart must not run"))),
+                &challenge_json("ch-1"),
+                &|_| {},
+            )
+            .await
+            .unwrap(),
+        );
         assert_eq!(proof, json!({ "challenge": "ch-1", "nonces": [7, 8] }));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_run_for_this_challenge_is_polled_to_its_proof() {
         let progress = std::sync::Mutex::new(Vec::<String>::new());
-        let proof = executor_pow_solve_with(
-            canned_statuses(vec![
-                Ok(pow_run_status("ch-1", "running")),
-                Ok(pow_solved_status("ch-1")),
-            ]),
-            |_| std::future::ready(Err(anyhow!("unytPowStart must not run"))),
-            &challenge_json("ch-1"),
-            &|m| progress.lock().unwrap().push(m.to_string()),
-        )
-        .await
-        .unwrap();
+        let proof = solved(
+            executor_pow_solve_with(
+                canned_statuses(vec![
+                    Ok(pow_run_status("ch-1", "running")),
+                    Ok(pow_solved_status("ch-1")),
+                ]),
+                |_| std::future::ready(Err(anyhow!("unytPowStart must not run"))),
+                &challenge_json("ch-1"),
+                &|m| progress.lock().unwrap().push(m.to_string()),
+            )
+            .await
+            .unwrap(),
+        );
         assert_eq!(proof["nonces"], json!([7, 8]));
         // The wait line names the commands that watch or stop the run.
         let progress = progress.into_inner().unwrap();
@@ -4796,17 +4916,19 @@ mod tests {
     async fn no_run_starts_a_solve_of_this_challenge() {
         let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let started2 = started.clone();
-        let proof = executor_pow_solve_with(
-            canned_statuses(vec![Ok(Value::Null), Ok(pow_solved_status("ch-1"))]),
-            move |c: Value| {
-                started2.lock().unwrap().push(c);
-                std::future::ready(Ok(pow_run_status("ch-1", "running")))
-            },
-            &challenge_json("ch-1"),
-            &|_| {},
-        )
-        .await
-        .unwrap();
+        let proof = solved(
+            executor_pow_solve_with(
+                canned_statuses(vec![Ok(Value::Null), Ok(pow_solved_status("ch-1"))]),
+                move |c: Value| {
+                    started2.lock().unwrap().push(c);
+                    std::future::ready(Ok(pow_run_status("ch-1", "running")))
+                },
+                &challenge_json("ch-1"),
+                &|_| {},
+            )
+            .await
+            .unwrap(),
+        );
         assert_eq!(proof["challenge"], "ch-1");
         assert_eq!(
             started.lock().unwrap().as_slice(),
@@ -4831,24 +4953,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_start_conflict_adopts_the_run_that_appeared() {
-        let proof = executor_pow_solve_with(
-            canned_statuses(vec![
-                Ok(Value::Null),
-                Ok(pow_run_status("ch-1", "running")),
-                Ok(pow_solved_status("ch-1")),
-            ]),
-            |_| {
-                std::future::ready(Err(anyhow::Error::new(ad4m_client::ws_rpc::RpcCallError {
-                    code: 409,
-                    message: "a pow run is already in progress".into(),
-                    data: None,
-                })))
-            },
-            &challenge_json("ch-1"),
-            &|_| {},
-        )
-        .await
-        .unwrap();
+        let proof = solved(
+            executor_pow_solve_with(
+                canned_statuses(vec![
+                    Ok(Value::Null),
+                    Ok(pow_run_status("ch-1", "running")),
+                    Ok(pow_solved_status("ch-1")),
+                ]),
+                |_| {
+                    std::future::ready(Err(anyhow::Error::new(ad4m_client::ws_rpc::RpcCallError {
+                        code: 409,
+                        message: "a pow run is already in progress".into(),
+                        data: None,
+                    })))
+                },
+                &challenge_json("ch-1"),
+                &|_| {},
+            )
+            .await
+            .unwrap(),
+        );
         assert_eq!(proof["challenge"], "ch-1");
     }
 
@@ -4879,7 +5003,6 @@ mod tests {
     async fn a_terminal_run_stops_the_join() {
         for (state, needle) in [
             ("cancelled", "cancelled"),
-            ("expired", "expired"),
             ("failed", "proof-of-work run failed"),
         ] {
             let err = executor_pow_solve_with(
@@ -4893,6 +5016,26 @@ mod tests {
             .to_string();
             assert!(err.contains(needle), "{state}: {err}");
         }
+    }
+
+    /// A run that crossed the challenge's deadline is no error to the join:
+    /// the outcome reports it so the request's next refusal buys a fresh one.
+    /// (A run already expired when first read is terminal — a start replaces
+    /// it; the deadline matters when it lands mid-solve.)
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_run_reports_expired_for_a_fresh_challenge() {
+        let outcome = executor_pow_solve_with(
+            canned_statuses(vec![
+                Ok(pow_run_status("ch-1", "running")),
+                Ok(pow_run_status("ch-1", "expired")),
+            ]),
+            |_| std::future::ready(Err(anyhow!("unytPowStart must not run"))),
+            &challenge_json("ch-1"),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, PowOutcome::Expired);
     }
 
     #[tokio::test]
