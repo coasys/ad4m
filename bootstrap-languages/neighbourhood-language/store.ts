@@ -49,7 +49,7 @@ async function readStored(http: Http, gateway: string, key: string): Promise<any
  * return the expression the gateway holds under it afterwards.
  *
  * A key that already exists counts as stored only when the expression there
- * holds the same data. Both data are the signer's (it sorts the keys), so
+ * holds the same data by the same author. Both data are the signer's (it sorts the keys), so
  * their JSON compares exactly. The signature and time are those of the first
  * publish, so they are not compared. Every other failure, and a key that
  * holds something else, throws.
@@ -70,6 +70,10 @@ export async function storeNeighbourhood(http: Http, gateway: string, key: strin
     const stored = await readStored(http, gateway, key);
     if (JSON.stringify(stored?.data) !== JSON.stringify(expression.data)) {
         throw new Error(`Storing neighbourhood ${key} failed: the gateway holds another value under that key`);
+    }
+    // A retry has the same author: the same neighbourhood stored by another agent is not this publish.
+    if (stored.author !== expression.author) {
+        throw new Error(`Storing neighbourhood ${key} failed: another agent published it`);
     }
     return stored;
 }

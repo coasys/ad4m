@@ -74,6 +74,12 @@ describe("storeNeighbourhood", () => {
         assert.deepEqual(await storeNeighbourhood(http, GATEWAY, KEY, sign(withLink, "t2")), first);
     });
 
+    it("fails on a 400 Key already exists when another agent stored the same neighbourhood", async () => {
+        const { http, store } = fakeGateway();
+        store.set(KEY, JSON.stringify({ ...sign(neighbourhood, "t1"), author: "did:key:b" }));
+        await assert.rejects(() => storeNeighbourhood(http, GATEWAY, KEY, sign(neighbourhood, "t2")), /another agent/);
+    });
+
     it("fails on a 400 Key already exists when the stored value is another neighbourhood", async () => {
         const { http, store } = fakeGateway();
         store.set(KEY, JSON.stringify(sign({ linkLanguage: "Qmother" }, "t1")));
