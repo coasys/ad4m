@@ -1046,9 +1046,25 @@ async fn unyt_pow_start(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     let agent_key = crate::unyt_service::get_or_create_agent_key()
         .await
         .map_err(unyt_err)?;
-    let status = crate::unyt_pow::solvers()
-        .start(&agent_key, body.challenge)
-        .map_err(pow_err)?;
+    // `start` can wait, bounded, for the run it replaces to drain its workers:
+    // it runs on the blocking pool, not an async worker (like the other
+    // blocking RPCs — see get_perspective_or_404). Its admission re-reads the
+    // stored key under the registry lock directly before the run lands: a
+    // start that waited out a wallet reset is refused instead of hashing for
+    // a key the wallet no longer has. A reset landing after the admission is
+    // caught by the reset's own `cancel`.
+    let status = crate::rt::spawn_blocking(move || {
+        crate::unyt_pow::solvers().start(&agent_key, body.challenge, |current| {
+            crate::db_backend::db_backend()
+                .get_setting("unyt_agent_key")
+                .unwrap_or(None)
+                .as_deref()
+                == Some(current)
+        })
+    })
+    .await
+    .map_err(|e| WsRpcError::internal(format!("pow start task failed: {e}")))?
+    .map_err(pow_err)?;
     Ok(serde_json::to_value(status)?)
 }
 

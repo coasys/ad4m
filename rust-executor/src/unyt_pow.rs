@@ -26,7 +26,10 @@
 //! `POW_MEMORY_BUDGET_KIB` (one run holds at most 1 GiB of worker buffers).
 //! [`solvers`] holds one run per agent key: a second
 //! start while one runs is refused, and `cancel` drops every worker at its next
-//! nonce.
+//! nonce. A start runs its `admission` check under the registry lock just
+//! before the run lands: `runtime.unytPowStart` re-reads the stored Unyt agent
+//! key there, so a start that waited out a wallet reset is refused instead of
+//! hashing for a key the wallet no longer has.
 
 use argon2::{Algorithm, Argon2, Version};
 use chrono::{DateTime, Utc};
@@ -600,26 +603,37 @@ pub fn solvers() -> &'static PowSolvers {
 
 impl PowSolvers {
     /// `start` with the thread count `worker_threads` gives for this machine.
+    ///
+    /// `admission` runs under the registry lock just before the run is
+    /// inserted — after any wait for the run being replaced to drain its
+    /// workers — and `false` refuses the start. `runtime.unytPowStart` passes
+    /// a re-read of the stored Unyt agent key: a start left pending across a
+    /// wallet reset sees the key changed and is refused, instead of hashing
+    /// for a key the wallet no longer has. A run admitted before the reset's
+    /// write is caught by the reset's own `cancel`.
     pub fn start(
         &self,
         agent_key: &str,
         challenge: UnytPowChallenge,
+        admission: impl FnOnce(&str) -> bool,
     ) -> Result<UnytPowStatus, UnytPowError> {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
         let threads = worker_threads(cpus, challenge.memory_kib);
-        self.start_with_threads(agent_key, challenge, threads)
+        self.start_with_threads(agent_key, challenge, threads, admission)
     }
 
     /// Start a run for `agent_key` on `threads` workers. Refuses a malformed,
-    /// over-limit or expired challenge, one not made for `agent_key`, and a
-    /// second run while one is already running.
-    fn start_with_threads(
+    /// over-limit or expired challenge, one not made for `agent_key`, a second
+    /// run while one is already running, and a start `admission` refuses (the
+    /// check runs under the registry lock directly before the insert).
+    pub(crate) fn start_with_threads(
         &self,
         agent_key: &str,
         challenge: UnytPowChallenge,
         threads: usize,
+        admission: impl FnOnce(&str) -> bool,
     ) -> Result<UnytPowStatus, UnytPowError> {
         check_challenge(&challenge)?;
         if challenge.agent_key != agent_key {
@@ -689,6 +703,14 @@ impl PowSolvers {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            }
+            // The wait above dropped the lock: the wallet this run is for may
+            // be gone. The caller's binding is checked again under the same
+            // lock that inserts.
+            if !admission(agent_key) {
+                return Err(UnytPowError::Conflict(format!(
+                    "the Unyt agent key changed while a pow start for {agent_key} was waiting"
+                )));
             }
             runs.insert(agent_key.to_string(), run.clone());
         }
@@ -838,7 +860,7 @@ mod tests {
     #[test]
     fn solve_finds_the_reference_nonces() {
         solvers()
-            .start_with_threads("uhCAkAgentB", challenge(), 1)
+            .start_with_threads("uhCAkAgentB", challenge(), 1, |_| true)
             .unwrap();
         let status = wait_done("uhCAkAgentB");
         assert_eq!(status.state, UnytPowState::Solved, "{status:?}");
@@ -861,7 +883,7 @@ mod tests {
         c.solutions = 3;
         let salt = pow_salt(&c.challenge, &c.subject, &c.agent_key);
         solvers()
-            .start_with_threads("uhCAkKeyC", c, 3)
+            .start_with_threads("uhCAkKeyC", c, 3, |_| true)
             .unwrap();
         let status = wait_done("uhCAkKeyC");
         assert_eq!(status.state, UnytPowState::Solved, "{status:?}");
@@ -899,7 +921,7 @@ mod tests {
         ] {
             let mut c = c.clone();
             mutate(&mut c);
-            let err = solvers().start(key, c).unwrap_err();
+            let err = solvers().start(key, c, |_| true).unwrap_err();
             assert!(matches!(err, UnytPowError::BadRequest(_)), "{err}");
         }
         // No run was registered: hashing never began.
@@ -977,7 +999,7 @@ mod tests {
             c
         };
         assert!(matches!(
-            solvers().start(key, c).unwrap_err(),
+            solvers().start(key, c, |_| true).unwrap_err(),
             UnytPowError::BadRequest(_)
         ));
         assert!(solvers().status(key).is_none());
@@ -996,7 +1018,7 @@ mod tests {
         let t0 = Utc::now();
         c.expires_at = (t0 + chrono::Duration::minutes(5)).to_rfc3339();
         let clock = TestClock::freeze(t0);
-        solvers().start_with_threads(key, c, 2).unwrap();
+        solvers().start_with_threads(key, c, 2, |_| true).unwrap();
         let run = solvers().runs.lock().unwrap().get(key).cloned().unwrap();
         // The workers are hashing; the deadline lands while they work.
         wait_until(|| run.shared.tries.load(Ordering::Relaxed) > 0);
@@ -1009,7 +1031,7 @@ mod tests {
     #[test]
     fn a_challenge_for_another_key_is_refused() {
         let err = solvers()
-            .start("uhCAkOtherKey", challenge())
+            .start("uhCAkOtherKey", challenge(), |_| true)
             .unwrap_err();
         assert!(matches!(err, UnytPowError::BadRequest(_)), "{err}");
     }
@@ -1024,7 +1046,7 @@ mod tests {
         c.difficulty = 8;
         c.solutions = 1;
         solvers()
-            .start_with_threads(key, c.clone(), 2)
+            .start_with_threads(key, c.clone(), 2, |_| true)
             .unwrap();
         let status = wait_done(key);
         assert_eq!(status.state, UnytPowState::Solved);
@@ -1045,7 +1067,7 @@ mod tests {
         c.challenge = "cancel-ch".into();
         c.solutions = 1;
         c.difficulty = MAX_POW_DIFFICULTY; // effectively never finishes
-        let run_status = solvers().start_with_threads(key, c, 2).unwrap();
+        let run_status = solvers().start_with_threads(key, c, 2, |_| true).unwrap();
         assert_eq!(run_status.state, UnytPowState::Running);
 
         let status = solvers().cancel(key).unwrap();
@@ -1078,7 +1100,7 @@ mod tests {
         let key = "uhCAkElapsed";
         let mut c = challenge();
         c.agent_key = key.into();
-        solvers().start_with_threads(key, c, 1).unwrap();
+        solvers().start_with_threads(key, c, 1, |_| true).unwrap();
         let ended = wait_done(key).elapsed_ms;
         // The status reports the duration the run froze at its end, not the
         // time since it started.
@@ -1103,7 +1125,7 @@ mod tests {
                                            // cannot drop while the test holds it, whatever the timing is.
         let (entered_rx, release_tx) = arm_worker_gate();
         solvers()
-            .start_with_threads(key, c.clone(), 1)
+            .start_with_threads(key, c.clone(), 1, |_| true)
             .unwrap();
         entered_rx
             .recv_timeout(Duration::from_secs(10))
@@ -1116,7 +1138,7 @@ mod tests {
         std::thread::spawn(move || {
             let _ = tx.send(
                 solvers()
-                    .start_with_threads(key, next, 1)
+                    .start_with_threads(key, next, 1, |_| true)
                     .map(|_| ()),
             );
         });
@@ -1151,9 +1173,9 @@ mod tests {
         c.solutions = 1;
         c.difficulty = MAX_POW_DIFFICULTY;
         solvers()
-            .start_with_threads(busy, c.clone(), 1)
+            .start_with_threads(busy, c.clone(), 1, |_| true)
             .unwrap();
-        let err = solvers().start(busy, c).unwrap_err();
+        let err = solvers().start(busy, c, |_| true).unwrap_err();
         assert!(matches!(err, UnytPowError::Conflict(_)), "{err}");
 
         let other = "uhCAkOther";
@@ -1162,7 +1184,7 @@ mod tests {
         easy.challenge = "other-ch".into();
         easy.difficulty = 4;
         solvers()
-            .start_with_threads(other, easy, 1)
+            .start_with_threads(other, easy, 1, |_| true)
             .unwrap();
         assert_eq!(wait_done(other).state, UnytPowState::Solved);
 
@@ -1249,7 +1271,7 @@ mod tests {
         // The gate pins the worker before its first hash: `found` is held
         // before the worker can finish — no reliance on how long a hash takes.
         let (entered_rx, release_tx) = arm_worker_gate();
-        solvers().start_with_threads(key, c, 1).unwrap();
+        solvers().start_with_threads(key, c, 1, |_| true).unwrap();
         let run = solvers().runs.lock().unwrap().get(key).cloned().unwrap();
         entered_rx
             .recv_timeout(Duration::from_secs(10))
