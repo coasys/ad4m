@@ -304,6 +304,21 @@ fn a_bot_offer_adds_a_bot_key_and_never_a_device() {
     );
 }
 
+/// An opened offer's string and link carry its secret, so its `Debug` shows neither.
+#[test]
+fn debug_of_an_opened_offer_hides_the_secret() {
+    let (master, events) = identity();
+    let opened =
+        holder::open_bot_offer(&master, &events, "https://s.example", NOW, &mut OsRng).unwrap();
+    let secret = OfferString::parse(&opened.offer_string).unwrap().s;
+    for shown in [format!("{opened:?}"), format!("{opened:#?}")] {
+        assert!(shown.contains(&opened.signed_offer.offer.offer_id));
+        for hidden in [&secret, &opened.offer_string, &opened.offer_link] {
+            assert!(!shown.contains(hidden.as_str()));
+        }
+    }
+}
+
 #[test]
 fn a_claim_the_device_did_not_cosign_is_refused() {
     let (seed, events) = identity();

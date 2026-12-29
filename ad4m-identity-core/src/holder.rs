@@ -273,12 +273,21 @@ pub(crate) fn at_head(
 
 /// An offer opened: the signed offer to `POST` to the store, and the offer string (the text a
 /// host's `host.join` takes), which carries the secret.
-#[derive(Clone, Debug)]
+/// `Debug` prints neither text.
+#[derive(Clone)]
 pub struct Opened {
     pub signed_offer: SignedOffer,
     pub offer_string: String,
     /// The offer string as a link, for a person to pass on. It carries the secret too.
     pub offer_link: String,
+}
+
+impl fmt::Debug for Opened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Opened")
+            .field("signed_offer", &self.signed_offer)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Opens an offer of kind `node` for the identity whose log is `events`, valid from `now` for
