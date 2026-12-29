@@ -8,6 +8,7 @@
 //! custody service reads it sealed (`identity.inboxSealed`, [`inbox`]). Logs arrive only through the agent language ([`backend`]) and are
 //! kept, after `fold`, in the executor database ([`cache`]).
 
+pub mod authors;
 pub mod backend;
 pub mod cache;
 pub mod claim;

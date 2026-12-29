@@ -1049,6 +1049,17 @@ impl Resolver {
         }
     }
 
+    /// The key map every lookup fills.
+    pub(crate) fn key_map(&self) -> &Arc<KeyMap> {
+        self.cache.key_map()
+    }
+
+    /// Test-only: the cache behind this resolver.
+    #[cfg(test)]
+    pub(crate) fn cache_for_test(&self) -> Arc<KelCache> {
+        self.cache.clone()
+    }
+
     /// Who the `did:key` `did_key` speaks for: the key map first (every trusted log the cache
     /// holds), then the key index, confirmed against the log at its store-signed head. A found
     /// person stays for good; "no log" holds for [`super::cache::NO_LOG_TTL`]; `Unavailable` is
@@ -3255,7 +3266,7 @@ pub(crate) mod tests {
     }
 
     /// Adds a bot key to `log` at the next seq; its secret.
-    pub(super) fn add_bot(log: &mut TestLog, seed: u8) -> ed25519_dalek::SigningKey {
+    pub(crate) fn add_bot(log: &mut TestLog, seed: u8) -> ed25519_dalek::SigningKey {
         use ad4m_identity_core::build::{add_unsigned, cosign};
         use ad4m_identity_core::{DeviceKey, KeyLife};
         let bot = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
