@@ -170,12 +170,17 @@ pub struct UnytPowStatus {
 }
 
 /// The refusal a PoW call reports. The WS layer maps each variant onto its code:
-/// [`UnytPowError::BadRequest`] 400, [`UnytPowError::NotFound`] 404,
+/// [`UnytPowError::BadRequest`] 400, [`UnytPowError::Expired`] 400 with
+/// `error.data.code` `pow_expired`, [`UnytPowError::NotFound`] 404,
 /// [`UnytPowError::Conflict`] 409, [`UnytPowError::Internal`] 500.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnytPowError {
-    /// Malformed, expired, over-limit or foreign-key input.
+    /// Malformed, over-limit or foreign-key input.
     BadRequest(String),
+    /// The challenge's deadline already passed. It is its own variant, not a
+    /// `BadRequest`, so a client can map exactly it to a fresh challenge: the
+    /// expiry is an expected race, the other refusals are not.
+    Expired(String),
     /// No run (or none running) for the agent key.
     NotFound(String),
     /// A run for this agent key is already underway.
@@ -188,6 +193,7 @@ impl std::fmt::Display for UnytPowError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UnytPowError::BadRequest(m)
+            | UnytPowError::Expired(m)
             | UnytPowError::NotFound(m)
             | UnytPowError::Conflict(m)
             | UnytPowError::Internal(m) => f.write_str(m),
@@ -306,7 +312,7 @@ fn challenge_expiry(challenge: &UnytPowChallenge) -> Result<DateTime<Utc>, UnytP
         })?
         .with_timezone(&Utc);
     if expires <= now() {
-        return Err(UnytPowError::BadRequest(format!(
+        return Err(UnytPowError::Expired(format!(
             "pow challenge expired at {}",
             challenge.expires_at
         )));
@@ -983,13 +989,18 @@ mod tests {
         }
     }
 
-    /// An expired challenge is refused before hashing.
+    /// An expired challenge is refused before hashing — and the refusal is the
+    /// typed `Expired`, not `BadRequest`, so the client can ask for a fresh
+    /// challenge. A deadline that does not parse is malformed, not expired.
     #[test]
     fn an_expired_challenge_is_refused() {
         let mut c = challenge();
         c.expires_at = (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        assert!(matches!(check_challenge(&c), Err(UnytPowError::Expired(_))));
+        let mut unparsable = challenge();
+        unparsable.expires_at = "soon".into();
         assert!(matches!(
-            check_challenge(&c),
+            check_challenge(&unparsable),
             Err(UnytPowError::BadRequest(_))
         ));
         let key = "uhCAkExpired";
@@ -1000,7 +1011,7 @@ mod tests {
         };
         assert!(matches!(
             solvers().start(key, c, |_| true).unwrap_err(),
-            UnytPowError::BadRequest(_)
+            UnytPowError::Expired(_)
         ));
         assert!(solvers().status(key).is_none());
     }

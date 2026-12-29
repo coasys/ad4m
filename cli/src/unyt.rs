@@ -1616,13 +1616,15 @@ async fn executor_pow_start(ws: &WsRpcClient, challenge: Value) -> Result<Value>
 }
 
 /// How a solve of the index's challenge ended: the run's proof, or a solve
-/// that crossed the challenge's deadline. The expiry is typed, not an error,
-/// so the join's challenge-fetch can take a fresh one instead of dying on it.
+/// that crossed the challenge's deadline — the run's status went `expired`, or
+/// `unytPowStart` refused the challenge `pow_expired` because its deadline had
+/// already passed. The expiry is typed, not an error, so the join's
+/// challenge-fetch can take a fresh one instead of dying on it.
 #[derive(Debug, PartialEq)]
 pub(crate) enum PowOutcome {
     /// The `{challenge, nonces}` proof body for `request-membrane-proof`.
     Solved(Value),
-    /// The run's status went `expired`: the deadline landed before it solved.
+    /// The deadline landed before a proof: mid-run, or before the run started.
     Expired,
 }
 
@@ -1679,11 +1681,24 @@ where
         status = match start(challenge.clone()).await {
             Ok(s) => s,
             Err(e) => {
+                let rpc = e.downcast_ref::<ad4m_client::ws_rpc::RpcCallError>();
+                // The challenge crossed its deadline between the index's issue
+                // and this start: the executor refuses it `pow_expired`. The
+                // same answer as a run that expired mid-solve — the bare
+                // resend takes the next of the two challenges.
+                if rpc.is_some_and(|r| {
+                    r.code == 400
+                        && r.data
+                            .as_ref()
+                            .and_then(|d| d.get("code"))
+                            .and_then(Value::as_str)
+                            == Some("pow_expired")
+                }) {
+                    return Ok(PowOutcome::Expired);
+                }
                 // A parallel start registered a run between the status read
                 // and this one: adopt it when it is this challenge's.
-                if e.downcast_ref::<ad4m_client::ws_rpc::RpcCallError>()
-                    .is_some_and(|r| r.code == 409)
-                {
+                if rpc.is_some_and(|r| r.code == 409) {
                     let now = get_status().await?;
                     if run_for(&now) {
                         now
@@ -1737,7 +1752,12 @@ where
             Some("cancelled") => bail!("the executor's proof-of-work run was cancelled"),
             // The deadline landed while the executor hashed: no proof left to
             // send, but a fresh challenge is a normal answer, not a dead join.
-            Some("expired") => return Ok(PowOutcome::Expired),
+            // The status must be this challenge's — a run another command put
+            // in its place can end expired too, and that is a replacement.
+            Some("expired") if run_for(&status) => return Ok(PowOutcome::Expired),
+            Some("expired") => bail!(
+                "the executor's pow run for this challenge was replaced by another challenge's"
+            ),
             Some("failed") => bail!(
                 "the executor's proof-of-work run failed: {}",
                 status
@@ -5085,6 +5105,68 @@ mod tests {
         assert!(err.contains("already in progress"), "{err}");
     }
 
+    /// The challenge can cross its deadline between its fetch and the
+    /// executor's start: `unytPowStart` refuses it `pow_expired` — the same
+    /// outcome as a run that expired mid-solve, so the join's challenge-fetch
+    /// takes a fresh one instead of dying. The `code` in `error.data` is the
+    /// signal, not the message text.
+    #[tokio::test]
+    async fn a_start_refused_pow_expired_reports_expired() {
+        let outcome = executor_pow_solve_with(
+            canned_statuses(vec![Ok(Value::Null)]),
+            |_| {
+                std::future::ready(Err(anyhow::Error::new(ad4m_client::ws_rpc::RpcCallError {
+                    code: 400,
+                    message: "pow challenge expired at 2020-01-01T00:00:00Z".into(),
+                    data: Some(json!({ "code": "pow_expired" })),
+                })))
+            },
+            &challenge_json("ch-1"),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, PowOutcome::Expired);
+    }
+
+    /// Every other invalid-challenge refusal stays an error: only the tagged
+    /// `pow_expired` buys a fresh challenge — not a bare 400, not another
+    /// refusal code, not the tag on a different status.
+    #[tokio::test]
+    async fn a_start_refused_for_another_reason_stays_an_error() {
+        for (code, data, next) in [
+            (400, None, None),
+            (400, Some(json!({ "code": "pow_invalid" })), None),
+            (
+                409,
+                Some(json!({ "code": "pow_expired" })),
+                Some(pow_run_status("other", "running")),
+            ),
+        ] {
+            let mut statuses = vec![Ok(Value::Null)];
+            if let Some(status) = next {
+                statuses.push(Ok(status));
+            }
+            let err = executor_pow_solve_with(
+                canned_statuses(statuses),
+                move |_| {
+                    let data = data.clone();
+                    std::future::ready(Err(anyhow::Error::new(ad4m_client::ws_rpc::RpcCallError {
+                        code,
+                        message: "the pow start was refused".into(),
+                        data,
+                    })))
+                },
+                &challenge_json("ch-1"),
+                &|_| {},
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("the pow start was refused"), "{err}");
+        }
+    }
+
     #[tokio::test]
     async fn a_terminal_run_stops_the_join() {
         for (state, needle) in [
@@ -5102,6 +5184,27 @@ mod tests {
             .to_string();
             assert!(err.contains(needle), "{state}: {err}");
         }
+    }
+
+    /// An `expired` status that belongs to another challenge's run is a
+    /// replacement, not this challenge's deadline: a parallel command can
+    /// swap the run while this join waits, and only its own run's expiry buys
+    /// a fresh challenge.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_run_for_another_challenge_is_a_replacement() {
+        let err = executor_pow_solve_with(
+            canned_statuses(vec![
+                Ok(pow_run_status("ch-1", "running")),
+                Ok(pow_run_status("other", "expired")),
+            ]),
+            |_| std::future::ready(Err(anyhow!("unytPowStart must not run"))),
+            &challenge_json("ch-1"),
+            &|_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("replaced"), "{err}");
     }
 
     /// A run that crossed the challenge's deadline is no error to the join:

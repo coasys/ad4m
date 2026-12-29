@@ -694,6 +694,20 @@ async fn unyt_pow_start_refuses_bad_challenges_first() {
             .unwrap_err();
         assert_eq!(err.code, 400, "{name}: {}", err.message);
     }
+    // The expired refusal alone carries its code in `error.data`, so a client
+    // maps exactly it to a fresh challenge — the other 400s carry no data.
+    let mut expired = base.clone();
+    expired["expires_at"] = json!("2020-01-01T00:00:00Z");
+    let err = map
+        .dispatch(
+            "runtime.unytPowStart",
+            json!({ "challenge": expired }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, 400, "{}", err.message);
+    assert_eq!(err.data, Some(json!({ "code": "pow_expired" })));
     // Params that do not even deserialize are refused the same way.
     for params in [json!({}), json!({ "challenge": {} })] {
         let err = map

@@ -1011,13 +1011,17 @@ async fn unyt_reinstall_dna(_params: Value, ctx: Arc<RequestContext>) -> Result<
     Ok(Value::Bool(true))
 }
 
-/// `unyt_pow` refusals onto wire codes: a malformed, expired or over-limit
-/// challenge is 400, no run for the key is 404, a second run 409, a worker
-/// failure 500.
+/// `unyt_pow` refusals onto wire codes: a malformed or over-limit challenge is
+/// 400, an expired one is 400 with `code: "pow_expired"` in `error.data` — a
+/// client maps exactly it to a fresh challenge — no run for the key is 404, a
+/// second run 409, a worker failure 500.
 fn pow_err(e: crate::unyt_pow::UnytPowError) -> WsRpcError {
     use crate::unyt_pow::UnytPowError::*;
     match e {
         BadRequest(m) => WsRpcError::bad_request(m),
+        Expired(m) => {
+            WsRpcError::bad_request(m).with_data(serde_json::json!({ "code": "pow_expired" }))
+        }
         NotFound(m) => WsRpcError::not_found(m),
         Conflict(m) => WsRpcError::conflict(m),
         Internal(m) => WsRpcError::internal(m),
