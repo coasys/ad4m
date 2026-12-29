@@ -4,7 +4,8 @@
 //! the universe (the seed's `relayLogin`) does, and answers `POST /v1/login` to a request that
 //! carries a membrane (`ad4m_identity_core::turn::TurnGrant`). [`TurnGrants`] makes that request
 //! for an agent and keeps the answer until shortly before it expires, so `sfu.getConfig` sends
-//! one request per agent and pass, not one per call.
+//! one request per agent and login, not one per call. A login lasts 12 hours. An agent that is
+//! refused is asked again after one minute.
 //!
 //! Every failure gives an empty list, and the SDK then uses public STUN. A call never fails
 //! because the service did: the cause goes to the log (never the credentials).
@@ -27,8 +28,9 @@ const REFRESH_BEFORE_EXPIRY: Duration = Duration::from_secs(5 * 60);
 /// How long the service may take to answer. `sfu.getConfig` waits for it.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an agent that has no pass is left alone: the identity store decided it is not
-/// vouched, and asking it again at every call would only repeat the answer.
-const NO_PASS_ASK_AGAIN: Duration = Duration::from_secs(15 * 60);
+/// vouched, and asking it again at every call would only repeat the answer. It is short: a person
+/// who was refused, checks the email and tries again must get a relay soon.
+const NO_PASS_ASK_AGAIN: Duration = Duration::from_secs(60);
 /// The route, and the path the request is signed for.
 const LOGIN_PATH: &str = "/v1/login";
 /// The header of a request that carries a membrane.
@@ -108,7 +110,9 @@ impl TurnGrants {
                 log::debug!("sfu: no TURN login: the agent has no pass ({other:?})");
                 let empty = TurnGrant {
                     ice_servers: Vec::new(),
-                    expires_at: unix(now + NO_PASS_ASK_AGAIN),
+                    // The refresh margin comes off a cached grant, so add it back: the empty
+                    // answer holds for `NO_PASS_ASK_AGAIN`.
+                    expires_at: unix(now + REFRESH_BEFORE_EXPIRY + NO_PASS_ASK_AGAIN),
                 };
                 self.cached
                     .lock()
@@ -530,10 +534,9 @@ mod tests {
     }
 
     /// An identity that is not vouched gets no pass: the relay-login service is not asked, and
-    /// the empty answer holds for a quarter of an hour, less the refresh margin.
+    /// the empty answer holds for one minute.
     #[tokio::test]
-    async fn a_refused_or_unsigned_agent_asks_nobody_and_is_asked_again_after_a_quarter_of_an_hour()
-    {
+    async fn a_refused_or_unsigned_agent_asks_nobody_and_is_asked_again_after_a_minute() {
         for membrane in [
             Membrane::Refused("not-vouched".into()),
             Membrane::Refused("denied".into()),
@@ -547,12 +550,12 @@ mod tests {
                 .await
                 .is_empty());
             assert_eq!(signer.calls(), 1, "{membrane:?}");
-            // The empty answer ends 15 minutes on; it holds until 5 minutes before that.
-            assert!(ask(&grants, Some(&service.base), &signer, at(1_000 + 500))
+            // The empty answer holds for one minute.
+            assert!(ask(&grants, Some(&service.base), &signer, at(1_000 + 30))
                 .await
                 .is_empty());
             assert_eq!(signer.calls(), 1, "{membrane:?}: kept");
-            assert!(ask(&grants, Some(&service.base), &signer, at(1_000 + 700))
+            assert!(ask(&grants, Some(&service.base), &signer, at(1_000 + 70))
                 .await
                 .is_empty());
             assert_eq!(signer.calls(), 2, "{membrane:?}: asked again");

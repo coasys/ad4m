@@ -30,7 +30,7 @@ test('the minter refuses an expiry that is no safe integer', () => {
   for (const bad of [-1, 1.5, Number.NaN, 2 ** 60]) assert.throws(() => identity.turnCredential(SECRET, 'm', bad));
 });
 
-test('the membrane header of the shared vector gets a login that ends with its pass, and a changed one gets none', async () => {
+test('the membrane header of the shared vector gets a login that lasts 12 hours from now, and a changed one gets none', async () => {
   const service = createRelayLogin(identity.verifyMembrane, identity.turnCredential, () => vector.now);
   const env = { STORE_KEYS: vector.storeKeys.join(','), TURN_URLS: URLS, TURN_SECRET: SECRET };
   const ask = (headers, e = env, path = vector.path) =>
@@ -40,11 +40,13 @@ test('the membrane header of the shared vector gets a login that ends with its p
   assert.equal(granted.status, 200, await granted.clone().text());
   const grant = await granted.json();
   const { did, exp } = vector.result.pass;
-  assert.equal(grant.expiresAt, exp);
+  const end = vector.now + 12 * 60 * 60;
+  assert.notEqual(end, exp);
+  assert.equal(grant.expiresAt, end);
   assert.equal(grant.iceServers.length, 1);
   const [entry] = grant.iceServers;
   assert.deepEqual(entry.urls, [URLS]);
-  assert.equal(entry.username, `${exp}:${did}`);
+  assert.equal(entry.username, `${end}:${did}`);
   // coturn's check, written out: base64(HMAC-SHA1(secret, username)).
   assert.equal(entry.credential, createHmac('sha1', SECRET).update(entry.username).digest('base64'));
 

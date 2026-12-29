@@ -8,8 +8,10 @@ import { sfuScenario } from "../helpers/sfu/harness.js";
 import { f3OneWayNat, w5TurnFallback } from "../helpers/sfu/scenarios/index.js";
 
 const SECRET = "ad4m-test-turn-secret";
-/** A pass lasts under an hour (`PASS_MAX_TTL_S` of `ad4m-identity-core`); a login ends with it. */
-const PASS_MAX_S = 60 * 60;
+/** A login of the relay-login service lasts 12 hours from the request; the pass it was asked with lasts under an hour. */
+const LOGIN_LIFETIME_S = 12 * 60 * 60;
+/** The slack between the test's clock and the Worker's, and the time a request takes. */
+const CLOCK_SLACK_S = 60;
 
 /** The ICE servers `sfu.getConfig` hands `user` for the world's space. */
 async function iceServersOf(world: World, user: string) {
@@ -72,7 +74,7 @@ describe("SFU: calls through a TURN relay with credentials from the relay-login 
     coturn?.stop();
   });
 
-  it("hands each vouched member a pair of their own that ends with their pass, and never the secret", async () => {
+  it("hands each vouched member a pair of their own that lasts about 12 hours, not as long as their pass, and never the secret", async () => {
     for (const name of ["ann", "ben"]) {
       const before = Math.floor(Date.now() / 1000);
       const servers = await iceServersOf(world, name);
@@ -84,7 +86,7 @@ describe("SFU: calls through a TURN relay with credentials from the relay-login 
       expect(urls).to.deep.equal([coturn.url]);
       const expiry = Number(username.slice(0, username.indexOf(":")));
       expect(username.slice(username.indexOf(":") + 1)).to.equal(world.users[name].didScid);
-      expect(expiry).to.be.within(before + 1, after + PASS_MAX_S);
+      expect(expiry).to.be.within(before + LOGIN_LIFETIME_S - CLOCK_SLACK_S, after + LOGIN_LIFETIME_S + CLOCK_SLACK_S);
       expect(credential).to.equal(createHmac("sha1", SECRET).update(username).digest("base64"));
     }
   });

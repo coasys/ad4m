@@ -1618,7 +1618,7 @@ current master key:
 ## 18. The membrane: writes to the services of a universe
 
 The services of a universe that take a write from anyone (the bootstrap store gateway and the
-link server, for room creation and auto-admit join, and the identity store, for the agent record of a `did:key`) take it only from a vouched identity. The relay-login service (`POST /v1/login`) gives a TURN login only to one; the login ends with the pass. They
+link server, for room creation and auto-admit join, and the identity store, for the agent record of a `did:key`) take it only from a vouched identity. The relay-login service (`POST /v1/login`) gives a TURN login only to one; the login lasts 12 hours from the request, not as long as the pass. They
 ask the identity store nothing: the check is two Ed25519 verifications.
 
 **The pass.** `POST /v1/pass` at the identity store, a store request (section 17) signed by a
@@ -1631,8 +1631,8 @@ refuses with `403`: `sign-in-key` (a sign-in key only proves that the person is 
 vouching note that verifies under a key the store trusts, section 14); `409 forked` for a frozen
 log. A bot key of a vouched identity gets a pass. The store keeps no list of the passes it made.
 So a pass works until it ends: an identity that goes into `DENY_DIDS`, or loses its vouching
-note, still passes the gateway and the link server, and gets a relay login, with a pass it holds, for at most the 3300
-seconds of that pass. The executor keeps using a held pass while the store does not answer, so
+note, still passes the gateway and the link server, and gets a relay login, with a pass it holds, for at most 12 hours (the
+life of one login). The executor keeps using a held pass while the store does not answer, so
 this is the revocation time with the store away too.
 
 **The header.** `X-Coasys-Membrane` is `base64url(JCS({pass, passSig, req, sig}))`. `req` is

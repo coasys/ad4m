@@ -8,6 +8,7 @@ const origin = 'https://relay-dev.coasys.app';
 const DID = 'did:scid:coasys:1:QmMember';
 const NOW = 1_800_000_000;
 const PASS_EXP = NOW + 3300;
+const LOGIN_END = NOW + 12 * 60 * 60;
 const ENV = {
   STORE_KEYS: 'z6MkStoreOne, z6MkStoreTwo',
   TURN_URLS: 'turn:turn.example.org:3478?transport=udp, turns:turn.example.org:443?transport=tcp',
@@ -36,7 +37,7 @@ const login = (verify = accepting(), mint = minting) => createRelayLogin(verify,
 const post = (service, env = ENV, { headers = { [MEMBRANE]: 'header' }, path = '/v1/login', method = 'POST', body } = {}) =>
   service.fetch(new Request(origin + path, { method, headers, body }), env);
 
-test('a valid membrane gets the relay entry whose login ends with the pass', async () => {
+test('a valid membrane gets the relay entry whose login lasts 12 hours, not as long as the pass', async () => {
   const answer = await post(login());
   assert.equal(answer.status, 200);
   assert.equal(answer.headers.get('content-type'), 'application/json');
@@ -45,12 +46,13 @@ test('a valid membrane gets the relay entry whose login ends with the pass', asy
     iceServers: [
       {
         urls: ['turn:turn.example.org:3478?transport=udp', 'turns:turn.example.org:443?transport=tcp'],
-        username: `${PASS_EXP}:${DID}`,
+        username: `${LOGIN_END}:${DID}`,
         credential: 'mac(the-shared-secret)',
       },
     ],
-    expiresAt: PASS_EXP,
+    expiresAt: LOGIN_END,
   });
+  assert.notEqual(LOGIN_END, PASS_EXP);
 });
 
 test('the membrane is checked for this host, a POST to /v1/login, an empty body, the clock and the store keys', async () => {

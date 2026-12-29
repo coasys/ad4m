@@ -8,8 +8,8 @@
 // and a request signature by the device key the pass names (`ad4m_identity_core::membrane`). It is
 // checked offline: no call to the store. STORE_KEYS (the identity store's keys, comma-separated
 // multikeys, from the universe's seed) says whose pass counts. The request is signed for the empty body.
-// The login is for the pass's DID and ends when the pass ends, so a banned identity (the store's
-// DENY_DIDS) keeps its relay for the rest of one pass at most.
+// The login is for the pass's DID and lasts LOGIN_LIFETIME_S from the request, not as long as the pass.
+// The pass is the proof at the door; a banned identity (the store's DENY_DIDS) keeps its relay for 12 hours at most.
 // TURN_URLS (comma-separated `turn:` and `turns:` URLs) and TURN_SECRET (coturn's `static-auth-secret`,
 // a Worker secret set by a human) make the relay. The secret goes into the HMAC and nowhere else.
 
@@ -22,6 +22,12 @@ const CORS = {
 const MEMBRANE_HEADER = 'x-coasys-membrane';
 const LOGIN_PATH = '/v1/login';
 const NO_BODY = new Uint8Array(0);
+// How long a login lasts: 12 hours. MeshManager keeps the ICE list for the whole call, and coturn checks
+// the expiry when a connection first authenticates, so a login that ends with the pass (55 minutes at
+// most) leaves a person who joins a call later with no relay. The pass is the proof at the door, not the
+// length of the stay. A denied identity (the store's DENY_DIDS) keeps the relay for 12 hours at most,
+// less than the 24 hours of the `sfu_ice_servers` logins.
+const LOGIN_LIFETIME_S = 12 * 60 * 60;
 
 const json = (value, status = 200, headers = {}) =>
   new Response(JSON.stringify(value), { status, headers: { ...CORS, 'content-type': 'application/json', ...headers } });
@@ -53,8 +59,9 @@ export function createRelayLogin(verifyMembrane, turnCredential, now = () => Mat
     } catch (e) {
       return refusal(typeof e?.reason === 'string' ? e.reason : 'malformed');
     }
-    const { username, credential } = turnCredential(secret, pass.did, pass.exp);
-    return json({ iceServers: [{ urls, username, credential }], expiresAt: pass.exp }, 200, { 'cache-control': 'no-store' });
+    const expiry = now() + LOGIN_LIFETIME_S;
+    const { username, credential } = turnCredential(secret, pass.did, expiry);
+    return json({ iceServers: [{ urls, username, credential }], expiresAt: expiry }, 200, { 'cache-control': 'no-store' });
   }
 
   return {

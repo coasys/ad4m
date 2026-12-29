@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 
 /// How long a login that the executor mints from `sfu_ice_servers` stays valid: one day, the
-/// value `draft-uberti-behave-turn-rest-00` recommends. A login of the relay-login service ends
-/// with the pass it was asked with, which is shorter.
+/// value `draft-uberti-behave-turn-rest-00` recommends. A login of the relay-login service lasts
+/// 12 hours: the pass it was asked with is the proof at the door, not the length of the login.
 ///
 /// The relay checks the expiry when a connection to it first authenticates.
 /// coturn then keeps that connection's key, so refreshing an allocation, its

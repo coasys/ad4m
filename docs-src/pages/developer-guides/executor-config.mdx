@@ -143,8 +143,8 @@ SDK's public STUN, so include a STUN server if callers need one. The executor
 does not use the list for its own media. Without this setting, the executor asks
 the relay-login service that its universe names (`relayLogin` in the seed) for
 a relay: a vouched identity that acts on this host receives the network's TURN
-URLs and a login of its own, valid as long as its membrane pass (under an
-hour; the executor asks again); any other caller, a universe with no
+URLs and a login of its own, valid for 12 hours (not as long as its membrane
+pass; the executor asks again before it ends); any other caller, a universe with no
 relay-login service, and a service that does not answer, give an empty list
 and the SDK uses public STUN. A list set here wins and the service is not
 asked: its relay logins go to every member who can call `sfu.getConfig`,
