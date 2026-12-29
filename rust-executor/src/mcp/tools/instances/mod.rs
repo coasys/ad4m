@@ -40,8 +40,8 @@
 //!   of the children under a node that carry text, through the built-in
 //!   TextContent
 //! - [`commands`] — `execute_commands`, raw SDNA actions on an instance
-//! - [`template_tools`] — `template_read` + `template_update`: a WE template, edited by WE's
-//!   own rules (`tool_bundles::builtin`)
+//! - [`template_tools`] — `template_read` + `template_update` + `template_create`: a WE
+//!   template, read, edited and made by WE's own rules (`tool_bundles::builtin`)
 //! - [`validate`] — the text of a validation failure, and `filter` checks
 //! - this file — the describe projection of a property, and the tools'
 //!   text for the shared write core's errors
