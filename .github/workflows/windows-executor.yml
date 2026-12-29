@@ -1,0 +1,131 @@
+# Does the executor build and start on Windows? Windows left the release workflow when release.yml
+# replaced publish_staging.yml (82494e073d); this runs it by itself, on the free windows-2022 runner,
+# to see what still stops it. Run: push to the branch, or Actions > "Windows executor" > Run workflow.
+# Unsigned, unpublished; nothing here needs a secret.
+name: Windows executor
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/windows-executor]
+
+env:
+  CI_IMAGE: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+
+jobs:
+  # The V8 snapshot is made on Linux and handed to Windows: V8/deno (/MD) and RocksDB (/MT) disagree on
+  # the C runtime, so generate_snapshot.exe cannot be linked on Windows. The snapshot is x86_64 and OS-independent.
+  deno-snapshot:
+    runs-on: ubuntu-latest
+    container:
+      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --no-frozen-lockfile
+      # rust-executor/src/dapp_server.rs embeds dapp/dist with include_dir!, which panics when the folder is missing.
+      - run: mkdir -p dapp/dist
+      - name: Generate the deno snapshot
+        env:
+          FORCE_DENO_SNAPSHOT: '1'
+        run: cd rust-executor && pnpm run build-deno-snapshot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deno-snapshot
+          path: |
+            rust-executor/CUSTOM_DENO_SNAPSHOT.bin
+            rust-executor/CUSTOM_DENO_SNAPSHOT.residual_esm.rs
+            rust-executor/CUSTOM_DENO_SNAPSHOT.residual_js.rs
+          if-no-files-found: error
+          retention-days: 1
+
+  executor-windows:
+    needs: deno-snapshot
+    # windows-2022, not windows-latest (Windows Server 2025, Visual Studio 18): node-gyp of the pinned pnpm
+    # cannot detect that Visual Studio and `pnpm install` fails on better-sqlite3 (see 08660e9416).
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Long paths (the deno git dependency needs them)
+        shell: powershell
+        run: |
+          git config --global core.longpaths true
+          reg add "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\FileSystem" /v LongPathsEnabled /t REG_DWORD /d 1 /f
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+          shared-key: windows-executor-v1
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.6'
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Protobuf compiler
+        run: choco install protoc -y
+
+      - name: pnpm install
+        run: pnpm install --no-frozen-lockfile
+
+      # aws-lc-sys runs `nasm -version`; if it finds NASM it skips its prebuilt objects and cmake fails
+      # silently. Hide every nasm.exe so AWS_LC_SYS_PREBUILT_NASM (.cargo/config.toml) is used.
+      - name: Hide NASM
+        shell: powershell
+        run: |
+          $nasms = @(Get-Command nasm -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          foreach ($n in $nasms) { Rename-Item $n "$n.hidden" -ErrorAction SilentlyContinue }
+          @("C:\Strawberry\c\bin\nasm.exe", "C:\Program Files\NASM\nasm.exe") | ForEach-Object {
+            if (Test-Path $_) { Rename-Item $_ "$_.hidden" }
+          }
+
+      # The JavaScript the executor embeds, in order (turbo would break the aws-lc-sys setting above).
+      - name: Build the JS packages
+        run: |
+          cd core; pnpm run build; cd ..
+          cd connect; pnpm run build; cd ..
+          cd dapp; pnpm run build; cd ..
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: deno-snapshot
+          path: rust-executor/
+
+      - name: Build the executor and the CLI client
+        env:
+          RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release -p ad4m
+
+      - name: The executor answers
+        run: |
+          target\release\ad4m-executor.exe --version
+          target\release\ad4m.exe --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: executor-windows
+          path: |
+            target/release/ad4m-executor.exe
+            target/release/ad4m.exe
+          if-no-files-found: error
+          retention-days: 3
