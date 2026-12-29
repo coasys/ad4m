@@ -55,8 +55,9 @@ const language = defineLanguage({
             };
             try {
                 const postResult = await axiod.post(PROXY_URL, postData);
+                // An upload that stored nothing must not return an address.
                 if (postResult.status != 200) {
-                    console.error("Upload file data gets error: ", postResult);
+                    throw new Error(`Upload of file ${address} failed: ${postResult.status} ${JSON.stringify(postResult.data)}`);
                 }
             } catch (e: any) {
                 if (e?.response?.status === 400 && e?.response?.data === "Key already exists") {
