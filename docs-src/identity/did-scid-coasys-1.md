@@ -1630,6 +1630,10 @@ refuses with `403`: `sign-in-key` (a sign-in key only proves that the person is 
 `denied` (the identity is in the store's `DENY_DIDS`) and `not-vouched` (the log holds no
 vouching note that verifies under a key the store trusts, section 14); `409 forked` for a frozen
 log. A bot key of a vouched identity gets a pass. The store keeps no list of the passes it made.
+So a pass works until it ends: an identity that goes into `DENY_DIDS`, or loses its vouching
+note, still passes the gateway and the link server with a pass it holds, for at most the 3300
+seconds of that pass. The executor keeps using a held pass while the store does not answer, so
+this is the revocation time with the store away too.
 
 **The header.** `X-Coasys-Membrane` is `base64url(JCS({pass, passSig, req, sig}))`. `req` is
 `{aud, method, path, bodyHash, exp}`: the service's host name with the port when the URL has one,

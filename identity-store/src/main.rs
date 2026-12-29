@@ -26,7 +26,7 @@
 //! | `VOUCH_KEYS` | none | comma-separated vouching multikeys; empty: the key at `{IDENTITY_SERVICES}/api/vouch/key` |
 //! | `TURN_URLS` | none | comma-separated relay URLs `POST /v1/turn` hands a vouched identity (`turn:host:3478?transport=udp`, `turns:host:443?transport=tcp`) |
 //! | `TURN_SECRET` | none | coturn's `static-auth-secret`, never logged; with `TURN_URLS` it turns the route on (`404` otherwise) |
-//! | `MEMBRANE_AUD` | none | the store's own authority (`id-store.example` or `host:port`, as in the seed's identity store URL): `PUT /v1/agents/{did}` of a `did:key` then needs a membrane (`401 membrane-required`); required for a Coasys store |
+//! | `MEMBRANE_AUD` | none | the store's own authority (`id-store.example` or `host:port`, as in the seed's identity store URL): `PUT /v1/agents/{did}` of a `did:key` then needs a membrane (`401 membrane-required`); set but blank: the store does not start; required for a Coasys store |
 //! | `VOUCH_REQUIRED` | `false` | `true`: a new log needs a vouching token (`403 vouch-required`); needs `IDENTITY_SERVICES` |
 //!
 //! `serve` sweeps expired inbox messages and requests every minute.
@@ -49,6 +49,18 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
             .parse::<T>()
             .map_err(|_| format!("{name}={v} is not a whole number")),
         Err(_) => Ok(default),
+    }
+}
+
+/// `MEMBRANE_AUD`, trimmed. Unset: no membrane for an agent record. Set but blank: refused, so
+/// a value of only blanks never turns the membrane off without a word.
+fn membrane_aud(value: Option<String>) -> Result<Option<String>, String> {
+    match value {
+        None => Ok(None),
+        Some(value) if value.trim().is_empty() => Err(
+            "MEMBRANE_AUD is set but blank: name the store's own host, or leave it unset".into(),
+        ),
+        Some(value) => Ok(Some(value.trim().to_string())),
     }
 }
 
@@ -94,10 +106,7 @@ fn settings() -> Result<Settings, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let membrane_aud = std::env::var("MEMBRANE_AUD")
-        .ok()
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty());
+    let membrane_aud = membrane_aud(std::env::var("MEMBRANE_AUD").ok())?;
     let vouch_required = match std::env::var("VOUCH_REQUIRED") {
         Ok(v) => match v.trim() {
             "true" | "1" => true,
@@ -274,5 +283,22 @@ async fn main() -> ExitCode {
             eprintln!("identity-store: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::membrane_aud;
+
+    #[test]
+    fn a_blank_membrane_aud_is_refused_and_an_unset_one_is_off() {
+        for blank in ["", " ", "\t", " \t "] {
+            assert!(membrane_aud(Some(blank.into())).is_err(), "{blank:?}");
+        }
+        assert_eq!(membrane_aud(None), Ok(None));
+        assert_eq!(
+            membrane_aud(Some(" ids.example ".into())),
+            Ok(Some("ids.example".into()))
+        );
     }
 }

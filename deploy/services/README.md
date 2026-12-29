@@ -131,7 +131,7 @@ Identity store variables (the rest of the table: `identity-store/AGENTS.md`, "Co
 | `DEPLOY_PORT` | yes | host port, bound to `127.0.0.1` (staging 18080, production 18081 when both share a host) |
 | `DEPLOY_BIND` | no | host address to bind, `127.0.0.1` by default |
 | `POW_BITS`, `CORS_ORIGINS`, `IDENTITY_BURST`, `IDENTITY_REFILL_S`, `HELD_LOG_BYTES`, `LOG_FOLD_BYTES` | no | the store's own settings; the defaults are right for a launch |
-| `MEMBRANE_AUD` | yes | the store's own authority as the seed's identity store URL gives it (`host`, or `host:port`): a `did:key` agent record then needs a membrane, so a fresh key cannot write records on its own; the script refuses an env file without it |
+| `MEMBRANE_AUD` | yes | the store's own authority as the seed's identity store URL gives it (`host`, or `host:port`): a `did:key` agent record then needs a membrane, so a fresh key cannot write records on its own; the script refuses an env file without it or with an empty or blank value, and the store does not start with a blank one |
 | `FEED_TOKEN` | no | **secret**; the mirror token. Without it the feed answers `401` |
 
 The script fixes `IDENTITY_STORE_LISTEN`, `IDENTITY_STORE_DB` and `IDENTITY_STORE_KEY` (the head key
@@ -140,7 +140,7 @@ file does not take effect. The store reads no `TRUSTED_PROXIES`: it does not use
 
 Link server variables (`link-server/src/index.ts`): `DEPLOY_PORT` (staging 13456, production 13457
 when they share a host), `MEMBRANE_STORE_KEYS` (required: the store keys of the universe, so that
-room creation and auto-admit need a pass; the script refuses an env file without it), `AUTO_ADMIT`
+room creation and auto-admit need a pass; the script refuses an env file without it or with no key in it), `AUTO_ADMIT`
 (`true` or `false`), `OPERATOR_TOKEN_FILE`, `OPERATOR_ORIGINS`, `OPERATOR_LABEL`. The script fixes `PORT`, `HOST` and `DATA_DIR`. The operator console's port is not
 published by this deploy. A secret file goes into the dir named by `DEPLOY_SECRETS_DIR`, mounted
 read-only at `/secrets` for the container's user (uid 1000): `OPERATOR_TOKEN_FILE=/secrets/operator-token`.

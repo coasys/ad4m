@@ -124,11 +124,13 @@ pub fn authority(url: &url::Url) -> Option<String> {
     })
 }
 
-/// True when `service` is an HTTP(S) URL whose authority is `target`.
-fn names(service: &str, target: &str) -> bool {
+/// True when `service` is an HTTP(S) URL with the scheme and the authority of `url`. A cleartext
+/// URL for an https service names no service: its header would travel in the clear.
+fn names(service: &str, url: &url::Url) -> bool {
     url::Url::parse(service).ok().is_some_and(|service| {
         matches!(service.scheme(), "http" | "https")
-            && authority(&service).as_deref() == Some(target)
+            && service.scheme() == url.scheme()
+            && authority(&service) == authority(url)
     })
 }
 
@@ -157,14 +159,13 @@ fn service_in(
     method: &str,
     url: &url::Url,
 ) -> Option<Service> {
-    let target = authority(url)?;
-    if names(&seed.bootstrap_store_gateway, &target) {
+    if names(&seed.bootstrap_store_gateway, url) {
         return Some(Service::Gateway);
     }
-    if names(&seed.link_server, &target) {
+    if names(&seed.link_server, url) {
         return Some(Service::LinkServer);
     }
-    (names(&seed.identity_store.url, &target)
+    (names(&seed.identity_store.url, url)
         && method.eq_ignore_ascii_case("PUT")
         && is_key_agent_record(url))
     .then_some(Service::IdentityStore)
@@ -701,6 +702,20 @@ mod tests {
         assert_eq!(of("https://link.example:8443/x"), None);
         assert_eq!(
             of("https://elsewhere.example/v1/agents/did:key:z6Mkabc"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cleartext_url_for_an_https_service_is_no_service() {
+        // The header would travel in the clear to whoever answers port 80.
+        let seed = seed_with_store();
+        let of =
+            |method: &str, url: &str| service_in(&seed, method, &url::Url::parse(url).unwrap());
+        assert_eq!(of("POST", "http://gw.example/object/k"), None);
+        assert_eq!(of("POST", "http://link.example/rooms/r/auth"), None);
+        assert_eq!(
+            of("PUT", "http://ids.example/v1/agents/did:key:z6Mkabc"),
             None
         );
     }
