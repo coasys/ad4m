@@ -776,6 +776,10 @@ export class BotJoin {
     if (!member && claim?.unwanted) return NOT_CANCELLED;
     if (!member && claim?.state === "asked") return UNKNOWN;
     if (!member && claim?.state === "waiting") {
+      const agent = await this.agent(client);
+      if (agent !== claim.agent) {
+        return `The claim that waits is of ${claim.agent}, and I am ${agent} now. It stays saved for that agent.`;
+      }
       const code = claim.from.key === from.key ? `My code is ${claim.code}` : "The one who sent the link has the code.";
       return `I wait for the confirmation. ${code}`;
     }

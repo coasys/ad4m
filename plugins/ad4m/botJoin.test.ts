@@ -984,6 +984,23 @@ describe("no while the link is still looked up", () => {
   });
 });
 
+describe("status of a saved claim", () => {
+  it("does not give its code to another agent, and keeps it", async () => {
+    const first = setup();
+    await first.join.run(LINK, ME);
+    await first.join.run("yes", ME);
+    stopBotJoin();
+    const other = setup(makeNode(), { toolAgent: async () => "did:key:zOther" });
+    other.node.agent.status.mockResolvedValue({ did: "did:key:zOther" });
+    other.join.resume();
+    await _watchForTests();
+    const answer = await other.join.run("status", ME);
+    expect(answer).not.toContain("R7K Q2M");
+    expect(answer).toContain(AGENT);
+    expect(saved()).toHaveLength(1);
+  });
+});
+
 describe("explainRefusal", () => {
   it("names the one command that gives the node its operator", () => {
     expect(explainRefusal("RPC error 403: no-operator: this executor has no operator", MIRA)).toContain(`--operator ${MIRA}`);
