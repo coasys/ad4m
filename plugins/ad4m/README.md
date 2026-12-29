@@ -186,6 +186,7 @@ All fields are optional. In managed mode, credentials are auto-generated during 
 | `agentPassphrase` | generated during setup | Passphrase to unlock the agent |
 | `mcpEndpoint` | `http://localhost:3001/mcp` | AD4M executor MCP endpoint URL |
 | `token` | — | JWT token for external mode authentication |
+| `adminCredentialFile` | — | External mode: path of a file (mode `0600`) with the executor's admin credential. Only `/ad4m_bot` reads it, when it runs. See [Adding the agent as a bot to your Coasys ID](#adding-the-agent-as-a-bot-to-your-coasys-id). |
 | `executorUrl` | `http://localhost:12000` | REST URL for the executor |
 | `wakeUrl` | `http://localhost:18789/hooks/wake` | OpenClaw wake endpoint URL |
 | `wakeToken` | auto from `hooks.token` | Override for the hooks authentication token |
@@ -195,6 +196,20 @@ All fields are optional. In managed mode, credentials are auto-generated during 
 | `runHolochain` | `true` | Managed mode: set `false` to start the executor with `--run-holochain false` — no P2P or bootstrap egress, for isolated or offline executors that do not need neighbourhood sync. |
 | `rustLog` | — | `RUST_LOG` value for the executor process (e.g. `holochain=debug`). Managed mode only. |
 | `executorLogTarget` | `file` | Where executor logs go: `file` (`~/.ad4m/ad4m.log`), `openclaw`, or `both`. |
+
+## Adding the agent as a bot to your Coasys ID
+
+With this, what the agent writes counts as written by *your bot*. You need the desktop app on a computer that keeps your master key, and OpenClaw must know you as an owner (`commands.ownerAllowFrom`): the command refuses everybody else.
+
+1. Once, for the agent's node: `ad4m-executor init --data-path <the node's folder> --operator <your did:scid>`. **This can not be changed later for that folder.** It names whose link the node takes, and lets you log in to that node as its operator.
+2. In external mode, set `adminCredentialFile`: the executor lets no app token join an identity. The node must be on the same machine as OpenClaw.
+3. In the app press *Add a bot* and send the agent `/ad4m_bot <link>`. It says whom the link names and does nothing yet.
+4. Send `/ad4m_bot yes` in the same chat. It answers a code. Press *Add* in the app only if the app shows the same one.
+5. The agent tells you when it is confirmed. `/ad4m_bot status` says whose bot it is, `/ad4m_bot no` stops before the confirmation.
+
+A link lives five minutes. The plugin writes it to no log, and the command runs without the model. What the agent wrote earlier with the same key counts as your bot's too.
+
+To undo it, remove the bot in the list of your devices. The node then takes a new key: the agent has another `did:key`, and its app tokens (the plugin's `token` too) stop working.
 
 ## How it works
 
@@ -310,6 +325,7 @@ plugins/ad4m/
 ├── setup.ts                    # Interactive setup flow
 ├── executor.ts                 # Binary discovery, process management, auto-download
 ├── agent.ts                    # Agent initialization
+├── botJoin.ts                  # /ad4m_bot: join a person's Coasys ID as a bot
 ├── config.ts                   # Config and state management
 ├── mcpClient.ts                # MCP transport and tool listing
 ├── package.json                # NPM package
