@@ -30,6 +30,7 @@ import {
   isLoopbackEndpoint,
   loadWakerState,
   saveWakerState,
+  withTimeout,
 } from "./config";
 import {
   ensureExecutorRunning,
@@ -46,7 +47,8 @@ import {
   mcpInitialize,
   mcpListTools,
 } from "./mcpClient";
-import { buildWakeMessage, postWake } from "./wakerHelpers";
+import { _resetBotJoin, readCredentialFile, registerBotCommand, stopBotJoin } from "./botJoin";
+import { buildWakeMessage, postWake, sendWake } from "./wakerHelpers";
 import { STATIC_TOOL_DEFS } from "./staticToolDefs";
 import { WakerSubscriptionManager } from "./wakerSubscriptionManager";
 import { runSetup } from "./setup";
@@ -66,6 +68,7 @@ export {
   isLoopbackEndpoint,
   loadWakerState,
   saveWakerState,
+  withTimeout,
 } from "./config";
 export {
   findExecutorBinary,
@@ -159,33 +162,6 @@ const WAKER_RETRY_MS = 30_000;
  * but never answers on must fail loudly and recoverably (#1016).
  */
 const WAKER_SUBSCRIBE_TIMEOUT_MS = 15_000;
-
-/**
- * Reject after `ms` instead of waiting forever.
- * The executor accepts the socket even when it cannot answer (locked wallet,
- * mid-restart), so an unbounded await here blocks plugin service startup —
- * and with it the gateway's control channel.
- */
-export async function withTimeout<T>(
-  promise: Promise<T>,
-  ms: number,
-  label: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`${label} timed out after ${ms}ms`)),
-          ms,
-        );
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
 
 /**
  * Why an endpoint must not receive the plugin's credentials, or `null` when
@@ -494,6 +470,7 @@ export function _resetModuleState(): void {
   _parkedSubscriptions.clear();
   _restoringSubscriptions.clear();
   _heldSeenMessages.clear();
+  _resetBotJoin();
 }
 
 // ---------------------------------------------------------------------------
@@ -1270,6 +1247,23 @@ Notes:
     },
   });
 
+  // -- The command that adds this agent as a bot to a person's Coasys ID --
+
+  const botJoin = registerBotCommand(api, {
+    executorUrl,
+    // In managed mode the plugin's own token is the admin credential it started the executor with.
+    credential: () => {
+      if (providedConfig.adminCredentialFile) return readCredentialFile(providedConfig.adminCredentialFile);
+      if (config.mode === "managed" && _authToken) return _authToken;
+      throw new Error("Admin credential needed");
+    },
+    connect: (url, token) => _connectAgentClient(url, token),
+    wake: (text) => sendWake(config, text, logger),
+    markAsBot: providedConfig.declareBot !== false,
+    stateDir: () => _stateDir,
+    logger,
+  });
+
   // -- Profile picture from file tool --
 
   api.registerTool({
@@ -1479,6 +1473,8 @@ Notes:
         );
       }
 
+      botJoin.resume();
+
       // Update config with resolved token
       config.token = _authToken || undefined;
 
@@ -1499,6 +1495,7 @@ Notes:
     },
     stop() {
       closeMarkingClients();
+      stopBotJoin();
       stopExecutor(logger);
       logger.info("[ad4m] AD4M MCP service stopped");
     },

@@ -21,6 +21,8 @@ export interface PluginConfig {
   allowInsecureHttp?: boolean;
   /** Auth token — JWT in external mode, admin credential in managed mode (internal). */
   token?: string;
+  /** File (mode 0600) with the executor's admin credential. Read only by `/ad4m_bot`, when it runs. */
+  adminCredentialFile?: string;
   agentPassphrase?: string;
   ad4mBinaryPath?: string;
   wakerEnabled?: boolean;

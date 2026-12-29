@@ -37,6 +37,33 @@ export function isLoopbackEndpoint(endpoint: string): boolean {
   );
 }
 
+/**
+ * Reject after `ms` instead of waiting forever.
+ * The executor accepts the socket even when it cannot answer (locked wallet,
+ * mid-restart), so an unbounded await here blocks plugin service startup —
+ * and with it the gateway's control channel.
+ */
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} timed out after ${ms}ms`)),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Waker subscription persistence via stateDir
 // ---------------------------------------------------------------------------

@@ -62,6 +62,10 @@
         "type": "string",
         "description": "Auth token — JWT obtained during external mode setup. In managed mode this is generated automatically and not persisted."
       },
+      "adminCredentialFile": {
+        "type": "string",
+        "description": "External mode: path of a file (mode 0600) that holds the executor's admin credential. Only the /ad4m_bot command reads it, when it runs; tools and the waker keep using token. Needed because the executor lets no app token join a Coasys ID. Not needed in managed mode."
+      },
       "agentPassphrase": {
         "type": "string",
         "description": "Passphrase for the AD4M agent identity (auto-generated on first run)"
