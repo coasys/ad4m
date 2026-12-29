@@ -1461,4 +1461,13 @@ mod tests {
         let loaded = load_processors(&p).await.expect("load off");
         assert!(!loaded[0].emit_debug_events);
     }
+
+    /// A processor created without `maxWaitMs` is read at least once a minute
+    /// while a talk keeps going; a value the caller sets (even 0) is kept.
+    #[test]
+    fn a_new_processor_gets_a_sixty_second_max_wait_unless_set() {
+        assert_eq!(max_wait_or_default(None), Some(60_000));
+        assert_eq!(max_wait_or_default(Some(1_500)), Some(1_500));
+        assert_eq!(max_wait_or_default(Some(0)), Some(0));
+    }
 }
