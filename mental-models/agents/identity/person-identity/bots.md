@@ -8,7 +8,7 @@ A **bot** is a device key with the **bot mark** in a person's key log. It joins 
 
 <details><summary>How it works</summary>
 
-1. A holder opens a `bot` offer. An agent claims it, and the holder confirms ([Joining](joining.md)). The agent can be the main agent of its own executor or a managed agent. An agent in an OpenClaw gateway claims with a command of the [OpenClaw plugin](../../interfaces/openclaw-plugin.md).
+1. A holder (an app, or a web page with the master key) opens a `bot` offer. An agent claims it, and the holder confirms ([Joining](joining.md)). The agent can be the main agent of its own executor or a managed agent. An agent in an OpenClaw gateway claims with a command of the [OpenClaw plugin](../../interfaces/openclaw-plugin.md).
 2. The `add` lists the key with the bot mark (`kind: "bot"`). The DID document lists the key under `capabilityInvocation` only, with `coasys:bot: true`. The key has no `keyAgreement` entry and no device inbox.
 3. The bot's agent does not speak for the person: it has no `identity`, writes no person profile and cannot log in to an executor with this key ([Key login](../key-login.md)).
 4. The executor judges its links as the links of any device key ([Link verdicts](../../../perspectives/links/verdicts.md)).
@@ -20,6 +20,7 @@ A **bot** is a device key with the **bot mark** in a person's key log. It joins 
 <details><summary>Where in the code</summary>
 
 - [ad4m-identity-core/src/state.rs](../../../../ad4m-identity-core/src/state.rs): `KeyState::is_bot`.
+- [ad4m-identity-core/src/holder.rs](../../../../ad4m-identity-core/src/holder.rs): `open_bot_offer`, `check_bot_claim`, `sign_bot_add`, the steps of a page through `@coasys/identity-wasm`.
 - [rust-executor/src/identity/resolver.rs](../../../../rust-executor/src/identity/resolver.rs): `key_speaks_for`, `CheckedLink::by_bot`.
 - [rust-executor/src/perspectives/flow_instance/atom/mod.rs](../../../../rust-executor/src/perspectives/flow_instance/atom/mod.rs): `flow_person`.
 

@@ -29,6 +29,10 @@
 //! checkClaim(signedOffer: object, claimView: object):
 //!   { matchCode: string, deviceKey: string, encKey: string, canKeepMaster: boolean, hint?: string };
 //! signAdd(master, events: object[], signedOffer: object, claimView: object): object;  // the `add` event
+//! openBotOffer(master, events: object[], storeUrl: string, nowSeconds: number):
+//!   { signedOffer: object, offerString: string, offerLink: string };   // the link is for the bot
+//! checkBotClaim(signedOffer, claimView): as checkClaim;            // for a bot's offer only
+//! signBotAdd(master, events: object[], signedOffer: object, claimView: object): object;
 //! signWebLogin(master, statement: object): { statement: object, sig: string };
 //! ```
 //!
@@ -71,7 +75,7 @@
 //! bodyHash(body: Uint8Array): string;
 //! requestBytes(req): Uint8Array;  requestHeader(req, sig): string;
 //! openRecord(sealed, receipt, chain: KelHandle, stores: string[], seen: Seen | undefined, keyId, enc: EncKey): { record: PrivateRecord, seen: Seen };
-//! pickerDevices(record): { keyId, name, kind, address }[];
+//! pickerDevices(record, chain: KelHandle): { keyId, name, kind, address }[];
 //! statementBytes(statement): Uint8Array;  signedStatement(statement, sig): { statement, sig }; // client.kind "web" only
 //! ```
 //!
@@ -357,6 +361,32 @@ pub fn open_node_offer(
     json_of(&json!({ "signedOffer": opened.signed_offer, "offerString": opened.offer_string }))
 }
 
+/// Opens an offer of kind `bot`, signed by the master key at the head of `events`:
+/// `{ signedOffer, offerString, offerLink }`. The page `POST`s `signedOffer` to the store and the
+/// person gives `offerLink` to the bot. String and link carry the secret: never log them.
+#[wasm_bindgen(js_name = openBotOffer)]
+pub fn open_bot_offer(
+    master: JsValue,
+    events: JsValue,
+    store_url: &str,
+    now_seconds: f64,
+) -> Result<JsValue, JsValue> {
+    let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
+    let opened = holder::open_bot_offer(
+        &master_of(&master)?,
+        &events_of(&events)?,
+        store_url,
+        now,
+        &mut rand_core::OsRng,
+    )
+    .map_err(failed)?;
+    json_of(&json!({
+        "signedOffer": opened.signed_offer,
+        "offerString": opened.offer_string,
+        "offerLink": opened.offer_link,
+    }))
+}
+
 /// The `X-Coasys-Request` header value of a store request, signed by the master key at the head
 /// of `events`. `store` is the `did:key` of the store; `body` is empty for a read.
 #[wasm_bindgen(js_name = signStoreRequest)]
@@ -387,8 +417,18 @@ pub fn sign_store_request(
 /// device's co-signature does not cover it. `{ matchCode, deviceKey, encKey, canKeepMaster, hint? }`.
 #[wasm_bindgen(js_name = checkClaim)]
 pub fn check_claim(signed_offer: JsValue, claim_view: JsValue) -> Result<JsValue, JsValue> {
-    let checked =
-        holder::check_claim(&typed(&signed_offer)?, &typed(&claim_view)?).map_err(failed)?;
+    checked_js(holder::check_claim(&typed(&signed_offer)?, &typed(&claim_view)?).map_err(failed)?)
+}
+
+/// `checkClaim` for the claim of a bot offer; throws `NotABotOffer` for any other.
+#[wasm_bindgen(js_name = checkBotClaim)]
+pub fn check_bot_claim(signed_offer: JsValue, claim_view: JsValue) -> Result<JsValue, JsValue> {
+    checked_js(
+        holder::check_bot_claim(&typed(&signed_offer)?, &typed(&claim_view)?).map_err(failed)?,
+    )
+}
+
+fn checked_js(checked: holder::Checked) -> Result<JsValue, JsValue> {
     let mut out = json!({
         "matchCode": checked.match_code,
         "deviceKey": checked.device_key,
@@ -410,6 +450,25 @@ pub fn sign_add(
     claim_view: JsValue,
 ) -> Result<JsValue, JsValue> {
     let event = holder::sign_add(
+        &master_of(&master)?,
+        &events_of(&events)?,
+        &typed(&signed_offer)?,
+        &typed(&claim_view)?,
+    )
+    .map_err(failed)?;
+    json_of(&event)
+}
+
+/// `signAdd` for a bot offer: the key joins the log with the bot mark. Throws `NotABotOffer` for
+/// any other offer.
+#[wasm_bindgen(js_name = signBotAdd)]
+pub fn sign_bot_add(
+    master: JsValue,
+    events: JsValue,
+    signed_offer: JsValue,
+    claim_view: JsValue,
+) -> Result<JsValue, JsValue> {
+    let event = holder::sign_bot_add(
         &master_of(&master)?,
         &events_of(&events)?,
         &typed(&signed_offer)?,
@@ -841,9 +900,10 @@ pub fn open_record(
 }
 
 /// The devices of an opened record that run an executor: `{ keyId, name, kind, address }[]`.
+/// `chain` is the log the record was opened with; a key with the bot mark is left out.
 #[wasm_bindgen(js_name = pickerDevices)]
-pub fn picker_devices(record: JsValue) -> Result<JsValue, JsValue> {
-    json_of(&device::picker_devices(&typed(&record)?))
+pub fn picker_devices(record: JsValue, chain: &KelHandle) -> Result<JsValue, JsValue> {
+    json_of(&device::picker_devices(&typed(&record)?, &chain.chain))
 }
 
 /// The bytes the device key signs for a key statement (login or renew).
