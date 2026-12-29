@@ -22,7 +22,7 @@ import {
 } from "@coasys/ad4m-ldk";
 import { getOnlineAgents, singleFlight } from "./online-agents.ts";
 import { refreshedKey, isScribe as isLowestKey } from "./election.ts";
-import { missingLinks, prepareLink } from "./missing.ts";
+import { CommittedLinks, prepareLink } from "./missing.ts";
 
 // =============================================================================
 // Module-level state
@@ -31,6 +31,9 @@ import { missingLinks, prepareLink } from "./missing.ts";
 const dnaRole = DNA_ROLE;
 const zomeName = ZOME_NAME;
 const dnaBundle = Buffer.from(BUNDLE, "base64");
+
+/** The links this language instance committed; it answers `missing` from them (`missing.ts`). */
+const committedLinks = new CommittedLinks(Date.now());
 
 function hashToHex(hash: any): string | null {
     if (!hash) return null;
@@ -285,7 +288,7 @@ const language = defineLanguage({
 
         /** The links among `links` this cell never committed; null when unknown (`missing.ts`). */
         async missing(links: any[]) {
-            return missingLinks(links, (prepared) =>
+            return committedLinks.missing(links, (prepared) =>
                 holochainCall(dnaRole, zomeName, "missing", prepared),
             );
         },
@@ -307,6 +310,7 @@ const language = defineLanguage({
                     if (!revision) throw new Error("empty revision");
                     const hex = hashToHex(revision) || "";
                     myRevision = hex;
+                    committedLinks.record(diff.additions);
                     return hex;
                 } catch (e) {
                     if (attempt < 4) await sleep(100 * (attempt + 1));

@@ -35,14 +35,24 @@ pub(crate) const MISSING_BATCH: usize = 500;
 /// a write that was in flight when that pass read the store is asked about too.
 pub(crate) const FALLBACK_OVERLAP: chrono::Duration = chrono::Duration::seconds(120);
 
-/// Where the next fallback pass of a perspective starts asking. In memory: a
-/// restart asks about every local shared link once.
-#[derive(Default)]
+/// Where the next fallback pass of a perspective starts asking. In memory: it
+/// starts at the creation of the instance. The pending-diffs table owns the
+/// links written before, so a restart does not ask about them.
 pub(crate) struct FallbackWatermark {
-    /// The start of the last successful pass; none before one.
+    /// The start of the last successful pass; before one, the creation of the
+    /// instance. None after `forget`: ask about all.
     since: Option<DateTime<Utc>>,
     /// Counts `forget` calls, so a pass that a `forget` overtook does not set `since`.
     forgotten: u64,
+}
+
+impl Default for FallbackWatermark {
+    fn default() -> Self {
+        Self {
+            since: Some(Utc::now()),
+            forgotten: 0,
+        }
+    }
 }
 
 impl FallbackWatermark {
@@ -167,8 +177,8 @@ impl PerspectiveInstance {
     /// (`rendered_remote_links`).
     ///
     /// The ask covers only the links this executor's agents wrote since the
-    /// last successful pass started (`FallbackWatermark`; the first pass: all
-    /// they wrote): those went through this executor's own commit, which is
+    /// last successful pass started (`FallbackWatermark`; the first pass: since
+    /// the instance was created): those went through this executor's own commit, which is
     /// what the fallback checks, so the language checks its own record of its
     /// commits, not the room. The render path compares every Shared link.
     ///

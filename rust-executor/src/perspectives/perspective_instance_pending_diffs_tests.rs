@@ -112,10 +112,17 @@ impl FakeLanguage {
     }
 }
 
+/// The timestamp of the links of `link`: later than the start of any instance, so the first
+/// fallback pass asks about them.
+const WRITTEN_AFTER_START: &str = "2099-01-01T00:00:00.000Z";
+
+/// A link written before the instance started: the first fallback pass does not ask about it.
+const WRITTEN_BEFORE_START: &str = "2026-10-16T00:00:00.000Z";
+
 fn link(author: &str, target: &str) -> LinkExpression {
     LinkExpression {
         author: author.to_string(),
-        timestamp: "2026-10-16T00:00:00.000Z".to_string(),
+        timestamp: WRITTEN_AFTER_START.to_string(),
         data: Link {
             source: "ad4m://self".to_string(),
             predicate: Some("ad4m://has".to_string()),
@@ -965,7 +972,7 @@ async fn a_removal_of_another_expression_of_the_triple_keeps_the_addition() {
         removals: vec![link("did:key:bob", "x")],
     };
     let mut later = link("did:key:alice", "x");
-    later.timestamp = "2026-10-16T00:00:01.000Z".to_string();
+    later.timestamp = "2099-01-01T00:00:01.000Z".to_string();
     let other_timestamp = PerspectiveDiff {
         additions: vec![],
         removals: vec![later],
@@ -2428,13 +2435,13 @@ async fn the_store_copy_of_a_link_matches_the_remote_s_exact_strings() {
     let perspective = neighbourhood_perspective(&fake).await;
     let written: Vec<LinkExpression> = [
         (
-            "2026-11-28T01:02:03.456789123+00:00",
+            "2099-11-28T01:02:03.456789123+00:00",
             "literal://string:caf%C3%A9%20%E2%98%95",
             Some("ad4m://has"),
         ),
-        ("2026-11-28T01:02:03Z", "literal://number:1.50", None),
+        ("2099-11-28T01:02:03Z", "literal://number:1.50", None),
         (
-            "2026-11-28T01:02:03.4+10:00",
+            "2099-11-28T01:02:03.4+10:00",
             "ad4m://café ☕",
             Some("flux://has_message"),
         ),
@@ -2513,19 +2520,69 @@ fn store_shared_written(
         .unwrap();
 }
 
-/// The first pass asks about every local shared link, the next only about the
-/// ones written since the first pass started: the ask costs the writes since
-/// the last pass, not the neighbourhood.
+/// Store a Shared link of `author` to `target`, written before the instance started.
+fn store_shared_before_start(perspective: &PerspectiveInstance, target: &str) {
+    perspective
+        .sparql_store
+        .add_link(&LinkExpression {
+            timestamp: WRITTEN_BEFORE_START.to_string(),
+            status: Some(LinkStatus::Shared),
+            ..link("did:key:alice", target)
+        })
+        .unwrap();
+}
+
+/// The pending-diffs table owns the writes from before the instance started, so the first pass
+/// asks only about the links written since the instance was created. The ask costs the writes
+/// since the start, not the neighbourhood.
+#[tokio::test(start_paused = true)]
+async fn the_first_fallback_pass_asks_only_links_written_since_the_instance_started() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    for i in 0..50 {
+        store_shared_before_start(&perspective, &format!("old{i}"));
+    }
+    for i in 0..3 {
+        store_shared_written(
+            &perspective,
+            "did:key:alice",
+            &format!("new{i}"),
+            chrono::Utc::now(),
+        );
+    }
+    let remote = MissingRemote::holding(vec![]);
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    let mut asks = remote.asks.lock().unwrap().clone();
+    asks.iter_mut().for_each(|ask| ask.sort());
+    assert_eq!(
+        asks,
+        vec![
+            vec!["new0".to_string(), "new1".to_string(), "new2".to_string()],
+            vec!["new0".to_string(), "new1".to_string(), "new2".to_string()],
+        ],
+        "the first pass asks about the new links only, not the 50 older ones"
+    );
+}
+
+/// The next pass asks only about the links written since the last pass started.
 #[tokio::test(start_paused = true)]
 async fn the_second_fallback_pass_asks_only_links_written_since_the_first_started() {
     let fake = Arc::new(FakeLanguage::default());
     let perspective = neighbourhood_perspective(&fake).await;
-    let old = store_many_shared(&perspective, "old", 50);
-    let remote = MissingRemote::holding(old);
+    for i in 0..50 {
+        store_shared_before_start(&perspective, &format!("old{i}"));
+    }
+    let remote = MissingRemote::holding(vec![]);
     *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
 
     assert!(perspective.ensure_public_links_are_shared().await);
-    assert_eq!(remote.ask_sizes(), vec![50], "the first pass asks all");
+    assert!(
+        remote.asks.lock().unwrap().is_empty(),
+        "the first pass asks nothing"
+    );
 
     for i in 0..3 {
         store_shared_written(
@@ -2574,7 +2631,7 @@ async fn the_fallback_pass_does_not_ask_about_links_other_agents_wrote() {
 async fn a_failed_fallback_pass_does_not_move_the_watermark() {
     let fake = Arc::new(FakeLanguage::default());
     let perspective = neighbourhood_perspective(&fake).await;
-    store_many_shared(&perspective, "old", 5);
+    store_many_shared(&perspective, "recent", 5);
     let remote = Arc::new(MissingRemote {
         null_at: Some(0),
         ..Default::default()
@@ -2597,10 +2654,16 @@ async fn a_failed_fallback_pass_does_not_move_the_watermark() {
 async fn a_forgotten_watermark_asks_about_every_local_link_again() {
     let fake = Arc::new(FakeLanguage::default());
     let perspective = neighbourhood_perspective(&fake).await;
-    store_many_shared(&perspective, "old", 4);
+    for i in 0..4 {
+        store_shared_before_start(&perspective, &format!("old{i}"));
+    }
     let remote = MissingRemote::holding(vec![]);
     *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
     assert!(perspective.ensure_public_links_are_shared().await);
+    assert!(
+        remote.asks.lock().unwrap().is_empty(),
+        "the links are older than the start"
+    );
     let asks_before = remote.asks.lock().unwrap().len();
 
     perspective.forget_fallback_watermark();
@@ -2624,7 +2687,7 @@ async fn a_language_without_missing_is_compared_with_its_whole_render_every_pass
     assert!(fake.committed().is_empty());
 
     // A link with an old timestamp, and one by another agent, both missing from the render.
-    store_shared(&perspective, "old-missing");
+    store_shared_before_start(&perspective, "old-missing");
     store_shared_written(&perspective, "did:key:bob", "theirs", chrono::Utc::now());
     assert!(perspective.ensure_public_links_are_shared().await);
 

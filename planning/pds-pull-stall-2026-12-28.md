@@ -278,30 +278,61 @@ neighbourhood answers a question the fallback does not have.
 
 Choice.
 
-- p-diff-sync implements `perspectiveSyncMissing(links)`, backed by the zome extern
-  `missing(links)`. It reads the cell's own `PerspectiveDiffEntryReference` entries (a chunked
-  commit writes its chunks as entries of the same chain, each with its part inline) back from the
-  chain head, in windows of sequence numbers that double until one holds an entry older than the
-  oldest asked timestamp (less 5 minutes), and returns the asked links no entry holds as additions.
-  The cost follows the time the asked links span, not the length of the chain. A link removed
-  later still counts as held (the question is whether it was committed); entries of other agents
-  are not on this chain, so links they carry are never reported as held, and are never asked.
-  It answers null when the zome call fails.
+Second evidence (two-executor load test, 600 s: a multi-user host executor with 200 members, 40
+active, and one remote executor). With the zome `missing` alone, the median sync delay went from
+5.5 s to 22.4 s when the host's second pass started. That pass asked 17,000 links in 34 calls of
+`MISSING_BATCH` (500). Each call took 8.8 to 9.6 s, against 444 ms in the first pass (375 commits
+on the chain; 9,264 ms at 1,156 commits). Each call reads the chain back from the head to the
+batch's oldest timestamp less 5 minutes (`own_diff_entries_since`, `chain_cutoff`), and the pass
+asks from 120 s before the last pass started, so every call read the same window again. The calls
+filled 91 to 108 % of the host isolate's minutes 7 to 10, and the host's commits dropped to 0. A
+control run with a bundle without `missing` (the render path) stayed flat (5.3 s). An executor
+whose first pass asked about every local write asked 94,021 links in 189 calls, and that pass never
+finished.
+
+So the cost of the zome `missing` follows the chain, and a pass repeats it for each batch. The
+language already knows what it committed.
+
+Choice.
+
+- p-diff-sync implements `perspectiveSyncMissing(links)` from the links it committed itself. Each
+  successful `perspectiveCommit` records the key of each addition (author, timestamp, source,
+  predicate, target) with the time of the commit, only after the zome commit returned. The coverage
+  starts at the later of the language's start and `COMMITTED_HORIZON_MS` (1 hour) before now. The
+  language drops the keys committed before that start. A link stamped at or after the coverage start
+  was committed at or after it, so the record decides: a recorded key is held, any other is
+  missing. No zome call runs. A link stamped before the coverage start, or with a timestamp that
+  does not parse, goes to the zome extern `missing(links)`, in one call for the batch. That path
+  serves links written before an isolate restart or more than one hour ago. The zome reads the
+  cell's own `PerspectiveDiffEntryReference` entries (a chunked commit writes its chunks as entries
+  of the same chain, each with its part inline) back from the chain head, in windows of sequence
+  numbers that double until one holds an entry older than the oldest asked timestamp (less 5
+  minutes), and returns the asked links no entry holds. A link removed later still counts as held
+  (the question is whether it was committed); entries of other agents are not on this chain, so
+  links they carry are never reported as held, and are never asked. The answer is null when that
+  zome call fails or answers something else.
 - The executor asks (batches of `MISSING_BATCH`) only about the Shared links its own agents
   wrote (the author is an owner of the perspective, `event_recipients`) with a timestamp from 120 s
-  before the start of the last successful pass (the watermark; the first pass after a start: all of
-  them). The watermark is in memory; an import, which adds links with older timestamps, clears it.
-  A language without the capability still compares the whole `render()`.
+  before the start of the last successful pass (the watermark). The watermark starts at the
+  creation of the `PerspectiveInstance`, not empty. The pending-diffs table holds the unsent
+  additions written before, and the queue sends them, so the first pass need not ask about them. The
+  watermark is in memory. An import, which adds links with older timestamps, clears it, and the
+  next pass asks about every local link. A language without the capability still compares the whole
+  `render()`.
 
 Cost. A pass asks about the local writes since the previous pass, so its ask is bounded by the
-write rate times 300 s plus the overlap, and the zome reads the chain entries of that span. With
-no writes since the last pass it asks only about the links of the overlap, and `render()` is not called.
+write rate times 300 s plus the overlap. The language answers from memory, so a pass costs no zome
+call for links written in the last hour after the language started. With no writes since the last
+pass it asks only about the links of the overlap, and `render()` is not called.
 
 Limits. A link written before the watermark whose commit was then lost without queueing is not
-asked again until a restart or an import. The link's timestamp is taken before its commit, so
-the zome's window (the oldest asked timestamp less 5 minutes) covers the entry; clocks that differ
-by more than that hide it. A link of a foreign author that an import put in the store is no
-longer pushed by the fallback (the old pass sent every shared link the room lacked).
+asked again until a restart or an import. A link written before the instance started, and still
+unsent, is in the pending-diffs table, and the queue sends it. The record lives in the language's
+isolate, so an isolate restart empties it, and the zome answers for the links older than the
+restart. The link's timestamp is taken before its commit, so the record covers it; clocks that
+differ by more than the zome's 5-minute margin hide an old link from the zome. A link of a foreign
+author that an import put in the store is no longer pushed by the fallback (the old pass sent
+every shared link the room lacked).
 
 ## Convergence flake
 

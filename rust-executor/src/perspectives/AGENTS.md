@@ -173,7 +173,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   and parked ones (`ask_missing` in `ensure_public_links_are_shared`, `fallback_sync.rs`). It asks
   only about links whose author is an owner of the perspective (`event_recipients`) and whose
   timestamp is no older than 120 s before the start of the last successful pass
-  (`FallbackWatermark`, in memory; an import clears it, and the first pass asks about all). A null
+  (`FallbackWatermark`, in memory; it starts at the creation of the `PerspectiveInstance`, because the pending-diffs queue owns the writes from before; an import clears it, and the next pass asks about all). A null
   or failed answer to any call commits nothing and returns false. Before the commit it asks
   again about the links it found and commits only those still missing. It never calls
   `current_revision` or `render` then. A language without the capability is compared with its
