@@ -449,20 +449,16 @@ fn checked(offer: &Offer, view: &ClaimView) -> Result<Checked, Failure> {
 }
 
 /// The `add` event that spends the claim `view` of `signed_offer`, signed by the current master
-/// key at the head of `events`; the site publishes it. The claim is checked first
-/// ([`check_claim`]); the offer must be for this identity.
+/// key at the head of `events`; the site publishes it. The offer is checked first
+/// ([`link::verify_offer_signer`]: this identity's, signed as it stands by this master), then the
+/// claim ([`check_claim`]). Whether the offer ran out is the store's to say.
 pub fn sign_add(
     master: &MasterKey,
     events: &[Value],
     signed_offer: &SignedOffer,
     view: &ClaimView,
 ) -> Result<Event, Failure> {
-    let (chain, signer, _) = at_head(master, events)?;
-    if signed_offer.offer.scid != *chain.id() {
-        return Err(LinkError::WrongScid.into());
-    }
-    check_claim(signed_offer, view)?;
-    Ok(add_claimed(&chain, &signer, &signed_offer.offer, view)?)
+    sign_claimed(check_claim, master, events, signed_offer, view)
 }
 
 /// [`sign_add`] for a bot offer ([`check_bot_claim`]): the key joins the log with the bot mark.
@@ -472,11 +468,19 @@ pub fn sign_bot_add(
     signed_offer: &SignedOffer,
     view: &ClaimView,
 ) -> Result<Event, Failure> {
+    sign_claimed(check_bot_claim, master, events, signed_offer, view)
+}
+
+fn sign_claimed(
+    check: fn(&SignedOffer, &ClaimView) -> Result<Checked, Failure>,
+    master: &MasterKey,
+    events: &[Value],
+    signed_offer: &SignedOffer,
+    view: &ClaimView,
+) -> Result<Event, Failure> {
     let (chain, signer, _) = at_head(master, events)?;
-    if signed_offer.offer.scid != *chain.id() {
-        return Err(LinkError::WrongScid.into());
-    }
-    check_bot_claim(signed_offer, view)?;
+    link::verify_offer_signer(signed_offer, &chain)?;
+    check(signed_offer, view)?;
     Ok(add_claimed(&chain, &signer, &signed_offer.offer, view)?)
 }
 

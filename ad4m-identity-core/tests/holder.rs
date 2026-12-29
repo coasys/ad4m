@@ -319,6 +319,66 @@ fn debug_of_an_opened_offer_hides_the_secret() {
     }
 }
 
+type SignStep = fn(
+    &MasterKey,
+    &[Value],
+    &SignedOffer,
+    &ClaimView,
+) -> Result<ad4m_identity_core::Event, holder::Failure>;
+
+/// Both `add` steps check the offer they are handed against the log: a page may have kept it
+/// somewhere since it opened it.
+#[test]
+fn an_add_is_signed_only_for_an_offer_the_master_signed() {
+    let (master, events) = identity();
+    let (stranger, other_events) = identity();
+    let device = SigningKey::from_bytes(&[45; 32]);
+    let store = "https://s.example";
+    let node = holder::open_offer(&master, &events, store, NOW, &mut OsRng).unwrap();
+    let bot = holder::open_bot_offer(&master, &events, store, NOW, &mut OsRng).unwrap();
+    let steps: [(holder::Opened, OfferKind, SignStep, SignStep); 2] = [
+        (node, OfferKind::Bot, holder::sign_add, holder::sign_bot_add),
+        (bot, OfferKind::Node, holder::sign_bot_add, holder::sign_add),
+    ];
+    for (opened, other_kind, own_step, other_step) in steps {
+        let view = claim_of(&opened, &device);
+        let offer = &opened.signed_offer;
+        let reason = |step: SignStep, master: &MasterKey, events: &[Value], offer: &SignedOffer| {
+            step(master, events, offer, &view).unwrap_err().reason
+        };
+        assert!(own_step(&master, &events, offer, &view).is_ok());
+
+        let mut changed = offer.clone();
+        changed.offer.kind = other_kind;
+        assert_eq!(reason(other_step, &master, &events, &changed), "signature");
+        let mut other_signer = offer.clone();
+        other_signer.by.key_id = "m1".into();
+        assert_eq!(reason(own_step, &master, &events, &other_signer), "signer");
+        assert_eq!(reason(own_step, &stranger, &events, offer), "NotMaster");
+        assert_eq!(
+            reason(own_step, &stranger, &other_events, offer),
+            "wrong-chain"
+        );
+    }
+}
+
+/// The store takes an `add` for an offer opened before another device joined, so the step signs it.
+#[test]
+fn an_offer_opened_below_the_head_still_adds_its_key() {
+    let (master, mut events) = identity();
+    let open = |events: &[Value]| {
+        holder::open_bot_offer(&master, events, "https://s.example", NOW, &mut OsRng).unwrap()
+    };
+    let (first, second) = (open(&events), open(&events));
+    for (opened, seed) in [(first, 46), (second, 47)] {
+        let device = SigningKey::from_bytes(&[seed; 32]);
+        let view = claim_of(&opened, &device);
+        let add = holder::sign_bot_add(&master, &events, &opened.signed_offer, &view).unwrap();
+        events.push(serde_json::to_value(&add).unwrap());
+        assert!(fold_json(&events).unwrap().state().is_bot(&device.key()));
+    }
+}
+
 #[test]
 fn a_claim_the_device_did_not_cosign_is_refused() {
     let (seed, events) = identity();
