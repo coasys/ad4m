@@ -33,10 +33,10 @@ pub mod requests;
 pub mod turn;
 pub mod vouch;
 
-#[cfg(all(feature = "build", feature = "words"))]
-pub mod browser_link;
 #[cfg(feature = "build")]
 pub mod build;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod device_link;
 #[cfg(all(feature = "build", feature = "words"))]
 pub mod holder;
 #[cfg(all(feature = "build", feature = "words"))]

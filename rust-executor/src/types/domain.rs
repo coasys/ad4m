@@ -927,7 +927,7 @@ pub struct UniverseDescriptor {
     /// The gateway URL the bootstrap store (language bundles) is fetched through.
     pub bootstrap_store_gateway: String,
     /// The base URL (no path) of the universe's identity services, when it has them: the email
-    /// check a new identity needs (`{identityServices}/api/vouch`).
+    /// check a new identity needs (the page `{identityServices}/email`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_services: Option<String>,
     /// The base URL (no path) of the universe's relay-login service, when it has one: the TURN

@@ -10,12 +10,12 @@ use ad4m_identity_client::{
     Clock, ExecutorRpc, HttpClient, HttpError, HttpRequest, HttpResponse, MemoryVault, OsRandom,
     SoftEncKey, StoreEndpoint, SystemClock, ViaExecutor, ViaStore,
 };
-use ad4m_identity_core::browser_link::sign_revoke;
 use ad4m_identity_core::build::{self, Signer};
 use ad4m_identity_core::device::{self, EncKey};
+use ad4m_identity_core::device_link::sign_revoke;
 use ad4m_identity_core::holder::{self, Failure, MasterKey};
 use ad4m_identity_core::record::{
-    held_master, DeviceEntry, DeviceKind, HoldsMaster, PrivateRecord, Seen,
+    held_master, DeviceEntry, DeviceKind, HoldsMaster, Place, PrivateRecord, Seen,
 };
 use ad4m_identity_core::site_key::OwnKeyLink;
 use ad4m_identity_core::site_record::{
@@ -481,6 +481,69 @@ fn browser_change(key_id: &str, name: &str) -> SiteChange {
         key_id: key_id.to_string(),
         name: name.to_string(),
     }
+}
+
+/// An app that a page linked is in the list by name, without an address, and no page offers it as a
+/// host. A key that was already a desktop-app host keeps its address, place and operator when the
+/// page names it as an app. A linked browser's key is never listed as one.
+#[tokio::test]
+async fn an_app_is_listed_by_name_and_is_no_host() {
+    let (router, _dir) = store();
+    let mut phone = Phone::created(&router, 61).await;
+    let (id, _) = phone.join_host(62).await;
+    let app = |key_id: &str| SiteChange::App {
+        key_id: key_id.to_string(),
+        name: "A computer".into(),
+    };
+    phone.save(&[app(&id)]).await;
+    let listed = phone.list().await.unwrap().unwrap();
+    let entry = &listed.record.devices[&id];
+    assert_eq!(
+        (entry.kind, entry.runs_executor),
+        (DeviceKind::DesktopApp, true)
+    );
+    assert_eq!((entry.name.as_str(), &entry.address), ("A computer", &None));
+    assert!(listed.hosts.is_empty() && !listed.unlisted.contains(&id));
+
+    // A desktop app already listed as a host keeps the address a page signs in at, and its
+    // place and operator. The rename sets the name only, on top of the kind it already has.
+    let operator = did_of(&phone.browser.scid);
+    phone
+        .save(&[SiteChange::Host {
+            key_id: id.clone(),
+            name: "Home".into(),
+            kind: DeviceKind::DesktopApp,
+            address: "http://127.0.0.1:12000".into(),
+            operator: Some(operator.clone()),
+        }])
+        .await;
+    let before = phone.list().await.unwrap().unwrap();
+    assert_eq!(before.hosts.len(), 1);
+    assert_eq!(before.hosts[0].url, "http://127.0.0.1:12000");
+    assert!(before.hosts[0].loopback);
+    phone.save(&[app(&id)]).await;
+    let listed = phone.list().await.unwrap().unwrap();
+    let entry = &listed.record.devices[&id];
+    assert_eq!(entry.name, "A computer");
+    assert_eq!(
+        (
+            entry.place.clone(),
+            entry.address.clone(),
+            entry.operator.clone()
+        ),
+        (
+            Some(Place::Computer),
+            Some("http://127.0.0.1:12000".into()),
+            Some(operator),
+        )
+    );
+    assert_eq!(listed.hosts.len(), 1);
+    assert_eq!(listed.hosts[0].url, "http://127.0.0.1:12000");
+
+    let computer = Browser::new(&router, &phone.browser.scid, 63, "Firefox", None);
+    let browser = phone.link(&computer).await;
+    let refused = phone.build(&[app(&browser)]).await;
+    assert_eq!(refused.err().unwrap().reason, "NotAnApp");
 }
 
 /// The record as the client library's recovery path opens it.
