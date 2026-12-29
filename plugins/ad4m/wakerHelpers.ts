@@ -1,3 +1,4 @@
+import { authorLine, resolveAuthors, type AuthorFacts, type CallTool } from "./authors";
 import type { PluginConfig, WakerSubscription } from "./types";
 import type { MentionMessage } from "./wakerSubscriptionManager";
 
@@ -6,6 +7,7 @@ export function buildWakeMessage(
   sub: WakerSubscription,
   agentDid: string,
   mentions?: MentionMessage[],
+  authors: Record<string, AuthorFacts> = {},
 ): string {
   const event =
     sub.type === "mention"
@@ -37,6 +39,10 @@ export function buildWakeMessage(
       lines.push(
         `  Mentioned by: ${m.author ?? "(unknown)"} (signature ${m.verified ? "verified" : "NOT verified"})`,
       );
+      // Whose key that signer's is, by the executor. Facts, not a verdict on the item: they cover
+      // the link the mention is in, so the text never says "from your person".
+      const identity = m.author && Object.hasOwn(authors, m.author) ? authorLine(authors[m.author]) : undefined;
+      if (identity) lines.push(identity);
       if (m.timestamp) lines.push(`  Mentioned at: ${m.timestamp}`);
       // A mention link names the agent on purpose; a name in the text may only use the word.
       if (m.via === "mentions") lines.push("  Matched by: a mention link to you");
@@ -67,11 +73,16 @@ export async function postWake(
   agentDid: string,
   logger: any,
   mentions?: MentionMessage[],
+  callTool?: CallTool,
 ): Promise<boolean> {
   logger.info(
     `[ad4m-waker] postWake: sub=${sub.id}, type=${sub.type}, mentions=${mentions?.length ?? 0}`,
   );
-  const message = buildWakeMessage(config, sub, agentDid, mentions);
+  // Asked at each delivery, so a wake offered again later says what holds then.
+  const authors = callTool
+    ? await resolveAuthors(callTool, (mentions ?? []).map((m) => m.author), logger)
+    : {};
+  const message = buildWakeMessage(config, sub, agentDid, mentions, authors);
   const body = JSON.stringify({ text: message, mode: "now" });
   logger.debug(`[ad4m-waker] wake body: ${message}`);
 
