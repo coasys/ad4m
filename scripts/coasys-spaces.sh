@@ -19,6 +19,13 @@
 #                                        suite then runs without a trace
 #   scripts/coasys-spaces.sh build-web   build we-web with the Coasys seed and WE_SOURCEMAP=1 (source
 #                                        maps, so the call report names source files and lines)
+#   scripts/coasys-spaces.sh link-server build|start|stop
+#                                        the link server the local universe syncs spaces through
+#                                        (the seed names http://127.0.0.1:3456). build: install its
+#                                        dependencies and compile link-server/dist (root pnpm).
+#                                        start: --auto-admit, fresh data folder, waits for /health;
+#                                        dies naming the holder when the port is not free. stop: ends
+#                                        it. `test` starts it and stops it in every case
 #   scripts/coasys-spaces.sh test        run test:spaces, log into the artifacts; its exit status goes
 #                                        to <artifacts>/test.exit
 #   scripts/coasys-spaces.sh rpc-report LABEL   the DevTools' rpc-report.mjs over <artifacts>/rpc/*.json:
@@ -43,6 +50,7 @@
 #                               which is a shared tmpfs on the CI host
 #   COASYS_SPACES_ARTIFACTS     screenshots, traces and logs (<work>/artifacts); preflight empties it
 #   COASYS_SPACES_STATE         the last passed commit pair (~/.local/state/ad4m-ci/coasys-spaces)
+#   COASYS_SPACES_LINK_SERVER_PORT  the link server's port (3456, the one the local universe seed names)
 #   COASYS_SPACES_FORCE=1       preflight never skips
 #   COASYS_SPACES_NO_BUILD=1    fail instead of building programs that are not published
 #   AD4M_DEVTOOLS_REF           the coasys/ad4m-devtools commit whose page-inject.js and rpc-report.mjs
@@ -92,6 +100,8 @@ DEVTOOLS_REPO="https://github.com/coasys/ad4m-devtools.git"
 DEVTOOLS_REF="${AD4M_DEVTOOLS_REF:-116f3a50c67bbd9a9fd25ffbb0a885d66b64275d}"
 DEVTOOLS_DIR="$WORK/ad4m-devtools"
 DEVTOOLS_INJECT="$DEVTOOLS_DIR/packages/extension/dist/page-inject.js"
+LINK_SERVER_PORT="${COASYS_SPACES_LINK_SERVER_PORT:-3456}"
+LINK_SERVER_DIR="$WORK/link-server"
 SKIP=10
 
 log() { echo "coasys-spaces: $*"; }
@@ -570,6 +580,60 @@ cmd_perf() {
     fi
 }
 
+cmd_link_server_build() {
+    cd "$REPO"
+    pnpm --filter @coasys/link-server install
+    pnpm --filter @coasys/link-server build
+    [ -f "$REPO/link-server/dist/index.js" ] || die "link-server/dist/index.js is missing after the build"
+}
+
+link_server_stop() {
+    local pid
+    pid="$(cat "$LINK_SERVER_DIR/pid" 2>/dev/null || true)"
+    [ -n "$pid" ] || return 0
+    kill "$pid" 2>/dev/null || true
+    local i
+    for i in $(seq 1 40); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.25
+    done
+    kill -9 "$pid" 2>/dev/null || true
+    rm -f "$LINK_SERVER_DIR/pid"
+}
+
+# The local universe's seed syncs spaces through the server link language at 127.0.0.1:3456 and this
+# job has no other source of one. A fresh data folder each time; --auto-admit admits every local agent.
+link_server_start() {
+    local entry="$REPO/link-server/dist/index.js" holder log="$ARTIFACTS/link-server.log" pid i
+    [ -f "$entry" ] || die "no link server at $entry (run: scripts/coasys-spaces.sh link-server build)"
+    holder="$(ss -ltnpH "sport = :$LINK_SERVER_PORT" 2>/dev/null | head -1 || true)"
+    [ -z "$holder" ] || die "port $LINK_SERVER_PORT is not free, held by: $holder"
+    link_server_stop
+    rm -rf "$LINK_SERVER_DIR/data"
+    mkdir -p "$LINK_SERVER_DIR/data" "$ARTIFACTS"
+    node "$entry" --host 127.0.0.1 --port "$LINK_SERVER_PORT" --auto-admit --data "$LINK_SERVER_DIR/data" >"$log" 2>&1 &
+    pid=$!
+    echo "$pid" >"$LINK_SERVER_DIR/pid"
+    for i in $(seq 1 60); do
+        if curl -sf -o /dev/null "http://127.0.0.1:$LINK_SERVER_PORT/health"; then
+            log "link server up on 127.0.0.1:$LINK_SERVER_PORT (pid $pid)"
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || die "the link server stopped at start: $(tail -n 5 "$log" | tr '\n' ' ')"
+        sleep 0.5
+    done
+    die "the link server did not answer /health on port $LINK_SERVER_PORT in 30 s"
+}
+
+cmd_link_server() {
+    case "${1:-}" in
+        build) cmd_link_server_build ;;
+        start) link_server_start ;;
+        stop) link_server_stop ;;
+        *) die "usage: link-server build|start|stop" ;;
+    esac
+}
+
 cmd_test() {
     [ -x "$EXECUTOR" ] || die "no executor at $EXECUTOR (run the executor step)"
     # `pnpm --filter` that matches no package, or a package without the script, runs nothing and
@@ -595,6 +659,11 @@ cmd_test() {
     } | tee "$ARTIFACTS/run.txt"
     use_we_pnpm
     use_devtools_inject
+    # Stopped in every case, also when the suite or this script is killed.
+    trap link_server_stop EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    link_server_start
     cd "$WE_DIR"
     local rc=0
     AD4M_EXECUTOR="$EXECUTOR" \
@@ -640,6 +709,7 @@ case "${1:-}" in
     llm-check) cmd_llm_check ;;
     devtools) cmd_devtools ;;
     build-web) cmd_build_web ;;
+    link-server) cmd_link_server "${2:-}" ;;
     test) cmd_test ;;
     rpc-report) cmd_rpc_report "${2:-}" ;;
     rpc-summary) cmd_rpc_summary ;;
@@ -653,6 +723,7 @@ case "${1:-}" in
         (cmd_llm_check)
         (cmd_devtools)
         (cmd_build_web)
+        (cmd_link_server_build)
         rc=0
         (cmd_test) || rc=$?
         (cmd_rpc_report coasys-spaces)
