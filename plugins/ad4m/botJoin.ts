@@ -514,7 +514,8 @@ export class BotJoin {
       } catch (e: any) {
         if (_stops !== stops) return INTERRUPTED;
         if (_claim !== claim) return STOPPED;
-        // Only a refusal of the first try says that there is no claim: an earlier one may have made it.
+        // A refusal does not say that there is no claim: the node saves one before it asks the store.
+        // Only a first try is cancelled at once; an earlier one may have made a claim to keep.
         if (/RPC error 4\d\d/.test(String(e?.message ?? e))) {
           const refusal = explainRefusal(this.warn(e, credential), did);
           if (askedBefore) {
