@@ -180,8 +180,10 @@ pub struct AutoProcessorConfig {
     /// Safety valve: once the oldest pending item has waited this long, the
     /// batch drains even while it is below [`Self::batch_min`] or new items
     /// are still arriving. Later arrivals reset [`Self::debounce_ms`] only.
-    /// `None` (the default) waits until `batch_min` items have arrived and
-    /// the quiet window has elapsed.
+    /// `None` waits until `batch_min` items have arrived and the quiet window
+    /// has elapsed; a processor created through `addAutoProcessor` gets
+    /// [`DEFAULT_MAX_WAIT_MS`] unless the caller sets one (see
+    /// [`max_wait_or_default`]).
     pub max_wait_ms: Option<i64>,
     /// TTL passed to [`super::claim::try_claim`] — how long a Won claim is
     /// treated as authoritative before other peers may re-claim.
@@ -760,6 +762,15 @@ fn config_from_instance(instance: &serde_json::Value) -> Option<AutoProcessorCon
         max_tool_calls,
         emit_debug_events,
     })
+}
+
+/// A lively talk is read at least once a minute unless the caller says otherwise.
+pub const DEFAULT_MAX_WAIT_MS: i64 = 60_000;
+
+/// The `maxWaitMs` a newly created processor stores: the caller's value
+/// (including `0`) when given, else [`DEFAULT_MAX_WAIT_MS`].
+pub fn max_wait_or_default(requested: Option<i64>) -> Option<i64> {
+    requested.or(Some(DEFAULT_MAX_WAIT_MS))
 }
 
 #[cfg(test)]
