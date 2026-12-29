@@ -141,6 +141,13 @@ and `scripts/perf/svc-scale-summary.mjs` gives median and spread.
   root only: without root the fd count is not recorded and `fd_table` (`FDSize`, an upper bound)
   stands in for it.
 - Unit tests: `tests/svc-scale.unit.test.ts` (in `pnpm run test-perf-unit`).
+- `tests/svc-sweep-remote.test.ts` (one shared space, `SVC_SWEEP_HOLOCHAIN=1`) adds a second
+  Holochain executor that writes every `SVC_SWEEP_REMOTE_GAP_MS` and measures the delay to `link-added`
+  at `SVC_SWEEP_REMOTE_WATCHERS` host members (wait bound `SVC_SWEEP_REMOTE_TIMEOUT_MS`); the host
+  members' pause is `SVC_SWEEP_THINK_MS`, `SVC_SWEEP_REMOTE_OFF=1` starts no peer, `SVC_SWEEP_SLICE_SECS`
+  sets the CPU slice. The JSON holds `remoteToHost.perLinkMs` (write call, return, first host event, in
+  ms from the first write) and the remote's CPU and RSS. `SVC_SWEEP_REMOTE_TRACE=1` prints a
+  wall-clock line per write call, return and `link-added` (member 0), to line up with executor logs.
 
 ## Link-scale wind tunnel
 
