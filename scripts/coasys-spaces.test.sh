@@ -577,6 +577,24 @@ test_link_server_needs_a_build() {
     grep -qF "link-server build" <<<"$out" || fail "the build step is not named: $out"
 }
 
+# A pid file that outlived a reboot names whatever process got that number: stop and start leave it alone.
+test_link_server_stop_leaves_a_foreign_pid_alone() {
+    fake_link_server
+    sleep 60 &
+    local other=$!
+    mkdir -p "$COASYS_SPACES_WORK/link-server"
+    echo "$other" >"$COASYS_SPACES_WORK/link-server/pid"
+    bash "$SCRIPT" link-server stop >/dev/null 2>&1 || fail "stop failed on a foreign pid"
+    kill -0 "$other" 2>/dev/null || fail "stop killed a process that is not a link server"
+    [ ! -e "$COASYS_SPACES_WORK/link-server/pid" ] || fail "the stale pid file was kept"
+    echo "$other" >"$COASYS_SPACES_WORK/link-server/pid"
+    bash "$SCRIPT" link-server start >/dev/null 2>&1 || fail "start failed over a stale pid file"
+    kill -0 "$other" 2>/dev/null || fail "start killed a process that is not a link server"
+    bash "$SCRIPT" link-server stop >/dev/null 2>&1
+    kill "$other" 2>/dev/null
+    wait "$other" 2>/dev/null
+}
+
 # A suite that fails still stops the link server.
 test_test_stops_the_link_server_when_the_suite_fails() {
     local work="$COASYS_SPACES_WORK" bin="$COASYS_SPACES_WORK/pnpm/node_modules/.bin"
@@ -602,7 +620,7 @@ for t in test_executor_from_zst test_executor_from_gz test_executor_missing \
     test_test_needs_the_suite test_check_override_missing_package test_llm_check \
     test_llm_context_window test_devtools_step_never_fails_and_builds_once \
     test_test_hands_the_inject_to_the_suite_and_notes_the_exit test_rpc_report_and_perf \
-    test_link_server_starts_and_stops test_link_server_busy_port_names_the_holder test_link_server_needs_a_build \
+    test_link_server_starts_and_stops test_link_server_busy_port_names_the_holder test_link_server_needs_a_build test_link_server_stop_leaves_a_foreign_pid_alone \
     test_test_stops_the_link_server_when_the_suite_fails; do
     echo "$t"
     setup

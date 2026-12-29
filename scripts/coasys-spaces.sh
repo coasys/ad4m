@@ -591,6 +591,11 @@ link_server_stop() {
     local pid
     pid="$(cat "$LINK_SERVER_DIR/pid" 2>/dev/null || true)"
     [ -n "$pid" ] || return 0
+    # After a reboot the number can belong to another process: kill only a link server.
+    if ! tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -qF "link-server/dist/index.js"; then
+        rm -f "$LINK_SERVER_DIR/pid"
+        return 0
+    fi
     kill "$pid" 2>/dev/null || true
     local i
     for i in $(seq 1 40); do
