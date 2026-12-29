@@ -8,16 +8,20 @@
  *   link server whose `owner_scid` is A's identity.
  * - Agent B holds an identity that nobody vouched for: the same write is refused and the refusal
  *   reaches the client as `membrane-required` with the store's reason `not-vouched`.
- * The local universe's own languages use the host's key-value store, not the gateway, so the suite
- * publishes a small language that posts to the gateway the way a bootstrap language does.
+ * The local universe's own languages use the host's key-value store, not the gateway, so the seed of
+ * the suite names the real `neighbourhood-language` and `centralized-file-storage` instead (built here
+ * for the `local` universe, with this suite's gateway): a vouched agent publishes a neighbourhood whose
+ * meta holds links and uploads a file, and the gateway accepts each only at the content address of its
+ * value. The suite also publishes a small language that posts to the gateway the way a bootstrap
+ * language does.
  * - Agent B is a member of A's room (the suite adds it to the room's ACL): it signs in without a
  *   pass, because the link server asks for one only of a newcomer. As a newcomer to another room of
  *   A, B is refused by the server, with the store's reason `not-vouched`.
  * - A write to the gateway or the link server without the header is refused with `missing`.
  *
  * Needs the wrangler of `bootstrap-store-gateway` (`pnpm --filter bootstrap-store-gateway install`),
- * the built identity-wasm package and link server (this suite builds them when missing). It uses
- * the `local` universe's own languages, so `prepare-test-local` is not needed. Services run on
+ * the built identity-wasm package and link server (this suite builds them when missing), `deno` and
+ * the built `ad4m-ldk/js` (it builds the two languages). `prepare-test-local` is not needed. Services run on
  * free ports; the executors take them from a seed.
  */
 import { expect } from "chai";
@@ -26,7 +30,7 @@ import fs from "fs";
 import { createRequire } from "module";
 import path from "path";
 import { fileURLToPath } from "url";
-import { Ad4mClient, LanguageMetaInput, Perspective } from "@coasys/ad4m";
+import { Ad4mClient, ExpressionProof, Link, LanguageMetaInput, LinkExpression, Perspective } from "@coasys/ad4m";
 import { baseUrl, executorBinary, pollUntil } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import { buildIdentityTools, Holder, IdentityStore, REPO_ROOT } from "../helpers/identity";
@@ -36,6 +40,26 @@ import { base58, VouchingService } from "../helpers/vouch";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = path.join(__dirname, "..", "tst-tmp");
 const STACK = path.join(REPO_ROOT, "scripts", "local-universe", "stack.mjs");
+const LOCAL_LANGUAGES = path.join(REPO_ROOT, "bootstrap-languages", "local");
+
+/**
+ * The bundle of the bootstrap language `name` (a directory of `bootstrap-languages`) as the universe
+ * build makes it, for the `local` universe, with the gateway its sources name (`universes.json`)
+ * replaced by `gateway`. Needs `deno` (and the built `ad4m-ldk/js`, as every language build does).
+ */
+function buildBootstrapLanguage(name: string, gateway: string): string {
+    const dir = path.join(REPO_ROOT, "bootstrap-languages", name);
+    execFileSync("deno", ["run", "--allow-all", "esbuild.ts"], {
+        cwd: dir,
+        env: { ...process.env, AD4M_UNIVERSE: "local" },
+        stdio: "inherit",
+    });
+    const universes = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "universes.json"), "utf8"));
+    const named = universes.universes.local.bootstrapStoreGateway.replace(/\/+$/, "");
+    const bundle = fs.readFileSync(path.join(dir, "build", "bundle.js"), "utf8");
+    if (!bundle.includes(named)) throw new Error(`${name}'s bundle does not name the gateway ${named}`);
+    return bundle.split(named).join(gateway);
+}
 
 /** A `did:key` of a new Ed25519 key. */
 function freshDidKey(): string {
@@ -55,6 +79,8 @@ describe("The membrane of the infra services", () => {
     let didA = "";
     let neighbourhoodA = "";
     let seed: any;
+    /** The language fields of the seed: the local universe's, with the neighbourhood and file storage languages replaced by the bootstrap languages that post to the gateway. */
+    let languageFields: any;
     const services: any[] = [];
     const ports: number[] = [];
 
@@ -70,6 +96,7 @@ describe("The membrane of the infra services", () => {
             identityServices: vouching.url,
             linkServer: `http://127.0.0.1:${ctx.ports["link-server"]}`,
             bootstrapStoreGateway: `http://127.0.0.1:${ctx.ports.gateway}`,
+            ...languageFields,
         };
         fs.writeFileSync(path.join(dir, "seed.json"), JSON.stringify(seed));
         fs.rmSync(scratch, { recursive: true, force: true });
@@ -113,6 +140,20 @@ describe("The membrane of the infra services", () => {
         ctx.running.store = { url: store.url, key: store.key };
         services.push(await stack.startLinkServer(ctx));
         services.push(await stack.startGateway(ctx));
+
+        // The seed's neighbourhood and file storage languages are the real bootstrap languages of a
+        // deployed universe (built here for the local universe, naming this suite's gateway): they
+        // write a content address to the gateway, which accepts a write only for the address of its value.
+        const languagesDir = path.join(ctx.stateDir, "bootstrap-languages");
+        fs.mkdirSync(languagesDir, { recursive: true });
+        for (const file of fs.readdirSync(LOCAL_LANGUAGES).filter((f) => f.endsWith(".js"))) {
+            fs.copyFileSync(path.join(LOCAL_LANGUAGES, file), path.join(languagesDir, file));
+        }
+        const gateway = `http://127.0.0.1:${ctx.ports.gateway}`;
+        fs.writeFileSync(path.join(languagesDir, "neighbourhood-language.js"), buildBootstrapLanguage("neighbourhood-language", gateway));
+        fs.writeFileSync(path.join(languagesDir, "file-storage-language.js"), buildBootstrapLanguage("centralized-file-storage", gateway));
+        const { localLanguageFields } = await import(path.join(LOCAL_LANGUAGES, "languages.mjs"));
+        languageFields = localLanguageFields(languagesDir);
 
         const a = await startAgent("executor-a");
         const b = await startAgent("executor-b");
@@ -226,6 +267,36 @@ export async function expressionGet(address) {
             timeoutMs: 60000,
             label: "a room of the link server owned by the vouched identity",
         });
+    });
+
+    it("lets a vouched agent publish a neighbourhood whose meta holds links, and reads it back", async () => {
+        const language = await publishLanguage(clientA, "membrane-meta");
+        const perspective = await clientA.perspective.add("membrane-meta");
+        const link = new LinkExpression();
+        link.author = didA;
+        link.timestamp = new Date().toISOString();
+        link.data = new Link({ source: "ad4m://self", predicate: "ad4m://has_zome", target: "literal://string:meta" });
+        link.proof = new ExpressionProof("signature", "key");
+        const url = await clientA.neighbourhood.publishFromPerspective(perspective.uuid, language.address, new Perspective([link]));
+        expect(url).to.match(/^neighbourhood:\/\//);
+        const key = url.split("://").pop()!;
+        const served = await fetch(`${seed.bootstrapStoreGateway}/object/${key}`);
+        expect(served.status, "the gateway stores the neighbourhood under its address").to.equal(200);
+        expect(JSON.parse(await served.text()).data.meta.links).to.have.length(1);
+        // The client reads an expression's data as JSON text.
+        const read = JSON.parse((await clientB.expression.get(url)).data);
+        expect(read.meta.links[0].data.target).to.equal("literal://string:meta");
+    });
+
+    it("lets a vouched agent upload a file to the file storage language, which then serves it", async () => {
+        const file = { name: "a.txt", file_type: "text/plain", data_base64: "aGVsbG8=" };
+        const url = await clientA.expression.create(file, "file-storage");
+        expect(url).to.match(/^file-storage:\/\/./);
+        const served = await fetch(`${seed.bootstrapStoreGateway}/object/${url.split("://").pop()}`);
+        expect(served.status, "the gateway stores the file under its address").to.equal(200);
+        expect(JSON.parse(await served.text()).data.data_base64).to.equal(file.data_base64);
+        const stored = JSON.parse((await clientB.expression.get(url)).data);
+        expect(stored.data_base64).to.equal(file.data_base64);
     });
 
     it("lets a member who is not vouched sign in to a room without a pass", async () => {

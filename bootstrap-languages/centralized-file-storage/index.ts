@@ -44,8 +44,10 @@ const language = defineLanguage({
                 data_base64: fileData.data_base64,
             };
 
-            const address = hash(JSON.stringify(fileMetadata));
+            // The address is the hash of the signed `data` as it is stored (signing sorts its keys),
+            // which is what the gateway checks the key against.
             const expression = agentCreateSignedExpression(fileMetadata);
+            const address = hash(JSON.stringify(expression.data));
 
             const postData = {
                 key: address,
