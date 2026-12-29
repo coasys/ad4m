@@ -164,6 +164,7 @@ async fn neighbourhood_perspective(fake: &Arc<FakeLanguage>) -> PerspectiveInsta
 
 fn enqueue(perspective: &PerspectiveInstance, diff: &PerspectiveDiff) {
     Ad4mDb::with_global_instance(|db| db.add_pending_diff(&perspective.uuid, diff)).unwrap();
+    perspective.wakes.pending_diffs.notify_one();
 }
 
 /// Store `target`'s link as Shared, as a write through `commit` leaves it.
@@ -2044,7 +2045,7 @@ async fn the_fallback_loop_never_pushes_from_an_old_languages_short_mirror() {
     let looping = perspective.clone();
     let task = tokio::spawn(async move { looping.fallback_sync_loop().await });
     tokio::time::sleep(Duration::from_secs(20 * 60)).await;
-    perspective.is_teardown.store(true, Ordering::Release);
+    perspective.teardown_background_tasks().await;
     task.await.unwrap();
 
     assert_eq!(fake.attempts(), 0, "nothing is committed");
@@ -2102,7 +2103,7 @@ async fn the_fallback_loop_waits_until_the_queue_is_empty() {
     })
     .await
     .expect("the first pass after the queue drains sends the missing link");
-    perspective.is_teardown.store(true, Ordering::Release);
+    perspective.teardown_background_tasks().await;
     queue.await.unwrap();
     fallback.await.unwrap();
 
