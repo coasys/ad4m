@@ -2321,6 +2321,153 @@ mod tests {
         assert_eq!(ids(&quiet), vec!["quiet".to_string()]);
     }
 
+    /// A peer already read the older turns, so `retain_pending` drops them
+    /// while a younger turn stays queued. The deadline moves to that turn's
+    /// own enqueue time: it is not read on the expired deadline of the turns
+    /// that left, and the wait does not start again from the prune.
+    #[test]
+    fn prune_keeps_the_younger_turns_own_wait() {
+        let mut w = WatcherState::new();
+        let mut c = cfg("p", 15_000, 32);
+        c.batch_min = 5;
+        c.max_wait_ms = Some(60_000);
+
+        rec(&mut w, "p", "old-a", 0);
+        rec(&mut w, "p", "old-b", 1_000);
+        rec(&mut w, "p", "young", 50_000);
+        w.retain_pending("p", |t| t.id == "young");
+        assert_eq!(
+            ids(&w.pending_for("p").unwrap().items),
+            vec!["young".to_string()]
+        );
+
+        // The pruned turns' deadline (t = 0 + 60s) has passed. `young` has
+        // waited 10s: under its 15s pause and under its own 60s.
+        assert_eq!(
+            w.drain_ready_batch(&c, 60_000),
+            None,
+            "a pruned deadline must not read the younger turn"
+        );
+        assert_eq!(
+            w.drain_ready_batch(&c, 64_999),
+            None,
+            "still inside the younger turn's own pause"
+        );
+        // Pause elapsed (50_000 + 15_000). Under batch_min, and its own
+        // max wait (110_000) has not, so the queue stays.
+        assert_eq!(
+            w.drain_ready_batch(&c, 65_000),
+            None,
+            "the pause alone does not read a queue under batch_min"
+        );
+        assert_eq!(
+            w.drain_ready_batch(&c, 109_999),
+            None,
+            "one millisecond before the younger turn's own max wait"
+        );
+        let batch = w
+            .drain_ready_batch(&c, 110_000)
+            .expect("the younger turn is read at its own enqueue time plus max_wait");
+        assert_eq!(ids(&batch), vec!["young".to_string()]);
+
+        // batch_min 1: the same prune reads on the younger turn's own pause,
+        // not before it and not on the pruned turns' deadline.
+        let mut w = WatcherState::new();
+        let mut c = cfg("p", 15_000, 32);
+        c.max_wait_ms = Some(60_000);
+        rec(&mut w, "p", "old", 0);
+        rec(&mut w, "p", "young", 50_000);
+        w.retain_pending("p", |t| t.id == "young");
+        assert_eq!(
+            w.drain_ready_batch(&c, 60_000),
+            None,
+            "the pruned deadline has passed but the younger pause has not"
+        );
+        assert_eq!(w.drain_ready_batch(&c, 64_999), None);
+        let batch = w
+            .drain_ready_batch(&c, 65_000)
+            .expect("the younger turn is read when its own pause elapses");
+        assert_eq!(ids(&batch), vec!["young".to_string()]);
+    }
+
+    /// `batch_max` drains only the oldest turn. The overflow keeps its own
+    /// enqueue time as the deadline. debounce 15s, max wait 60s, batch_max 1:
+    /// A at t = 0, B at t = 59s. Draining A at t = 60s must not read B at
+    /// t = 60.5s (B has waited 1.5s). B is read at its own enqueue plus the
+    /// max wait, not from the drain and not from A's enqueue.
+    #[test]
+    fn partial_drain_keeps_the_overflow_turns_own_wait() {
+        let mut w = WatcherState::new();
+        let mut c = cfg("p", 15_000, 1);
+        c.batch_min = 5;
+        c.max_wait_ms = Some(60_000);
+
+        rec(&mut w, "p", "A", 0);
+        rec(&mut w, "p", "B", 59_000);
+
+        let batch = w
+            .drain_ready_batch(&c, 60_000)
+            .expect("A has waited max_wait");
+        assert_eq!(ids(&batch), vec!["A".to_string()]);
+
+        assert_eq!(
+            w.drain_ready_batch(&c, 60_500),
+            None,
+            "B has waited 1.5s, not the pause and not its own max wait"
+        );
+        // B's pause elapsed (59_000 + 15_000). The queue is under batch_min
+        // and B's own max wait (119_000) has not.
+        assert_eq!(
+            w.drain_ready_batch(&c, 74_000),
+            None,
+            "the pause alone does not read a queue under batch_min"
+        );
+        assert_eq!(
+            w.drain_ready_batch(&c, 118_999),
+            None,
+            "one millisecond before B's own max wait"
+        );
+        let b = w
+            .drain_ready_batch(&c, 119_000)
+            .expect("B is read at its own enqueue time plus max_wait, not restarted at the drain");
+        assert_eq!(ids(&b), vec!["B".to_string()]);
+    }
+
+    /// Overflow that has already waited its own `max_wait_ms` is read on the
+    /// next drain, at once. A younger overflow turn is not: after the older
+    /// overflow leaves, the deadline is the younger turn's enqueue time.
+    #[test]
+    fn partial_drain_reads_an_overflow_turn_already_past_its_own_wait() {
+        let mut w = WatcherState::new();
+        let mut c = cfg("p", 15_000, 1);
+        c.batch_min = 5;
+        c.max_wait_ms = Some(60_000);
+
+        rec(&mut w, "p", "old", 0);
+        rec(&mut w, "p", "also-old", 0);
+        rec(&mut w, "p", "young", 59_000);
+
+        let first = w
+            .drain_ready_batch(&c, 60_000)
+            .expect("the oldest turn is due");
+        assert_eq!(ids(&first), vec!["old".to_string()]);
+
+        let second = w
+            .drain_ready_batch(&c, 60_000)
+            .expect("an overflow turn enqueued at the same time is already past its own max wait");
+        assert_eq!(ids(&second), vec!["also-old".to_string()]);
+
+        assert_eq!(
+            w.drain_ready_batch(&c, 60_000),
+            None,
+            "the younger overflow turn has waited 1s, not its own 60s"
+        );
+        assert_eq!(
+            ids(&w.pending_for("p").unwrap().items),
+            vec!["young".to_string()]
+        );
+    }
+
     /// Per-processor state is isolated: draining one processor's queue does
     /// not touch another's, and their debounce windows tick independently.
     #[test]
