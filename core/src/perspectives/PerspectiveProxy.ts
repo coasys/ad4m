@@ -40,18 +40,6 @@ export interface RegisteredShape {
     hash: string;
 }
 
-/** Extract namespace prefix from a URI (everything up to and including the last / or #) */
-function extractNamespaceFromUri(uri: string): string {
-    const hashIdx = uri.lastIndexOf('#');
-    if (hashIdx >= 0) return uri.substring(0, hashIdx + 1);
-    const slashIdx = uri.lastIndexOf('/');
-    if (slashIdx >= 0) return uri.substring(0, slashIdx + 1);
-    const colonIdx = uri.lastIndexOf(':');
-    if (colonIdx >= 0) return uri.substring(0, colonIdx + 1);
-    return uri;
-}
-
-
 /** Link status argument. The executor accepts either case and returns links
  *  with the upper-case form (`LinkExpression.status`). */
 export type LinkStatus = "shared" | "local" | "SHARED" | "LOCAL"
@@ -1106,11 +1094,13 @@ export class PerspectiveProxy {
     /**
      * Writes instances of subject classes with an ordered list of create, update and delete
      * ops, validated by the executor against each class's SHACL shape: the same check as the
-     * MCP `instance_*` tools. All ops apply or none do, and a later op sees what an earlier
+     * MCP `instance_*` tools. All graph writes apply or none do, and a later op sees what an earlier
      * op of the call wrote. A refused call rejects with an `RpcError` whose `data` is an
      * `InstanceError` (status 422 and `kind: 'validation'` for a shape violation, with one
      * `ValidationError` per property) plus the `opIndex` of the failing op, and stages nothing.
      * With `batch` the ops land on that batch's commit.
+     * Interaction commands run as the writer and also require `expression:update`. Their language
+     * effects are immediate and cannot be rolled back; a caller-owned batch refuses them.
      *
      * @example
      * const { ids } = await perspective.mutate([

@@ -1,17 +1,18 @@
 /**
  * Ad4mModel — an unverified link does not select an instance (issue #1120)
  *
- * #1113 made `model_query` withhold links whose signature does not verify from
- * the values it returns. #1120 applies the same rule to what decides *which*
- * instances are returned: `where` (including a per-link `author`), the class's
- * flag, `count` / `totalCount` and the page behind `limit`.
+ * `model_query` withholds links whose signature does not verify from the values
+ * it returns. The same rule applies to what decides *which* instances are
+ * returned: `where` (including a per-link `author`), `count` / `totalCount` and
+ * the page behind `limit`. `includeUnverified: true` lifts it for those. It does
+ * not lift it for class membership: a forged flag never makes an instance.
  *
  * The role check the flow engine builds on is "admin wrote an `agent -> X`
  * link": `where: { agent: { eq: X, author: admin } }`. Each forged link here
  * claims this agent (the admin) as its author and carries the agent's
  * signature over a different target, which is what a peer without the key can
- * produce. `includeUnverified: true` must still see each one, so no case can
- * pass because the forged link never mattered.
+ * produce. Where the opt-in applies, `includeUnverified: true` must see the
+ * forged link, so no case can pass because the link never mattered.
  *
  * Run with:
  *   pnpm ts-mocha -p tsconfig.json --timeout 120000 --exit tests/model/model-selection-unverified.test.ts
@@ -115,15 +116,15 @@ describe("Ad4mModel — unverified links do not select instances", function () {
     expect(await ids({ where: { agent: { eq: "carol", author: admin } } })).to.deep.equal([forgedGrant]);
   });
 
-  it("a forged flag does not make a node an instance", async () => {
+  it("a forged flag does not make a node an instance, with or without the opt-in", async () => {
     const real = await grant("sgt://grant/real");
     const node = "sgt://node/retyped";
     await forge(node, "sgt://type", "sgt://other", "sgt://grant");
 
     expect(await ids({})).to.deep.equal([real]);
     expect(await SelectionGrant.count(perspective)).to.equal(1);
-    expect(await ids({ includeUnverified: true })).to.deep.equal([node, real].sort());
-    expect(await SelectionGrant.count(perspective, { includeUnverified: true })).to.equal(2);
+    expect(await ids({ includeUnverified: true })).to.deep.equal([real]);
+    expect(await SelectionGrant.count(perspective, { includeUnverified: true })).to.equal(1);
   });
 
   it("a forged value does not take a slot on a page or in totalCount", async () => {

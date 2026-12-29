@@ -1031,7 +1031,7 @@ impl std::fmt::Debug for SfuPeer {
 #[derive(Debug)]
 pub enum SfuCommand {
     /// A new peer has completed SDP negotiation and should be added to the event loop.
-    AddPeer(SfuPeer),
+    AddPeer(Box<SfuPeer>),
     /// A peer is leaving (explicit leave or disconnect).
     RemovePeer(ParticipantId),
     /// Set quality preference for a participant's received video.
@@ -1546,7 +1546,7 @@ impl SfuServer {
                             layers.set_bwe(&pid);
                         }
                         to_poll.insert(pid.clone());
-                        peers.insert(pid, peer);
+                        peers.insert(pid, *peer);
                     }
                     Ok(SfuCommand::RemovePeer(pid)) => {
                         if let Some(peer) = peers.remove(&pid) {
@@ -3763,7 +3763,7 @@ mod tests {
             }
             let states = sfu_seen.ice.len();
             let sfu_next = drive(&mut peer.rtc, now, start, &mut sfu_seen, &mut sent);
-            for (_, state) in sfu_seen.ice[states..].to_vec() {
+            for &(_, state) in &sfu_seen.ice[states..] {
                 peer.on_ice_state(state, now);
             }
             if peer.stayed_disconnected(now) {
@@ -5132,6 +5132,7 @@ mod tests {
     /// Move packets between two RTCs for one step. Media each side emits is
     /// appended. The clock stays on the simulated timeline the other sfu
     /// tests use (`drive` / `receive`), never wall-clock sleep.
+    #[allow(clippy::too_many_arguments)] // test pump wires both endpoint sides plus their capture buffers
     fn pump_pair(
         left: &mut Rtc,
         left_addr: SocketAddr,
@@ -6615,13 +6616,13 @@ mod tests {
         caller.sdp_api().accept_answer(pending, answer).unwrap();
         server
             .command_tx
-            .send(SfuCommand::AddPeer(SfuPeer::new(
+            .send(SfuCommand::AddPeer(Box::new(SfuPeer::new(
                 ParticipantId::next(),
                 RoomId::new("neighbourhood://test", "room"),
                 "did:key:caller".to_string(),
                 rtc,
                 false,
-            )))
+            ))))
             .await
             .unwrap();
 
@@ -7049,14 +7050,14 @@ mod tests {
 
         // Verify no remaining peer references the departed PID
         for (pid, peer) in &peers {
-            for (_, (ref_pid, _)) in &peer.tracks_out {
+            for (ref_pid, _) in peer.tracks_out.values() {
                 assert_ne!(
                     ref_pid, &pid_a,
                     "peer {} tracks_out still references departed peer",
                     pid
                 );
             }
-            for ((ref_pid, _), _) in &peer.tracks_out_rev {
+            for (ref_pid, _) in peer.tracks_out_rev.keys() {
                 assert_ne!(
                     ref_pid, &pid_a,
                     "peer {} tracks_out_rev still references departed peer",

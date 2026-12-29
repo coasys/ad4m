@@ -65,11 +65,11 @@ const Users = () => {
     return <j-badge variant="gray">Offline</j-badge>;
   };
 
-  const handleToggleFreeAccess = async (email: string, currentFreeAccess: boolean) => {
-    const key = `free-${email}`;
+  const handleToggleFreeAccess = async (did: string, currentFreeAccess: boolean) => {
+    const key = `free-${did}`;
     setActionLoading(prev => ({ ...prev, [key]: true }));
     try {
-      await client!.runtime.setUserFreeAccess(email, !currentFreeAccess);
+      await client!.runtime.setUserFreeAccess(did, !currentFreeAccess);
       await getUsers();
     } catch (error) {
       console.error("Failed to toggle free access:", error);
@@ -78,15 +78,15 @@ const Users = () => {
     }
   };
 
-  const handleSetCredits = async (email: string) => {
-    const amount = parseFloat(creditAmounts[email] || "0");
+  const handleSetCredits = async (did: string) => {
+    const amount = parseFloat(creditAmounts[did] || "0");
     if (isNaN(amount) || amount < 0) return;
 
-    const key = `credits-${email}`;
+    const key = `credits-${did}`;
     setActionLoading(prev => ({ ...prev, [key]: true }));
     try {
-      await client!.runtime.setUserCredits(email, amount);
-      setCreditAmounts(prev => ({ ...prev, [email]: "" }));
+      await client!.runtime.setUserCredits(did, amount);
+      setCreditAmounts(prev => ({ ...prev, [did]: "" }));
       await getUsers();
     } catch (error) {
       console.error("Failed to set credits:", error);
@@ -140,12 +140,12 @@ const Users = () => {
                   {/* User identity row */}
                   <j-flex gap="400" a="center">
                     <div>
-                      <j-avatar size="lg" hash={user.email}></j-avatar>
+                      <j-avatar size="lg" hash={user.did}></j-avatar>
                     </div>
                     <j-flex direction="column" gap="100">
                       <j-flex gap="300" a="center">
                         <j-text nomargin variant="heading-sm" size="600" weight="600">
-                          {user.email}
+                          {user.email ?? user.did}
                         </j-text>
                         {getStatusBadge(user.lastSeen)}
                         {(user as any).freeAccess && (
@@ -197,8 +197,8 @@ const Users = () => {
                         {/* Free access toggle */}
                         <j-toggle
                           checked={(user as any).freeAccess}
-                          disabled={actionLoading[`free-${user.email}`]}
-                          onChange={() => handleToggleFreeAccess(user.email, (user as any).freeAccess)}
+                          disabled={actionLoading[`free-${user.did}`]}
+                          onChange={() => handleToggleFreeAccess(user.did, (user as any).freeAccess)}
                         >
                           Free access
                         </j-toggle>
@@ -210,11 +210,11 @@ const Users = () => {
                               size="sm"
                               type="number"
                               placeholder="Amount"
-                              value={creditAmounts[user.email] || ""}
+                              value={creditAmounts[user.did] || ""}
                               onInput={(e: any) => {
                                 setCreditAmounts(prev => ({
                                   ...prev,
-                                  [user.email]: e.target.value,
+                                  [user.did]: e.target.value,
                                 }));
                               }}
                               style={{ width: "120px" }}
@@ -223,13 +223,13 @@ const Users = () => {
                               size="sm"
                               variant="primary"
                               disabled={
-                                actionLoading[`credits-${user.email}`] ||
-                                !creditAmounts[user.email] ||
-                                parseFloat(creditAmounts[user.email]) <= 0
+                                actionLoading[`credits-${user.did}`] ||
+                                !creditAmounts[user.did] ||
+                                parseFloat(creditAmounts[user.did]) <= 0
                               }
-                              onClick={() => handleSetCredits(user.email)}
+                              onClick={() => handleSetCredits(user.did)}
                             >
-                              {actionLoading[`credits-${user.email}`]
+                              {actionLoading[`credits-${user.did}`]
                                 ? "Setting..."
                                 : "Set Credits"}
                             </j-button>

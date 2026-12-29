@@ -92,7 +92,7 @@ pub(crate) fn relation_predicates(shape: &ModelShape) -> HashSet<&str> {
 /// also has to name in its error messages.
 pub(crate) fn class_local_name(target_class: &str) -> &str {
     target_class
-        .rsplit(|c| c == '/' || c == ':' || c == '#')
+        .rsplit(['/', ':', '#'])
         .find(|seg| !seg.is_empty())
         .unwrap_or(target_class)
 }

@@ -17,9 +17,9 @@
  * `limit` (a forged link must not reorder a page), and a typed relation, whose
  * generated conformance getter and `where` the executor filters too.
  *
- * Which instances are *selected* (`where`, the class's flags, `count`) follows
- * the same rule since #1120; that is tested in
- * `model-selection-unverified.test.ts`.
+ * Which instances are *selected* (`where`, `count`) follows the same rule, and
+ * class membership reads verified links only, with or without the opt-in; that
+ * is tested in `model-selection-unverified.test.ts`.
  *
  * Run with:
  *   pnpm ts-mocha -p tsconfig.json --timeout 120000 --exit tests/model/model-unverified-links.test.ts

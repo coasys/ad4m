@@ -163,12 +163,14 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
             }
         })
 
-        it("setUnytMembraneProof() refuses an empty proof", async () => {
+        it("setUnytMembraneProof() needs the admin credential", async () => {
             const ad4mClient = testContext.ad4mClient!
-            // A non-empty proof starts the Unyt DNA install, so only the
-            // validation path runs here.
+            // The test executors run without an admin credential, so this client
+            // is the tokenless loopback operator. The call replaces the wallet and
+            // refuses that operator before it reads the proof. The empty-proof
+            // validation runs with an admin credential in the Rust api tests.
             const error = await ad4mClient.runtime.setUnytMembraneProof("").catch(e => e)
-            expect(error.status, error.message).to.equal(400)
+            expect(error.status, error.message).to.equal(403)
         })
 
         it("unytVersionInfo() reports the bundled version and the install state", async () => {
@@ -357,12 +359,12 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
                 appUrl: "https://flux.app",
                 appIconPath: "/flux-icon.png",
                 // Realistic Flux mention-detection query:
-                // - fn::parse_literal decodes the literal:json:{...} target and extracts the `data` field
+                // - fn::expression_data decodes the literal:json:{...} target and extracts the `data` field
                 // - fn::strip_html strips HTML tags for a plain-text copy
                 // - All intermediate values are bound as named variables so the
                 //   notification trigger payload exposes message_id, message_content,
                 //   plain_text, mentioned_agent, and perspective_id.
-                trigger: `SELECT ?message_id ?message_content ?plain_text ?mentioned_agent ?perspective_id WHERE { ?message_id <flux://has_message> ?target . BIND(<ad4m://fn/parse_literal>(?target) AS ?message_content) BIND(<ad4m://fn/strip_html>(?message_content) AS ?plain_text) FILTER(CONTAINS(LCASE(STR(?message_content)), "${agentDid!.toLowerCase()}")) BIND("${agentDid}" AS ?mentioned_agent) BIND("${notificationPerspective.uuid}" AS ?perspective_id) }`,
+                trigger: `SELECT ?message_id ?message_content ?plain_text ?mentioned_agent ?perspective_id WHERE { ?message_id <flux://has_message> ?target . BIND(<ad4m://fn/expression_data>(?target) AS ?message_content) BIND(<ad4m://fn/strip_html>(?message_content) AS ?plain_text) FILTER(CONTAINS(LCASE(STR(?message_content)), "${agentDid!.toLowerCase()}")) BIND("${agentDid}" AS ?mentioned_agent) BIND("${notificationPerspective.uuid}" AS ?perspective_id) }`,
                 perspectiveIds: [notificationPerspective.uuid],
                 webhookUrl: "https://test.webhook",
                 webhookAuth: "test-auth"

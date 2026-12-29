@@ -45,7 +45,7 @@ import {
     destructorActions: { interaction: "delete" },
 })
 export class MountThing {
-    @Flag({ through: "rdf://type", value: "mounttest://Thing" })
+    @Flag({ through: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", value: "mounttest://Thing" })
     type!: string;
 
     @Optional({ through: "mounttest://title", setter: { interaction: "update" } })
@@ -61,7 +61,7 @@ export class MountThing {
 @Model({
     name: "GoldenRecord",
     // No `namespace`: it derives from the first entry of the merged
-    // property map (`rdf://type` → `rdf://`). `members` declares before
+    // property map (`http://www.w3.org/1999/02/22-rdf-syntax-ns#type` → `http://`). `members` declares before
     // every property but is a `@HasMany` — it registers no property
     // entry — so it never enters the namespace rule. The emitted shape
     // still lists properties before relations.
@@ -81,7 +81,7 @@ export class GoldenRecord {
     })
     members!: unknown[];
 
-    @Flag({ through: "rdf://type", value: "mountgold://Record" })
+    @Flag({ through: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", value: "mountgold://Record" })
     type!: string;
 
     @Optional({ through: "mountgold://title", setter: { interaction: "update" } })
@@ -102,6 +102,6 @@ export class GoldenRecord {
     owner!: unknown;
 
     // A `datatype` relation holds literal values — `node_kind` Literal.
-    @HasMany({ through: "mountgold://score", datatype: "xsd://integer" })
+    @HasMany({ through: "mountgold://score", datatype: "http://www.w3.org/2001/XMLSchema#integer" })
     scores!: number[];
 }

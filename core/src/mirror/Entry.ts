@@ -57,7 +57,7 @@ export class Entry<T> implements Live<T> {
     #version = 0
     #inflight: Promise<T> | null = null
     #listeners = new Set<(snapshot: Snapshot<T>) => void>()
-    #watchers: ((value: T) => void)[] = []
+    #watchers: { fn: (value: T) => void; dropped?: () => void }[] = []
     #snapshot: Snapshot<T>
 
     constructor(load: () => Promise<T>) {
@@ -77,10 +77,11 @@ export class Entry<T> implements Live<T> {
     /**
      * Calls `fn` with the value held, if any, then with the value held after each answer or
      * push the entry takes, before subscribers hear of it: how a value derived from this one
-     * stays in step. Not a subscriber: it makes nothing load.
+     * stays in step. Not a subscriber: it makes nothing load. `dropped` runs when the value
+     * is dropped (see {@link drop}), so the derivation forgets it too.
      */
-    watch(fn: (value: T) => void): void {
-        this.#watchers.push(fn)
+    watch(fn: (value: T) => void, dropped?: () => void): void {
+        this.#watchers.push({ fn, dropped })
         if (this.#hasValue) fn(this.#value as T)
     }
 
@@ -175,6 +176,34 @@ export class Entry<T> implements Live<T> {
         else tell(() => true)
     }
 
+    /**
+     * The value held may be another universe's (the seed `runtime.info` reported changed):
+     * it is dropped — the snapshot goes back to `unknown` with no value, so no view keeps
+     * the old one — a read in flight is not kept (the version moves), and a watched entry
+     * reads again on the new universe. Like {@link invalidate}, dropping is at once while
+     * the telling and the read wait for the caller to run `deferred`, so every value is
+     * dropped before any subscriber can read one.
+     */
+    drop(deferred?: ((current: () => boolean) => void)[]): void {
+        this.#version++
+        this.#inflight = null
+        this.#value = undefined
+        this.#hasValue = false
+        this.#error = undefined
+        for (const watcher of this.#watchers) watcher.dropped?.()
+        if (this.#state === 'unknown') return
+        this.#state = 'unknown'
+        const snapshot = this.#snapshot = this.#makeSnapshot()
+        const tell = (current: () => boolean) => {
+            // A subscriber told before us may have read or pushed: its snapshot is the newer one.
+            if (this.#snapshot !== snapshot) return
+            this.#tell()
+            if (current() && this.#listeners.size > 0 && this.#state === 'unknown') this.#refetch()
+        }
+        if (deferred) deferred.push(tell)
+        else tell(() => true)
+    }
+
     /** A socket opened: an entry with subscribers that is not fresh (stale, or failed while there was no socket) reads once; a fresh or loading one does not. */
     reloadWatched(): void {
         if (this.#listeners.size > 0 && this.#state !== 'fresh' && this.#state !== 'loading') this.#refetch()
@@ -187,7 +216,7 @@ export class Entry<T> implements Live<T> {
             this.#value = value
             this.#hasValue = true
         }
-        for (const fn of this.#watchers) fn(this.#value as T)
+        for (const watcher of this.#watchers) watcher.fn(this.#value as T)
         this.#error = undefined
         if (!same || this.#state !== 'fresh') this.#set('fresh')
     }

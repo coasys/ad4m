@@ -44,6 +44,7 @@ use super::caller::Opened;
 use super::server::McpContext;
 use crate::agent::capabilities::{
     perspective_query_capability, perspective_update_capability, Capability, ListenerReach,
+    EXPRESSION_UPDATE_CAPABILITY,
 };
 use crate::agent::session::{AuthError, Session};
 use crate::agent::AgentContext;
@@ -68,8 +69,8 @@ use std::sync::Arc;
 use axum::http::request::Parts as HttpRequestParts;
 
 /// What a refused caller is told: how to authenticate.
-const AUTHENTICATE_HINT: &str = "Use request_capability + generate_jwt, login_email, or signup + \
-     verify_email_code to authenticate.";
+const AUTHENTICATE_HINT: &str = "Use request_capability + generate_jwt to authenticate, or send \
+     the token of a key login (user.loginWithKey) as the Authorization header.";
 
 /// The refusal for a caller without a working session: anonymous (`None`), or a token that
 /// opens none or stopped working (`Some`). Every refusal starts "Authentication required".
@@ -149,7 +150,7 @@ or neighbourhood_join_from_url -> describe_perspective -> instance_query / insta
 to read, instance_create to write.";
 
 /// Tool names that can be called without authentication.
-/// These are the auth bootstrapping tools for multi-user mode, plus the
+/// These are the auth bootstrapping tools, plus the
 /// documentation (which is what tells a cold agent how to authenticate).
 ///
 /// Being listed here only means `call_tool` does not refuse an anonymous caller or a
@@ -158,10 +159,6 @@ to read, instance_create to write.";
 /// `handle_capability_request` in auth.rs (issue #851, sub-problem 3).
 pub(crate) const AUTH_TOOLS: &[&str] = &[
     "get_documentation",
-    "login_email",
-    "signup",
-    "verify_email_code",
-    "request_login_verification",
     "request_capability",
     "generate_jwt",
     "auth_status",
@@ -186,7 +183,6 @@ impl ServerHandler for Ad4mMcpHandler {
                 website_url: Some("https://ad4m.dev".to_string()),
             },
             instructions: Some(SERVER_INSTRUCTIONS.to_string()),
-            ..Default::default()
         }
     }
 
@@ -215,8 +211,12 @@ impl ServerHandler for Ad4mMcpHandler {
             // The link writes the tool makes count for its caller's agent
             // (`GET /metrics`), as they do for an RPC call
             // (`metrics::as_caller` in `HandlerMap::dispatch`).
+            // An interaction command the tool makes needs `expression:update`, as on RPC:
+            // the write tools ask it of the session (`admit_interaction_write`)
+            // before writing.
             Ok(this) => {
-                let did = this.session().await.ok().and_then(|s| s.acts_as_did());
+                let session = this.session().await.ok();
+                let did = session.as_ref().and_then(|s| s.acts_as_did());
                 crate::metrics::as_caller(did.as_deref(), this.dispatch_tool(request, context))
                     .await
             }
@@ -286,7 +286,9 @@ pub(crate) fn request_context(session: Arc<Session>) -> crate::types::RequestCon
         session,
         connection_id: None,
         peer: None,
+        client_ip: None,
         query_slots: None,
+        origin: None,
     }
 }
 
@@ -482,18 +484,11 @@ impl Ad4mMcpHandler {
                 Self::flow_valid_outputs,
             ))
             // auth.rs
-            .with_route((Self::login_email_tool_attr(), Self::login_email))
             .with_route((
                 Self::request_capability_tool_attr(),
                 Self::request_capability,
             ))
             .with_route((Self::generate_jwt_tool_attr(), Self::generate_jwt))
-            .with_route((Self::signup_tool_attr(), Self::signup))
-            .with_route((
-                Self::request_login_verification_tool_attr(),
-                Self::request_login_verification,
-            ))
-            .with_route((Self::verify_email_code_tool_attr(), Self::verify_email_code))
             .with_route((Self::auth_status_tool_attr(), Self::auth_status))
             // profiles.rs
             .with_route((Self::get_my_did_tool_attr(), Self::get_my_did))
@@ -620,26 +615,18 @@ impl Ad4mMcpHandler {
 
     /// Open the MCP session's session from a login tool's token and return a success JSON
     /// response.
-    pub(crate) async fn store_token_and_respond(
-        &self,
-        token: String,
-        email: Option<&str>,
-        message: &str,
-    ) -> String {
+    pub(crate) async fn store_token_and_respond(&self, token: String, message: &str) -> String {
         self.context
             .caller
             .sign_in(&token, &self.context.admin_credential, self.context.reach)
             .await;
 
-        let mut resp = json!({
+        json!({
             "success": true,
             "token": token,
             "message": message,
-        });
-        if let Some(e) = email {
-            resp["user_email"] = json!(e);
-        }
-        resp.to_string()
+        })
+        .to_string()
     }
 
     /// Whether the caller may read perspective `uuid`: the guard of the RPC methods that
@@ -730,6 +717,30 @@ impl Ad4mMcpHandler {
             .admitted_perspective(perspective_id, perspective_update_capability)
             .await?;
         Ok((perspective, session.acts_as()))
+    }
+
+    /// `Ok` if the caller may make a write that reaches `targets` — `(class, base)` pairs as
+    /// `PerspectiveInstance::write_runs_interactions` takes. A write that can invoke a
+    /// language interaction needs `expression:update`, the same capability
+    /// `expression.interact` requires on RPC: the interaction runs as the caller's agent.
+    /// Write tools call this after `get_writable_perspective`, before anything is written;
+    /// a refusal is worded as a [`method_error`] (403), a store error as plain tool text.
+    pub(crate) async fn admit_interaction_write(
+        &self,
+        perspective: &PerspectiveInstance,
+        targets: &[(String, Option<String>)],
+    ) -> Result<(), String> {
+        if !perspective.write_runs_interactions(targets).map_err(|e| {
+            instances::error_json(format!("Error reading the write's classes: {e:#}"))
+        })? {
+            return Ok(());
+        }
+        if self.session().await?.may(&EXPRESSION_UPDATE_CAPABILITY) {
+            return Ok(());
+        }
+        Err(method_error(WsRpcError::forbidden(
+            "a write that runs a language interaction needs the expression:update capability",
+        )))
     }
 
     /// Extract a required string argument from the args map (used by dynamic tools)
@@ -881,13 +892,14 @@ pub(crate) mod test_support {
             use crate::runtime_service::RuntimeService as Service;
             let dir = tempfile::tempdir().expect("a temp dir");
             let seed = dir.path().join("seed.json");
-            let empty = json!({
-                "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
-                "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
-                "languageLanguageBundle": "",
-            });
+            let empty = serde_json::to_value(crate::runtime_service::BootstrapSeed {
+                universe: crate::runtime_service::selected_universe(),
+                ..Default::default()
+            })
+            .expect("a seed serialises");
             std::fs::write(&seed, empty.to_string()).expect("a seed file");
-            Service::init_global_instance(seed.to_string_lossy().into_owned());
+            Service::init_global_instance(seed.to_string_lossy().into_owned())
+                .expect("the seed loads");
             RuntimeService
         }
     }
@@ -914,7 +926,7 @@ pub(crate) mod test_support {
             "target_class": format!("attack://{class}"),
             "constructor_actions": [{
                 "action": "addLink", "source": "this",
-                "predicate": "rdf://type", "target": format!("attack://{class}"),
+                "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": format!("attack://{class}"),
             }],
             "properties": [
                 {

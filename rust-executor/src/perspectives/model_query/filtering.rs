@@ -371,15 +371,14 @@ pub(super) fn matches_ops(val: &Value, ops: &WhereOps) -> bool {
             }
         }
         // If value is null and we have numeric conditions, don't match
-        if val.is_null() {
-            if ops.lt.is_some()
+        if val.is_null()
+            && (ops.lt.is_some()
                 || ops.lte.is_some()
                 || ops.gt.is_some()
                 || ops.gte.is_some()
-                || ops.between.is_some()
-            {
-                return false;
-            }
+                || ops.between.is_some())
+        {
+            return false;
         }
     }
 
@@ -469,6 +468,12 @@ pub(super) fn extract_sort_value(instance: &Value, key: &str) -> Value {
     }
 }
 
+/// The instant a JSON string holds, when it is an RFC 3339 date-time (the lexical form of
+/// `xsd:dateTime` with a time zone).
+fn as_instant(v: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok()
+}
+
 /// Compare two JSON values with type-aware ordering.
 ///
 /// Ordering rules:
@@ -487,6 +492,12 @@ pub(super) fn compare_values(a: &Value, b: &Value) -> Ordering {
     // Try numeric comparison first
     if let (Some(an), Some(bn)) = (to_f64(a), to_f64(b)) {
         return an.partial_cmp(&bn).unwrap_or(Ordering::Equal);
+    }
+
+    // Two RFC 3339 date-times compare by instant: `+02:00` and `Z` spellings of one moment are
+    // equal, as the store's `xsd:dateTime` order has it.
+    if let (Some(at), Some(bt)) = (as_instant(a), as_instant(b)) {
+        return at.cmp(&bt);
     }
 
     // String comparison
@@ -972,10 +983,10 @@ mod tests {
         let mut where_clause = BTreeMap::new();
         where_clause.insert(
             "id".to_string(),
-            WhereCondition::Ops(WhereOps {
+            WhereCondition::Ops(Box::new(WhereOps {
                 contains: Some(Value::String("test".to_string())),
                 ..Default::default()
-            }),
+            })),
         );
         assert!(matches_where(&instance, &where_clause, &s));
     }

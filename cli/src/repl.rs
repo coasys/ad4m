@@ -70,7 +70,7 @@ async fn get_links(perspective: &PerspectiveProxy, line: &str) -> bool {
         {
             Ok(links) => {
                 for link in links {
-                    print_link(link.into());
+                    print_link(link);
                 }
             }
             Err(e) => println!("Error getting links: {}", e),
@@ -87,7 +87,7 @@ async fn all_links(perspective: &PerspectiveProxy, line: &String) -> bool {
             Ok(links) => {
                 println!("\x1b[36mAll links in perspective:\x1b[0m");
                 for link in links {
-                    print_link(link.into());
+                    print_link(link);
                 }
             }
             Err(e) => println!("Error getting all links: {}", e),
@@ -171,8 +171,8 @@ async fn help_command(_perspective: &PerspectiveProxy, line: &String) -> bool {
     }
 }
 
-async fn system_commands(_perspective: &PerspectiveProxy, line: &String) -> bool {
-    match line.as_str() {
+async fn system_commands(_perspective: &PerspectiveProxy, line: &str) -> bool {
+    match line {
         "clear" => {
             // Clear the screen by printing multiple newlines
             for _ in 0..50 {

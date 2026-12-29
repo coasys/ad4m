@@ -449,7 +449,11 @@ async fn a_containment_subscription_follows_new_edges_and_removals() {
     p.register_shape_json(BLOCK_SDNA, &ctx).await.unwrap();
     sub.pass(
         &p,
-        &[("ns://BlockShape", "sh://property", "ns://Block.blocks")],
+        &[(
+            "ns://BlockShape",
+            "http://www.w3.org/ns/shacl#property",
+            "ns://Block.blocks",
+        )],
     )
     .await;
     create(&mut p, &ctx, "Block", parent).await;

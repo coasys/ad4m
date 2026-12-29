@@ -86,9 +86,9 @@ const STATUS_ACTIVE: &str = "active";
 const PROCESSING_CLAIM_SDNA: &str = r#"{
   "target_class":"ad4m://ProcessingClaim",
   "interpretation_hint":"One peer's time-boxed reservation of a batch of items for processing, so other peers back off.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"rdf://type","target":"ad4m://ProcessingClaim"}],
+  "constructor_actions":[{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ad4m://ProcessingClaim"}],
   "properties":[
-    {"path":"rdf://type","name":"type","has_value":"ad4m://ProcessingClaim","min_count":1,"max_count":1},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type","has_value":"ad4m://ProcessingClaim","min_count":1,"max_count":1},
     {"path":"ad4m://claimant","name":"claimant","identity":true,"min_count":1,"max_count":1,"setter":[{"action":"setSingleTarget","source":"this","predicate":"ad4m://claimant","target":"value"}]},
     {"path":"ad4m://expires_at","name":"expires_at","min_count":1,"max_count":1,"setter":[{"action":"setSingleTarget","source":"this","predicate":"ad4m://expires_at","target":"value"}]},
     {"path":"ad4m://claim_status","name":"claim_status","min_count":1,"max_count":1,"setter":[{"action":"setSingleTarget","source":"this","predicate":"ad4m://claim_status","target":"value"}]}

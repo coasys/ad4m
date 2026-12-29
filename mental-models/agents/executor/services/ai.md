@@ -29,7 +29,7 @@ The **AI service** (`AIService`) sends LLM, embedding, transcription and speech 
    | Caller | Entry |
    |---|---|
    | WebSocket RPC | `ai.prompt` (through an AI task), `ai.embed`, `ai.transcriptionOpen` / `ai.transcriptionClose`. Audio goes in through `POST /api/v1/ai/transcription/feed`. Text comes back as `transcription-text`. |
-   | `/v1` aggregator (OpenAI-shaped) | `/models`, `/chat/completions`, `/completions`, `/embeddings`, `/audio/transcriptions`, `/audio/speech`, `/realtime`. A chat for a model on an OpenAI-shaped endpoint goes to that endpoint as the client wrote it (`passthrough.rs`). The executor answers the other chats itself. |
+   | `/v1` aggregator (OpenAI-shaped) | `/models`, `/chat/completions`, `/completions`, `/embeddings`, `/audio/transcriptions`, `/audio/speech`, `/realtime`. A chat on an endpoint other than Anthropic or Ollama is forwarded when it has no active tools, or when the model takes native tools and a forced `tool_choice` goes only to OpenAI or vLLM (`passthrough.rs`). The forwarder sets `model` to the endpoint's `remote_model`, may lower the token cap, sets `include_usage` on a stream, and drops tools on llama-server when `tool_choice` is `none`. The executor answers Anthropic, Ollama and the other tool chats itself. |
    | the [harness](../../../perspectives/social-dna/interpretation/README.md), the tool-calling loop | `run_with_tools`, for interpretation, agent sessions ([MCP server](../../interfaces/mcp-server.md)) and AI sessions |
    | AI sessions | `ai.sessionCreate`, `ai.sessionSend`, `ai.sessionCancel`, `ai.sessionMessages`. `ai.sessionSend` starts a turn in a detached task and returns at once. The turn writes its answer and each tool call to `ai_messages` and sends `ai-session-changed`. One turn runs per session, at most 8 per caller, for at most 15 minutes. At start, the executor marks each `running` row `interrupted`. |
    | the executor | interpretation and its embeddings for duplicates (`interpretation/dedup.rs`), started by a caller or by the [auto-processor](../../../perspectives/social-dna/interpretation/auto-processor.md) |
@@ -44,12 +44,16 @@ The **AI service** (`AIService`) sends LLM, embedding, transcription and speech 
 
 Who may do what:
 
-| What | Who | Guard in `ai_ws.rs` |
+| What | Who | Guard |
 |---|---|---|
-| endpoints, models, defaults | the operator, or a grant on the main agent | `Guard::Executor` |
-| local install, start, stop, remove | the operator | `Guard::Operator` |
-| a stored task or AI session, and a prompt through a task | the agent that owns it (`tasks.agent_did`, `ai_sessions.owner_did`, `NULL` for the main agent) | `Guard::Owns` |
-| embed, transcription | any caller with the capability | `Guard::Cap` |
+| endpoints; model writes; `ai.setDefaultModel`, `ai.discoverModels`, `ai.detectEndpoints`, `ai.pullModel`, `ai.deleteUpstreamModel` | the operator, or a grant on the main agent | `Guard::Executor` in [ai_ws.rs](../../../../rust-executor/src/api/ai_ws.rs) |
+| `ai.models`, `ai.getDefaultModel`, `ai.modelStatus` | any caller with the AI read capability | `Guard::Cap` in [ai_ws.rs](../../../../rust-executor/src/api/ai_ws.rs) |
+| local install, start, stop, remove | the operator | `Guard::Operator` in [ai_ws.rs](../../../../rust-executor/src/api/ai_ws.rs) |
+| `ai.tasks`, `ai.addTask` | any caller with the capability | `Guard::Cap` in [ai_ws.rs](../../../../rust-executor/src/api/ai_ws.rs) |
+| `ai.updateTask`, `ai.removeTask`, `ai.prompt` | the agent that owns the task (`tasks.agent_did`; none: the main agent) | `Guard::Owns` in [ai_ws.rs](../../../../rust-executor/src/api/ai_ws.rs) |
+| `ai.sessionCreate`, `ai.sessionList` | any caller with the capability | `Guard::Cap` in [ai_sessions_ws.rs](../../../../rust-executor/src/api/ai_sessions_ws.rs) |
+| `ai.sessionUpdate`, `ai.sessionDelete`, `ai.sessionSend`, `ai.sessionCancel`, `ai.sessionMessages` | the agent that owns the session (`ai_sessions.owner_did`; none: the main agent) | `Guard::Owns` in [ai_sessions_ws.rs](../../../../rust-executor/src/api/ai_sessions_ws.rs) |
+| embed, transcription | any caller with the capability | `Guard::Cap` in [ai_ws.rs](../../../../rust-executor/src/api/ai_ws.rs) |
 
 An AI session's tools act only within the session's `capabilities` intersected with the caller's own. Every AI call goes through billing with the caller's agent DID ([Billing and hosting](billing-and-hosting.md)).
 

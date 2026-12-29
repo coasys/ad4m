@@ -1,6 +1,12 @@
 //! `identity-store [serve]` runs the store; `identity-store keygen` makes the head key and
 //! prints its public multikey for the executors' `identity.storeKeys`.
 //!
+//! `identity-store export [--db <file>]` writes every identity of the database (default
+//! `IDENTITY_STORE_DB`) as NDJSON on stdout; `identity-store import [--db <file>]` reads that
+//! NDJSON from stdin into a store database (default `IDENTITY_STORE_DB`) under the head key
+//! file `IDENTITY_STORE_KEY`, which must be the old store's. That is how identities cross a
+//! change the new build cannot read (the store has no migrations); see `transfer.rs`.
+//!
 //! Configuration (environment):
 //!
 //! | Variable | Default | |
@@ -15,6 +21,10 @@
 //! | `IDENTITY_REFILL_S` | `60` | seconds per write the identity bucket refills; a key's bucket takes twice as long |
 //! | `HELD_LOG_BYTES` | 256 MiB | the most heap the held folds take together; at least twice `LOG_FOLD_BYTES` |
 //! | `LOG_FOLD_BYTES` | 16 MiB | the per-log budget: the most heap one log's fold may take without revoked keys; the whole fold at most twice it |
+//! | `IDENTITY_SERVICES` | none | base URL of the identity services (`https://coasys.id`, no path): vouching tokens are redeemed at `{it}/api/vouch/redeem` |
+//! | `VOUCH_CREDENTIAL`, `VOUCH_CREDENTIAL_FILE` | none | the store's bearer at the vouching service (the file wins; the secret is never logged) |
+//! | `VOUCH_KEYS` | none | comma-separated vouching multikeys; empty: the key at `{IDENTITY_SERVICES}/api/vouch/key` |
+//! | `VOUCH_REQUIRED` | `false` | `true`: a new log needs a vouching token (`403 vouch-required`); needs `IDENTITY_SERVICES` |
 //!
 //! `serve` sweeps expired inbox messages and requests every minute.
 //! On start, `serve` prints `identity-store listening on http://<addr> store-key <multikey>`.
@@ -22,7 +32,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use identity_store::{db::Db, router, system_clock, Settings, Store, StoreKey, SWEEP_EVERY_S};
+use identity_store::{
+    db::Db, router, system_clock, transfer, Settings, Store, StoreKey, SWEEP_EVERY_S,
+};
 
 fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
@@ -48,7 +60,42 @@ fn settings() -> Result<Settings, String> {
         })
         .unwrap_or_default();
     let feed_token = std::env::var("FEED_TOKEN").ok().filter(|t| !t.is_empty());
+    let identity_services = std::env::var("IDENTITY_SERVICES")
+        .ok()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty());
+    let credential_text = match std::env::var("VOUCH_CREDENTIAL_FILE") {
+        Ok(path) => Some(
+            std::fs::read_to_string(&path)
+                .map_err(|e| format!("VOUCH_CREDENTIAL_FILE {path}: {e}"))?,
+        ),
+        Err(_) => std::env::var("VOUCH_CREDENTIAL").ok(),
+    };
+    let vouch_credential = credential_text
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .map(identity_store::vouch::Credential);
+    let vouch_keys = std::env::var("VOUCH_KEYS")
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let vouch_required = match std::env::var("VOUCH_REQUIRED") {
+        Ok(v) => match v.trim() {
+            "true" | "1" => true,
+            "false" | "0" | "" => false,
+            other => return Err(format!("VOUCH_REQUIRED={other} is not true or false")),
+        },
+        Err(_) => false,
+    };
     let settings = Settings {
+        identity_services,
+        vouch_credential,
+        vouch_keys,
+        vouch_required,
         pow_bits: number("POW_BITS", defaults.pow_bits)?,
         feed_token,
         cors_origins,
@@ -132,16 +179,65 @@ fn keygen() -> Result<(), String> {
     Ok(())
 }
 
+/// The database file named by `--db <file>` in `args`, else `IDENTITY_STORE_DB` as `serve` reads it.
+fn db_path(args: &[String]) -> Result<PathBuf, String> {
+    match args {
+        [] => Ok(PathBuf::from(env_or(
+            "IDENTITY_STORE_DB",
+            "identity-store.sqlite",
+        ))),
+        [flag, file] if flag == "--db" => Ok(PathBuf::from(file)),
+        _ => Err("the only option is --db <file>".into()),
+    }
+}
+
+/// `export`: every identity of the database as NDJSON on stdout (`transfer.rs`).
+fn export(args: &[String]) -> Result<ExitCode, String> {
+    let path = db_path(args)?;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let (identities, key_agents) = transfer::export(&path, &mut out)?;
+    eprintln!(
+        "identity-store: exported {identities} identities and {key_agents} did:key agent records"
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `import`: NDJSON from stdin into the database, under the head key file (which must exist: a
+/// new key would sign heads the old receipts do not match). Fails when a line did.
+fn import(args: &[String]) -> Result<ExitCode, String> {
+    let path = db_path(args)?;
+    let key_path = PathBuf::from(env_or("IDENTITY_STORE_KEY", "store-key"));
+    let key = StoreKey::load(&key_path).map_err(|e| e.to_string())?;
+    let db = Db::open(&path).map_err(|e| format!("{:?}", e.body))?;
+    let store = Store::new(db, key, system_clock(), settings()?);
+    let summary = transfer::import(&store, std::io::stdin().lock(), &mut std::io::stderr())?;
+    println!(
+        "imported {} identities and {} did:key agent records, {} lines failed",
+        summary.identities, summary.key_agents, summary.failed
+    );
+    Ok(if summary.failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let command = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
-    let result = match command.as_str() {
-        "serve" => serve().await,
-        "keygen" => keygen(),
-        other => Err(format!("unknown command {other}; use serve or keygen")),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = args.first().map_or("serve", String::as_str);
+    let rest = args.get(1..).unwrap_or_default();
+    let result = match command {
+        "serve" => serve().await.map(|()| ExitCode::SUCCESS),
+        "keygen" => keygen().map(|()| ExitCode::SUCCESS),
+        "export" => export(rest),
+        "import" => import(rest),
+        other => Err(format!(
+            "unknown command {other}; use serve, keygen, export or import"
+        )),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("identity-store: {e}");
             ExitCode::FAILURE

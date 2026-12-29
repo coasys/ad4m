@@ -1,5 +1,14 @@
 # AD4M Connection Library and Authentication Wizard
 
+> **Deprecated.** This package, `@coasys/ad4m-connect`, is deprecated.
+> New apps use [`@coasys/connect`](../connect-lib/README.md).
+>
+> The email sign-in of this package does not work with an executor from this release on.
+> This covers `createUser`, `loginUser`, `requestLoginVerification` and `verifyEmailCode`.
+> The executor no longer has these calls.
+> This package is still published. It depends on the published `@coasys/ad4m` 0.13.1-staging.31,
+> not on the `@coasys/ad4m` of this repository.
+
 A powerful library that simplifies connecting applications to AD4M executors by handling:
 - Executor discovery and connection
 - Capability-based authentication
@@ -7,7 +16,7 @@ A powerful library that simplifies connecting applications to AD4M executors by 
 - Connection state management
 
 <div style="text-align: center">
-<img src="/docs/public/images/connect1.jpg" width="400" alt="AD4M Connect Initial Screen"></img>
+<img src="/docs-src/public/images/connect1.jpg" width="400" alt="AD4M Connect Initial Screen"></img>
 </div>
 
 ## Overview
@@ -47,16 +56,16 @@ When an application wants to connect to an AD4M executor, it goes through a secu
 ### Visual Flow
 
 1. Initial Connection Screen:
-   ![Initial Connection](/docs/public/images/connect1.jpg)
+   ![Initial Connection](/docs-src/public/images/connect1.jpg)
 
 2. Executor Found:
-   ![Executor Found](/docs/public/images/connect2.jpg)
+   ![Executor Found](/docs-src/public/images/connect2.jpg)
 
 3. Authorization Request:
-   ![Authorization Request](/docs/public/images/authorize1.jpg)
+   ![Authorization Request](/docs-src/public/images/authorize1.jpg)
 
 4. Verification Code:
-   ![Verification Code](/docs/public/images/authorize2.jpg)
+   ![Verification Code](/docs-src/public/images/authorize2.jpg)
 
 ## Usage
 

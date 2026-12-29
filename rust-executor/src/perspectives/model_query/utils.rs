@@ -312,8 +312,8 @@ mod tests {
             Value::Number(42.into())
         );
         assert_eq!(
-            parse_literal_value("literal:number:3.14"),
-            serde_json::Number::from_f64(3.14)
+            parse_literal_value("literal:number:3.25"),
+            serde_json::Number::from_f64(3.25)
                 .map(Value::Number)
                 .unwrap()
         );

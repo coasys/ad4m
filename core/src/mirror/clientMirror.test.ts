@@ -1,39 +1,7 @@
 import { Ad4mClient } from '../Ad4mClient'
+import { createTestSocket } from './testSocket'
 
-type Msg = Record<string, any>
-
-/** A socket that answers each request from `Sock.handle`; a returned promise holds the reply. */
-class Sock {
-    static instances: Sock[] = []
-    static handle: (msg: Msg, sock: Sock) => unknown = () => ({})
-    readyState = 0
-    sent: Msg[] = []
-    onopen: (() => void) | null = null
-    onmessage: ((ev: { data: string }) => void) | null = null
-    onerror: ((ev: unknown) => void) | null = null
-    onclose: ((ev: { code: number; reason: string }) => void) | null = null
-
-    constructor(public url: string) {
-        Sock.instances.push(this)
-        Promise.resolve().then(() => this.open())
-    }
-    open() { this.readyState = 1; this.onopen?.() }
-    close() { this.drop() }
-    drop() { this.readyState = 3; this.onclose?.({ code: 1006, reason: '' }) }
-    send(data: string) {
-        const msg = JSON.parse(data)
-        this.sent.push(msg)
-        if (msg.type === 'ping') return this.reply({ type: 'pong' })
-        if (msg.type === 'events.watch') return this.reply({ id: msg.id, result: {} })
-        Promise.resolve()
-            .then(() => Sock.handle(msg, this))
-            .then(
-                (result) => { if (this.readyState === 1) this.reply({ id: msg.id, result }) },
-                (e: Error) => { if (this.readyState === 1) this.reply({ id: msg.id, error: { code: 500, message: e.message } }) },
-            )
-    }
-    reply(msg: Msg) { this.onmessage?.({ data: JSON.stringify(msg) }) }
-}
+const Sock = createTestSocket()
 
 const asks = (method: string) => Sock.instances.flatMap((s) => s.sent).filter((m) => m.type === method).length
 const settle = () => jest.advanceTimersByTimeAsync(0)
@@ -436,7 +404,7 @@ describe('a socket loss and a closeAll', () => {
 })
 
 describe('a getter gives an awaitable Live', () => {
-    const hosting = { email: 'me@test.com', credits: 5, hotWalletAddress: null, freeAccess: false }
+    const hosting = { did: 'did:test:me', email: 'me@test.com', credits: 5, hotWalletAddress: null, freeAccess: false }
     /** Each getter, what its request answers, and what makes the executor's value change afterwards. */
     const getters: {
         name: string
@@ -474,7 +442,7 @@ describe('a getter gives an awaitable Live', () => {
             name: 'agent.hostingUserInfo()', method: 'hosting.info',
             get: (c) => c.agent.hostingUserInfo(), read: (v) => v.remainingCredits,
             answer: () => ({ userInfo: hosting }),
-            change: async () => { lastSock().reply({ type: 'hosting-user-info-changed', email: hosting.email, remainingCredits: '3', hotWalletAddress: null, freeAccess: false }) },
+            change: async () => { lastSock().reply({ type: 'hosting-user-info-changed', did: hosting.did, email: hosting.email, remainingCredits: '3', hotWalletAddress: null, freeAccess: false }) },
             before: '5', after: '3', requestsAfter: 1,
         },
         {

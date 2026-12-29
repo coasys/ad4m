@@ -5,8 +5,14 @@ use super::*;
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
 use crate::perspectives::perspective_instance::SubjectClassOption;
+use crate::perspectives::sparql_store::type_index;
 use crate::types::{LinkExpression, PerspectiveDiff};
 use std::collections::BTreeSet;
+
+/// The datatypes of a title as the store holds them: [`NOTE`] writes them in
+/// the short form, and the shape writer expands the prefix.
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
 /// A note with a title and a body.
 const NOTE: &str = r#"{
@@ -132,7 +138,10 @@ async fn refresh_keeps_foreign_annotations() {
     // writer gives are the class's own.
     let annotations = [
         ("app://label", "literal:string:mine"),
-        ("rdf://type", "app://Tagged"),
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "app://Tagged",
+        ),
     ];
     for source in ["ns://Note", "ns://NoteShape", title.as_str()] {
         for (predicate, target) in annotations {
@@ -168,11 +177,21 @@ async fn refresh_keeps_foreign_annotations() {
         }
     }
     assert_eq!(
-        count(&perspective, &title, "sh://datatype", "xsd:string"),
+        count(
+            &perspective,
+            &title,
+            "http://www.w3.org/ns/shacl#datatype",
+            XSD_STRING
+        ),
         0
     );
     assert_eq!(
-        count(&perspective, &title, "sh://datatype", "xsd:integer"),
+        count(
+            &perspective,
+            &title,
+            "http://www.w3.org/ns/shacl#datatype",
+            XSD_INTEGER
+        ),
         1
     );
     let stored = perspective.shapes(None).unwrap();
@@ -194,7 +213,7 @@ async fn refresh_keeps_foreign_type_links() {
             .add_link(
                 Link {
                     source: source.into(),
-                    predicate: Some("rdf://type".into()),
+                    predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into()),
                     target: "app://Tagged".into(),
                 },
                 LinkStatus::Shared,
@@ -213,7 +232,12 @@ async fn refresh_keeps_foreign_type_links() {
     assert_eq!(result.written, vec!["ns://Note".to_string()]);
     for source in ["ns://Note", "ns://NoteShape", title.as_str()] {
         assert_eq!(
-            count(&perspective, source, "rdf://type", "app://Tagged"),
+            count(
+                &perspective,
+                source,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "app://Tagged"
+            ),
             1,
             "the type link on {source} stays"
         );
@@ -254,7 +278,12 @@ async fn refresh_drops_a_removed_property_but_keeps_its_annotations() {
 
     assert_eq!(result.written, vec!["ns://Note".to_string()]);
     assert_eq!(
-        count(&perspective, "ns://NoteShape", "sh://property", &body),
+        count(
+            &perspective,
+            "ns://NoteShape",
+            "http://www.w3.org/ns/shacl#property",
+            &body
+        ),
         0,
         "the shape no longer lists the property"
     );
@@ -426,7 +455,10 @@ async fn registration_writes_exactly_two_index_links() {
     assert_eq!(
         index,
         BTreeSet::from([
-            ("rdf://type".to_string(), SUBJECT_CLASS.to_string()),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
+                SUBJECT_CLASS.to_string()
+            ),
             (SHAPE_PREDICATE.to_string(), "ns://NoteShape".to_string()),
         ])
     );
@@ -455,13 +487,13 @@ async fn concurrent_duplicate_triple_counts_as_unchanged() {
     let copies = [
         Link {
             source: "ns://Note".into(),
-            predicate: Some("rdf://type".into()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into()),
             target: SUBJECT_CLASS.into(),
         },
         Link {
             source: title.clone(),
-            predicate: Some("sh://datatype".into()),
-            target: "xsd:string".into(),
+            predicate: Some("http://www.w3.org/ns/shacl#datatype".into()),
+            target: XSD_STRING.into(),
         },
     ];
     for link in &copies {
@@ -493,11 +525,21 @@ async fn concurrent_duplicate_triple_counts_as_unchanged() {
         .await
         .unwrap();
     assert_eq!(
-        count(&perspective, &title, "sh://datatype", "xsd:string"),
+        count(
+            &perspective,
+            &title,
+            "http://www.w3.org/ns/shacl#datatype",
+            XSD_STRING
+        ),
         0
     );
     assert_eq!(
-        count(&perspective, "ns://Note", "rdf://type", SUBJECT_CLASS),
+        count(
+            &perspective,
+            "ns://Note",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            SUBJECT_CLASS
+        ),
         2
     );
 }
@@ -1451,23 +1493,51 @@ const OLD_WRITER_LINKS: [(&str, &str, &str); 17] = [
         "ad4m://shacl_shape_uri",
         "old://TaskShape",
     ),
-    ("old://Task", "rdf://type", "ad4m://SubjectClass"),
+    (
+        "old://Task",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "ad4m://SubjectClass",
+    ),
     ("old://Task", "ad4m://shape", "old://TaskShape"),
-    ("old://TaskShape", "rdf://type", "sh://NodeShape"),
-    ("old://TaskShape", "sh://targetClass", "old://Task"),
+    (
+        "old://TaskShape",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "http://www.w3.org/ns/shacl#NodeShape",
+    ),
+    (
+        "old://TaskShape",
+        "http://www.w3.org/ns/shacl#targetClass",
+        "old://Task",
+    ),
     (
         "old://TaskShape",
         "ad4m://constructor",
         r#"literal:string:[{"action":"addLink","source":"this","predicate":"old://kind","target":"old://task"}]"#,
     ),
     ("old://TaskShape", "ad4m://destructor", "literal:string:[]"),
-    ("old://TaskShape", "sh://property", "old://Task.title"),
-    ("old://Task.title", "rdf://type", "sh://PropertyShape"),
-    ("old://Task.title", "sh://path", "old://title"),
-    ("old://Task.title", "sh://datatype", "xsd:string"),
+    (
+        "old://TaskShape",
+        "http://www.w3.org/ns/shacl#property",
+        "old://Task.title",
+    ),
     (
         "old://Task.title",
-        "sh://maxCount",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "http://www.w3.org/ns/shacl#PropertyShape",
+    ),
+    (
+        "old://Task.title",
+        "http://www.w3.org/ns/shacl#path",
+        "old://title",
+    ),
+    (
+        "old://Task.title",
+        "http://www.w3.org/ns/shacl#datatype",
+        "xsd:string",
+    ),
+    (
+        "old://Task.title",
+        "http://www.w3.org/ns/shacl#maxCount",
         "literal:1^^xsd:integer",
     ),
     (
@@ -1602,7 +1672,12 @@ async fn two_concurrent_registrations_of_one_shape_write_once() {
     assert_eq!(triples.len(), distinct.len(), "a triple stored twice");
     assert_eq!(triples.len(), expected.len());
     assert_eq!(
-        count(&perspective, "ns://Note", "rdf://type", SUBJECT_CLASS),
+        count(
+            &perspective,
+            "ns://Note",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            SUBJECT_CLASS
+        ),
         1
     );
     for link in &expected {
@@ -1819,4 +1894,357 @@ async fn register_shapes_unchanged_benchmark() {
         assert!(result.written.is_empty());
     }
     println!("12 concurrent identical registrations: {:?}", t.elapsed());
+}
+
+/// [`NOTE`] with `title` required: its type rule gains `ns://title` as a
+/// required predicate, so installing it is a scoped rebuild, not the first
+/// full one.
+fn note_requiring_title() -> SHACLShape {
+    let mut shape = note();
+    let title = shape
+        .properties
+        .iter_mut()
+        .find(|p| p.name.as_deref() == Some("title"))
+        .unwrap();
+    title.min_count = Some(1);
+    shape
+}
+
+/// An unchanged registration runs no shape write, so `refresh_type_index`
+/// never ran: a rebuild a failed install still owes is retried by the
+/// unchanged call rather than left for the next real change.
+#[tokio::test]
+async fn an_unchanged_registration_retries_an_owed_type_rebuild() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    // `ns://kind` alone makes the subject a member under the flag-only rule.
+    let signer = TestSigner::generate();
+    let signed = signer.sign(
+        Link {
+            source: "ns://s1".to_string(),
+            predicate: Some("ns://kind".to_string()),
+            target: "ns://note".to_string(),
+        }
+        .normalize(),
+    );
+    perspective
+        .sparql_store
+        .add_link(&LinkExpression {
+            author: signed.author,
+            timestamp: signed.timestamp,
+            data: signed.data,
+            proof: signed.proof,
+            status: Some(LinkStatus::Shared),
+        })
+        .unwrap();
+    assert_eq!(
+        type_index::types_of(&perspective.sparql_store, type_index::ALL_GRAPH, "ns://s1"),
+        vec!["ns://Note"]
+    );
+
+    // The rule change's scoped rebuild is made to fail after it staged its
+    // rows: the registration writes the shape, but the rebuild is owed.
+    type_index::FAIL_TYPE_REBUILD.with(|f| f.set(true));
+    let changed = perspective
+        .register_shapes(vec![note_requiring_title()], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(changed.written, vec!["ns://Note".to_string()]);
+    assert!(perspective.sparql_store.type_index_owed());
+
+    // Registering the same shape again writes nothing — and runs the owed
+    // rebuild instead of leaving it for the next real change.
+    let again = perspective
+        .register_shapes(vec![note_requiring_title()], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(again.unchanged, vec!["ns://Note".to_string()]);
+    assert!(again.written.is_empty());
+    assert!(!perspective.sparql_store.types_dirty());
+    assert!(!perspective.sparql_store.type_index_owed());
+    // The owed rebuild ran: `ns://s1` lost its row under the new rule.
+    assert_eq!(
+        type_index::types_of(&perspective.sparql_store, type_index::ALL_GRAPH, "ns://s1"),
+        Vec::<String>::new()
+    );
+}
+
+/// `register_shapes` on its own thread and current-thread runtime: `arm` runs
+/// there first, because the rebuild's test hooks are thread-locals and only
+/// the thread the install runs on may arm them.
+fn register_on_thread(
+    mut perspective: PerspectiveInstance,
+    shapes: Vec<SHACLShape>,
+    ctx: AgentContext,
+    arm: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<Result<RegisterResult, AnyError>> {
+    std::thread::spawn(move || {
+        arm();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(perspective.register_shapes(shapes, &ctx))
+    })
+}
+
+/// A member link of `ns://Note` under the flag-only rule (`kind` alone).
+fn note_member(perspective: &PerspectiveInstance, signer: &TestSigner, subject: &str) {
+    let signed = signer.sign(
+        Link {
+            source: subject.to_string(),
+            predicate: Some("ns://kind".to_string()),
+            target: "ns://note".to_string(),
+        }
+        .normalize(),
+    );
+    perspective
+        .sparql_store
+        .add_link(&LinkExpression {
+            author: signed.author,
+            timestamp: signed.timestamp,
+            data: signed.data,
+            proof: signed.proof,
+            status: Some(LinkStatus::Shared),
+        })
+        .unwrap();
+}
+
+/// While a shape write's scoped rebuild is in flight, an unchanged
+/// registration writes nothing and owes nothing: the rebuild already pays
+/// what `type_index_owed` reports. Running `refresh_type_index` there marked
+/// every class stale (`invalidate_types` sets `All`) for the rest of the
+/// rebuild, and the rebuild's own publish then left the mark.
+#[tokio::test]
+async fn a_repeated_registration_during_a_scoped_rebuild_dirties_no_other_class() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note(), task("t://")], &ctx)
+        .await
+        .unwrap();
+    let signer = TestSigner::generate();
+    note_member(&perspective, &signer, "ns://s0");
+    let member = signer.sign(
+        Link {
+            source: "t://s0".to_string(),
+            predicate: Some("t://kind".to_string()),
+            target: "t://task".to_string(),
+        }
+        .normalize(),
+    );
+    perspective
+        .sparql_store
+        .add_link(&LinkExpression {
+            author: member.author,
+            timestamp: member.timestamp,
+            data: member.data,
+            proof: member.proof,
+            status: Some(LinkStatus::Shared),
+        })
+        .unwrap();
+
+    // The changed registration's scoped rebuild is held where its dirt is
+    // marked: the diff's classes are dirty and the diff is pending, but no
+    // chunk has committed yet.
+    let (marked_tx, marked_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let changed = register_on_thread(
+        perspective.clone(),
+        vec![note_requiring_title(), task("t://")],
+        ctx.clone(),
+        move || {
+            crate::perspectives::sparql_store::TYPE_DIRT_MARK.with(|m| {
+                *m.borrow_mut() = Some(Box::new(move |_store| {
+                    let _ = marked_tx.send(());
+                    let _ = release_rx.recv();
+                }));
+            });
+        },
+    );
+    marked_rx.recv().unwrap();
+    assert!(perspective.sparql_store.class_dirty("ns://Note"));
+    assert!(!perspective.sparql_store.class_dirty("t://Task"));
+
+    // Registering the same shapes again writes nothing — and must not widen
+    // the dirt the rebuild in flight is paying. With the bug, its refresh's
+    // `invalidate_types` sets `All` before `publish_types` waits on the
+    // writer lock the rebuild holds; with the fix the call returns at once.
+    let again = register_on_thread(
+        perspective.clone(),
+        vec![note_requiring_title(), task("t://")],
+        ctx.clone(),
+        || {},
+    );
+    let mut widened = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !again.is_finished() {
+        if perspective.sparql_store.type_dirt().classes.is_none() {
+            // `classes` reads `Some` only while the dirt is per class: `None`
+            // during a held rebuild means it was marked `All`.
+            widened = true;
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the unchanged registration neither returned nor marked the dirt"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    release_tx.send(()).unwrap();
+    let changed = changed.join().unwrap().unwrap();
+    let again = again.join().unwrap().unwrap();
+    assert_eq!(changed.written, vec!["ns://Note".to_string()]);
+    assert!(again.written.is_empty());
+    assert!(
+        !widened,
+        "the unchanged registration widened the dirt to every class during the rebuild"
+    );
+    assert!(!perspective.sparql_store.class_dirty("t://Task"));
+    assert_eq!(
+        type_index::types_of(&perspective.sparql_store, type_index::ALL_GRAPH, "t://s0"),
+        vec!["t://Task"],
+        "the unchanged class's index rows were kept"
+    );
+    // The rebuild in flight paid what was owed: no dirt is left and nothing
+    // is pending once it publishes.
+    assert!(!perspective.sparql_store.types_dirty());
+    assert!(!perspective.sparql_store.type_index_owed());
+    assert_eq!(
+        type_index::types_of(&perspective.sparql_store, type_index::ALL_GRAPH, "ns://s0"),
+        Vec::<String>::new(),
+        "ns://s0 lost its row under the new rule"
+    );
+}
+
+/// The skip is only a wait, not a loss: an unchanged registration that ran
+/// while the rebuild was in flight retried nothing, but when that rebuild
+/// then fails its pending set and marked dirt stay owed — and the next
+/// unchanged registration runs the retry.
+#[tokio::test]
+async fn a_rebuild_failing_after_the_skipped_retry_keeps_its_debt() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note(), task("t://")], &ctx)
+        .await
+        .unwrap();
+    let signer = TestSigner::generate();
+    note_member(&perspective, &signer, "ns://s0");
+
+    let (marked_tx, marked_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let changed = register_on_thread(
+        perspective.clone(),
+        vec![note_requiring_title(), task("t://")],
+        ctx.clone(),
+        move || {
+            crate::perspectives::sparql_store::TYPE_DIRT_MARK.with(|m| {
+                *m.borrow_mut() = Some(Box::new(move |_store| {
+                    let _ = marked_tx.send(());
+                    let _ = release_rx.recv();
+                }));
+            });
+            type_index::FAIL_TYPE_REBUILD.with(|f| f.set(true));
+        },
+    );
+    marked_rx.recv().unwrap();
+
+    // The unchanged registration while the rebuild holds skips the refresh:
+    // it returns before the writer lock is free.
+    let again = register_on_thread(
+        perspective.clone(),
+        vec![note_requiring_title(), task("t://")],
+        ctx.clone(),
+        || {},
+    );
+    let mut widened = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !again.is_finished() {
+        if perspective.sparql_store.type_dirt().classes.is_none() {
+            widened = true;
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the unchanged registration neither returned nor marked the dirt"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    release_tx.send(()).unwrap();
+    changed.join().unwrap().unwrap();
+    again.join().unwrap().unwrap();
+    assert!(
+        !widened,
+        "the unchanged registration widened the dirt during the rebuild"
+    );
+
+    // The rebuild failed: its classes stay dirty and pending, so a retry is
+    // still owed — the skipped call paid nothing.
+    assert!(perspective.sparql_store.class_dirty("ns://Note"));
+    assert!(perspective.sparql_store.type_index_owed());
+
+    let retried = perspective
+        .register_shapes(vec![note_requiring_title(), task("t://")], &ctx)
+        .await
+        .unwrap();
+    assert!(retried.written.is_empty());
+    assert!(!perspective.sparql_store.types_dirty());
+    assert!(!perspective.sparql_store.type_index_owed());
+    assert_eq!(
+        type_index::types_of(&perspective.sparql_store, type_index::ALL_GRAPH, "ns://s0"),
+        Vec::<String>::new(),
+        "the retried rebuild installed the new rule's answer"
+    );
+}
+
+/// Dirt widened by anything else while a scoped rebuild is in flight —
+/// `invalidate_types` here stands for any path that marks `All` without the
+/// writer lock — outlives that rebuild: the moved generation keeps the
+/// rebuild's publish from clearing it, so it stays owed until a later
+/// registration retries it.
+#[tokio::test]
+async fn dirt_widened_during_a_scoped_rebuild_stays_owed_until_retried() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note(), task("t://")], &ctx)
+        .await
+        .unwrap();
+
+    let (marked_tx, marked_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let changed = register_on_thread(
+        perspective.clone(),
+        vec![note_requiring_title(), task("t://")],
+        ctx.clone(),
+        move || {
+            crate::perspectives::sparql_store::TYPE_DIRT_MARK.with(|m| {
+                *m.borrow_mut() = Some(Box::new(move |_store| {
+                    let _ = marked_tx.send(());
+                    let _ = release_rx.recv();
+                }));
+            });
+        },
+    );
+    marked_rx.recv().unwrap();
+    assert!(!perspective.sparql_store.class_dirty("t://Task"));
+
+    perspective.sparql_store.invalidate_types();
+    assert!(perspective.sparql_store.class_dirty("t://Task"));
+    release_tx.send(()).unwrap();
+    changed.join().unwrap().unwrap();
+
+    // The rebuild's publish found the moved generation and left the `All`:
+    // the wider debt was not the rebuild's to pay, and it is not lost.
+    assert!(perspective.sparql_store.types_dirty());
+    assert!(perspective.sparql_store.type_index_owed());
+
+    let again = perspective
+        .register_shapes(vec![note_requiring_title(), task("t://")], &ctx)
+        .await
+        .unwrap();
+    assert!(again.written.is_empty());
+    assert!(!perspective.sparql_store.types_dirty());
+    assert!(!perspective.sparql_store.type_index_owed());
 }

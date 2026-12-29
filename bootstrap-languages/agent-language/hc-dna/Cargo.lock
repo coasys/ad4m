@@ -870,7 +870,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1441,7 +1441,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -1656,7 +1656,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1875,7 +1875,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1956,8 +1956,8 @@ checksum = "d45db016d36b838f563236e9193d0ee6ce38f3f68b6c94e914b4929c96bbb890"
 
 [[package]]
 name = "fixt"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "holochain_serialized_bytes",
  "lazy_static",
@@ -2362,9 +2362,9 @@ dependencies = [
 
 [[package]]
 name = "hc_seed_bundle"
-version = "0.7.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73b9f72723fd080d50b9660cac618edff928a533e1c7e12dfd41017aadff5e0d"
+checksum = "00cc94233bd4ef9b2f33a0967b0eed9349c8af952d3469b7e951075c0efea058"
 dependencies = [
  "futures",
  "one_err",
@@ -2378,8 +2378,8 @@ dependencies = [
 
 [[package]]
 name = "hdi"
-version = "0.8.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.8.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "getrandom 0.3.4",
  "hdk_derive",
@@ -2397,8 +2397,8 @@ dependencies = [
 
 [[package]]
 name = "hdk"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "getrandom 0.3.4",
  "hdi",
@@ -2414,8 +2414,8 @@ dependencies = [
 
 [[package]]
 name = "hdk_derive"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "darling 0.21.3",
  "heck",
@@ -2471,8 +2471,8 @@ dependencies = [
 
 [[package]]
 name = "holo_hash"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "base64 0.22.1",
  "blake2b_simd",
@@ -2497,8 +2497,8 @@ dependencies = [
 
 [[package]]
 name = "holochain"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2582,8 +2582,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_cascade"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "async-trait",
  "fixt",
@@ -2607,8 +2607,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_conductor_api"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "derive_more 2.1.1",
  "holo_hash",
@@ -2638,8 +2638,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_conductor_config"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "ansi_term",
  "anyhow",
@@ -2656,8 +2656,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_data"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2680,8 +2680,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_integrity_types"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "derive_builder",
  "holo_hash",
@@ -2701,8 +2701,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_keystore"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2732,8 +2732,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_metrics"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "digest 0.10.7",
  "dirs",
@@ -2757,8 +2757,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_nonce"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "getrandom 0.3.4",
  "holochain_secure_primitive",
@@ -2768,8 +2768,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_p2p"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2811,8 +2811,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_secure_primitive"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "paste",
  "serde",
@@ -2849,8 +2849,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_state"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "async-recursion",
  "base64 0.22.1",
@@ -2884,8 +2884,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_state_types"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "holo_hash",
  "holochain_integrity_types",
@@ -2894,8 +2894,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_test_wasm_common"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "hdk",
  "holochain_serialized_bytes",
@@ -2904,8 +2904,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_timestamp"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "chrono",
  "serde",
@@ -2913,8 +2913,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_trace"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "chrono",
  "derive_more 2.1.1",
@@ -2929,8 +2929,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_types"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "anyhow",
  "backtrace",
@@ -2976,8 +2976,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_util"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "backtrace",
  "cfg-if",
@@ -2993,8 +2993,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_wasm_test_utils"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "holochain_types",
  "strum 0.27.2",
@@ -3005,9 +3005,9 @@ dependencies = [
 
 [[package]]
 name = "holochain_wasmer_common"
-version = "0.0.103"
+version = "0.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a93124f0a5de9d23b1af395b508dee7423c4f66090033fdef461ec4a39603b17"
+checksum = "3edc24c5b93b0e51ec891cf7a0064d2c8b39fffc0ce89470c81e4b38d430feff"
 dependencies = [
  "holochain_serialized_bytes",
  "serde",
@@ -3017,9 +3017,9 @@ dependencies = [
 
 [[package]]
 name = "holochain_wasmer_guest"
-version = "0.0.103"
+version = "0.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61240928f47ade6f74289c9a07c0ff0bad95d6d3ea92a34edaee1cd7f5cb9246"
+checksum = "20b89d6213424ffddf558064eac5f2a30c67388ec7d448338e61485f46335c30"
 dependencies = [
  "holochain_serialized_bytes",
  "holochain_wasmer_common",
@@ -3030,9 +3030,9 @@ dependencies = [
 
 [[package]]
 name = "holochain_wasmer_host"
-version = "0.0.103"
+version = "0.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b001f44c15dfe13c3306d40f4652e6513303c2051a5a63586a68c97751a3808b"
+checksum = "93d938d217ce8a8879d56883bf283a0734c22342d7572aeec5c33f9d1dacc460"
 dependencies = [
  "bimap",
  "bytes",
@@ -3049,8 +3049,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_websocket"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3067,8 +3067,8 @@ dependencies = [
 
 [[package]]
 name = "holochain_zome_types"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "derive_builder",
  "derive_more 2.1.1",
@@ -3873,9 +3873,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d7d36e37fa43ab9c1929f7696f25ff24cb5f2a7a0bf9af89755111bc9a8efee"
+checksum = "be0f2084b28dc6e7d0717afbed8def52fdc07998119ea8985fc5373eddd0b991"
 dependencies = [
  "bytes",
  "kitsune2_api",
@@ -3887,9 +3887,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_api"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5d3591317c71d8f51d19f693acbc277b9b3e9fbc46f33c3827fefc953b1b9f2"
+checksum = "4f13d960f3d6b88d1f8e719c63892da9d7cbbd39eaeec4dca6e62a7e97e36760"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3904,9 +3904,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_bootstrap_client"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2746c6b0541f8fd36d60d158d9717e5d93c965ae5c537663ccdfe04d687c10c6"
+checksum = "9e8466186338ed40e13b19aed9053f835eaf4b3dfded05a94633b7b57de34ad2"
 dependencies = [
  "base64 0.22.1",
  "kitsune2_api",
@@ -3919,9 +3919,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_bootstrap_srv"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d87ece6c9e394a355fd4170fa2935087c4eaf71ce7e3b7aa26b06d16d6b3ac9"
+checksum = "f1ca083fe9ad7f0b86d562e9a1d783ea2f8b7c2e4a332dc69bb92f9bedeaadb8"
 dependencies = [
  "async-channel",
  "axum",
@@ -3956,9 +3956,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_core"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ec85ef7191e2229c2c44cc47b6fb3ce2429fae4b92b2d406e63a7e0a1fb4b6d"
+checksum = "d37941f6d1616fb6b8ded0791dcd300614e552042e29f3f1ae959d96f547d124"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3978,9 +3978,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_dht"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b514f82bf9900fc58ec285da3951332937c6ccd698e4e6c5c0773c9a6ae052c8"
+checksum = "6bd1c314042d59af6cff1e4306e8035ca00891c2ceb7606bf702ca603ee535b2"
 dependencies = [
  "bytes",
  "kitsune2_api",
@@ -3989,9 +3989,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_gossip"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01bd4f31c1112b7352386b7b7775e37075c80004aeeb374cc4c71e42407dab79"
+checksum = "cb2e21a2c114a1d237cce94b5774d3f7361a0d01f724267a52db1a96839a0746"
 dependencies = [
  "bytes",
  "futures",
@@ -4010,9 +4010,9 @@ dependencies = [
 
 [[package]]
 name = "kitsune2_transport_iroh"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90c962f108997f98f9b62eabb21de809b5853c9866242c02cfb267068603acba"
+checksum = "5ed4e981fef4a74931e500f217e18dc251500a6762c9147e929a588769bda0fa"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4029,9 +4029,9 @@ dependencies = [
 
 [[package]]
 name = "lair_keystore"
-version = "0.7.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a04faca57c47cf2c233f65acff450dbc2efbce2fdbae1bb86f85cb4d76461cf5"
+checksum = "6a5ed8244b41298f99ff782e7e839aa5d5d349bbff4ba1e602d3482d03fc9599"
 dependencies = [
  "clap",
  "lair_keystore_api",
@@ -4039,15 +4039,14 @@ dependencies = [
  "rpassword",
  "rusqlite",
  "sqlformat",
- "sysinfo",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "lair_keystore_api"
-version = "0.7.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad5c2a6ab008de723eab991d548a6823b8a51371ecec26910721e987b7ece1de"
+checksum = "034b7668179eb525ce13ca7891c1df4ebd85c6dc02625b208471e10cc9d384ea"
 dependencies = [
  "base64 0.22.1",
  "dunce",
@@ -4482,8 +4481,8 @@ checksum = "1fafa6961cabd9c63bcd77a45d7e3b7f3b552b70417831fb0f56db717e72407e"
 
 [[package]]
 name = "mr_bundle"
-version = "0.7.1"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.1-space-override-coasys#c9311b269c66d3c62d5e1f3e143ea1d8135ad34b"
+version = "0.7.2"
+source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
 dependencies = [
  "bytes",
  "dunce",
@@ -4847,7 +4846,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5752,7 +5751,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6299,7 +6298,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6401,7 +6400,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6561,7 +6560,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7397,7 +7396,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7407,7 +7406,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8561,7 +8560,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

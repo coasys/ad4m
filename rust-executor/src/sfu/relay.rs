@@ -51,6 +51,12 @@ const SPEAKING_TIMEOUT_MS: u128 = 500;
 /// Approximate size of a "full energy" Opus packet for normalization
 const OPUS_FULL_ENERGY_SIZE: f64 = 200.0;
 
+impl Default for MediaRelay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MediaRelay {
     pub fn new() -> Self {
         Self {
@@ -73,8 +79,8 @@ impl MediaRelay {
         let energy = if data.data.len() > 2 {
             // Opus silence packets are very small (typically 1-3 bytes)
             // Larger packets generally indicate voice activity
-            let size_energy = (data.data.len() as f64 / OPUS_FULL_ENERGY_SIZE).min(1.0);
-            size_energy
+
+            (data.data.len() as f64 / OPUS_FULL_ENERGY_SIZE).min(1.0)
         } else {
             0.0
         };

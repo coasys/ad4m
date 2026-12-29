@@ -24,6 +24,8 @@ The **language runtime** is the part of the executor that loads and runs languag
 5. `register_callbacks` wires the diff, sync-state and telepresence sinks and returns the language capability set. `capability::register_capabilities` caches it.
 6. The handle goes into the `runtimes` map, keyed by address.
 
+Each handle holds the runtime's log ring (`LanguageLogRing`): the language's `console.*` lines and the executor's lines about it (failed operations, long queue waits, missed deadlines). The runtime's thread finds its ring through a thread-local, set when the thread starts. A neighbourhood's members read the ring of its link language ([Neighbourhood status](../../perspectives/neighbourhoods/status.md)).
+
 </details>
 
 <details><summary>Where in the code</summary>
@@ -32,6 +34,7 @@ The **language runtime** is the part of the executor that loads and runs languag
 - [rust-executor/src/languages/mod.rs](../../../rust-executor/src/languages/mod.rs): `LanguageController::load_language`. The same file also holds neighbourhood creation (`create_neighbourhood_with_context`) and Holochain DNA templating.
 - [rust-executor/src/languages/language_runtime_handle.rs](../../../rust-executor/src/languages/language_runtime_handle.rs): `spawn`, `execute`, `execute_with_context`.
 - [rust-executor/src/languages/language_runtime.rs](../../../rust-executor/src/languages/language_runtime.rs): `LanguageRuntime`, `LanguageOperation`, `process_requests`.
+- [rust-executor/src/languages/language_log.rs](../../../rust-executor/src/languages/language_log.rs): `LanguageLogRing`, the per-runtime log.
 - [rust-executor/src/languages/language_context.rs](../../../rust-executor/src/languages/language_context.rs): `LanguageContext`.
 - [rust-executor/src/api/languages_ws.rs](../../../rust-executor/src/api/languages_ws.rs): RPC `language.all`, `get`, `meta`, `source`, `publish`, `applyTemplate`, `applyTemplateLocal`, `remove`, `writeSettings`.
 

@@ -19,7 +19,8 @@
 //! unverified link and links of both statuses.
 
 use super::sparql_builder::{
-    annotation_is, build_count_sparql, build_instance_sparql, build_timestamp_probe, LinkGuard,
+    build_count_sparql, build_instance_sparql, build_timestamp_probe, proof_is_valid, status_is,
+    LinkGuard,
 };
 use super::test_helpers::{execute_model_query_from_json, flag, prop, shape};
 use super::types::{InstanceQueryPlan, ModelQueryInput, OrderDirection};
@@ -80,11 +81,11 @@ fn the_guard_checks_stay_on_the_probe_reifier() {
     };
     let probe = build_timestamp_probe(&s, guard);
     assert!(
-        probe.contains(&annotation_is("?_r", "status", "Shared")),
+        probe.contains(&status_is("?_r", &LinkStatus::Shared)),
         "status check on the probe reifier: {probe}"
     );
     assert!(
-        probe.contains(&annotation_is("?_r", "proofValid", "true")),
+        probe.contains(&proof_is_valid("?_r")),
         "verdict check on the probe reifier: {probe}"
     );
 }
@@ -109,7 +110,7 @@ fn id_phase(s: &super::types::ModelShape, q: &ModelQueryInput) -> String {
 
 /// Oxigraph's join planner starts from the first of the cheapest patterns. A
 /// conformance check before the probe (here the `name` property's verdict,
-/// `?_rcf_name proofValid "true"`) costs as much as the probe's plain triple
+/// `?_rcf_name proofValid true`) costs as much as the probe's plain triple
 /// and would make the plan scan every verified reifier. So the probe opens the
 /// `WHERE`, before conformance.
 #[test]
@@ -125,38 +126,30 @@ fn the_paged_id_phase_starts_with_the_probe_plain_triple() {
     );
     assert!(
         position(&sub, "<<( ?source <pt://type> <pt://Space> )>>")
-            < position(&sub, "?source <pt://name> ?_cf_name"),
-        "the probe must come before conformance: {sub}"
+            < position(&sub, "GRAPH <ad4m://derived/all>"),
+        "the probe must come before the membership triple: {sub}"
     );
 }
 
-/// A page also counts its instances (`totalCount`) with conformance alone, and
-/// the same tie would make that count scan every verified reifier. So
-/// conformance names the class's IRI flags first, in shape order, ahead of a
-/// required property declared before them.
+/// A page also counts its instances (`totalCount`). Membership is the one type-index
+/// triple, so the count joins no flag or required-property link.
 #[test]
-fn conformance_opens_with_the_flag_triples() {
+fn the_count_asks_membership_with_the_type_index_alone() {
     let mut name = prop("name", "pt://name");
     name.is_required = true;
     let s = shape(
-        "Space",
-        vec![
-            name,
-            flag("type", "pt://type", "pt://Space"),
-            flag("kind", "pt://kind", "pt://Room"),
-        ],
+        "pt://Space",
+        vec![name, flag("type", "pt://type", "pt://Space")],
     );
     let count = build_count_sparql(&s, &ModelQueryInput::default(), None).unwrap();
     let body = count[position(&count, " WHERE {") + " WHERE {".len()..].trim_start();
     assert!(
-        body.starts_with("?source <pt://type> <pt://Space> ."),
-        "the first flag triple must open the count's WHERE: {count}"
+        body.starts_with("GRAPH <ad4m://derived/all> { ?source a <pt://Space> }"),
+        "membership is the index triple: {count}"
     );
-    let kind = position(&count, "?source <pt://kind> <pt://Room> .");
     assert!(
-        position(&count, "?source <pt://type> <pt://Space> .") < kind
-            && kind < position(&count, "?source <pt://name> ?_cf_name ."),
-        "the flags keep their order, ahead of the required property: {count}"
+        !count.contains("<pt://name>") && !count.contains("<pt://type>"),
+        "no structural join: {count}"
     );
 }
 

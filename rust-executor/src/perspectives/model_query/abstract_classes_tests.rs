@@ -12,13 +12,13 @@ use crate::perspectives::shacl_parser::{
     parse_shacl_to_links, ABSTRACT_PREDICATE, ALIAS_PREDICATE,
 };
 use crate::perspectives::subject_classes_of::{
-    all_subject_class_names, concrete_subject_classes, subject_classes_of,
+    all_subject_class_names, concrete_subject_classes, subject_classes_of_with_pending,
 };
 use crate::types::{Link, LinkExpression, LinkStatus};
 
 /// The abstract class: anything with `text`. Its path is never compared.
 const TEXT_CONTENT: &str = r#"{"target_class":"app://TextContent","abstract":true,"properties":[
-  {"path":"app://text","name":"text","datatype":"xsd://string","min_count":1,"max_count":1}]}"#;
+  {"path":"app://text","name":"text","datatype":"http://www.w3.org/2001/XMLSchema#string","min_count":1,"max_count":1}]}"#;
 
 /// A second abstract class with `text`: abstract classes never conform to
 /// one another.
@@ -185,14 +185,14 @@ fn the_index_ignores_markers_and_aliases_that_do_not_count() {
     );
     let prop = one(
         &format!(
-            r#"SELECT ?prop WHERE {{ <{shape}> <sh://property> ?prop FILTER(STRENDS(STR(?prop), ".text")) }}"#
+            r#"SELECT ?prop WHERE {{ <{shape}> <http://www.w3.org/ns/shacl#property> ?prop FILTER(STRENDS(STR(?prop), ".text")) }}"#
         ),
         "prop",
     );
     // A real alias value, as the SHACL writer stores one (Message.body's).
     let alias = one(
         &format!(
-            r#"SELECT ?alias WHERE {{ <flux://Message> <ad4m://shape> ?s . ?s <sh://property> ?p . ?p <{ALIAS_PREDICATE}> ?alias FILTER(STRENDS(STR(?p), ".body")) }}"#
+            r#"SELECT ?alias WHERE {{ <flux://Message> <ad4m://shape> ?s . ?s <http://www.w3.org/ns/shacl#property> ?p . ?p <{ALIAS_PREDICATE}> ?alias FILTER(STRENDS(STR(?p), ".body")) }}"#
         ),
         "alias",
     );
@@ -262,7 +262,11 @@ fn the_classifier_ignores_triples_that_do_not_count() {
     };
     forged(&post_shape, ABSTRACT_PREDICATE, "literal://string:true");
     forged("app://Post", "ad4m://shape", &readable_shape);
-    forged("app://Ghost", "rdf://type", "ad4m://SubjectClass");
+    forged(
+        "app://Ghost",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "ad4m://SubjectClass",
+    );
     forged("app://r2", "app://kind", "app://post");
 
     let names = concrete_subject_classes(&EvalStop::none(), &store).unwrap();
@@ -283,22 +287,24 @@ fn the_classifier_ignores_triples_that_do_not_count() {
             .contains(&"app://Post".to_string()),
         "Post is still a concrete class TextContent reads"
     );
-    let classes = subject_classes_of(
+    let classes = subject_classes_of_with_pending(
         &EvalStop::none(),
         &store,
         &StoreResolver(&store),
         &["app://r2".to_string()],
+        &[],
     )
     .unwrap();
     assert!(!classes.contains_key("app://r2"), "{classes:?}");
 
     // The same links, counting, do all of it.
     add(&store, &[("app://r2", "app://kind", "app://post")]);
-    let classes = subject_classes_of(
+    let classes = subject_classes_of_with_pending(
         &EvalStop::none(),
         &store,
         &StoreResolver(&store),
         &["app://r2".to_string()],
+        &[],
     )
     .unwrap();
     assert_eq!(classes["app://r2"], vec!["Post".to_string()]);
@@ -345,12 +351,13 @@ fn an_abstract_shape_without_names_reads_no_class() {
     .unwrap();
     let property_nodes: Vec<String> = links
         .iter()
-        .filter(|l| l.predicate.as_deref() == Some("sh://property"))
+        .filter(|l| l.predicate.as_deref() == Some("http://www.w3.org/ns/shacl#property"))
         .map(|l| l.target.clone())
         .collect();
     assert!(!property_nodes.is_empty());
     for link in links {
-        let property_link = link.predicate.as_deref() == Some("sh://property")
+        let property_link = link.predicate.as_deref()
+            == Some("http://www.w3.org/ns/shacl#property")
             || property_nodes.contains(&link.source);
         if !property_link {
             store.add_link(&link_expression(link)).unwrap();
@@ -406,9 +413,21 @@ fn a_class_with_two_properties_answering_to_one_name_is_left_out() {
     add(
         &store,
         &[
-            ("app://PostShape", "sh://property", "app://Post.body"),
-            ("app://Post.body", "sh://path", "app://body"),
-            ("app://Post.body", "rdf://type", "sh://PropertyShape"),
+            (
+                "app://PostShape",
+                "http://www.w3.org/ns/shacl#property",
+                "app://Post.body",
+            ),
+            (
+                "app://Post.body",
+                "http://www.w3.org/ns/shacl#path",
+                "app://body",
+            ),
+            (
+                "app://Post.body",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "http://www.w3.org/ns/shacl#PropertyShape",
+            ),
             ("app://Post.body", ALIAS_PREDICATE, &alias),
         ],
     );
@@ -431,11 +450,12 @@ fn an_abstract_class_is_never_a_records_class() {
             ("app://r2", "app://kind", "app://post"),
         ],
     );
-    let classes = subject_classes_of(
+    let classes = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &StoreResolver(&store),
         &["app://r1".to_string(), "app://r2".to_string()],
+        &[],
     )
     .unwrap();
     assert!(!classes.contains_key("app://r1"), "{classes:?}");
@@ -649,7 +669,7 @@ fn a_field_two_signers_disagree_on_reads_the_same_whatever_the_insert_order() {
         let expected = OWN.min(conflicting);
         let other = Link {
             source: body_prop.clone(),
-            predicate: Some("sh://maxCount".into()),
+            predicate: Some("http://www.w3.org/ns/shacl#maxCount".into()),
             target: conflicting.into(),
         };
 

@@ -6,7 +6,7 @@ use super::language_runtime::{LanguageOperation, LanguageRuntimeRequest};
 use super::language_runtime_handle::LanguageRuntimeHandle;
 use super::mount_tests::MOUNT_TEST_SOURCE;
 use super::*;
-use crate::content_hash::{cidv1_content_hash, content_hash, legacy_content_hash};
+use crate::content_hash::{content_hash, legacy_content_hash};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;

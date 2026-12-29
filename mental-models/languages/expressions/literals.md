@@ -9,7 +9,7 @@ A **literal expression** is a value encoded in the URL itself: `literal:string:<
 <details><summary>How it works</summary>
 
 1. `expression_create(…, "literal")` calls `agent::create_signed_expression(content, ctx)` and returns `literal:` + `literal_encode(signed_expression)`, a `json:` literal.
-2. `get_expression("literal", part)` calls `literal_decode(part)` and then `verify_expression_proof`, so a signed literal gets `proof.valid`.
+2. `get_expression("literal", part)` calls `literal_decode(part)` and re-verifies the signature on every read (`verify_expression_proof`; `check_signed_own` in the web executor, where only the tab's own agents count), so a signed literal gets `proof.valid`.
 3. The percent-encoding keeps only RFC 3986 "unreserved" characters (`A–Z a–z 0–9 - _ . ~`), as the SDK's `Literal.toUrl()` does.
 
 </details>

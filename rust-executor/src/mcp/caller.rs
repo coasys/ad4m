@@ -1,7 +1,7 @@
 //! Who calls an MCP session: one [`Session`] per MCP session, as RPC holds one per connection.
 //!
-//! A token reaches an MCP session two ways. A login tool (`login_email`, `verify_email_code`,
-//! `generate_jwt`) sets one, and a client that authenticates by `Authorization` header sends
+//! A token reaches an MCP session two ways. A login tool (`generate_jwt`)
+//! sets one, and a client that authenticates by `Authorization` header sends
 //! one with every request. Either token opens a [`Session`] once, through [`Session::open`],
 //! so the admin credential is the operator and a JWT acts as its grant's agent (the JWT of
 //! an operator-role grant as the operator), exactly as on RPC. Every tool call checks the

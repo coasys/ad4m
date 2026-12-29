@@ -1,0 +1,7 @@
+name: Isolate persistent WE runner state
+description: Give each Linux runner slot its own tool, package and Android caches, outside the clean checkout.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash scripts/setup-we-runner.sh

@@ -6,7 +6,7 @@
 #                  of PRs pays them once, at the PR that targets dev, instead of
 #                  once per branch per push.
 #   light          every other job of a PR pipeline (build, fmt, clippy, ...).
-#                  Only a draft PR halts them.
+#                  A draft PR and a branch with no open PR halt them.
 #
 # Prints one line, "run: <reason>", "force: <reason>" or "skip: <reason>", and
 # exits 0 to run ("force:" is a run by override: HEAVY_GATE_FORCE, [full-ci] or
@@ -20,9 +20,11 @@
 #        PR with the `full-ci` label, an open non-draft PR whose base is dev.
 # Skips: a branch with no open PR, a draft PR, a PR whose base is another
 #        branch (a PR in a stack).
-# `light` runs the same, except that a branch with no open PR and a ready PR
-# whose base is not dev also run. It skips only when every open PR of the branch
-# is a draft (and none has the full-ci label).
+# `light` runs the same, except that a ready PR whose base is not dev also runs.
+# It skips on a branch with no open PR, and when every open PR of the branch is
+# a draft (and none has the full-ci label). A push comes before its PR, so the
+# first pipeline of a new branch halts; when the PR is opened ready (or marked
+# ready later), heavy-suites.yml starts a new pipeline.
 #
 # The PR comes from the public GitHub API, unauthenticated (60 requests an hour
 # per IP; every runner shares one). GITHUB_TOKEN, when set, is sent and raises
@@ -151,7 +153,7 @@ verdicts="$(jq -r '
   (if type == "object" and has("number") then [.] else . end) as $prs
   | if ($prs | type) != "array" then "run: unexpected GitHub API answer", "run: unexpected GitHub API answer"
     else ($prs | map(select((.state // "open") == "open"))) as $open
-    | if ($open | length) == 0 then "skip: no open PR for this branch", "run: no open PR for this branch"
+    | if ($open | length) == 0 then "skip: no open PR for this branch", "skip: no open PR for this branch"
       else
         (if any($open[]; fullci) then
           "force: PR #\([$open[] | select(fullci) | .number][0]) has the full-ci label"
@@ -193,7 +195,7 @@ echo "$verdict"
 case "$verdict" in
   "skip: "*)
     if [ "$mode" = light ]; then
-      echo "CI skipped on a draft PR. To run it: mark the PR ready (heavy-suites.yml then starts a new pipeline), or add the full-ci label, or put [full-ci] in the commit message."
+      echo "CI skipped on a draft PR or a branch with no PR. To run it: open the PR ready or mark it ready (heavy-suites.yml then starts a new pipeline), or add the full-ci label, or put [full-ci] in the commit message."
     else
       echo "Heavy suites skipped. To run them: mark the PR ready and target dev, or add the full-ci label (heavy-suites.yml then starts a new pipeline), or put [full-ci] in the commit message."
     fi

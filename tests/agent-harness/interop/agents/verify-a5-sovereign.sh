@@ -22,7 +22,7 @@
 #                   call-presence entry alone (which never names the agent)
 #                   produces NO wake; only the transcript does. The waker's SPARQL
 #                   mention query reads + decodes each body via
-#                   ad4m://fn/parse_literal and fires only on a content match.
+#                   ad4m://fn/expression_data and fires only on a content match.
 #   (c) REPLY     — the presence agent's presence_reply_ad4m write-back landed as
 #                   a fresh channel child carrying the reply marker.
 #   plus the call-presence entry is readable back over MCP.
@@ -50,8 +50,6 @@ source "$(dirname "$0")/lib.sh"
 EXE=a5sv-exec
 SV=a5sv-sovereign
 MOCK=a5sv-mock
-EMAIL="sovereign-a5@agent.local"
-UPASS="sovereign-a5-pass-123"
 CHAN="a5sv://channel"
 MARKER="A5SV_REPLY_OK"
 TRANSCRIPT="Earlier on the call someone said: hey Aria, can you summarise the last point about the soil trial?"
@@ -71,8 +69,8 @@ build_mock
 echo "[a5sv] start multi-user executor (MCP + WS, Holochain off, hardened)"
 start_executor "$EXE" "$MCP_PORT" "$WS_PORT" 4g
 
-echo "[a5sv] provision a user + mint a channel perspective"
-PROV=$(A2_ADMIN="$ADMIN" "$TSX" "$AGENTS/ad4m-user.ts" provision "http://127.0.0.1:${MCP_PORT}" "$EMAIL" "$UPASS")
+echo "[a5sv] take the operator identity + mint a channel perspective"
+PROV=$(A2_ADMIN="$ADMIN" "$TSX" "$AGENTS/ad4m-user.ts" provision "http://127.0.0.1:${MCP_PORT}")
 JWT=$(echo "$PROV" | grep '^JWT=' | cut -d= -f2- || true); DID=$(echo "$PROV" | grep '^DID=' | cut -d= -f2- || true)
 [ -z "$JWT" ] && { echo "[a5sv] FAIL — provisioning"; echo "$PROV" | sed -e 's/^JWT=.*/JWT=<redacted>/' -e 's/^/    /'; exit 1; }
 UUID=$("$TSX" "$AGENTS/sovereign/waker-ad4m.ts" mint "http://127.0.0.1:${MCP_PORT}" "$JWT" "a5sv-channel" | grep '^UUID=' | cut -d= -f2- || true)
@@ -163,7 +161,7 @@ done
 # control: the mocked call-presence entry alone — which never names the agent —
 # must produce NO wake; only the transcript, whose body names the agent in free
 # speech, wakes the presence agent. The waker's SPARQL mention query reads +
-# decodes each body via ad4m://fn/parse_literal and fires only on a content match,
+# decodes each body via ad4m://fn/expression_data and fires only on a content match,
 # so a wake that appears only after the transcript proves the transcript content
 # drove it.
 echo "[a5sv] seed ONLY the mocked call-presence entry (negative control)"

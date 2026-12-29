@@ -340,7 +340,7 @@ pub trait HolochainSignalHandler: Language {
 /// `mount_shapes()` answers `{ version, shapes: [{ name, shape }] }`.
 /// With `#[derive(Ad4mModel)]` on the mounted classes it is typically
 /// one line — `MountShapes::from_classes` strips `node_shape_uri` and
-/// resolves the `{language}` placeholder in call-action sources and
+/// resolves the `{language}` placeholder in interaction-command sources and
 /// targets against this language's own address, exactly like the JS
 /// `mount.classes` form:
 ///

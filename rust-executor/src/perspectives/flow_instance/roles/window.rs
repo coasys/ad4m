@@ -35,6 +35,7 @@ impl RoleGrantWindow {
     /// presenting itself as the earliest (or, with no other revocations,
     /// the instance reading as "not revoked") would be the "revocation ignored"
     /// direction this module cannot afford.
+    #[cfg(test)]
     pub fn revoked_at(&self) -> Option<&str> {
         self.revocations
             .iter()

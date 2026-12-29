@@ -1,10 +1,11 @@
-//! The `ad4m-connect` flow from a terminal: find the executor, run the
-//! capability handshake — or the email sign-in on a multi-user executor —
-//! and keep the token. A second run connects without asking again.
+//! The connect flow from a terminal (`ad4m_client::connect`): find the executor, run the
+//! capability handshake and keep the token. A second run connects without asking again.
+//! A multi-user executor signs people in with a key from their key log, which this
+//! client does not hold: the run ends with that message.
 //!
 //! ```sh
 //! cargo run -p ad4m-client --example connect -- \
-//!     [--url http://127.0.0.1:12000] [--port 12000] [--email you@example.com] \
+//!     [--url http://127.0.0.1:12000] [--port 12000] \
 //!     [--allow-insecure-remote]
 //! ```
 //!
@@ -13,29 +14,16 @@
 
 use ad4m_client::connect::{
     default_token_dir, Ad4mConnect, AppInfo, AuthState, ConnectOptions, ConnectPrompts,
-    ConnectStatus,
+    ConnectStatus, SESSIONS_FILE,
 };
 use anyhow::{anyhow, Result};
 use std::future::Future;
-use std::io::Write;
 
 /// Terminal `ConnectPrompts`: prints the request/wait states and reads the
-/// typed answers: the email from stdin, passwords and codes from the
-/// terminal with echo off. An empty line cancels.
+/// approval code from the terminal with echo off. An empty line cancels.
 struct TermPrompts;
 
-fn ask(prompt: &str) -> Result<String> {
-    print!("{prompt}");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    match line.trim() {
-        "" => Err(anyhow!("cancelled")),
-        answer => Ok(answer.to_string()),
-    }
-}
-
-/// A secret (password, approval or email code): read from the terminal with
+/// A secret (the approval code): read from the terminal with
 /// echo off. `rpassword` switches echo back on when the read ends, on an
 /// error too; on ^C it raises SIGINT first, which `restore_terminal_on_interrupt`
 /// handles.
@@ -62,52 +50,17 @@ impl ConnectPrompts for TermPrompts {
         }
     }
 
-    async fn email(&mut self) -> Result<String> {
-        ask("email> ")
-    }
-
-    fn email_code<'a>(
-        &'a mut self,
-        email: &'a str,
-    ) -> impl Future<Output = Result<String>> + Send + 'a {
-        let email = email.to_string();
-        async move {
-            println!("A sign-in code was emailed to {email}.");
-            ask_secret("code> ")
-        }
-    }
-
-    fn password<'a>(
-        &'a mut self,
-        email: &'a str,
-        new_account: bool,
-    ) -> impl Future<Output = Result<String>> + Send + 'a {
-        let email = email.to_string();
-        async move {
-            if new_account {
-                println!("No account for {email} yet — pick a password to create one.");
-            } else {
-                println!("This executor has no email configured; log in to {email} by password.");
-            }
-            ask_secret("password> ")
-        }
-    }
-
     fn status(&mut self, status: ConnectStatus) {
         match status {
             ConnectStatus::Connecting => println!("Looking for an executor…"),
             ConnectStatus::WaitingForApproval { request_id } => {
                 println!("Request {request_id} waits for approval…")
             }
-            ConnectStatus::WaitingForEmailCode { email } => {
-                println!("Waiting for the code emailed to {email}…")
+            ConnectStatus::CodeRejected => {
+                println!("That code did not take. Type another code.")
             }
-            ConnectStatus::CodeRejected => println!("That code did not take — try again."),
             ConnectStatus::RequestExpired => {
                 println!("The request expired; asking again…")
-            }
-            ConnectStatus::EmailCodeExpired => {
-                println!("That code is no longer valid; sending a new one…")
             }
         }
     }
@@ -162,17 +115,11 @@ async fn main() -> Result<()> {
                         .parse()?,
                 )
             }
-            "--email" => {
-                opts.email = Some(
-                    args.next()
-                        .ok_or_else(|| anyhow!("--email needs a value"))?,
-                )
-            }
             "--allow-insecure-remote" => opts = opts.allow_insecure_remote(true),
             _ => {
                 return Err(anyhow!(
                     "unknown argument {arg}\nusage: connect [--url URL] [--port PORT] \
-                     [--email EMAIL] [--allow-insecure-remote]"
+                     [--allow-insecure-remote]"
                 ))
             }
         }
@@ -182,7 +129,7 @@ async fn main() -> Result<()> {
         .token_dir
         .clone()
         .unwrap_or_else(default_token_dir)
-        .join("tokens.json");
+        .join(SESSIONS_FILE);
     println!("Tokens live in {}", token_file.display());
 
     let mut session = Ad4mConnect::new(opts)?;

@@ -3,4 +3,9 @@
 /**
  * What the holder sees of a claim; the secret is gone.
  */
-export type ClaimView = { deviceKey: string, encKey: string, canKeepMaster: boolean, hint: string | null, coSig: string, claimedAt: number, };
+export type ClaimView = { deviceKey: string, encKey: string, canKeepMaster: boolean, hint: string | null, coSig: string, claimedAt: number, 
+/**
+ * On the device-string path: opens the scanned string's `commit`. Without it the holder
+ * refuses the claim.
+ */
+reveal?: string, };

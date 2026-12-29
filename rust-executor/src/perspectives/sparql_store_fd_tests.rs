@@ -55,7 +55,7 @@ fn fill_and_read(
                 ))
                 .unwrap();
         }
-        store.flush().unwrap();
+        store.store.flush().unwrap();
         for earlier in (0..=round).step_by(1 + round / 16) {
             assert_eq!(
                 store
@@ -109,18 +109,88 @@ fn store_opens_rocksdb_with_the_capped_max_open_files() {
     let store = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
     assert_eq!(
         persisted_max_open_files(dir.path()),
-        i64::from(SPARQL_STORE_MAX_OPEN_FILES),
-        "oxigraph's default derives max_open_files from the process fd limit, \
-         so every store may claim nearly all of it"
+        i64::from(table_cache_files(0)),
+        "an empty store opens at the floor; oxigraph's default derives \
+         max_open_files from the process fd limit, so every store may claim \
+         nearly all of it"
     );
+    drop(store);
+}
+
+/// `clamp(sst * 3/2 + 10, 266, 4106)`, written out so this check does not
+/// call [`table_cache_files`] for the expected value.
+fn formula_max_open_files(sst_count: u64) -> i64 {
+    let scaled = sst_count.saturating_mul(3) / 2 + 10;
+    i64::from(u32::try_from(scaled).unwrap_or(4106).clamp(266, 4106))
+}
+
+/// A store whose directory already holds N SST files persists the allowance
+/// for that count. 200 SST files derive 310. The extra above 266 comes from
+/// the process fd pool, so a soft limit of 8192 or below persists the floor.
+/// The CI runner's login shell is 1024, which leaves that pool empty.
+#[test]
+fn store_opened_with_n_ssts_persists_the_derived_max_open_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("sparql_store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join("AD4M_FORMAT"), "1").unwrap();
+    // Names RocksDB does not parse as its own table files (`000123.sst`).
+    // The counter still sees the `.sst` suffix. 200 * 3/2 + 10 = 310.
+    const N: u64 = 200;
+    for i in 0..N {
+        std::fs::write(store_dir.join(format!("extra-{i}.sst")), b"").unwrap();
+    }
+    let derived = formula_max_open_files(N);
+    assert_eq!(derived, 310, "200 SST files derive 310");
+    assert_eq!(i64::from(table_cache_files(N)), derived);
+    let store = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
+    let (allowance, extra, held_others) = {
+        let grant = store.store.grant.lock().unwrap();
+        // Extras other stores in this process still hold. Nextest gives this
+        // test its own process, so this is zero; a shared process may not be.
+        let held = grant.pool.extras.load(std::sync::atomic::Ordering::Acquire);
+        (
+            grant.allowance(),
+            grant.extra,
+            held.saturating_sub(grant.extra),
+        )
+    };
+    let (expected, expected_extra) =
+        table_cache_allowance(table_cache_files(N), soft_nofile_limit(), held_others);
+    assert_eq!(
+        (allowance, extra),
+        (expected, expected_extra),
+        "allowance is the derived cap cut by the process pool (soft limit {:?}, {held_others} already granted)",
+        soft_nofile_limit()
+    );
+    assert_eq!(
+        persisted_max_open_files(dir.path()),
+        i64::from(expected),
+        "max_open_files in OPTIONS is the allowance passed at open, not the unbudgeted derived cap"
+    );
+    if held_others == 0 {
+        let pool = table_cache_extra_pool(soft_nofile_limit());
+        if pool >= 44 {
+            assert_eq!(
+                expected, 310,
+                "a pool with room for 44 extra persists the derived cap"
+            );
+        } else {
+            assert_eq!(
+                expected,
+                SPARQL_STORE_MAX_OPEN_FILES.saturating_add(u32::try_from(pool).unwrap_or(0)),
+                "a short pool persists only what it can fund"
+            );
+        }
+    }
     drop(store);
 }
 
 /// A typical store (fixed files plus the SSTs its table cache keeps open) stays
 /// within the per-store budget. This measures a store; it does not pin the cap:
 /// RocksDB compacts L0 before the SST count grows, so this workload stays under
-/// the budget with or without `SPARQL_STORE_MAX_OPEN_FILES`. The OPTIONS-file
-/// test above pins the cap.
+/// the budget with or without the floor cap. The store opens empty, so the cap
+/// is the floor. The OPTIONS-file tests above pin the cap.
 #[test]
 fn store_descriptors_stay_within_the_per_store_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -194,4 +264,35 @@ fn reopening_a_dropped_store_does_not_accumulate_descriptors() {
         counts.iter().all(|&c| c <= SPARQL_STORE_FD_BUDGET),
         "descriptors per reopen: {counts:?}"
     );
+}
+
+/// The table-cache grant returns only after RocksDB has closed this store.
+/// The hook runs from the grant's drop: the descriptors under `dir` are
+/// already gone.
+#[test]
+fn the_grant_returns_after_rocksdb_closes_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let store = SparqlStore::new(Some(path.to_str().unwrap())).unwrap();
+    assert!(
+        !fds_under(&path).is_empty(),
+        "the open store holds descriptors"
+    );
+    let path_for_hook = path.clone();
+    let saw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_hook = std::sync::Arc::clone(&saw);
+    let _guard = super::set_grant_drop_hook(move || {
+        let open = fds_under(&path_for_hook);
+        assert!(
+            open.is_empty(),
+            "grant returned while the store still held descriptors: {open:?}"
+        );
+        saw_hook.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    drop(store);
+    assert!(
+        saw.load(std::sync::atomic::Ordering::Relaxed),
+        "the grant drop ran"
+    );
+    assert_eq!(fds_under(&path), Vec::<String>::new());
 }

@@ -209,8 +209,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_broadcast() {
-        let payloads: Arc<StdMutex<Vec<(Option<String>, String)>>> =
-            Arc::new(StdMutex::new(Vec::new()));
+        type SentPayloads = Arc<StdMutex<Vec<(Option<String>, String)>>>;
+        let payloads: SentPayloads = Arc::new(StdMutex::new(Vec::new()));
         let p = payloads.clone();
         let sender: Arc<dyn SignalSender> = Arc::new(move |target: Option<&str>, payload: &str| {
             p.lock()
@@ -235,8 +235,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_directed() {
-        let payloads: Arc<StdMutex<Vec<(Option<String>, String)>>> =
-            Arc::new(StdMutex::new(Vec::new()));
+        type SentPayloads = Arc<StdMutex<Vec<(Option<String>, String)>>>;
+        let payloads: SentPayloads = Arc::new(StdMutex::new(Vec::new()));
         let p = payloads.clone();
         let sender: Arc<dyn SignalSender> = Arc::new(move |target: Option<&str>, payload: &str| {
             p.lock()

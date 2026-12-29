@@ -327,6 +327,7 @@ impl FlowReceipt {
     /// #1104), so on a verified receipt `true` here means the proposer named
     /// exactly this `(class, id)` as an output and every counted voter signed
     /// a commitment to its content at completion.
+    #[cfg(test)]
     pub fn speaks_for(&self, output: &OutputRef) -> bool {
         // The whole ref, never the id alone: the same node read through
         // another class is other content, and the quorum committed to the

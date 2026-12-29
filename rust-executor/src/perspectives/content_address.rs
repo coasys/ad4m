@@ -135,7 +135,7 @@ mod tests {
             class_name: "class".into(),
             content: "{}".into(),
         };
-        let seal = evidence_hash(&["class".to_string()], &[item.clone()]);
+        let seal = evidence_hash(&["class".to_string()], std::slice::from_ref(&item));
         let outputs = crate::perspectives::flow_instance::atom::outputs_hash(&[item]);
         let address = addr(&[Some("class"), Some("id"), Some("{}")]);
         assert_ne!(address, seal);

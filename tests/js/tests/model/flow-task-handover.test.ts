@@ -127,7 +127,6 @@ import type { ConsensusRule, FlowProposeResult } from "@coasys/ad4m";
 import { Ad4mModel, Model, Property } from "@coasys/ad4m";
 import { startAgent } from "../../helpers/index.js";
 import type { AgentHandle } from "../../helpers/executor.js";
-import { baseUrl } from "../../utils/utils.js";
 
 // ── Domain models. Ordinary @Model classes — a flow points AT data. ────────
 
@@ -293,15 +292,15 @@ describe("flow task handover — WE-facing API with roles", function () {
   let aliceDid: string, bobDid: string;
 
   before(async () => {
-    agent = await startAgent("flow-task-handover");
+    agent = await startAgent("flow-task-handover", { tenants: true });
     admin = agent.client;
     await admin.runtime.setMultiUserEnabled(true);
 
-    await admin.agent.createUser("alice@handover.local", "pass");
-    await admin.runtime.setUserFreeAccess("alice@handover.local", true);
-    const aliceToken = await admin.agent.loginUser("alice@handover.local", "pass");
-    alice = new Ad4mClient(baseUrl(agent.apiPort), aliceToken);
-    aliceDid = (await alice.agent.me()).did;
+    const aliceTenant = await agent.mintTenant("alice");
+    await admin.runtime.setUserFreeAccess(aliceTenant.did, true);
+    alice = aliceTenant.client;
+    // A tenant signs as its identity (did:scid), which the key it joined with is listed in.
+    aliceDid = aliceTenant.didScid;
 
     // Admin is the second signer: ALL_CAPABILITY lets it read Alice's
     // perspective, and it has a distinct DID. Two managed users cannot

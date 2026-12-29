@@ -15,8 +15,8 @@ use super::cache::{CacheError, KelCache};
 use super::device::{device_key, enc_key_of, WalletSigner};
 use super::operator::{main_incept_check, FirstLinkRefusal};
 use super::types::{
-    convert, BotView, DeviceView, ForkRecord, IdentityLog, IdentityStatus, OfferListing,
-    OfferOpened, PublishParams, SignedHead, SignedOffer, SignedRequest, StoreInfo,
+    convert, DeviceView, ForkRecord, IdentityLog, IdentityStatus, KeyOwner, NewerFormat,
+    OfferListing, OfferOpened, PublishParams, SignedHead, SignedOffer, SignedRequest, StoreInfo,
 };
 use crate::agent::AgentContext;
 use crate::api::ws_handler::WsRpcError;
@@ -119,6 +119,10 @@ impl PublishFailure {
 
 /// The RPC answer for a cache refusal.
 pub fn cache_error(e: CacheError) -> WsRpcError {
+    // A later format of this identity's log: nothing can be signed on it with this build.
+    if let Some((seq, format)) = e.later_format() {
+        return error(409, ad4m_identity_core::newer_format_message(seq, &format));
+    }
     match e {
         CacheError::Fork(fork) => error(
             409,
@@ -181,7 +185,7 @@ impl IdentityService {
         let scid = bound_identity(agent_did)?;
         let key = agent_did.strip_prefix("did:key:")?;
         let did = did_of(&scid);
-        super::resolver::key_speaks_for(&self.cache, &did, key, now())
+        super::resolver::key_speaks_for(&self.cache, &did, key)
             .await
             .then_some(did)
     }
@@ -216,6 +220,8 @@ pub struct IdentityService {
     /// executor's own loopback origins — and none on a network listener without
     /// `public_origins` (`Audiences::None`).
     pub audiences: super::key_login::Audiences,
+    /// Web login: the open codes.
+    pub connect: super::connect::Connect,
     /// The identity the last `agent-status-changed` of the main agent carried (`None`: none
     /// published yet; `Some(None)`: published with no identity). Held while a status is
     /// computed and published, so the events go out in the order of the states they show.
@@ -295,7 +301,24 @@ impl IdentityService {
         self.store_url.as_ref().map(|url| StoreInfo {
             url: url.clone(),
             trusted: self.cache.trusts_a_store(),
+            protocol: None,
+            outdated: false,
         })
+    }
+
+    /// [`IdentityService::status`] with the store asked its interface number
+    /// ([`super::store_protocol`]): `store.outdated` is set when it is older than this build needs.
+    /// Apart from `status`, which never reaches the network.
+    pub async fn status_with_store_protocol(
+        &self,
+        agent: &AgentContext,
+    ) -> Result<IdentityStatus, WsRpcError> {
+        let mut status = self.status(agent).await?;
+        if let Some(store) = status.store.as_mut() {
+            store.protocol = super::store_protocol::protocol_of(&store.url).await;
+            store.outdated = super::store_protocol::outdated(store.protocol);
+        }
+        Ok(status)
     }
 
     /// `identity.status` for `agent`.
@@ -312,13 +335,34 @@ impl IdentityService {
             head: None,
             fork: None,
             store_behind: None,
+            newer_format: None,
             store: self.store_info(),
         };
         let Some(scid) = db(|db| db.agent_identity(&agent_did))? else {
             return Ok(status);
         };
         status.did = Some(did_of(&scid));
-        if let Some(chain) = self.refreshed_or_cached(&scid).await? {
+        // One refresh: its error says whether the log holds a later format; the other fields
+        // come from the cache, also when it holds no log.
+        let refreshed = self.cache.refresh(self.backend.as_ref(), &scid).await;
+        let chain = match refreshed {
+            Ok(chain) => Some(chain),
+            Err(e) => {
+                if let Some((seq, format)) = e.later_format() {
+                    status.newer_format = Some(NewerFormat { seq, format });
+                }
+                let cached = self.cache.chain(&scid).await.map_err(cache_error)?;
+                if cached.is_none()
+                    && status.newer_format.is_none()
+                    && !matches!(e, CacheError::NotFound)
+                {
+                    return Err(cache_error(e));
+                }
+                log::info!("identity: refresh of {scid} failed ({e}); answering from the cache");
+                cached
+            }
+        };
+        if let Some(chain) = chain {
             let state = chain.state();
             status.key_id = state.key_id_of(&key).cloned();
             let record = status.key_id.as_ref().and_then(|id| state.keys.get(id));
@@ -340,7 +384,13 @@ impl IdentityService {
             .ok_or_else(|| WsRpcError::bad_request(format!("{did} is not a did:scid:coasys:1")))?
             .to_string();
         let cached = self.cache.chain(&scid).await.map_err(cache_error)?;
-        if fresh || cached.is_none() {
+        if fresh {
+            // A flow that signs reads the store's log or fails: a cached prefix is no basis.
+            self.cache
+                .refresh(self.backend.as_ref(), &scid)
+                .await
+                .map_err(cache_error)?;
+        } else if cached.is_none() {
             self.refreshed_or_cached(&scid)
                 .await?
                 .ok_or_else(|| cache_error(CacheError::NotFound))?;
@@ -360,6 +410,27 @@ impl IdentityService {
             head: accepted.as_ref().map(mirror_head).transpose()?,
             fork: first_fork(&self.cache.forks(&scid).await.map_err(cache_error)?),
         })
+    }
+
+    /// `identity.keyOwner`: the identity the store's key index lists `key` under (a master key
+    /// too: a restore finds its identity by master #0, which the words derive); `None` when no
+    /// log lists it.
+    pub async fn key_owner(&self, key: &str) -> Result<Option<KeyOwner>, WsRpcError> {
+        if !ad4m_identity_core::is_ed25519_multikey(key) {
+            return Err(WsRpcError::bad_request(format!(
+                "{key} is not an Ed25519 multikey"
+            )));
+        }
+        match self.backend.key_owner(key, 0).await {
+            Ok(Some(entry)) => Ok(Some(KeyOwner {
+                did: entry.did,
+                key_id: entry.key_id,
+                added: entry.added,
+                revoked: entry.revoked,
+            })),
+            Ok(None) | Err(IdentityError::NotFound) => Ok(None),
+            Err(e) => Err(backend_error(e)),
+        }
     }
 
     /// `identity.resetLog` (the operator): drops this executor's copy of `did`'s log (its
@@ -392,6 +463,9 @@ impl IdentityService {
         event: &Value,
         custody: bool,
     ) -> Result<Value, WsRpcError> {
+        if custody {
+            super::custody::require_main_agent(agent)?;
+        }
         let (agent_did, key) = device_key(agent).map_err(WsRpcError::internal)?;
         if let Some(held) = db(|db| db.agent_identity(&agent_did))? {
             return Err(error(
@@ -440,10 +514,10 @@ impl IdentityService {
         Ok(serde_json::to_value(&event)?)
     }
 
-    /// Records that `agent` speaks for the log `scid` when its device key is valid, without the
-    /// bot mark, at the log's trusted seq (the accepted, store-signed head); the key's id when
-    /// listed up to there. On the first binding, publishes the person's profile (a failure is
-    /// logged; the next profile publish tries again).
+    /// Binds `agent` to the log `scid` when its device key is valid at the log's trusted seq
+    /// (the accepted, store-signed head); the key's id when listed up to there. On the first
+    /// binding, publishes the person's profile (a failure is logged; the next profile publish
+    /// tries again). A bot's key binds too, but speaks for no one, so it publishes none.
     pub(super) async fn record_agent_if_listed(
         &self,
         agent: &AgentContext,
@@ -480,11 +554,8 @@ impl IdentityService {
         else {
             return Ok(None);
         };
-        // A bot key acts for the person within its scope only; it never speaks for them, so it
-        // binds no agent (as `key_speaks_for` and the person's profile read it).
-        if state.bot_scope_at(&id, trusted).is_none()
-            && state.key_valid_at_time(&id, trusted, now())
-        {
+        // A bot key binds like any other, so its agent's links carry the log's anchor.
+        if state.key_valid_at(&id, trusted) {
             let bound_before = db(|db| db.agent_identity(&agent_did))?.is_some();
             // The main agent's first binding with no claim named (`identity.publish` of the
             // holder's add, or its 409 replay) obeys the claim that listed the key, as
@@ -644,7 +715,7 @@ impl IdentityService {
             .map_err(PublishFailure::refused)?;
         let request = ad4m_ldk::identity::AppendRequest {
             events: params.events.clone(),
-            vouch: None,
+            vouch: params.vouch_token.clone(),
             pow: None,
         };
         let head = match self.backend.append(&did, &request).await {
@@ -820,21 +891,14 @@ pub fn device_views(state: &ad4m_identity_core::KeyState, this: &str) -> Vec<Dev
     let mut views: Vec<DeviceView> = state
         .keys
         .values()
-        .map(|record| {
-            let scope = record.scopes.last().map(|(_, scope)| scope);
-            DeviceView {
-                key_id: record.id.clone(),
-                sign: record.sign.clone(),
-                bot: scope.map(|s| BotView {
-                    can: s.can.clone(),
-                    expires: s.expires,
-                }),
-                expires: scope.map(|s| s.expires),
-                added_seq: record.added,
-                revoked_seq: record.revoked,
-                unlinked_seq: record.unlinked,
-                this_device: record.sign == this,
-            }
+        .map(|record| DeviceView {
+            key_id: record.id.clone(),
+            sign: record.sign.clone(),
+            bot: record.bot,
+            added_seq: record.added,
+            revoked_seq: record.revoked,
+            unlinked_seq: record.unlinked,
+            this_device: record.sign == this,
         })
         .collect();
     views.sort_by_key(|v| {
@@ -866,6 +930,62 @@ mod tests {
     use super::*;
     use crate::db::Ad4mDb;
     use crate::identity::cache::tests::TestLog;
+
+    /// `identity.keyOwner` answers the key index's entry, `None` for a key no log lists, and
+    /// refuses what is not an Ed25519 multikey before asking the store.
+    #[tokio::test]
+    async fn key_owner_answers_the_key_index() {
+        let world = crate::identity::record::tests::Bound::new(74).await;
+        let owner = world.service.key_owner(&world.key).await.unwrap().unwrap();
+        assert_eq!(owner.did, did_of(world.log.chain().id()));
+        assert_eq!((owner.key_id.as_str(), owner.revoked), ("d2", None));
+        let stranger = ad4m_identity_core::build::Signer::key(
+            &ed25519_dalek::SigningKey::from_bytes(&[75; 32]),
+        );
+        assert!(world.service.key_owner(&stranger).await.unwrap().is_none());
+        let calls = world
+            .store
+            .key_owner_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let refused = world.service.key_owner("not-a-key").await.unwrap_err();
+        assert_eq!(refused.code, 400);
+        assert_eq!(
+            world
+                .store
+                .key_owner_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            calls
+        );
+    }
+
+    #[tokio::test]
+    async fn custody_services_refuse_managed_agents_before_touching_their_keys() {
+        let log = TestLog::new(4);
+        let service = service_on(Arc::new(RecordingStore::new(log.events.clone(), false)));
+        let tenant = AgentContext::managed("did:key:tenant".to_string());
+        let incept = service
+            .cosign_incept(&tenant, &serde_json::json!({}), true)
+            .await
+            .unwrap_err();
+        let offer = OfferString {
+            store: "https://store.example".into(),
+            scid: log.scid(),
+            offer_id: bs58::encode([1u8; 16]).into_string(),
+            s: bs58::encode([2u8; 32]).into_string(),
+        };
+        let claim = service
+            .claims()
+            .claim(&tenant, &offer, Some(CUSTODY_ENC), None)
+            .await
+            .unwrap_err();
+        for refused in [incept, claim] {
+            assert_eq!(refused.code, 403);
+            assert_eq!(
+                refused.message,
+                super::super::custody::MANAGED_USER_CUSTODY_ERROR
+            );
+        }
+    }
 
     #[test]
     fn device_views_follow_the_log() {
@@ -982,6 +1102,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         }
@@ -1041,6 +1162,7 @@ mod tests {
             audiences: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             inbox: Default::default(),
+            connect: Default::default(),
             main_identity: Default::default(),
         });
         assert!(slot.set(service.clone()).is_ok());
@@ -1101,6 +1223,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         };
@@ -1151,6 +1274,7 @@ mod tests {
                 challenges: Default::default(),
                 inbox: Default::default(),
                 audiences: Default::default(),
+                connect: Default::default(),
                 store_keys_source: crate::identity::StoreSource::Config,
                 main_identity: Default::default(),
             }
@@ -1163,11 +1287,18 @@ mod tests {
             Some(StoreInfo {
                 url: "https://store.ad4m.dev".into(),
                 trusted: true,
+                protocol: None,
+                outdated: false,
             })
         );
         assert_eq!(
             serde_json::to_value(&status).unwrap()["store"],
-            serde_json::json!({ "url": "https://store.ad4m.dev", "trusted": true })
+            serde_json::json!({
+                "url": "https://store.ad4m.dev",
+                "trusted": true,
+                "protocol": null,
+                "outdated": false
+            })
         );
 
         let keyless = service(in_memory(vec![]), Some("http://127.0.0.1:9"));
@@ -1176,6 +1307,8 @@ mod tests {
             Some(StoreInfo {
                 url: "http://127.0.0.1:9".into(),
                 trusted: false,
+                protocol: None,
+                outdated: false,
             })
         );
 
@@ -1209,6 +1342,7 @@ mod tests {
                 challenges: Default::default(),
                 inbox: Default::default(),
                 audiences: Default::default(),
+                connect: Default::default(),
                 store_keys_source,
                 main_identity: Default::default(),
             }
@@ -1257,7 +1391,7 @@ mod tests {
         );
     }
 
-    /// The first-link rule runs inside `claim_for_main`: while the main key is in no log, an
+    /// The first-link rule runs inside `claim`: while the main key is in no log, an
     /// offer of an identity other than the recorded operator's is refused `first-link`, and
     /// with no record `no-operator`, before the claim reaches the store.
     #[tokio::test]
@@ -1473,17 +1607,26 @@ mod tests {
         assert_eq!(db(|db| db.agent_identity(&agent_did)).unwrap(), Some(scid));
     }
 
-    /// A bot key acts for its person within its scope, never as them: a log that lists the
-    /// agent's key as a bot, even unexpired and store-signed, binds no agent.
+    /// A managed agent claims an offer by the same two calls the main agent makes, with no
+    /// operator record: once the holder's add lists its key (here with the bot mark) the agent
+    /// is bound, so its links anchor, and it still does not speak as the person. The claim is
+    /// that agent's alone.
     #[tokio::test]
-    async fn a_bot_key_binds_no_agent() {
+    async fn a_managed_agent_claims_a_bot_offer_and_binds_without_speaking_as_the_person() {
+        joins_and_speaks_for_no_one(63, ad4m_identity_core::KeyLife::Bot).await;
+    }
+
+    /// An agent whose own key a holder added as a sign-in key signs no store request either.
+    #[tokio::test]
+    async fn an_agent_with_a_sign_in_key_speaks_for_no_one() {
+        joins_and_speaks_for_no_one(65, ad4m_identity_core::KeyLife::SignIn).await;
+    }
+
+    async fn joins_and_speaks_for_no_one(seed: u8, life: ad4m_identity_core::KeyLife) {
         let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
-        use crate::identity::cache::tests::accept_signed;
         use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, KeyLife};
         crate::test_utils::setup_wallet();
         crate::test_utils::setup_agent();
-        let service = test_service();
         let user = crate::test_utils::create_test_user(&format!(
             "bot-{}@example.org",
             uuid::Uuid::new_v4().simple()
@@ -1491,29 +1634,51 @@ mod tests {
         let agent = AgentContext::managed(user);
         let (agent_did, key) = device_key(&agent).unwrap();
 
-        let mut log = TestLog::new(63);
+        let mut log = TestLog::new(seed);
+        let scid = log.scid();
+        let backend = Arc::new(RecordingStore::new(log.events.clone(), false));
+        let service = service_on(backend.clone());
+        let offer = ad4m_identity_core::link::OfferString {
+            store: "https://store.example".into(),
+            scid: scid.clone(),
+            offer_id: bs58::encode([seed; 16]).into_string(),
+            s: bs58::encode([1u8; 32]).into_string(),
+        };
+        let claimed = service
+            .claims()
+            .claim(&agent, &offer, None, None)
+            .await
+            .expect("a managed agent claims");
+        assert!(!claimed.needs_accept);
+        let refused = service
+            .claims()
+            .join_status(&AgentContext::main_agent(), &offer.offer_id)
+            .await
+            .expect_err("another agent's claim");
+        assert_eq!(refused.code, 404);
+
+        // The holder confirms.
         let chain = log.chain();
         let device = ad4m_identity_core::DeviceKey {
             id: chain.state().next_device_id(),
             enc: enc_key_of(&key).unwrap(),
             sign: key,
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 4_000_000_000,
-            }),
+            life,
         };
-        let mut add = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
+        let mut add = add_unsigned(&chain, device, &offer.offer_id, "co-sig").unwrap();
         cosign(&mut add, "m0", &log.master).unwrap();
         log.events.push(add);
-        let scid = log.scid();
-        accept_signed(&service.cache, &log.events).await;
+        *backend.inner.events.lock().unwrap() = log.events.clone();
+        *backend.offer.lock().unwrap() = "spent".into();
 
-        assert_eq!(
-            service.record_agent_if_listed(&agent, &scid).await.unwrap(),
-            Some("d2".to_string()),
-            "the key is listed"
-        );
-        assert_eq!(db(|db| db.agent_identity(&agent_did)).unwrap(), None);
+        let status = service
+            .claims()
+            .join_status(&agent, &offer.offer_id)
+            .await
+            .unwrap();
+        assert_eq!(status.key_id.as_deref(), Some("d2"));
+        assert_eq!(db(|db| db.agent_identity(&agent_did)).unwrap(), Some(scid));
+        assert!(service.device_position(&agent).await.unwrap().is_none());
     }
 
     /// After a fork the cache keeps its branch; `resetLog` drops this executor's copy, and the
@@ -1558,6 +1723,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         };
@@ -1566,14 +1732,23 @@ mod tests {
         let d1 = ours.device.key();
         service.log(&did, 0, true).await.unwrap();
         // Both branches hold seq 1; theirs revokes d1 there.
-        assert!(key_valid_at_anchor(&service.cache, &did, &d1, 1, now()).await);
+        assert!(key_valid_at_anchor(&service.cache, &did, &d1, 1).await);
 
         // The store now serves the other branch: the cache records the fork, keeps its own.
+        // A fresh read fails (a flow that signs reads the store's log or stops), and the fork
+        // is recorded; a read from the cache still answers.
         *store.events.lock().unwrap() = theirs.events.clone();
-        service.log(&did, 0, true).await.unwrap();
+        let refused = service.log(&did, 0, true).await.expect_err("a fork");
+        assert_eq!(refused.code, 409);
+        assert!(
+            refused.message.starts_with("identity-fork"),
+            "{}",
+            refused.message
+        );
+        service.log(&did, 0, false).await.unwrap();
         assert_eq!(service.cache.forks(&scid).await.unwrap().len(), 1);
         assert!(
-            key_valid_at_anchor(&service.cache, &did, &d1, 1, now()).await,
+            key_valid_at_anchor(&service.cache, &did, &d1, 1).await,
             "the cache keeps its branch"
         );
 
@@ -1616,6 +1791,8 @@ mod tests {
     struct RecordingStore {
         inner: crate::identity::cache::tests::FakeStore,
         appends: std::sync::atomic::AtomicUsize,
+        /// The `vouch` of every append request, in order.
+        vouches: std::sync::Mutex<Vec<Option<String>>>,
         /// Answers every append `409` with the head of the log it holds, appending nothing.
         conflict: bool,
         /// Claims taken (each counts, whether or not its answer arrives).
@@ -1638,6 +1815,7 @@ mod tests {
             RecordingStore {
                 inner: crate::identity::cache::tests::FakeStore::new(events),
                 appends: std::sync::atomic::AtomicUsize::new(0),
+                vouches: std::sync::Mutex::new(Vec::new()),
                 conflict,
                 claims: std::sync::atomic::AtomicUsize::new(0),
                 claim_error: std::sync::Mutex::new(None),
@@ -1666,6 +1844,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         }
@@ -1702,6 +1881,7 @@ mod tests {
         ) -> Result<ad4m_ldk::identity::SignedHead, IdentityError> {
             self.appends
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.vouches.lock().unwrap().push(req.vouch.clone());
             let fault = self.append_fault.lock().unwrap().take();
             if let Some((error, false)) = fault {
                 return Err(error);
@@ -1890,6 +2070,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         };
@@ -1900,6 +2081,7 @@ mod tests {
                 &agent,
                 &PublishParams {
                     events: vec![cosigned],
+                    vouch_token: None,
                 },
             )
             .await;
@@ -1957,6 +2139,7 @@ mod tests {
                 &main,
                 &PublishParams {
                     events: vec![cosigned],
+                    vouch_token: None,
                 },
             )
             .await
@@ -2014,6 +2197,7 @@ mod tests {
                 &agent,
                 &PublishParams {
                     events: vec![serde_json::to_value(&incept).unwrap()],
+                    vouch_token: None,
                 },
             )
             .await
@@ -2820,10 +3004,46 @@ mod tests {
                 &AgentContext::main_agent(),
                 &PublishParams {
                     events: vec![serde_json::to_value(add).unwrap()],
+                    vouch_token: None,
                 },
             )
             .await
             .expect("the store holds the add")
+    }
+
+    /// `identity.publish`'s `vouchToken` is the `vouch` of the append request the store gets; no
+    /// token sends none.
+    #[tokio::test]
+    async fn publish_sends_the_vouch_token_to_the_store() {
+        let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let log = TestLog::new(70);
+        let add = add_of_main(&log, &offer_id(36));
+        let backend = Arc::new(RecordingStore::new(log.events.clone(), false));
+        let service = service_on(backend.clone());
+        service
+            .publish(
+                &AgentContext::main_agent(),
+                &PublishParams {
+                    events: vec![serde_json::to_value(&add).unwrap()],
+                    vouch_token: Some("token-1".into()),
+                },
+            )
+            .await
+            .expect("published");
+        assert_eq!(
+            *backend.vouches.lock().unwrap(),
+            vec![Some("token-1".to_string())]
+        );
+        let wire: PublishParams = serde_json::from_value(serde_json::json!({
+            "events": [], "vouchToken": "t",
+        }))
+        .unwrap();
+        assert_eq!(wire.vouch_token.as_deref(), Some("t"));
+        let bare: PublishParams =
+            serde_json::from_value(serde_json::json!({ "events": [] })).unwrap();
+        assert_eq!(bare.vouch_token, None);
     }
 
     /// A first-run desktop whose claim on an offer is held, or cancelled (accepted first, or
@@ -3000,6 +3220,7 @@ mod tests {
                     &main,
                     &PublishParams {
                         events: vec![incept.clone()],
+                        vouch_token: None,
                     },
                 )
                 .await
@@ -3061,6 +3282,7 @@ mod tests {
                 agent,
                 &PublishParams {
                     events: vec![incept],
+                    vouch_token: None,
                 },
             )
             .await
@@ -3205,6 +3427,86 @@ mod tests {
             .await
             .expect_err("now it is dead");
         assert!(dead.message.starts_with("key-dead"), "{}", dead.message);
+    }
+
+    /// The store serves an event of a later format: a fresh `identity.log` and `unlinkSelf` fail
+    /// `409 newer-format` (the cached prefix is no basis to sign on), a read from the cache
+    /// still answers, and a store outage on a fresh read is `503`.
+    #[tokio::test]
+    async fn a_later_format_fails_the_fresh_reads_and_leaves_the_cache_readable() {
+        let _dir = unlocked_agent_service();
+        let agent = user_agent("later");
+        let (agent_did, _) = device_key(&agent).unwrap();
+        let backend = Arc::new(RecordingStore::new(vec![], false));
+        let service = service_on(backend.clone());
+        let scid = linked(&service, &agent, 74).await;
+        let did = did_of(&scid);
+        let appends = backend.appends.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(service.log(&did, 0, true).await.unwrap().events.len(), 1);
+
+        *backend.inner.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1}));
+
+        let fresh = service.log(&did, 0, true).await.expect_err("later format");
+        assert_eq!(fresh.code, 409);
+        assert!(
+            fresh.message.starts_with("newer-format: "),
+            "{}",
+            fresh.message
+        );
+        assert!(fresh.message.contains("coasys/2"), "{}", fresh.message);
+        assert_eq!(
+            service.log(&did, 0, false).await.unwrap().events.len(),
+            1,
+            "a read from the cache still answers"
+        );
+        let unlink = service.unlink_self(&agent).await.expect_err("later format");
+        assert_eq!(unlink.code, 409);
+        assert!(unlink.message.starts_with("newer-format: "));
+        assert_eq!(
+            backend.appends.load(std::sync::atomic::Ordering::SeqCst),
+            appends,
+            "nothing was appended"
+        );
+        assert!(!crate::agent::fence::is_raised(&agent_did));
+
+        // The store goes down instead: the fresh read is unavailable, not a later format.
+        *backend.inner.raw_tail.lock().unwrap() = None;
+        backend
+            .log_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            service.log(&did, 0, true).await.expect_err("down").code,
+            503
+        );
+        assert_eq!(service.log(&did, 0, false).await.unwrap().events.len(), 1);
+    }
+
+    /// `identity.status` names the later format (`newerFormat`) and still answers the rest from
+    /// the cache, with a cached log or without one.
+    #[tokio::test]
+    async fn status_names_a_later_format_with_and_without_a_cached_log() {
+        let _dir = unlocked_agent_service();
+        let agent = user_agent("later-status");
+        let backend = Arc::new(RecordingStore::new(vec![], false));
+        let service = service_on(backend.clone());
+        linked(&service, &agent, 75).await;
+        assert!(service.status(&agent).await.unwrap().newer_format.is_none());
+
+        *backend.inner.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1}));
+        let status = service.status(&agent).await.unwrap();
+        let later = status.newer_format.clone().expect("names the later format");
+        assert_eq!((later.seq, later.format.as_str()), (1, "coasys/2"));
+        assert!(status.did.is_some(), "the rest comes from the cache");
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["newerFormat"]["seq"], 1);
+        assert_eq!(json["newerFormat"]["format"], "coasys/2");
+
+        // A device whose cache holds no log of it (a fresh cache on the same store).
+        let cold = service_on(backend.clone());
+        let status = cold.status(&agent).await.unwrap();
+        assert_eq!(status.newer_format.expect("named").seq, 1);
     }
 
     /// A failure before the store committed that does not say so (a 5xx): the intent stays, and
@@ -3745,12 +4047,12 @@ mod tests {
             scid: "another".into(),
             ..change.clone()
         };
-        let expired = VerdictChange {
-            verdict: KeyVerdict::Expired,
+        let not_ended = VerdictChange {
+            verdict: KeyVerdict::Valid,
             ..change.clone()
         };
         crate::identity::unlink::end_dead_key(&wrong_scid).await;
-        crate::identity::unlink::end_dead_key(&expired).await;
+        crate::identity::unlink::end_dead_key(&not_ended).await;
         assert!(!grant.is_ended());
 
         crate::identity::unlink::end_dead_key(&change).await;

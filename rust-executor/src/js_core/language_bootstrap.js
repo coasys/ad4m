@@ -439,7 +439,7 @@ async function initLanguage(contextJson) {
         "perspectiveCommit",
         // Perspective-sync
         "perspectiveSyncSync", "perspectiveSyncRender", "perspectiveSyncCurrentRevision",
-        "perspectiveSyncMissing",
+        "perspectiveSyncMissing", "perspectiveSyncStatus",
         // Perspective-query
         "perspectiveQuerySupportedKinds", "perspectiveQueryRun",
         // Peers

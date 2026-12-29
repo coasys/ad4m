@@ -97,6 +97,31 @@ pub fn literal_decode(expression_part: &str) -> Result<JsonValue, LanguageError>
     Ok(value)
 }
 
+/// The literal language's `expressionCreate`: sign `content` for `agent_context`
+/// and encode the signed expression envelope as a `literal:` URL, so the value
+/// carries its provenance (author, timestamp, proof). `literal` is a URL codec,
+/// not a language runtime — the native controller and the web executor's stub
+/// share this path.
+pub fn literal_create_signed_expression(
+    content: JsonValue,
+    agent_context: &crate::agent::AgentContext,
+) -> Result<String, LanguageError> {
+    let signed_expr =
+        crate::agent::create_signed_expression(content, agent_context).map_err(|e| {
+            LanguageError::RuntimeError {
+                address: "literal".to_string(),
+                message: format!("Failed to create signed expression: {}", e),
+            }
+        })?;
+
+    let signed_expr_json =
+        serde_json::to_value(&signed_expr).map_err(|e| LanguageError::SerializationError {
+            message: format!("Failed to serialize signed expression: {}", e),
+        })?;
+
+    Ok(format!("literal:{}", literal_encode(&signed_expr_json)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

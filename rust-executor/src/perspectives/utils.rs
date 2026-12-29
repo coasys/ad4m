@@ -178,22 +178,22 @@ pub fn prolog_value_to_json_string(value: Term) -> String {
             // Pattern: t(key1, value1, separator, key2, value2, separator, ...)
             // where separators are "<", "-", or "t" atoms
             if s.as_str() == "t" {
-                return parse_t_compound_to_json(&l);
+                parse_t_compound_to_json(&l)
             } else if s.as_str() == "dict" {
                 // Handle dict(Pairs) where Pairs is a list of Key-Value pairs
                 // Pattern: dict([Key1-Value1, Key2-Value2, ...])
                 // Convert to JSON object: {Key1: Value1, Key2: Value2, ...}
-                return convert_dict_to_json(&l);
+                convert_dict_to_json(&l)
             } else if s.as_str() == "-" {
                 // Handle Prolog assoc dictionary structures
                 // Pattern: -(Key, Value, Left, Right) where Left and Right are subtrees
                 // For JSON conversion, we need to flatten this tree structure
-                return convert_assoc_to_json(&s, &l);
+                convert_assoc_to_json(&s, &l)
             } else if s.as_str() == "<" || s.as_str() == ">" {
                 // Handle other Prolog internal structures that should be treated as objects
                 // These are likely from the JSON parser's internal representation
                 // Convert them to proper JSON objects
-                return convert_internal_structure_to_json(&s, &l);
+                convert_internal_structure_to_json(&s, &l)
             } else {
                 // For other compound terms, return an object with the functor as key and args as array value
                 let mut string_result = format!("{{\"{}\": [", s.as_str());
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn test_prolog_value_to_json_string_simple_values() {
         assert_eq!(prolog_value_to_json_string(Term::Integer(42.into())), "42");
-        assert_eq!(prolog_value_to_json_string(Term::Float(3.14)), "3.14");
+        assert_eq!(prolog_value_to_json_string(Term::Float(3.25)), "3.25");
         assert_eq!(
             prolog_value_to_json_string(Term::Atom("hello".to_string())),
             "\"hello\""
@@ -1012,7 +1012,7 @@ mod tests {
         );
         let pair3 = Term::Compound(
             "-".to_string(),
-            vec![Term::String("float".to_string()), Term::Float(3.14)],
+            vec![Term::String("float".to_string()), Term::Float(3.25)],
         );
         let pair4 = Term::Compound(
             "-".to_string(),
@@ -1043,7 +1043,7 @@ mod tests {
 
         assert_eq!(parsed["string"], "value");
         assert_eq!(parsed["integer"], 42);
-        assert_eq!(parsed["float"], 3.14);
+        assert_eq!(parsed["float"], 3.25);
         assert_eq!(parsed["boolean"], true);
         assert_eq!(parsed["array"], serde_json::json!([1, 2, 3]));
         assert_eq!(parsed.as_object().unwrap().len(), 5);

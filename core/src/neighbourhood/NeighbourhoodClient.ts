@@ -99,10 +99,10 @@ export class NeighbourhoodClient {
         })
     }
 
-    async sendBroadcastU(perspectiveUUID: string, payload: PerspectiveUnsignedInput, loopback: boolean = false): Promise<boolean> {
+    async sendBroadcastU(perspectiveUUID: string, payload: PerspectiveUnsignedInput, loopback: boolean = false, options?: { signal?: AbortSignal }): Promise<boolean> {
         return this.#apiClient.call('neighbourhood.sendBroadcast', {
             uuid: perspectiveUUID, payload, loopback, signed: false
-        })
+        }, options)
     }
 
     dispatchSignal(perspectiveUUID: string, signal: PerspectiveExpression) {

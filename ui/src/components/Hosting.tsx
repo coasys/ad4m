@@ -152,22 +152,6 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
   const [unytDnaInstalled, setUnytDnaInstalled] = useState(false);
   const [unytInstallError, setUnytInstallError] = useState<string | null>(null);
 
-  // ---- SMTP state ----
-  const [smtpConfig, setSmtpConfig] = useState<{
-    enabled: boolean;
-    host: string;
-    port: number;
-    username: string;
-    password: string;
-    from_address: string;
-  } | null>(null);
-  const [smtpChanged, setSmtpChanged] = useState(false);
-  const [smtpTestVisible, setSmtpTestVisible] = useState(false);
-  const [smtpTestLoading, setSmtpTestLoading] = useState(false);
-  const [smtpTestStatus, setSmtpTestStatus] = useState("");
-  const [smtpTestEmail, setSmtpTestEmail] = useState("");
-  const [showSmtpPassword, setShowSmtpPassword] = useState(false);
-
   // ---- AI Models state ----
   const [aiModels, setAiModels] = useState<any[]>([]);
 
@@ -188,7 +172,6 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
   const [unytExpanded, setUnytExpanded] = useState(false);
   const [hostingProfileExpanded, setHostingProfileExpanded] = useState(true);
   const [tlsExpanded, setTlsExpanded] = useState(false);
-  const [smtpExpanded, setSmtpExpanded] = useState(false);
   const [setupInfoExpanded, setSetupInfoExpanded] = useState(false);
   const prevMultiUserEnabled = useRef(multiUserEnabled);
 
@@ -691,36 +674,6 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     membraneProofAttempted.current = false;
   };
 
-  // ---- SMTP handlers ----
-
-  const handleSmtpConfigChange = async (newConfig: typeof smtpConfig) => {
-    if (!newConfig) return;
-    try {
-      await invoke<void>("set_smtp_config", { config: newConfig });
-      setSmtpConfig(newConfig);
-      setSmtpChanged(true);
-    } catch (error) {
-      alert("Failed to save SMTP config: " + error);
-    }
-  };
-
-  const handleSmtpTest = async () => {
-    if (!smtpConfig || !smtpTestEmail) return;
-    setSmtpTestLoading(true);
-    setSmtpTestStatus("");
-    try {
-      await invoke<void>("test_smtp_config", {
-        config: smtpConfig,
-        testEmail: smtpTestEmail,
-      });
-      setSmtpTestStatus("Test email sent successfully!");
-    } catch (error) {
-      setSmtpTestStatus("Failed: " + error);
-    } finally {
-      setSmtpTestLoading(false);
-    }
-  };
-
   // ---- TLS handlers ----
 
   const handleTlsConfigChange = async (newConfig: typeof tlsConfig) => {
@@ -816,13 +769,13 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
   };
 
   const handleToggleFreeAccess = async (
-    email: string,
+    did: string,
     currentFreeAccess: boolean,
   ) => {
-    const key = `free-${email}`;
+    const key = `free-${did}`;
     setActionLoading((prev) => ({ ...prev, [key]: true }));
     try {
-      await client!.runtime.setUserFreeAccess(email, !currentFreeAccess);
+      await client!.runtime.setUserFreeAccess(did, !currentFreeAccess);
       await getUsers();
     } catch (error) {
       console.error("Failed to toggle free access:", error);
@@ -831,14 +784,14 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     }
   };
 
-  const handleSetCredits = async (email: string) => {
-    const amount = parseFloat(creditAmounts[email] || "0");
+  const handleSetCredits = async (did: string) => {
+    const amount = parseFloat(creditAmounts[did] || "0");
     if (isNaN(amount) || amount < 0) return;
-    const key = `credits-${email}`;
+    const key = `credits-${did}`;
     setActionLoading((prev) => ({ ...prev, [key]: true }));
     try {
-      await client!.runtime.setUserCredits(email, amount);
-      setCreditAmounts((prev) => ({ ...prev, [email]: "" }));
+      await client!.runtime.setUserCredits(did, amount);
+      setCreditAmounts((prev) => ({ ...prev, [did]: "" }));
       await getUsers();
     } catch (error) {
       console.error("Failed to set credits:", error);
@@ -847,24 +800,24 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     }
   };
 
-  const handleViewUserLog = async (email: string) => {
-    if (userLogOpen === email) {
+  const handleViewUserLog = async (did: string) => {
+    if (userLogOpen === did) {
       setUserLogOpen(null);
       return;
     }
-    setUserLogOpen(email);
+    setUserLogOpen(did);
     const requestToken = Date.now();
-    setUserLogs(prev => ({ ...prev, [email]: { entries: prev[email]?.entries ?? [], loading: true, _token: requestToken } }));
+    setUserLogs(prev => ({ ...prev, [did]: { entries: prev[did]?.entries ?? [], loading: true, _token: requestToken } }));
     try {
-      const entries = await client!.agent.computeLog(undefined, 50, email);
+      const entries = await client!.agent.computeLog(undefined, 50, did);
       setUserLogs(prev => {
-        // Discard stale responses if another fetch started for this email
-        if ((prev[email]?._token ?? 0) > requestToken) return prev;
-        return { ...prev, [email]: { entries, loading: false, _token: requestToken } };
+        // Discard stale responses if another fetch started for this account
+        if ((prev[did]?._token ?? 0) > requestToken) return prev;
+        return { ...prev, [did]: { entries, loading: false, _token: requestToken } };
       });
     } catch (error) {
       console.error("Failed to load compute log:", error);
-      setUserLogs(prev => ({ ...prev, [email]: { entries: [], loading: false, unavailable: true } }));
+      setUserLogs(prev => ({ ...prev, [did]: { entries: [], loading: false, unavailable: true } }));
     }
   };
 
@@ -1083,27 +1036,6 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     loadTlsConfig();
   }, []);
 
-  useEffect(() => {
-    const loadSmtpConfig = async () => {
-      try {
-        const config = await invoke<typeof smtpConfig>("get_smtp_config");
-        setSmtpConfig(
-          config || {
-            enabled: true,
-            host: "",
-            port: 587,
-            username: "",
-            password: "",
-            from_address: "",
-          },
-        );
-      } catch (e) {
-        console.error("Failed to load SMTP config:", e);
-      }
-    };
-    loadSmtpConfig();
-  }, []);
-
   // ==== RENDER ====
 
   // Status message as a render function (not a component) to avoid remounting
@@ -1245,15 +1177,8 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
               }}
             >
               <j-text size="400" color="ui-500">
-                Allows remote users to sign up and log in via email and password.
+                Allows remote users to sign in with a key from their key log.
               </j-text>
-              <j-box mt="300">
-                <j-text size="400" color="ui-500">
-                  <strong>Email verification (optional):</strong> Configure an SMTP email service
-                  in the Settings tab below to enable verification codes.
-                  Without SMTP, users will sign in with just email and password.
-                </j-text>
-              </j-box>
               <j-box mt="300">
                 <j-text size="400" color="ui-500">
                   <strong>TLS certificate (required for security):</strong> You should obtain a TLS
@@ -1578,7 +1503,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                     >
                       <j-flex gap="500" direction="column">
                         <j-flex gap="400" a="center">
-                          <j-avatar size="lg" hash={user.email}></j-avatar>
+                          <j-avatar size="lg" hash={user.did}></j-avatar>
                           <j-flex direction="column" gap="100">
                             <j-flex gap="300" a="center">
                               <j-text
@@ -1587,7 +1512,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                                 size="600"
                                 weight="600"
                               >
-                                {user.email}
+                                {user.email ?? user.did}
                               </j-text>
                               {getStatusBadge(user.lastSeen)}
                               {(freeHostingEnabled || (user as any).freeAccess) && (
@@ -1664,10 +1589,10 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                           <j-flex gap="500" a="center" wrap="wrap">
                             <j-toggle
                               checked={(user as any).freeAccess}
-                              disabled={actionLoading[`free-${user.email}`]}
+                              disabled={actionLoading[`free-${user.did}`]}
                               onChange={() =>
                                 handleToggleFreeAccess(
-                                  user.email,
+                                  user.did,
                                   (user as any).freeAccess,
                                 )
                               }
@@ -1680,11 +1605,11 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                                   size="sm"
                                   type="number"
                                   placeholder="Amount"
-                                  value={creditAmounts[user.email] || ""}
+                                  value={creditAmounts[user.did] || ""}
                                   onInput={(e: any) =>
                                     setCreditAmounts((prev) => ({
                                       ...prev,
-                                      [user.email]: e.target.value,
+                                      [user.did]: e.target.value,
                                     }))
                                   }
                                 ></j-input>
@@ -1692,13 +1617,13 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                                   size="sm"
                                   variant="primary"
                                   disabled={
-                                    actionLoading[`credits-${user.email}`] ||
-                                    !creditAmounts[user.email] ||
-                                    parseFloat(creditAmounts[user.email]) <= 0
+                                    actionLoading[`credits-${user.did}`] ||
+                                    !creditAmounts[user.did] ||
+                                    parseFloat(creditAmounts[user.did]) <= 0
                                   }
-                                  onClick={() => handleSetCredits(user.email)}
+                                  onClick={() => handleSetCredits(user.did)}
                                 >
-                                  {actionLoading[`credits-${user.email}`]
+                                  {actionLoading[`credits-${user.did}`]
                                     ? "Setting..."
                                     : "Set Credits"}
                                 </j-button>
@@ -1718,26 +1643,26 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                           <j-button
                             size="sm"
                             variant="subtle"
-                            onClick={() => handleViewUserLog(user.email)}
+                            onClick={() => handleViewUserLog(user.did)}
                           >
                             <j-icon
-                              name={userLogOpen === user.email ? "chevron-down" : "chevron-right"}
+                              name={userLogOpen === user.did ? "chevron-down" : "chevron-right"}
                               size="xs"
                               slot="start"
                             ></j-icon>
                             Activity Log
                           </j-button>
-                          {userLogOpen === user.email && (
+                          {userLogOpen === user.did && (
                             <div style={{ marginTop: "8px" }}>
-                              {userLogs[user.email]?.loading ? (
+                              {userLogs[user.did]?.loading ? (
                                 <j-text size="300" color="ui-500">Loading...</j-text>
-                              ) : userLogs[user.email]?.unavailable ? (
+                              ) : userLogs[user.did]?.unavailable ? (
                                 <j-text size="300" color="ui-500">Activity unavailable</j-text>
-                              ) : (userLogs[user.email]?.entries ?? []).length === 0 ? (
+                              ) : (userLogs[user.did]?.entries ?? []).length === 0 ? (
                                 <j-text size="300" color="ui-500">No activity yet</j-text>
                               ) : (
                                 <div style={{ maxHeight: "200px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "4px" }}>
-                                  {(userLogs[user.email]?.entries ?? []).map((entry: any) => (
+                                  {(userLogs[user.did]?.entries ?? []).map((entry: any) => (
                                     <div
                                       key={entry.id}
                                       style={{
@@ -1918,175 +1843,6 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                 )}
               </ExpandableSection>
 
-              {/* SMTP Settings */}
-              <ExpandableSection
-                title="Email Configuration (SMTP)"
-                expanded={smtpExpanded}
-                onToggle={() => setSmtpExpanded(!smtpExpanded)}
-                badge={
-                  smtpConfig?.enabled ? (
-                    <j-badge variant="success">Enabled</j-badge>
-                  ) : (
-                    <j-badge variant="gray">Disabled</j-badge>
-                  )
-                }
-              >
-                {smtpConfig && (
-                  <>
-                    <j-toggle
-                      checked={smtpConfig.enabled}
-                      onChange={(e: any) => {
-                        const newConfig = {
-                          ...smtpConfig,
-                          enabled: e.target.checked,
-                        };
-                        setSmtpConfig(newConfig);
-                        handleSmtpConfigChange(newConfig);
-                      }}
-                    >
-                      Enable Email/SMTP
-                    </j-toggle>
-
-                    {smtpConfig.enabled && (
-                      <div style={{ marginTop: "16px" }}>
-                        <div style={{ marginBottom: "12px" }}>
-                          <j-text size="400" weight="500" mb="200">
-                            SMTP Host
-                          </j-text>
-                          <j-input
-                            value={smtpConfig.host}
-                            onChange={(e: any) =>
-                              setSmtpConfig({
-                                ...smtpConfig,
-                                host: e.target.value,
-                              })
-                            }
-                            placeholder="smtp.gmail.com"
-                          />
-                        </div>
-                        <div style={{ marginBottom: "12px" }}>
-                          <j-text size="400" weight="500" mb="200">
-                            Port
-                          </j-text>
-                          <j-input
-                            type="number"
-                            value={smtpConfig.port.toString()}
-                            onChange={(e: any) =>
-                              setSmtpConfig({
-                                ...smtpConfig,
-                                port: parseInt(e.target.value) || 587,
-                              })
-                            }
-                          />
-                        </div>
-                        <div style={{ marginBottom: "12px" }}>
-                          <j-text size="400" weight="500" mb="200">
-                            Username
-                          </j-text>
-                          <j-input
-                            value={smtpConfig.username}
-                            onChange={(e: any) =>
-                              setSmtpConfig({
-                                ...smtpConfig,
-                                username: e.target.value,
-                              })
-                            }
-                          />
-                        </div>
-                        <div style={{ marginBottom: "12px" }}>
-                          <j-text size="400" weight="500" mb="200">
-                            Password
-                          </j-text>
-                          <j-input
-                            type={showSmtpPassword ? "text" : "password"}
-                            value={smtpConfig.password}
-                            onChange={(e: any) =>
-                              setSmtpConfig({
-                                ...smtpConfig,
-                                password: e.target.value,
-                              })
-                            }
-                          >
-                            <j-button
-                              onClick={() =>
-                                setShowSmtpPassword(!showSmtpPassword)
-                              }
-                              slot="end"
-                              variant="link"
-                              square
-                            >
-                              <j-icon
-                                name={showSmtpPassword ? "eye-slash" : "eye"}
-                                size="sm"
-                              ></j-icon>
-                            </j-button>
-                          </j-input>
-                        </div>
-                        <div style={{ marginBottom: "12px" }}>
-                          <j-text size="400" weight="500" mb="200">
-                            From Address
-                          </j-text>
-                          <j-input
-                            value={smtpConfig.from_address}
-                            onChange={(e: any) =>
-                              setSmtpConfig({
-                                ...smtpConfig,
-                                from_address: e.target.value,
-                              })
-                            }
-                            placeholder="noreply@example.com"
-                          />
-                        </div>
-
-                        <j-flex gap="300" mb="400">
-                          <j-button
-                            variant="primary"
-                            onClick={() => handleSmtpConfigChange(smtpConfig)}
-                          >
-                            Save
-                          </j-button>
-                          <j-button
-                            variant="subtle"
-                            onClick={() => {
-                              setSmtpTestEmail(hostSession?.email || "");
-                              setSmtpTestVisible(true);
-                            }}
-                          >
-                            Send Test
-                          </j-button>
-                        </j-flex>
-
-                        {smtpTestVisible && (
-                          <div style={{ marginBottom: "12px" }}>
-                            <j-flex gap="200">
-                              <j-input
-                                value={smtpTestEmail}
-                                onInput={(e: any) =>
-                                  setSmtpTestEmail(e.target.value)
-                                }
-                                placeholder="test@example.com"
-                              />
-                              <j-button
-                                variant="primary"
-                                onClick={handleSmtpTest}
-                                loading={smtpTestLoading}
-                              >
-                                Send
-                              </j-button>
-                            </j-flex>
-                            {smtpTestStatus && (
-                              <j-text size="300" mt="200">
-                                {smtpTestStatus}
-                              </j-text>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </>
-                )}
-              </ExpandableSection>
-
               {/* Host Index Registration - only shown for paid hosting */}
               {!freeHostingEnabled && (
               <ExpandableSection
@@ -2115,7 +1871,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                   >
                     <j-box mb="400">
                       <j-text size="400" color="ui-500">
-                        Register to appear in ad4m-connect, receive wHOT payments, and enable earnings tracking.
+                        Register to appear in the host list, receive wHOT payments, and enable earnings tracking.
                         Registration is free and takes under a minute.
                       </j-text>
                     </j-box>

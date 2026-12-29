@@ -24,6 +24,11 @@ monorepo's own layout (`../../ad4m-ldk/...`, same convention every other
 `bootstrap-languages/*` package uses) — see "Build / test / typecheck"
 below.
 
+A committed build of this language is the `local` universe's first link
+language (`../local/server-link-language.js`). A change to `index.ts`,
+`esbuild.ts`, `package.json` or `src/` makes CI (`deploy-scripts`) fail until
+that build is made again: the steps are in `../local/README.md`.
+
 ## Build / test / typecheck
 
 Run from this directory (turbo also drives `build`/`test` via
@@ -185,6 +190,11 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   not the cursor (an entry not applied yet may remove a link). A link with
   an empty predicate is missing only when both its wire forms (predicate
   absent and `""`) are.
+- **`status()` reads no network.** `sync.status` (export
+  `perspectiveSyncStatus`) returns `syncStatus()` from `src/sync.ts`
+  (`cursor`, `heldEntries`, and once known `roomHead` and `lastPullAt`) plus
+  `socketConnected`. The executor waits 1 s for it in `perspective.status`,
+  so it reads only module state and the store.
 - **A commit is one sealed batch.** `sealBatch` brotli-compresses the JSON
   `{additions, removals}` (the `CompressionStream` the runtime provides:
   Deno's runs at quality 6, Node's in the tests at 11, which is slower),

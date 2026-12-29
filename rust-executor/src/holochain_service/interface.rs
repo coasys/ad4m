@@ -46,12 +46,12 @@ pub enum HolochainServiceRequest {
         zome_name: String,
         fn_name: String,
         payload: Option<ExternIO>,
+        expected_cell: Option<holochain::prelude::CellId>,
         response: oneshot::Sender<HolochainServiceResponse>,
     },
     RemoveApp(String, oneshot::Sender<HolochainServiceResponse>),
     AgentInfos(oneshot::Sender<HolochainServiceResponse>),
     AddAgentInfos(Vec<String>, oneshot::Sender<HolochainServiceResponse>),
-    Sign(String, oneshot::Sender<HolochainServiceResponse>),
     Shutdown(oneshot::Sender<HolochainServiceResponse>),
     GetAgentKey(oneshot::Sender<HolochainServiceResponse>),
     GetAppInfo(String, oneshot::Sender<HolochainServiceResponse>),
@@ -80,7 +80,6 @@ impl HolochainServiceRequest {
             RemoveApp(..) => "RemoveApp",
             AgentInfos(..) => "AgentInfos",
             AddAgentInfos(..) => "AddAgentInfos",
-            Sign(..) => "Sign",
             Shutdown(..) => "Shutdown",
             GetAgentKey(..) => "GetAgentKey",
             GetAppInfo(..) => "GetAppInfo",
@@ -111,7 +110,7 @@ impl HolochainServiceRequest {
     /// never through a zome or the network. `run_dispatch_loop` runs these in their own lane
     /// so a full zome call pool never delays them:
     ///
-    /// - `Sign`, `SignWithKey`: one keystore signature.
+    /// - `SignWithKey`: one keystore signature.
     /// - `GetAgentKey`: lists the keystore's public keys.
     /// - `NewSignKeypair`: one keystore key generation.
     /// - `GetAppInfo`: one read of the conductor's app state; no cell, no network.
@@ -123,7 +122,7 @@ impl HolochainServiceRequest {
         use HolochainServiceRequest::*;
         matches!(
             self,
-            Sign(..) | SignWithKey(..) | GetAgentKey(..) | NewSignKeypair(..) | GetAppInfo(..)
+            SignWithKey(..) | GetAgentKey(..) | NewSignKeypair(..) | GetAppInfo(..)
         )
     }
 
@@ -138,7 +137,6 @@ impl HolochainServiceRequest {
             RemoveApp(_, tx) => tx.send(R::RemoveApp(Err(err))),
             AgentInfos(tx) => tx.send(R::AgentInfos(Err(err))),
             AddAgentInfos(_, tx) => tx.send(R::AddAgentInfos(Err(err))),
-            Sign(_, tx) => tx.send(R::Sign(Err(err))),
             Shutdown(tx) => tx.send(R::Shutdown(Err(err))),
             GetAgentKey(tx) => tx.send(R::GetAgentKey(Err(err))),
             GetAppInfo(_, tx) => tx.send(R::GetAppInfo(Err(err))),
@@ -162,7 +160,6 @@ pub enum HolochainServiceResponse {
     RemoveApp(Result<(), AnyError>),
     AgentInfos(Result<Vec<String>, AnyError>),
     AddAgentInfos(Result<(), AnyError>),
-    Sign(Result<Signature, AnyError>),
     Shutdown(Result<(), AnyError>),
     GetAgentKey(Result<HoloHash<Agent>, AnyError>),
     GetAppInfo(Result<Option<AppInfo>, AnyError>),
@@ -222,6 +219,24 @@ impl HolochainServiceInterface {
         payload: Option<ExternIO>,
         deadline: Option<Instant>,
     ) -> Result<ZomeCallResponse, AnyError> {
+        self.call_zome_function_bound(
+            app_id, cell_name, zome_name, fn_name, payload, deadline, None,
+        )
+        .await
+    }
+
+    /// Selects and checks the cell under the dispatch lifecycle read lock, before any write.
+    #[allow(clippy::too_many_arguments)] // zome call needs every field of the call envelope
+    pub async fn call_zome_function_bound(
+        &self,
+        app_id: String,
+        cell_name: String,
+        zome_name: String,
+        fn_name: String,
+        payload: Option<ExternIO>,
+        deadline: Option<Instant>,
+        expected_cell: Option<holochain::prelude::CellId>,
+    ) -> Result<ZomeCallResponse, AnyError> {
         let (response_sender, response_receiver) = oneshot::channel();
         self.send(
             HolochainServiceRequest::CallZomeFunction {
@@ -230,6 +245,7 @@ impl HolochainServiceInterface {
                 zome_name,
                 fn_name,
                 payload,
+                expected_cell,
                 response: response_sender,
             },
             deadline,
@@ -281,21 +297,6 @@ impl HolochainServiceInterface {
         )?;
         match response_rx.await? {
             HolochainServiceResponse::AddAgentInfos(result) => result,
-            _ => unreachable!(),
-        }
-    }
-
-    /// Signs with `HolochainService::sign`, i.e. with whichever key `list_public_keys`
-    /// happens to return first. That was well-defined back when a node had one Holochain
-    /// agent key; since #1099 gave every language its own key, "the first one" names no
-    /// particular language. Has no in-tree caller (`HolochainServiceRequest::Sign` is
-    /// otherwise only ever constructed by `dispatch::tests`'s dispatch-loop checks) and is
-    /// not exposed to language JS at all.
-    pub async fn sign(&self, data: String) -> Result<Signature, AnyError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.send(HolochainServiceRequest::Sign(data, response_tx), None)?;
-        match response_rx.await? {
-            HolochainServiceResponse::Sign(result) => result,
             _ => unreachable!(),
         }
     }

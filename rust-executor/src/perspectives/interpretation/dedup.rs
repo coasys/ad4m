@@ -34,11 +34,12 @@ pub enum Resolution {
 /// tree-aware writes; [`Self::Semantic`] embeds the identity strings via an
 /// Ollama-compatible endpoint and dedups by cosine similarity — the same
 /// primitive an activity runner will later expose per-neighbourhood.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum DedupStrategy {
     /// Trim + collapse whitespace + lowercase, then exact-match against the
     /// per-class set of existing identity values. Zero external calls. This is
     /// the default: existing callers observe no behaviour change.
+    #[default]
     NormalizedString,
     /// Embed each identity string through the executor's own
     /// [`AIService`](crate::ai_service::AIService) embedding model (on the
@@ -56,12 +57,6 @@ pub enum DedupStrategy {
         /// the same instance.
         threshold: f32,
     },
-}
-
-impl Default for DedupStrategy {
-    fn default() -> Self {
-        Self::NormalizedString
-    }
 }
 
 impl DedupStrategy {
@@ -490,6 +485,134 @@ pub async fn resolve_already_present_with_strategy(
                 .await
         }
     }
+}
+
+/// Deterministic dedup safety-net (pure): drop proposed instances whose
+/// (class, identity-value) already exists in the graph, compared under
+/// [`normalize_identity`]. This is the hard guarantee behind the soft
+/// `existing` hint in [`build_interpretation_input`] — even if the model
+/// re-proposes a known item, it never becomes a new instance.
+///
+/// This is the **`DedupStrategy::NormalizedString`** implementation, not a
+/// separate/legacy path: `run_interpretation` always dedups through
+/// [`filter_already_present_with_strategy`](super::filter_already_present_with_strategy),
+/// which calls this for the (default) string strategy and the embedding path
+/// for `DedupStrategy::Semantic`. No production caller invokes this directly.
+///
+/// `existing` is the id-keyed [`ExistingInstances`] source of truth; the
+/// per-class identity values are projected from it here. `identity_props` maps
+/// a class's local name to the NAME of its declared identity property. An
+/// instance whose class has no identity property is always kept (no dedup);
+/// likewise one missing that property's value.
+///
+/// Filters **in place**: the surviving instances keep the LLM's emission order,
+/// which is what the `new:<Class>:<n>` relation ordinals in
+/// [`plan_interpretation_ops_with_context`] resolve against.
+///
+/// Thin wrapper over [`resolve_already_present`] that keeps only the
+/// [`Resolution::Keep`] instances — the historical contract. New callers that
+/// need ordinals to survive dedup use `resolve_already_present` directly.
+pub fn filter_already_present(
+    instances: Vec<ProposedInstance>,
+    existing: &ExistingInstances,
+    identity_props: &HashMap<String, String>,
+) -> Vec<ProposedInstance> {
+    resolve_already_present(instances, existing, identity_props)
+        .into_iter()
+        .filter_map(|(inst, r)| matches!(r, Resolution::Keep).then_some(inst))
+        .collect()
+}
+
+/// Tagging core behind [`filter_already_present`]: classify every proposed
+/// instance as [`Resolution::Keep`] / `DupOfExisting` / `DupOfEarlier` while
+/// preserving the input order **and length** — nothing is dropped. This is what
+/// lets the planner index EVERY emitted item for `new:<Class>:<n>` ordinals
+/// even though duplicates never get written (James #883: dedup that *removes*
+/// items shifts later ordinals).
+///
+/// - A *trusted* id (one the graph holds) is an explicit upsert → `Keep`.
+/// - A class with no declared identity, or a proposal missing that identity's
+///   value, can't be deduped → `Keep`.
+/// - Otherwise, under [`normalize_identity`]: a match against a pre-existing
+///   graph instance → `DupOfExisting(that base)`; a match against an *earlier*
+///   kept proposal in this response → `DupOfEarlier(its index)`; else `Keep`
+///   (and remembered so a later copy dedups against it).
+pub fn resolve_already_present(
+    instances: Vec<ProposedInstance>,
+    existing: &ExistingInstances,
+    identity_props: &HashMap<String, String>,
+) -> Vec<(ProposedInstance, Resolution)> {
+    // Pre-existing graph identities → the base id that owns them, per class,
+    // under identity normalization. First writer of a normalized value wins.
+    let mut existing_norm_to_id: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for (class, rows) in instances_by_class(existing) {
+        let entry = existing_norm_to_id.entry(class).or_default();
+        for row in rows {
+            entry
+                .entry(normalize_identity(&row.title))
+                .or_insert_with(|| row.id.clone());
+        }
+    }
+    // (class, normalized identity) → index of the first KEPT proposal in this
+    // response, so a later same-key proposal becomes `DupOfEarlier`.
+    let mut seen_in_response: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut out = Vec::with_capacity(instances.len());
+    for (idx, inst) in instances.into_iter().enumerate() {
+        // Trusted id (graph holds it) = explicit upsert → keep it verbatim.
+        if inst
+            .id
+            .as_deref()
+            .is_some_and(|id| existing.contains_key(id))
+        {
+            out.push((inst, Resolution::Keep));
+            continue;
+        }
+        let Some(idp_name) = identity_props.get(&inst.class) else {
+            out.push((inst, Resolution::Keep));
+            continue;
+        };
+        let Some(value) = inst.props.get(idp_name).and_then(|v| v.as_str()) else {
+            out.push((inst, Resolution::Keep));
+            continue;
+        };
+        let normalized = normalize_identity(value);
+        // Prefer a pre-existing graph match (a stable base) over an earlier
+        // in-response one — a second copy of an already-present identity should
+        // still point at the real node.
+        if let Some(existing_id) = existing_norm_to_id
+            .get(&inst.class)
+            .and_then(|m| m.get(&normalized))
+            .cloned()
+        {
+            log::debug!(
+                "interpretation: already-present {} '{}' → dup of {}",
+                inst.class,
+                value,
+                existing_id
+            );
+            out.push((inst, Resolution::DupOfExisting(existing_id)));
+            continue;
+        }
+        if let Some(first_idx) = seen_in_response
+            .get(&inst.class)
+            .and_then(|m| m.get(&normalized))
+            .copied()
+        {
+            log::debug!(
+                "interpretation: {} '{}' duplicates earlier proposal #{first_idx}",
+                inst.class,
+                value,
+            );
+            out.push((inst, Resolution::DupOfEarlier(first_idx)));
+            continue;
+        }
+        seen_in_response
+            .entry(inst.class.clone())
+            .or_default()
+            .insert(normalized, idx);
+        out.push((inst, Resolution::Keep));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1144,132 +1267,4 @@ mod tests {
         "intra-response duplicates must be dropped after the first occurrence; got {kept_titles:?}"
     );
     }
-}
-
-/// Deterministic dedup safety-net (pure): drop proposed instances whose
-/// (class, identity-value) already exists in the graph, compared under
-/// [`normalize_identity`]. This is the hard guarantee behind the soft
-/// `existing` hint in [`build_interpretation_input`] — even if the model
-/// re-proposes a known item, it never becomes a new instance.
-///
-/// This is the **`DedupStrategy::NormalizedString`** implementation, not a
-/// separate/legacy path: `run_interpretation` always dedups through
-/// [`filter_already_present_with_strategy`](super::filter_already_present_with_strategy),
-/// which calls this for the (default) string strategy and the embedding path
-/// for `DedupStrategy::Semantic`. No production caller invokes this directly.
-///
-/// `existing` is the id-keyed [`ExistingInstances`] source of truth; the
-/// per-class identity values are projected from it here. `identity_props` maps
-/// a class's local name to the NAME of its declared identity property. An
-/// instance whose class has no identity property is always kept (no dedup);
-/// likewise one missing that property's value.
-///
-/// Filters **in place**: the surviving instances keep the LLM's emission order,
-/// which is what the `new:<Class>:<n>` relation ordinals in
-/// [`plan_interpretation_ops_with_context`] resolve against.
-///
-/// Thin wrapper over [`resolve_already_present`] that keeps only the
-/// [`Resolution::Keep`] instances — the historical contract. New callers that
-/// need ordinals to survive dedup use `resolve_already_present` directly.
-pub fn filter_already_present(
-    instances: Vec<ProposedInstance>,
-    existing: &ExistingInstances,
-    identity_props: &HashMap<String, String>,
-) -> Vec<ProposedInstance> {
-    resolve_already_present(instances, existing, identity_props)
-        .into_iter()
-        .filter_map(|(inst, r)| matches!(r, Resolution::Keep).then_some(inst))
-        .collect()
-}
-
-/// Tagging core behind [`filter_already_present`]: classify every proposed
-/// instance as [`Resolution::Keep`] / `DupOfExisting` / `DupOfEarlier` while
-/// preserving the input order **and length** — nothing is dropped. This is what
-/// lets the planner index EVERY emitted item for `new:<Class>:<n>` ordinals
-/// even though duplicates never get written (James #883: dedup that *removes*
-/// items shifts later ordinals).
-///
-/// - A *trusted* id (one the graph holds) is an explicit upsert → `Keep`.
-/// - A class with no declared identity, or a proposal missing that identity's
-///   value, can't be deduped → `Keep`.
-/// - Otherwise, under [`normalize_identity`]: a match against a pre-existing
-///   graph instance → `DupOfExisting(that base)`; a match against an *earlier*
-///   kept proposal in this response → `DupOfEarlier(its index)`; else `Keep`
-///   (and remembered so a later copy dedups against it).
-pub fn resolve_already_present(
-    instances: Vec<ProposedInstance>,
-    existing: &ExistingInstances,
-    identity_props: &HashMap<String, String>,
-) -> Vec<(ProposedInstance, Resolution)> {
-    // Pre-existing graph identities → the base id that owns them, per class,
-    // under identity normalization. First writer of a normalized value wins.
-    let mut existing_norm_to_id: HashMap<String, HashMap<String, String>> = HashMap::new();
-    for (class, rows) in instances_by_class(existing) {
-        let entry = existing_norm_to_id.entry(class).or_default();
-        for row in rows {
-            entry
-                .entry(normalize_identity(&row.title))
-                .or_insert_with(|| row.id.clone());
-        }
-    }
-    // (class, normalized identity) → index of the first KEPT proposal in this
-    // response, so a later same-key proposal becomes `DupOfEarlier`.
-    let mut seen_in_response: HashMap<String, HashMap<String, usize>> = HashMap::new();
-    let mut out = Vec::with_capacity(instances.len());
-    for (idx, inst) in instances.into_iter().enumerate() {
-        // Trusted id (graph holds it) = explicit upsert → keep it verbatim.
-        if inst
-            .id
-            .as_deref()
-            .is_some_and(|id| existing.contains_key(id))
-        {
-            out.push((inst, Resolution::Keep));
-            continue;
-        }
-        let Some(idp_name) = identity_props.get(&inst.class) else {
-            out.push((inst, Resolution::Keep));
-            continue;
-        };
-        let Some(value) = inst.props.get(idp_name).and_then(|v| v.as_str()) else {
-            out.push((inst, Resolution::Keep));
-            continue;
-        };
-        let normalized = normalize_identity(value);
-        // Prefer a pre-existing graph match (a stable base) over an earlier
-        // in-response one — a second copy of an already-present identity should
-        // still point at the real node.
-        if let Some(existing_id) = existing_norm_to_id
-            .get(&inst.class)
-            .and_then(|m| m.get(&normalized))
-            .cloned()
-        {
-            log::debug!(
-                "interpretation: already-present {} '{}' → dup of {}",
-                inst.class,
-                value,
-                existing_id
-            );
-            out.push((inst, Resolution::DupOfExisting(existing_id)));
-            continue;
-        }
-        if let Some(first_idx) = seen_in_response
-            .get(&inst.class)
-            .and_then(|m| m.get(&normalized))
-            .copied()
-        {
-            log::debug!(
-                "interpretation: {} '{}' duplicates earlier proposal #{first_idx}",
-                inst.class,
-                value,
-            );
-            out.push((inst, Resolution::DupOfEarlier(first_idx)));
-            continue;
-        }
-        seen_in_response
-            .entry(inst.class.clone())
-            .or_default()
-            .insert(normalized, idx);
-        out.push((inst, Resolution::Keep));
-    }
-    out
 }

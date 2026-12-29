@@ -17,7 +17,7 @@ function createProxy(client: any): PerspectiveProxy {
 
 function noteShape(): SHACLShape {
   const shape = new SHACLShape('app://Note');
-  shape.addProperty({ name: 'title', path: 'app://title', datatype: 'xsd://string', writable: true });
+  shape.addProperty({ name: 'title', path: 'app://title', datatype: 'http://www.w3.org/2001/XMLSchema#string', writable: true });
   shape.setConstructorActions([{ action: 'addLink', source: 'this', predicate: 'app://kind', target: 'app://note' }]);
   return shape;
 }

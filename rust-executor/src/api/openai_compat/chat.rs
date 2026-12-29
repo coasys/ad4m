@@ -710,7 +710,7 @@ pub(super) fn flatten_message(m: &ChatMessage) -> (String, String) {
         ),
         // Assistant turn that called tools → re-render the calls so the model
         // sees its own prior invocations.
-        Role::Assistant if m.tool_calls.as_ref().map_or(false, |c| !c.is_empty()) => {
+        Role::Assistant if m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) => {
             let mut text = base_text;
             if let Some(calls) = &m.tool_calls {
                 for call in calls {

@@ -6,12 +6,23 @@ use crate::languages::language::Language;
 use crate::types::PerspectiveDiff;
 use anyhow::Error as AnyError;
 
+/// Whether a failed commit got no answer: the host's `httpFetch` (js_core/host.js) timed
+/// out or failed on the network. Such a failure says nothing about the diff, so it never
+/// parks one. A language passes the host's error on as text, so the text is all there is
+/// to read. Any other error counts as a refusal.
+pub(super) fn is_transport_failure(error: &AnyError) -> bool {
+    let text = format!("{error:#}");
+    text.split_once("httpFetch ")
+        .is_some_and(|(_, rest)| rest.contains(" timed out after ") || rest.contains(" failed: "))
+}
+
 impl PerspectiveInstance {
     /// Send queued row `id` to the language: the whole row when it fits the cap, else
     /// its first batch. `Ok(Some(rest))` is the part not sent yet, `Ok(None)` a row sent
     /// whole. `Err` is the language's failure (a diff that does not serialize fails as
     /// the language call would). Writes nothing: `checkpoint_pending_row` does.
     pub(super) async fn send_pending_row(
+        &self,
         link_language: &mut Language,
         id: u64,
         diff: &PerspectiveDiff,
@@ -21,8 +32,7 @@ impl PerspectiveInstance {
             None => (diff.clone(), None),
         };
         let links = batch.additions.len() + batch.removals.len();
-        link_language
-            .commit(batch)
+        self.commit_to_language(link_language, batch)
             .await
             .map_err(|e| e.context(format!("{} links of pending diff {}", links, id)))?;
         if let Some(rest) = &rest {

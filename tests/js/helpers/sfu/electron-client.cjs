@@ -6,8 +6,8 @@
  * Args (via env):
  *   EXECUTOR_HOST     — remote executor hostname
  *   EXECUTOR_PORT     — remote executor port
- *   USER_TOKEN        — JWT from user.login
- *   CONNECT_VERSION   — ad4m-connect version prefix for localStorage
+ *   USER_TOKEN        — session token of the tenant (user.loginWithKey)
+ *   CONNECT_VERSION   — version prefix of the token key in localStorage
  *   WE_REPO_PATH      — path to WE repo root
  *   OUTPUT_DIR        — screenshot output directory
  *   MACHINE_ID        — identifier for this machine

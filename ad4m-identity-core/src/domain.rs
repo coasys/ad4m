@@ -84,12 +84,6 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         scheme: Scheme::DomainField,
     },
     Domain {
-        name: "coasys:pause",
-        signs: "bot pause records",
-        owner: "device linking",
-        scheme: Scheme::DomainField,
-    },
-    Domain {
         name: "coasys:inbox",
         signs: "device inbox messages",
         owner: "device linking",
@@ -120,6 +114,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         scheme: Scheme::DomainField,
     },
     Domain {
+        name: "coasys:holder-fact",
+        signs: "a device's own word on whether it keeps the master key, in the private record",
+        owner: "device linking",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
         name: "coasys:session",
         signs: "key statements for a login on an executor, and the executor's sign-in to the hosting index",
         owner: "executor hosting",
@@ -137,12 +137,6 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         owner: "server link language",
         scheme: Scheme::DomainField,
     },
-    Domain {
-        name: "coasys:bot-grant",
-        signs: "a bot grant, signed by the owner's current master key",
-        owner: "executor hosting",
-        scheme: Scheme::DomainField,
-    },
 ];
 
 /// The labels: strings that enter a hash or a key derivation. No key signs
@@ -155,6 +149,7 @@ pub const LABELS: &[&str] = &[
     "coasys:pair-id:1",
     "coasys:pair-key:1",
     "coasys:match",
+    "coasys:code-step",
     "coasys:wrap:1",
     "coasys:auth:1",
     "coasys:record",
