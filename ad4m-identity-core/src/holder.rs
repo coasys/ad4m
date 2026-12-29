@@ -21,6 +21,7 @@
 //! | a signed store request (offer list, publish) | [`sign_store_request`] |
 //! | check the host's claim, the match code | [`check_claim`] |
 //! | the `add` that spends the claim | [`sign_add`] |
+//! | the same three for a bot | [`open_bot_offer`], [`check_bot_claim`], [`sign_bot_add`] |
 //! | a web login of the identity | [`sign_web_login`] |
 
 use std::fmt;
@@ -270,18 +271,52 @@ pub(crate) fn at_head(
     Ok((chain, signer, by))
 }
 
-/// A node offer opened: the signed offer to `POST` to the store, and the offer string (the text
-/// a host's `host.join` takes) which carries the secret.
-#[derive(Clone, Debug)]
+/// An offer opened: the signed offer to `POST` to the store, and the offer string (the text a
+/// host's `host.join` takes), which carries the secret.
+/// `Debug` prints neither text.
+#[derive(Clone)]
 pub struct Opened {
     pub signed_offer: SignedOffer,
     pub offer_string: String,
+    /// The offer string as a link, for a person to pass on. It carries the secret too.
+    pub offer_link: String,
+}
+
+impl fmt::Debug for Opened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Opened")
+            .field("signed_offer", &self.signed_offer)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Opens an offer of kind `node` for the identity whose log is `events`, valid from `now` for
 /// [`link::OFFER_TTL_S`], signed by the current master key at the log's head. The host's managed
 /// agent claims it with the secret in the offer string.
 pub fn open_offer<R: CryptoRng + RngCore>(
+    master: &MasterKey,
+    events: &[Value],
+    store_url: &str,
+    now: u64,
+    rng: &mut R,
+) -> Result<Opened, Failure> {
+    open_kind(OfferKind::Node, master, events, store_url, now, rng)
+}
+
+/// [`open_offer`] for a bot: the kind is `bot`, and the person gives the offer link
+/// ([`OfferString::link`]) to the bot, whose executor claims it.
+pub fn open_bot_offer<R: CryptoRng + RngCore>(
+    master: &MasterKey,
+    events: &[Value],
+    store_url: &str,
+    now: u64,
+    rng: &mut R,
+) -> Result<Opened, Failure> {
+    open_kind(OfferKind::Bot, master, events, store_url, now, rng)
+}
+
+fn open_kind<R: CryptoRng + RngCore>(
+    kind: OfferKind,
     master: &MasterKey,
     events: &[Value],
     store_url: &str,
@@ -296,7 +331,7 @@ pub fn open_offer<R: CryptoRng + RngCore>(
     let offer = Offer {
         scid: chain.id().clone(),
         offer_id: bs58::encode(id).into_string(),
-        kind: OfferKind::Node,
+        kind,
         commit: link::offer_commit(&s),
         expires: now + link::OFFER_TTL_S,
         device_key: None,
@@ -307,11 +342,11 @@ pub fn open_offer<R: CryptoRng + RngCore>(
         scid: offer.scid,
         offer_id: offer.offer_id,
         s: bs58::encode(&s[..]).into_string(),
-    }
-    .encode();
+    };
     Ok(Opened {
         signed_offer,
-        offer_string,
+        offer_link: offer_string.link(),
+        offer_string: offer_string.encode(),
     })
 }
 
@@ -374,12 +409,35 @@ fn for_a_host(offer: &Offer) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Refused unless `offer` is a bot's. The offer is the holder's own, signed with its kind, and
+/// [`add_claimed`] takes the key's mark from it: nothing in a claim makes a bot's key another kind.
+fn for_a_bot(offer: &Offer) -> Result<(), Failure> {
+    if offer.kind != OfferKind::Bot || offer.device_key.is_some() {
+        return Err(failure(
+            "link",
+            "NotABotOffer",
+            "this offer is not for a bot",
+        ));
+    }
+    Ok(())
+}
+
 /// Checks the claim `view` the store listed against the offer: the device's co-signature covers
 /// the claim as listed, and an offer bound to a key names that key. A node offer carries no `r`,
 /// so the match code covers the claim alone.
 pub fn check_claim(signed_offer: &SignedOffer, view: &ClaimView) -> Result<Checked, Failure> {
-    let offer = &signed_offer.offer;
-    for_a_host(offer)?;
+    for_a_host(&signed_offer.offer)?;
+    checked(&signed_offer.offer, view)
+}
+
+/// [`check_claim`] for the claim of a bot offer. The person adds the bot only when it shows the
+/// same match code.
+pub fn check_bot_claim(signed_offer: &SignedOffer, view: &ClaimView) -> Result<Checked, Failure> {
+    for_a_bot(&signed_offer.offer)?;
+    checked(&signed_offer.offer, view)
+}
+
+fn checked(offer: &Offer, view: &ClaimView) -> Result<Checked, Failure> {
     link::verify_claim_view(offer, view)?;
     Ok(Checked {
         match_code: link::match_code(&offer.scid, &offer.offer_id, &view.device_key, None),
@@ -391,20 +449,38 @@ pub fn check_claim(signed_offer: &SignedOffer, view: &ClaimView) -> Result<Check
 }
 
 /// The `add` event that spends the claim `view` of `signed_offer`, signed by the current master
-/// key at the head of `events`; the site publishes it. The claim is checked first
-/// ([`check_claim`]); the offer must be for this identity.
+/// key at the head of `events`; the site publishes it. The offer is checked first
+/// ([`link::verify_offer_signer`]: this identity's, signed as it stands by this master), then the
+/// claim ([`check_claim`]). Whether the offer ran out is the store's to say.
 pub fn sign_add(
     master: &MasterKey,
     events: &[Value],
     signed_offer: &SignedOffer,
     view: &ClaimView,
 ) -> Result<Event, Failure> {
+    sign_claimed(check_claim, master, events, signed_offer, view)
+}
+
+/// [`sign_add`] for a bot offer ([`check_bot_claim`]): the key joins the log with the bot mark.
+pub fn sign_bot_add(
+    master: &MasterKey,
+    events: &[Value],
+    signed_offer: &SignedOffer,
+    view: &ClaimView,
+) -> Result<Event, Failure> {
+    sign_claimed(check_bot_claim, master, events, signed_offer, view)
+}
+
+fn sign_claimed(
+    check: fn(&SignedOffer, &ClaimView) -> Result<Checked, Failure>,
+    master: &MasterKey,
+    events: &[Value],
+    signed_offer: &SignedOffer,
+    view: &ClaimView,
+) -> Result<Event, Failure> {
     let (chain, signer, _) = at_head(master, events)?;
-    if signed_offer.offer.scid != *chain.id() {
-        return Err(LinkError::WrongScid.into());
-    }
-    for_a_host(&signed_offer.offer)?;
-    link::verify_claim_view(&signed_offer.offer, view)?;
+    link::verify_offer_signer(signed_offer, &chain)?;
+    check(signed_offer, view)?;
     Ok(add_claimed(&chain, &signer, &signed_offer.offer, view)?)
 }
 

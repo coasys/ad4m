@@ -421,12 +421,13 @@ pub struct PickerDevice {
     pub address: String,
 }
 
-/// The devices of `record` that run an executor and have an address, in key id order.
-pub fn picker_devices(record: &PrivateRecord) -> Vec<PickerDevice> {
+/// The devices of `record` that run an executor and have an address, in key id order. A key that
+/// has the bot mark in `chain` is none, whatever its entry says.
+pub fn picker_devices(record: &PrivateRecord, chain: &KelChain) -> Vec<PickerDevice> {
     record
         .devices
         .iter()
-        .filter(|(_, d)| d.runs_executor)
+        .filter(|(id, d)| d.runs_executor && !chain.state().is_bot(id))
         .filter_map(|(id, d)| {
             Some(PickerDevice {
                 key_id: id.clone(),
