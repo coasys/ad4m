@@ -45,6 +45,11 @@ bootstrapStoreGateway: string,
  */
 identityServices?: string | null, 
 /**
+ * The base URL (no path) of the universe's relay-login service, when it has one: the TURN
+ * logins of vouched identities (`{relayLogin}/v1/login`).
+ */
+relayLogin?: string | null, 
+/**
  * The Unyt signers this universe's `unytJoin` accepts.
  */
 unytTrustedSigners: Array<string>, 

@@ -17,6 +17,7 @@ import { baseUrl, pollUntil, quitExecutor, startExecutor } from "../utils/utils"
 import { deregisterPorts, getFreePorts, registerPorts } from "./ports.js";
 import { buildIdentityTools, Holder, IdentityStore } from "./identity";
 import { VouchingService } from "./vouch";
+import { RelayLogin, type TurnRelay } from "./relayLogin";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = path.join(__dirname, "..", "tst-tmp");
@@ -28,12 +29,6 @@ const APP = {
     appDomain: "coasys.org",
     capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
 };
-
-/** The relay an identity store hands vouched identities: its URLs and coturn's `static-auth-secret`. */
-export interface TurnRelay {
-    urls: string[];
-    secret: string;
-}
 
 /** The executor that hosts the tenants: its admin client and its API port. */
 export interface TenantHost {
@@ -71,6 +66,9 @@ export class TenantFactory {
         readonly seedPath: string,
         private readonly ownsStore = true,
         private readonly vouching: VouchingService | null = null,
+        private readonly relayLogin: RelayLogin | null = null,
+        /** A seed that names the relay-login service: the one a host starts with to give its members a relay. */
+        readonly hostSeedPath: string | null = null,
     ) {}
 
     /**
@@ -82,14 +80,19 @@ export class TenantFactory {
         buildIdentityTools();
         const [port] = await getFreePorts(1);
         registerPorts([port]);
-        // A store with a relay admits identities by a vouching service of its own: only a tenant
-        // minted `vouched` gets the relay.
+        // With a relay, the store admits identities by a vouching service of its own and a
+        // relay-login service gives the vouched ones a relay: only a tenant minted `vouched` has a
+        // pass.
         const vouching = relay ? await VouchingService.start() : null;
-        const env = relay
-            ? { ...vouching!.storeEnv(), TURN_URLS: relay.urls.join(","), TURN_SECRET: relay.secret }
-            : {};
-        const store = await IdentityStore.start(path.join(TEST_DIR, `identity-store-${name}`), port, env);
-        return new TenantFactory(name, store, seedPath, true, vouching);
+        const store = await IdentityStore.start(
+            path.join(TEST_DIR, `identity-store-${name}`),
+            port,
+            vouching?.storeEnv() ?? {},
+        );
+        if (!relay) return new TenantFactory(name, store, seedPath, true, vouching);
+        const relayLogin = await RelayLogin.start(path.join(TEST_DIR, `relay-login-${name}`), store, relay);
+        const hostSeedPath = TenantFactory.writeSeed(name, { relayLogin: relayLogin.url }, "host");
+        return new TenantFactory(name, store, seedPath, true, vouching, relayLogin, hostSeedPath);
     }
 
     /** A factory over the identity-store `store` of the suite, which the suite stops itself. */
@@ -97,7 +100,8 @@ export class TenantFactory {
         return new TenantFactory(name, store, TenantFactory.writeSeed(name), false);
     }
 
-    private static writeSeed(name: string): string {
+    /** A copy of the test seed with `fields` set, in this suite's file `kind`. */
+    private static writeSeed(name: string, fields: Record<string, string> = {}, kind = "seed"): string {
         if (!fs.existsSync(TEST_DIR)) throw Error("run prepare-test-local before a suite that mints tenants");
         const seed = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "bootstrapSeed.json"), "utf8"));
         const agentLanguage = fs
@@ -106,7 +110,8 @@ export class TenantFactory {
         if (!agentLanguage) throw new Error("run prepare-test-local first: no centralized agent language");
         // The people's executors publish through the centralized agent language.
         seed.agentLanguage = agentLanguage;
-        const seedPath = path.join(TEST_DIR, `tenants-${name}-seed.json`);
+        Object.assign(seed, fields);
+        const seedPath = path.join(TEST_DIR, kind === "seed" ? `tenants-${name}-seed.json` : `tenants-${name}-${kind}-seed.json`);
         fs.writeFileSync(seedPath, JSON.stringify(seed));
         return seedPath;
     }
@@ -206,6 +211,7 @@ export class TenantFactory {
     /** Closes the tenants' clients and stops the identity-store when the factory started it. */
     async stop(): Promise<void> {
         for (const client of this.clients) client.close();
+        await this.relayLogin?.stop();
         await this.vouching?.stop();
         if (!this.ownsStore) return;
         await this.store.stop();

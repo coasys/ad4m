@@ -8,7 +8,8 @@ import { sfuScenario } from "../helpers/sfu/harness.js";
 import { f3OneWayNat, w5TurnFallback } from "../helpers/sfu/scenarios/index.js";
 
 const SECRET = "ad4m-test-turn-secret";
-const LIFETIME_S = 24 * 60 * 60;
+/** A pass lasts under an hour (`PASS_MAX_TTL_S` of `ad4m-identity-core`); a login ends with it. */
+const PASS_MAX_S = 60 * 60;
 
 /** The ICE servers `sfu.getConfig` hands `user` for the world's space. */
 async function iceServersOf(world: World, user: string) {
@@ -40,14 +41,15 @@ async function relayCandidates(iceServers: RTCIceServer[]): Promise<string[]> {
 
 /**
  * A caller whose UDP to the SFU is blocked gets in through a TURN relay, with
- * credentials the identity store mints from the relay's shared secret for a
- * vouched identity.
+ * credentials the relay-login service mints from the relay's shared secret for
+ * an identity with a membrane pass.
  *
- * A real coturn and a real identity-store (`TURN_URLS`, `TURN_SECRET`, a vouching
- * service of its own); the executor has no `sfu_ice_servers`. Needs Docker, and
- * the test languages prepared in local mode.
+ * A real coturn, the real relay-login Worker (`wrangler dev`, with `TURN_URLS` and
+ * `TURN_SECRET`), a real identity-store with a vouching service of its own, and a
+ * seed that names the Worker as its `relayLogin`; the executor has no
+ * `sfu_ice_servers`. Needs Docker, and the test languages prepared in local mode.
  */
-describe("SFU: calls through a TURN relay with credentials from the identity store", function () {
+describe("SFU: calls through a TURN relay with credentials from the relay-login service", function () {
   this.timeout(600_000);
   let coturn: Coturn;
   let world: World;
@@ -70,7 +72,7 @@ describe("SFU: calls through a TURN relay with credentials from the identity sto
     coturn?.stop();
   });
 
-  it("hands each vouched member a pair of their own, and never the secret", async () => {
+  it("hands each vouched member a pair of their own that ends with their pass, and never the secret", async () => {
     for (const name of ["ann", "ben"]) {
       const before = Math.floor(Date.now() / 1000);
       const servers = await iceServersOf(world, name);
@@ -82,7 +84,7 @@ describe("SFU: calls through a TURN relay with credentials from the identity sto
       expect(urls).to.deep.equal([coturn.url]);
       const expiry = Number(username.slice(0, username.indexOf(":")));
       expect(username.slice(username.indexOf(":") + 1)).to.equal(world.users[name].didScid);
-      expect(expiry).to.be.within(before + LIFETIME_S, after + LIFETIME_S);
+      expect(expiry).to.be.within(before + 1, after + PASS_MAX_S);
       expect(credential).to.equal(createHmac("sha1", SECRET).update(username).digest("base64"));
     }
   });
@@ -131,14 +133,14 @@ describe("SFU: calls through a TURN relay with credentials from the identity sto
 
   /**
    * W5 and F3 of the wind tunnel need a relay and a login for it (`TURN_URL`, `TURN_USERNAME`,
-   * `TURN_CREDENTIAL`): here the login is the one the identity store granted ann.
+   * `TURN_CREDENTIAL`): here the login is the one the relay-login service granted ann.
    */
   describe("the relay-only scenarios of the wind tunnel", function () {
     const names = ["TURN_URL", "TURN_USERNAME", "TURN_CREDENTIAL"] as const;
 
     before(async () => {
       const [granted] = (await iceServersOf(world, "ann")) as { urls: string[]; username: string; credential: string }[];
-      expect(granted, "the store's grant for ann").to.exist;
+      expect(granted, "the relay-login service's grant for ann").to.exist;
       process.env.TURN_URL = granted.urls[0];
       process.env.TURN_USERNAME = granted.username;
       process.env.TURN_CREDENTIAL = granted.credential;

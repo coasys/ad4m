@@ -36,24 +36,6 @@ pub(crate) fn take_identity_write(
     take(conn, &format!("identity:{scid}"), burst, refill, now)
 }
 
-/// Takes one `POST /v1/turn` of `scid` at `now` from its relay bucket, sized as the identity
-/// bucket, or refuses with the seconds until the next token.
-pub(crate) fn take_turn(
-    conn: &Connection,
-    settings: &Settings,
-    scid: &str,
-    now: u64,
-) -> Result<(), ApiError> {
-    let burst = u64::from(settings.identity_burst).max(1);
-    take(
-        conn,
-        &format!("turn:{scid}"),
-        burst,
-        settings.identity_refill_s.max(1),
-        now,
-    )
-}
-
 /// Takes one token of `bucket`, which holds `burst` and gains one per `refill` seconds.
 fn take(
     conn: &Connection,

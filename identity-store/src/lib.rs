@@ -37,7 +37,6 @@ pub mod request;
 pub mod request_box;
 pub mod routes;
 pub mod transfer;
-pub mod turn;
 pub mod vouch;
 
 pub use error::ApiError;
@@ -104,8 +103,7 @@ pub struct Settings {
     /// `VOUCH_REQUIRED`: a new log needs a vouching token (`403 vouch-required` without one; a
     /// proof of work does not replace it). Off: a proof of work (or none, with no brake) admits.
     pub vouch_required: bool,
-    /// `DENY_DIDS`: comma-separated `did:scid`s that get no membrane pass (`403 denied`) and no
-    /// relay login (`POST /v1/turn` gives them the empty list). The
+    /// `DENY_DIDS`: comma-separated `did:scid`s that get no membrane pass (`403 denied`). The
     /// only deny list of the infra membranes: a service holds none.
     pub deny_dids: Vec<String>,
     /// `MEMBRANE_AUD`: the store's own authority (`host` or `host:port` of its public URL, as a
@@ -114,11 +112,6 @@ pub struct Settings {
     /// cannot write records on its own. None (default): no membrane is asked, as for a
     /// self-hosted or test store.
     pub membrane_aud: Option<String>,
-    /// `TURN_URLS`: the relay URLs `POST /v1/turn` hands a vouched identity (`turn:`, `turns:`).
-    pub turn_urls: Vec<String>,
-    /// `TURN_SECRET`: coturn's `static-auth-secret`. None: the
-    /// route answers `404`. Never logged.
-    pub turn_secret: Option<vouch::Credential>,
 }
 
 impl Default for Settings {
@@ -137,8 +130,6 @@ impl Default for Settings {
             vouch_required: false,
             deny_dids: Vec::new(),
             membrane_aud: None,
-            turn_urls: Vec::new(),
-            turn_secret: None,
         }
     }
 }

@@ -56,6 +56,14 @@ pub struct BootstrapSeed {
         skip_serializing_if = "Option::is_none"
     )]
     pub identity_services: Option<String>,
+    /// The base URL (no path) of the universe's relay-login service: `{url}/v1/login` gives a
+    /// vouched identity a TURN login (`sfu::turn_grant`). None: the universe has no relay.
+    #[serde(
+        rename = "relayLogin",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub relay_login: Option<String>,
     #[serde(rename = "unytTrustedSigners")]
     pub unyt_trusted_signers: Vec<String>,
     /// Unyt transport URLs for a trusted signer that is not the MainNet signer (optional; only
@@ -297,6 +305,7 @@ pub fn universe_info() -> crate::types::UniverseDescriptor {
         link_server: public_url(&seed.link_server),
         bootstrap_store_gateway: public_url(&seed.bootstrap_store_gateway),
         identity_services: seed.identity_services.as_deref().map(public_url),
+        relay_login: seed.relay_login.as_deref().map(public_url),
         unyt_trusted_signers: seed.unyt_trusted_signers.clone(),
         unyt_bootstrap_url: seed.unyt_bootstrap_url.as_deref().map(public_url),
         unyt_relay_url: seed.unyt_relay_url.as_deref().map(public_url),
@@ -840,6 +849,52 @@ mod tests {
         *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = previous;
         assert_eq!(reported, services(selected_universe()));
         assert!(reported.is_some());
+    }
+
+    /// The development and staging seeds name their relay-login service (the TURN logins of
+    /// vouched identities), production and local name none, and `runtime.info` reports the seed's.
+    #[test]
+    fn the_seed_names_the_relay_login_and_the_descriptor_reports_it() {
+        let relay_login = |universe| {
+            let seed: BootstrapSeed = serde_json::from_str(embedded_seed(universe)).unwrap();
+            seed.relay_login
+        };
+        assert_eq!(
+            relay_login(Universe::Development).as_deref(),
+            Some("https://relay-dev.coasys.app")
+        );
+        assert_eq!(
+            relay_login(Universe::Staging).as_deref(),
+            Some("https://relay-staging.coasys.app")
+        );
+        assert_eq!(relay_login(Universe::Production), None);
+        assert_eq!(relay_login(Universe::Local), None);
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::mem::replace(
+            &mut *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap(),
+            None,
+        );
+        let reported = universe_info().relay_login;
+        *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = previous;
+        assert_eq!(reported, relay_login(selected_universe()));
+        // A seed's relay-login URL is public, so it is stripped like every other URL.
+        let mut seed: BootstrapSeed =
+            serde_json::from_str(embedded_seed(Universe::Development)).unwrap();
+        seed.relay_login = Some("https://user:SECRETPW@relay.seed/p?token=SECRETQ#SECRETF".into());
+        let previous_service = RUNTIME_INSTANCE.lock().unwrap().take();
+        *RUNTIME_INSTANCE.lock().unwrap() = Some(RuntimeService {
+            seed,
+            seed_hash: "sha256:test".into(),
+        });
+        let json = serde_json::to_string(&universe_info()).unwrap();
+        *RUNTIME_INSTANCE.lock().unwrap() = previous_service;
+        assert!(
+            json.contains("\"relayLogin\":\"https://relay.seed/p\""),
+            "{json}"
+        );
+        for secret in ["user", "SECRET", "token"] {
+            assert!(!json.contains(secret), "{secret} leaked: {json}");
+        }
     }
 
     /// `runtime.info` is open to anonymous callers: no URL it publishes may carry the user

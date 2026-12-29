@@ -898,7 +898,7 @@ pub struct RuntimeInfo {
     pub features: Vec<String>,
     /// The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
     /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
-    /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `unytBootstrapUrl`,
+    /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `relayLogin`, `unytBootstrapUrl`,
     /// `unytRelayUrl`, `unytAuthUrl`.
     pub universe: UniverseDescriptor,
 }
@@ -930,6 +930,10 @@ pub struct UniverseDescriptor {
     /// check a new identity needs (`{identityServices}/api/vouch`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_services: Option<String>,
+    /// The base URL (no path) of the universe's relay-login service, when it has one: the TURN
+    /// logins of vouched identities (`{relayLogin}/v1/login`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_login: Option<String>,
     /// The Unyt signers this universe's `unytJoin` accepts.
     pub unyt_trusted_signers: Vec<String>,
     /// The seed's Unyt bootstrap URL for a non-MainNet signer, when the universe sets one.

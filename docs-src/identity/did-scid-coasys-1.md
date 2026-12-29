@@ -1618,7 +1618,7 @@ current master key:
 ## 18. The membrane: writes to the services of a universe
 
 The services of a universe that take a write from anyone (the bootstrap store gateway and the
-link server, for room creation and auto-admit join, and the identity store, for the agent record of a `did:key`) take it only from a vouched identity. They
+link server, for room creation and auto-admit join, and the identity store, for the agent record of a `did:key`) take it only from a vouched identity. The relay-login service (`POST /v1/login`) gives a TURN login only to one; the login ends with the pass. They
 ask the identity store nothing: the check is two Ed25519 verifications.
 
 **The pass.** `POST /v1/pass` at the identity store, a store request (section 17) signed by a
@@ -1631,7 +1631,7 @@ refuses with `403`: `sign-in-key` (a sign-in key only proves that the person is 
 vouching note that verifies under a key the store trusts, section 14); `409 forked` for a frozen
 log. A bot key of a vouched identity gets a pass. The store keeps no list of the passes it made.
 So a pass works until it ends: an identity that goes into `DENY_DIDS`, or loses its vouching
-note, still passes the gateway and the link server with a pass it holds, for at most the 3300
+note, still passes the gateway and the link server, and gets a relay login, with a pass it holds, for at most the 3300
 seconds of that pass. The executor keeps using a held pass while the store does not answer, so
 this is the revocation time with the store away too.
 
@@ -1643,7 +1643,7 @@ is the proof value of the device key named by `pass.key` over `req` in domain
 `coasys:membrane-request`. A service behind a reverse proxy takes `aud` from the `Host` header
 of the request, so the proxy passes `Host` on; the identity store takes it from its `MEMBRANE_AUD` setting and asks for a header only when that is set.
 
-**The check** (`ad4m_identity_core::verify_header`; the Worker of the gateway runs it as WASM,
+**The check** (`ad4m_identity_core::verify_header`; the Workers of the gateway and of the relay-login service run it as WASM,
 the link server as a TypeScript port that the same vectors pin): the header parses; the pass
 names a `did:scid:coasys:1`; neither the pass nor the request has expired or lives too long;
 `aud`, `method`, `path` and `bodyHash` are those of the request; one of the service's store keys

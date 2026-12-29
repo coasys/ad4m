@@ -4,8 +4,8 @@ The shared store of `did:scid:coasys:1` key logs with the offers and claims of d
 the device inbox, the private details record and the request box.
 One Rust binary, one SQLite file. Executors reach it through the agent language
 (`bootstrap-languages/centralized-agent-language`), so a deployment can swap the store behind
-the language; the auth domain calls it directly. An executor speaks HTTP to the store in two
-places only: the health probe and `POST /v1/turn` (the relay login of `sfu.getConfig`).
+the language; the auth domain calls it directly. An executor speaks HTTP to the store in one
+place only: the health probe. The relay login of `sfu.getConfig` is another service (`relay-login/`).
 
 It replays every event with the identity core before it stores it, so it can withhold an
 event but never forge one, and every client checks the events' signatures again. It signs
@@ -31,7 +31,6 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `src/request_box.rs` | the request box: post, list, delete |
 | `src/limits.rs` | the identity bucket and, inside it, one bucket per writing key (`take_identity_write`) |
 | `src/agents.rs` | agent records under a `did:key` (with `MEMBRANE_AUD`, under a membrane) or a `did:scid`; the store checks the record signature and never reads `profile` (the agent language writes a `did:key` agent's signed AD4M expression there) |
-| `src/turn.rs` | `POST /v1/turn`: the relay entries (`ad4m_identity_core::turn`) for a vouched identity, signed by a device key; an empty list for an identity without a note that verifies |
 | `src/head.rs` | `StoreKey` (key file, `keygen`), `sign_head` (the core's `HeadStatement`; executors verify it with the same type) |
 | `src/routes.rs` | the axum router, body limit, CORS, waits, the feed (token compared in constant time) |
 | `src/error.rs` | `ApiError`: every refusal as a status and a JSON body with an `error` name |
@@ -82,7 +81,6 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `POST /requests/{scid}` `{body, expires}` signed by a device key | `201 {id}` · `400 malformed`/`expires`/`canonical` (the body not sent as its JCS) · `403 signer` · `429 identity` (16 open, 4 per posting key, or the bucket) |
 | `GET /requests/{scid}?since=` signed (device key or master) | `200 [DeviceRequest]` oldest first |
 | `DELETE /requests/{scid}/{id}` by the poster or the master | `204` · `403 signer` · `404` |
-| `POST /turn` signed by a device key (empty body) | `200 TurnGrant {iceServers, expiresAt}`: one entry with `TURN_URLS` and a login for the identity's DID, valid 24 h, when the identity has a vouching note that verifies under a key the store trusts (a vouch does not lapse: the note's `time` is not checked, and a note stops counting only when its voucher key leaves `VOUCH_KEYS`) and `DENY_DIDS` does not list it; else an empty `iceServers` that holds 15 min · `403 signer`/`store` (also a bot, sign-in or master key) · `404` (no `TURN_SECRET` or no `TURN_URLS`) · `429 identity` (the identity bucket `turn:{scid}`) |
 | `GET /feed?after=` `Authorization: Bearer <FEED_TOKEN>` | `200 {items, next}` · `401` |
 | `GET /health` | `200 {ok, version, protocol}` (`protocol` is `ad4m_ldk::identity::STORE_PROTOCOL`; an executor calls a store without it, or with a lower number, out of date) |
 
@@ -506,8 +504,7 @@ tests name them by these names.
   days; the poster or the current master deletes. The stored `signed` is the post's own signed
   request, so a reader checks the poster without trusting the store.
 - **The identity bucket** (`limits.rs`, `IDENTITY_BURST` and `IDENTITY_REFILL_S`): offer opens,
-  inbox writes, record writes, request posts and TURN requests (own bucket `turn:{scid}`,
-  same size) take one token, last, inside their
+  inbox writes, record writes and request posts take one token, last, inside their
   transaction, so a refused write costs nothing. Reads and waits never count. Inside the
   identity's bucket each writing key (the request's signer) has its own: 6/10 of the burst (at
   least 1; 6 by default), refilled at half the rate (one per 120 s), so one key cannot drain the
@@ -535,13 +532,11 @@ tests name them by these names.
 | `VOUCH_KEYS` | none | comma-separated multikeys a note must verify under; without it the store fetches the service key from `GET /api/vouch/key`, keeps it, and refetches once when a note does not verify |
 | `VOUCH_REQUIRED` | `false` | `true` makes a vouching token necessary for a new log (`403 vouch-required`); needs `IDENTITY_SERVICES`, else `serve` refuses to start |
 | `MEMBRANE_AUD` | none | the store's own authority as the seed's identity store URL gives it (`host` or `host:port`). Set: `PUT /v1/agents/{did}` of a `did:key` needs a membrane (a pass of this store's key, a request signature for this `aud`; the pass's identity may differ from the record's, and must not be in `DENY_DIDS`); a `did:scid` record needs none. Unset: no membrane is asked (self-hosted, tests). Set but blank (spaces or tabs only): the store does not start. **Required for a Coasys store: `deploy/services/deploy.sh` refuses an env file without it, or with an empty or blank value** |
-| `DENY_DIDS` | none | comma-separated `did:scid` DIDs that get no membrane pass (`403 denied`) and no relay login (an empty `POST /v1/turn` list); the one deny list of the universe, the services keep none |
+| `DENY_DIDS` | none | comma-separated `did:scid` DIDs that get no membrane pass (`403 denied`); the one deny list of the universe, the services keep none |
 | `CORS_ORIGINS` | none | comma-separated browser origins, or `*` for any (all routes but the public host profile's, which allow any origin) |
 | `FEED_TOKEN` | none | the mirror token; without one the feed answers `401` |
 | `IDENTITY_BURST` | `10` | writes per identity at once (the identity bucket), 0 counts as 1; each writing key gets 6/10 of it, at least 1 |
 | `IDENTITY_REFILL_S` | `60` | seconds per write the identity bucket refills, 0 counts as 1; a key's bucket takes twice as long |
-| `TURN_URLS` | none | comma-separated URLs of the network's TURN relay (`turn:` and `turns:`); `POST /v1/turn` answers `404` without them |
-| `TURN_SECRET` | none | the relay's shared secret (coturn `static-auth-secret`); never logged, never answered; `POST /v1/turn` answers `404` without it. To stop every relay login at once, change it on the relay and the store together: the relay then refuses each pair minted before, those that executors keep in their cache too |
 | `HELD_LOG_BYTES` | `268435456` (256 MiB) | the most heap the logs held folded in memory take together (`held::held_bytes_of`); at least twice `LOG_FOLD_BYTES`, else `serve` refuses to start |
 | `LOG_FOLD_BYTES` | `16777216` (16 MiB) | the per-log budget: the most heap one log's fold may take without the records of revoked keys, and half the most its whole fold may take; an append past either is `400 log-too-large`, unless all its events are `rotate`s |
 

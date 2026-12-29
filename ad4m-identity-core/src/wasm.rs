@@ -29,6 +29,9 @@
 //! verifyMembrane(header: string, aud: string, method: string, path: string, body: Uint8Array,
 //!                nowSeconds: number, storeKeys: string[]): { did: string, key: string, exp: number };
 //!                // the X-Coasys-Membrane check of a service; throws { code: "membrane-required", reason, detail }
+//! turnCredential(secret: string, member: string, expirySeconds: number):
+//!                { username: string, credential: string };
+//!                // the coturn REST login (`use-auth-secret`) of `member` that ends at `expirySeconds`
 //! checkClaim(signedOffer: object, claimView: object):
 //!   { matchCode: string, deviceKey: string, encKey: string, canKeepMaster: boolean, hint?: string };
 //! signAdd(master, events: object[], signedOffer: object, claimView: object): object;  // the `add` event
@@ -417,6 +420,21 @@ pub fn verify_membrane(
         }))
     })?;
     json_of(&pass)
+}
+
+/// Mints the TURN REST API login of `member` that ends at `expirySeconds`
+/// (`crate::turn::turn_credential`): `{ username, credential }`. The relay-login service calls it
+/// with its `TURN_SECRET`.
+#[wasm_bindgen(js_name = turnCredential)]
+pub fn turn_credential(
+    secret: &str,
+    member: &str,
+    expiry_seconds: f64,
+) -> Result<JsValue, JsValue> {
+    let expiry =
+        seq_of(expiry_seconds).ok_or_else(|| malformed("expiry must be a safe integer"))?;
+    let (username, credential) = crate::turn::turn_credential(secret.as_bytes(), member, expiry);
+    json_of(&json!({ "username": username, "credential": credential }))
 }
 
 /// Checks the claim the store listed (`claimView`) against `signedOffer`; throws when the

@@ -140,6 +140,23 @@ test("identityServices is each deployed universe's own https base URL, the loopb
   assert.throws(() => buildSeed('development', { ...dev, identityServices: 'https://dev.coasys.id/api' }, languages), /identityServices has a path/)
 })
 
+test("relayLogin is the https base URL of the development and staging relay login, and production and local have none", () => {
+  assert.deepStrictEqual(
+    ['development', 'staging', 'production', 'local'].map((n) => committed[n].relayLogin),
+    ['https://relay-dev.coasys.app', 'https://relay-staging.coasys.app', undefined, undefined],
+  )
+  const dev = manifest.universes.development
+  const languages = languagesOf('development')
+  assert.strictEqual(buildSeed('development', dev, languages).relayLogin, 'https://relay-dev.coasys.app')
+  assert.ok(!('relayLogin' in buildSeed('development', { ...dev, relayLogin: undefined }, languages)))
+  assert.throws(() => buildSeed('development', { ...dev, relayLogin: 'http://relay-dev.coasys.app' }, languages), /relayLogin is not https/)
+  assert.throws(() => buildSeed('development', { ...dev, relayLogin: 'relay-dev.coasys.app' }, languages), /relayLogin is not a URL/)
+  assert.throws(() => buildSeed('development', { ...dev, relayLogin: 'https://relay-dev.coasys.app/v1' }, languages), /relayLogin has a path/)
+  const local = manifest.universes.local
+  assert.strictEqual(buildSeed('local', { ...local, relayLogin: 'http://127.0.0.1:8788' }, languagesOf('local')).relayLogin, 'http://127.0.0.1:8788')
+  assert.throws(() => buildSeed('local', { ...local, relayLogin: 'http://relay.example' }, languagesOf('local')), /local.relayLogin is not a loopback URL/)
+})
+
 test('build writes one universe into a folder and --check reports what differs', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'universe-seeds-'))
   const staging = languagesOf('staging')

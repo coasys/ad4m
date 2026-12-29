@@ -104,6 +104,7 @@ export function createContext(options = {}) {
       mail: port('mail', 8025),
       'captcha-page': port('captcha-page', universe['identity-services'].port + 1),
       'services-worker': ports['services-worker'],
+      'relay-login': ports['relay-login'],
     },
     running: {},
   };
@@ -542,29 +543,46 @@ export async function startLinkServer(ctx) {
 
 /** The bootstrap store gateway (`bootstrap-store-gateway/`) under `wrangler dev --local`, its R2 bucket in the state folder. */
 export async function startGateway(ctx) {
-  const dir = dirOf(ctx, 'gateway');
-  // Its own wrangler (a devDependency of the package), so the gateway runs without the identity services checkout.
-  const gatewayPackage = path.join(ctx.root, 'bootstrap-store-gateway');
-  ensureInstalled(ctx, gatewayPackage, path.join('node_modules', '.bin', 'wrangler'), 'bootstrap-store-gateway');
-  const wrangler = path.join(gatewayPackage, 'node_modules', '.bin', 'wrangler');
-  const port = ctx.ports.gateway;
+  // `GET /?key=<key>` answers 200 with the object's URL for any valid key, stored or not.
+  return startWorker(ctx, { name: 'gateway', packageName: 'bootstrap-store-gateway', port: ctx.ports.gateway, vars: {}, health: '/?key=local-universe-probe', persist: true });
+}
+
+/**
+ * The relay-login service (`relay-login/`) under `wrangler dev --local`, for a test: the local universe has no
+ * relay (its seed names none). `vars` are the Worker's settings (`TURN_URLS`, `TURN_SECRET`) besides the store key.
+ * Its port is `ctx.ports['relay-login']`.
+ */
+export async function startRelayLogin(ctx, vars) {
+  // It answers no GET: it is up when its port takes connections.
+  return startWorker(ctx, { name: 'relay-login', packageName: 'relay-login', port: ctx.ports['relay-login'], vars, health: '', persist: false });
+}
+
+/** A Worker of this repository under `wrangler dev --local`; it takes the universe's identity store key. `health` is a GET path that answers 2xx; empty means the port taking connections. */
+async function startWorker(ctx, { name, packageName, port, vars, health, persist }) {
+  const dir = dirOf(ctx, name);
+  // Its own wrangler (a devDependency of the package), so the Worker runs without the identity services checkout.
+  const workerPackage = path.join(ctx.root, packageName);
+  ensureInstalled(ctx, workerPackage, path.join('node_modules', '.bin', 'wrangler'), packageName);
+  const wrangler = path.join(workerPackage, 'node_modules', '.bin', 'wrangler');
   // The worker checks the membrane with the WASM build of `ad4m-identity-core`.
   if (!existsSync(path.join(ctx.root, 'identity-wasm', 'pkg', 'identity_bg.wasm'))) {
-    runStep(ctx, 'gateway: pnpm build @coasys/identity-wasm', 'pnpm', ['--filter', '@coasys/identity-wasm', 'build'], { cwd: ctx.root, logFile: logOf(ctx, 'build-identity-wasm') });
+    runStep(ctx, `${name}: pnpm build @coasys/identity-wasm`, 'pnpm', ['--filter', '@coasys/identity-wasm', 'build'], { cwd: ctx.root, logFile: logOf(ctx, 'build-identity-wasm') });
   }
+  const settings = { STORE_KEYS: ctx.running.store.key, ...vars };
   const attempt = (compatibilityDate) => {
     const started = spawnService({
       command: wrangler,
       args: [
-        'dev', '--config', path.join(ctx.root, 'bootstrap-store-gateway', 'wrangler.toml'), '--local', '--ip', '127.0.0.1', '--port', String(port),
-        '--persist-to', path.join(dir, 'state'), '--var', `STORE_KEYS:${ctx.running.store.key}`, ...(compatibilityDate ? ['--compatibility-date', compatibilityDate] : []),
+        'dev', '--config', path.join(workerPackage, 'wrangler.toml'), '--local', '--ip', '127.0.0.1', '--port', String(port),
+        ...(persist ? ['--persist-to', path.join(dir, 'state')] : []),
+        ...Object.entries(settings).flatMap(([key, value]) => ['--var', `${key}:${value}`]),
+        ...(compatibilityDate ? ['--compatibility-date', compatibilityDate] : []),
       ],
       cwd: dir,
       env: { WRANGLER_SEND_METRICS: 'false', CI: 'true' },
-      log: logOf(ctx, 'gateway'),
+      log: logOf(ctx, name),
     });
-    // `GET /?key=<key>` answers 200 with the object's URL for any valid key, stored or not.
-    return launch(ctx, 'gateway', { port, started, health: `${url(port)}/?key=local-universe-probe`, timeout: 120_000 });
+    return launch(ctx, name, { port, started, health: `${url(port)}${health}`, tcp: health === '', timeout: 120_000 });
   };
   try {
     return await attempt();
@@ -572,7 +590,7 @@ export async function startGateway(ctx) {
     // The wrangler may bundle a workerd that is older than the date in wrangler.toml; run at the newest date it knows.
     const newestDate = /newest date supported by this server binary is \\?"(\d{4}-\d\d-\d\d)/.exec(String(error.message))?.[1];
     if (!newestDate) throw error;
-    ctx.log(`  gateway: this wrangler supports compatibility dates up to ${newestDate}; starting with that date.`);
+    ctx.log(`  ${name}: this wrangler supports compatibility dates up to ${newestDate}; starting with that date.`);
     return attempt(newestDate);
   }
 }

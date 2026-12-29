@@ -162,6 +162,9 @@ pub struct UniverseDescriptor {
     /// The base URL (no path) of the universe's identity services, when it has them.
     #[serde(default)]
     pub identity_services: Option<String>,
+    /// The base URL (no path) of the universe's relay-login service, when it has one.
+    #[serde(default)]
+    pub relay_login: Option<String>,
     pub unyt_trusted_signers: Vec<String>,
     #[serde(default)]
     pub unyt_bootstrap_url: Option<String>,

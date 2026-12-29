@@ -227,7 +227,7 @@ refuses a pipeline with a parameter that no longer exists.
 Each job has its own serial group, except `llm-e2e` and `coasys-spaces`, which
 share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),
-`integration-tests-sfu-turn` (coturn in Docker and the identity store's relay logins: `sfu-turn.test.ts`, which also runs the wind tunnel's W5 and F3; the runner needs Docker),
+`integration-tests-sfu-turn` (coturn in Docker and the relay-login service's relay logins: `sfu-turn.test.ts`, which also runs the wind tunnel's W5 and F3; the runner needs Docker),
 `integration-tests-sfu-capacity` (executor CPU for 3, 8 and 16 participants,
 recorded in the perf history),
 `coasys-spaces`, `feed-scale`, `agent-scale`

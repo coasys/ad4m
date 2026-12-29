@@ -18,7 +18,8 @@ import { fileURLToPath } from "node:url";
 import { Ad4mClient, Perspective, type SfuMode } from "@coasys/ad4m";
 import { baseUrl, gracefulShutdown, pollUntil, spawnExecutor, startExecutor } from "../../../utils/utils.js";
 import { deregisterPorts, getFreePorts, registerPorts } from "../../ports.js";
-import { TenantFactory, type TurnRelay } from "../../tenants.js";
+import { TenantFactory } from "../../tenants.js";
+import type { TurnRelay } from "../../relayLogin.js";
 
 const TESTS_JS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const REPO_ROOT = path.resolve(TESTS_JS, "..", "..");
@@ -39,9 +40,10 @@ export interface WorldSpec {
     call?: { mode: SfuMode; maxMeshParticipants?: number };
   }[];
   /**
-   * The relay the world's identity store grants: its `TURN_URLS` and `TURN_SECRET`, with a
-   * vouching service of its own. A user with `vouched` is minted with a vouching note, so the
-   * executor takes a relay login for it from the store.
+   * The relay of the world's relay-login service (its `TURN_URLS` and `TURN_SECRET`); the
+   * world's identity store admits by a vouching service of its own and the executor's seed names
+   * the relay-login service. A user with `vouched` is minted with a vouching note, so the
+   * executor takes a relay login for it from the service.
    */
   relay?: TurnRelay;
   /** Added to the executor's environment: `AD4M_<FLAG>` settings. */
@@ -130,7 +132,7 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
 
   try {
     executor = await startExecutor(
-      path.join(TST_TMP, "agents", spec.id), BOOTSTRAP_SEED, port, hcAdmin, hcApp,
+      path.join(TST_TMP, "agents", spec.id), tenants?.hostSeedPath ?? BOOTSTRAP_SEED, port, hcAdmin, hcApp,
       // Multi-user mode needs an admin credential.
       false, `${spec.id}-admin`, undefined, undefined, undefined, false, undefined, undefined,
       false, // runHolochain

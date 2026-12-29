@@ -25,6 +25,7 @@ Agents in different universes do not share an identity store, a hosting index, U
 | `holochainBootstrap`, `holochainRelay` | Holochain bootstrap and relay servers |
 | `hostingIndex` | the hosting index the CLI and executor use by default |
 | `identityServices` | optional: the base URL (no path) of the identity services, whose vouching service (`/api/vouch`) checks an email address before a new identity. https, except `local`: `http://127.0.0.1:8082`, the identity site that `pnpm local up` starts |
+| `relayLogin` | optional: the base URL (no path) of the relay-login service (`relay-login/`), which gives a vouched identity a login for the TURN relay when the executor has no `sfu_ice_servers`. https; `local` has none |
 | `linkServer` | the link server |
 | `bootstrapStoreGateway` | the gateway that serves the bootstrap store (language bundles); source and deploy steps: `bootstrap-store-gateway/` |
 | `unytTrustedSigners` | the Unyt signers the executor trusts |
@@ -114,7 +115,7 @@ The production seal requires `PRODUCTION_IDENTITY_STORE_URL` and `PRODUCTION_IDE
 
 ## Runtime descriptor and seed hash
 
-`runtime.info` includes a required `universe` descriptor (it describes the selected universe): the universe name, `seedHash`, the Holochain bootstrap and relay URLs, the hosting index, the identity store, the link server, the bootstrap-store gateway, the trusted Unyt signers and, when the seed sets them, `identityServices`, `unytBootstrapUrl`, `unytRelayUrl` and `unytAuthUrl`. Effective Holochain configuration overrides are shown in the descriptor. The hash identifies the seed, not the process configuration.
+`runtime.info` includes a required `universe` descriptor (it describes the selected universe): the universe name, `seedHash`, the Holochain bootstrap and relay URLs, the hosting index, the identity store, the link server, the bootstrap-store gateway, the trusted Unyt signers and, when the seed sets them, `identityServices`, `relayLogin`, `unytBootstrapUrl`, `unytRelayUrl` and `unytAuthUrl`. Effective Holochain configuration overrides are shown in the descriptor. The hash identifies the seed, not the process configuration.
 
 `seedHash` uses canonicalization **v1**:
 

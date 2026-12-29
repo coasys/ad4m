@@ -712,7 +712,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             return failed_start(e);
         }
         if let Some(warning) = crate::sfu::turn_grant::relay_secret_warning(
-            settings.store_url.as_deref(),
+            crate::runtime_service::active_seed().relay_login.as_deref(),
             config.sfu_ice_servers.as_deref().unwrap_or_default(),
         ) {
             log::warn!("{warning}");

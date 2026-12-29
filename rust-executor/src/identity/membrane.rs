@@ -1,8 +1,8 @@
 //! The membrane header of a language's write to the universe's own services.
 //!
 //! A language's write that a service of the active seed takes only with a membrane
-//! ([`service_in`]: every write to the gateway and the link server, and a `did:key` agent record
-//! at the identity store) carries `X-Coasys-Membrane` (`ad4m_identity_core::membrane`): a pass
+//! ([`service_in`]: every write to the gateway, the link server and the relay-login service, and a
+//! `did:key` agent record at the identity store) carries `X-Coasys-Membrane` (`ad4m_identity_core::membrane`): a pass
 //! that the identity store signed for a vouched identity, and a request signature by the device
 //! key the pass names. Every other write goes out as it is, so a person who is not vouched yet
 //! can still attach a vouching note or revoke a device. A language does not
@@ -144,11 +144,14 @@ enum Service {
     LinkServer,
     /// The identity store: a `did:key` agent record needs one.
     IdentityStore,
+    /// The relay-login service: its one write, `POST /v1/login`, needs one, and a refusal is
+    /// the answer (no relay login without a pass).
+    RelayLogin,
 }
 
 /// The service of `seed` that takes a write of `method` to `url` only with a membrane, if any.
-/// Only the writes a service may take only with a membrane carry one: every write to the gateway
-/// and the link server, and at the identity store the agent record of a `did:key`
+/// Only the writes a service may take only with a membrane carry one: every write to the gateway,
+/// the link server and the relay-login service (`POST /v1/login`), and at the identity store the agent record of a `did:key`
 /// (`PUT /v1/agents/did:key:…`), its one write without a signed request of its own. Every other
 /// store write (a vouching note, a device revocation, an offer) carries its own signed request,
 /// so a person who is not vouched yet can make it; the identity services' vouch routes are for
@@ -164,6 +167,13 @@ fn service_in(
     }
     if names(&seed.link_server, url) {
         return Some(Service::LinkServer);
+    }
+    if seed
+        .relay_login
+        .as_deref()
+        .is_some_and(|relay| names(relay, url))
+    {
+        return Some(Service::RelayLogin);
     }
     (names(&seed.identity_store.url, url)
         && method.eq_ignore_ascii_case("PUT")
@@ -190,12 +200,14 @@ fn service_of(method: &str, url: &url::Url) -> Option<Service> {
 
 /// What a write to `service` does when the identity store gives no pass, for `reason`. The link
 /// server lets a member in without a pass and asks for one only of a newcomer, so the write goes
-/// out bare and the server decides; the gateway and the agent record never take a write without
-/// one, so it stays in.
+/// out bare and the server decides; the gateway, the agent record and the relay login never take a
+/// write without one, so it stays in.
 fn without_pass(service: Service, reason: String) -> Membrane {
     match service {
         Service::LinkServer => Membrane::Bare(reason),
-        Service::Gateway | Service::IdentityStore => Membrane::Refused(reason),
+        Service::Gateway | Service::IdentityStore | Service::RelayLogin => {
+            Membrane::Refused(reason)
+        }
     }
 }
 
@@ -647,6 +659,7 @@ mod tests {
         seed.identity_store.url = "https://ids.example".into();
         seed.hosting_index = "https://hosting.example".into();
         seed.identity_services = Some("https://services.example".into());
+        seed.relay_login = Some("https://relay.example".into());
         seed
     }
 
@@ -707,6 +720,24 @@ mod tests {
     }
 
     #[test]
+    fn a_write_to_the_relay_login_needs_a_pass_and_a_seed_without_one_has_no_such_service() {
+        let seed = seed_with_store();
+        let of = |seed: &crate::runtime_service::BootstrapSeed, url: &str| {
+            service_in(seed, "POST", &url::Url::parse(url).unwrap())
+        };
+        assert_eq!(
+            of(&seed, "https://relay.example/v1/login"),
+            Some(Service::RelayLogin)
+        );
+        // Another host or port is another service.
+        assert_eq!(of(&seed, "https://relay.example:8443/v1/login"), None);
+        assert_eq!(of(&seed, "https://relay-other.example/v1/login"), None);
+        let mut without = seed;
+        without.relay_login = None;
+        assert_eq!(of(&without, "https://relay.example/v1/login"), None);
+    }
+
+    #[test]
     fn a_cleartext_url_for_an_https_service_is_no_service() {
         // The header would travel in the clear to whoever answers port 80.
         let seed = seed_with_store();
@@ -714,6 +745,7 @@ mod tests {
             |method: &str, url: &str| service_in(&seed, method, &url::Url::parse(url).unwrap());
         assert_eq!(of("POST", "http://gw.example/object/k"), None);
         assert_eq!(of("POST", "http://link.example/rooms/r/auth"), None);
+        assert_eq!(of("POST", "http://relay.example/v1/login"), None);
         assert_eq!(
             of("PUT", "http://ids.example/v1/agents/did:key:z6Mkabc"),
             None
@@ -733,8 +765,12 @@ mod tests {
     }
 
     #[test]
-    fn a_gateway_or_agent_record_write_without_a_pass_does_not_go_out() {
-        for service in [Service::Gateway, Service::IdentityStore] {
+    fn a_gateway_agent_record_or_relay_login_write_without_a_pass_does_not_go_out() {
+        for service in [
+            Service::Gateway,
+            Service::IdentityStore,
+            Service::RelayLogin,
+        ] {
             assert_eq!(
                 without_pass(service, "not-vouched".into()),
                 Membrane::Refused("not-vouched".into())

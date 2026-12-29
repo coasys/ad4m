@@ -49,15 +49,14 @@ export function buildIdentityTools() {
 
 /**
  * A running identity-store. `restart` keeps its port, key and database file. `env` adds store
- * settings: `TURN_URLS` and `TURN_SECRET` for the relay route, and the vouching settings
- * (`VouchingService.storeEnv`) for admission.
+ * settings, such as the vouching settings (`VouchingService.storeEnv`) for admission.
  */
 export class IdentityStore {
     url = "";
     key = "";
     private process: ChildProcess | null = null;
 
-    /** `env` adds settings of the store (`VOUCH_KEYS`, `DENY_DIDS`, `TURN_URLS`, ...) to the test defaults. */
+    /** `env` adds settings of the store (`VOUCH_KEYS`, `DENY_DIDS`, ...) to the test defaults. */
     constructor(readonly dir: string, readonly port: number, readonly env: Record<string, string> = {}) {}
 
     get dbPath(): string {

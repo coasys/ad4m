@@ -6,11 +6,11 @@
 //! secret cannot reach a caller through the wire type.
 //!
 //! The minting rule is `ad4m_identity_core::turn::turn_credential`, the one the
-//! identity store uses too.
+//! relay-login service uses too.
 
 use super::types::IceServer;
 use crate::secret::Secret;
-use ad4m_identity_core::turn::turn_credential;
+use ad4m_identity_core::turn::{expiry_after_lifetime, turn_credential};
 use serde::{Deserialize, Serialize, Serializer};
 use std::time::SystemTime;
 
@@ -67,8 +67,11 @@ impl IceServerSetting {
     pub fn for_member(&self, member: &str, now: SystemTime) -> IceServer {
         let (username, credential) = match &self.secret {
             Some(secret) => {
-                let (username, credential, _) =
-                    turn_credential(secret.expose().as_bytes(), member, now);
+                let (username, credential) = turn_credential(
+                    secret.expose().as_bytes(),
+                    member,
+                    expiry_after_lifetime(now),
+                );
                 (Some(username), Some(credential))
             }
             None => (self.username.clone(), self.credential.clone()),

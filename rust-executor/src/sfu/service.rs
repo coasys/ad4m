@@ -288,7 +288,7 @@ pub struct SfuService {
     cascade_peer_dids: Vec<String>,
     /// The ICE servers (STUN and TURN) this executor gives its callers.
     ice_servers: Vec<IceServerSetting>,
-    /// The relay grants of the identity store, used when `ice_servers` is empty.
+    /// The relay logins of the relay-login service, used when `ice_servers` is empty.
     turn_grants: TurnGrants,
     /// Serialises [`Self::publish_roster`]: a roster read before another
     /// join must not be published after that join's roster. Held across
@@ -2225,8 +2225,8 @@ impl SfuService {
     /// this executor. The ICE servers are the executor's own
     /// (`sfu_ice_servers`, with TURN credentials of `member`'s own where an
     /// entry has a shared secret) when the config sets any. Otherwise they are
-    /// the relay entries the identity store grants `agent`'s identity, and none
-    /// when it grants none or cannot be reached.
+    /// the relay entries the relay-login service of the seed grants `agent`, and
+    /// none when it grants none, the seed names none, or it cannot be reached.
     /// Errors when the policy cannot be read and there is no earlier one to
     /// answer (a failed membership check with nothing cached): an "unknown"
     /// never becomes a silent "mesh".
@@ -2241,10 +2241,7 @@ impl SfuService {
             .await
             .map_err(|e| e.to_string())?;
         let ice_servers = if self.ice_servers.is_empty() {
-            match crate::identity::service() {
-                Ok(identity) => self.turn_grants.ice_servers(&identity, agent, now).await,
-                Err(_) => Vec::new(),
-            }
+            self.turn_grants.ice_servers(agent, now).await
         } else {
             self.ice_servers
                 .iter()

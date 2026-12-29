@@ -240,6 +240,25 @@
       "storeKeys": [
         "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
       ]
+    },
+    {
+      "aud": "relay.example",
+      "body": "",
+      "header": "eyJwYXNzIjp7ImRpZCI6ImRpZDpzY2lkOmNvYXN5czoxOlFtVW82aDZIVktobm5LS1dLZjdmb0h2dVJEcTJ6czRKUFpZY3NwdWViQnk4ZmEiLCJleHAiOjE4MDAwMDM2MDAsImtleSI6Ino2TWtnOG8yMzExdGFDandvNjJyZjJWMXh6OTV0YTE0cFJtbmhxSlpBc3o3ZWJFYSJ9LCJwYXNzU2lnIjoiejRtVkpDTk53ZWQ2VnpiU1dwVGZKSFdRc1M4cU1ueUh1MlNCRzZ2UHFkRjg2amRBR0I3OWJibXVaa2tSa1lXNjdrNFdSN3ljUUZHOEUzQkNIQ1o1eTd5OGIiLCJyZXEiOnsiYXVkIjoicmVsYXkuZXhhbXBsZSIsImJvZHlIYXNoIjoiUW1kZlRiQnFCUFE3Vk54WkVZRWoxNFZtUnVaQmtxRmJpd1Jlb2dKZ1MxelIxbiIsImV4cCI6MTgwMDAwMDA2MCwibWV0aG9kIjoiUE9TVCIsInBhdGgiOiIvdjEvbG9naW4ifSwic2lnIjoiejJXUWoyVzJ3a25vcTFzeUFNSnEzTWFuVzc4YnRaSFY2TXdBWkhTREwxNXphTldVYkRLOExVNE4xTlVYeEhTdFVqMzFEUHZQcG5EWjQ2enlCcnhpMk11VSJ9",
+      "method": "POST",
+      "name": "a login at the relay-login service",
+      "now": 1800000000,
+      "path": "/v1/login",
+      "result": {
+        "pass": {
+          "did": "did:scid:coasys:1:QmUo6h6HVKhnnKKWKf7foHvuRDq2zs4JPZYcspuebBy8fa",
+          "exp": 1800003600,
+          "key": "z6Mkg8o2311taCjwo62rf2V1xz95ta14pRmnhqJZAsz7ebEa"
+        }
+      },
+      "storeKeys": [
+        "z6MkhdSDimfaZYFctoowpJ37Ft7pBkGYrEDH1HNSnNejNNmA"
+      ]
     }
   ],
   "description": "A membrane header (section 18) checked at `now` for the write `method path` with `body` to the service `aud`, against `storeKeys`: `result.pass` for a header that passes, else the name of the failed check in `result.error`."

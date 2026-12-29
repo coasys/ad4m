@@ -2189,6 +2189,32 @@ fn build_membrane() -> Value {
         "aud": "bootstrap.example", "method": "POST", "path": "/", "body": gateway_body,
         "now": now, "storeKeys": [mk(&store)], "result": { "pass": pass },
     }));
+    // A login at the relay-login service: `POST /v1/login` with an empty body, so the service's
+    // tests drive its whole route with this header.
+    let header = membrane_header(&store, &device, &device, now + 3600, now + 60, |r| {
+        r.aud = "relay.example".into();
+        r.path = "/v1/login".into();
+        r.body_hash = ad4m_hash_chain::hash_bytes(b"");
+    });
+    let pass = match verify_header(
+        &header,
+        &Expected {
+            aud: "relay.example",
+            method: "POST",
+            path: "/v1/login",
+            body: b"",
+            now,
+            store_keys: &[mk(&store)],
+        },
+    ) {
+        Ok(pass) => pass,
+        Err(e) => panic!("the relay login must pass: {}", e.name()),
+    };
+    cases.push(json!({
+        "name": "a login at the relay-login service", "header": header,
+        "aud": "relay.example", "method": "POST", "path": "/v1/login", "body": "",
+        "now": now, "storeKeys": [mk(&store)], "result": { "pass": pass },
+    }));
     json!({
         "description": "A membrane header (section 18) checked at `now` for the write `method path` with `body` to the service `aud`, against `storeKeys`: `result.pass` for a header that passes, else the name of the failed check in `result.error`.",
         "cases": cases,

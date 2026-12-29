@@ -24,8 +24,6 @@
 //! | `IDENTITY_SERVICES` | none | base URL of the identity services (`https://coasys.id`, no path): vouching tokens are redeemed at `{it}/api/vouch/redeem` |
 //! | `VOUCH_CREDENTIAL`, `VOUCH_CREDENTIAL_FILE` | none | the store's bearer at the vouching service (the file wins; the secret is never logged) |
 //! | `VOUCH_KEYS` | none | comma-separated vouching multikeys; empty: the key at `{IDENTITY_SERVICES}/api/vouch/key` |
-//! | `TURN_URLS` | none | comma-separated relay URLs `POST /v1/turn` hands a vouched identity (`turn:host:3478?transport=udp`, `turns:host:443?transport=tcp`) |
-//! | `TURN_SECRET` | none | coturn's `static-auth-secret`, never logged; with `TURN_URLS` it turns the route on (`404` otherwise) |
 //! | `MEMBRANE_AUD` | none | the store's own authority (`id-store.example` or `host:port`, as in the seed's identity store URL): `PUT /v1/agents/{did}` of a `did:key` then needs a membrane (`401 membrane-required`); set but blank: the store does not start; required for a Coasys store |
 //! | `VOUCH_REQUIRED` | `false` | `true`: a new log needs a vouching token (`403 vouch-required`); needs `IDENTITY_SERVICES` |
 //!
@@ -115,22 +113,7 @@ fn settings() -> Result<Settings, String> {
         },
         Err(_) => false,
     };
-    let turn_urls = std::env::var("TURN_URLS")
-        .map(|v| {
-            v.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let turn_secret = std::env::var("TURN_SECRET")
-        .ok()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .map(identity_store::vouch::Credential);
     let settings = Settings {
-        turn_urls,
-        turn_secret,
         identity_services,
         vouch_credential,
         vouch_keys,
