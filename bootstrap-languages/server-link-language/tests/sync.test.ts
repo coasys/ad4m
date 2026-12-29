@@ -1050,7 +1050,7 @@ describe("sync: what the room holds", () => {
 describe("sync: syncStatus (perspectiveSyncStatus)", () => {
     it("before any pull it names the cursor 0 and no held entry, and leaves out the head and the pull time", () => {
         setup();
-        assert.deepEqual(syncModule.syncStatus(), { cursor: 0, heldEntries: 0 });
+        assert.deepEqual(syncModule.syncStatus(), { cursor: 0, heldEntries: 0, waitingForKey: 0 });
     });
 
     it("after a pull it names the cursor, the room's head and when the pull ended", async () => {
@@ -1073,7 +1073,7 @@ describe("sync: syncStatus (perspectiveSyncStatus)", () => {
         cursorAt(server, 0);
         await syncModule.receivePush(await server.commit({ additions: [makeLink()] }, TEST_KEY));
 
-        assert.deepEqual(syncModule.syncStatus(), { cursor: 1, roomHead: 1, heldEntries: 1 });
+        assert.deepEqual(syncModule.syncStatus(), { cursor: 1, roomHead: 1, heldEntries: 1, waitingForKey: 1 });
     });
 
     it("a /sync answer older than a push does not lower the head the push named", async () => {
@@ -1105,7 +1105,13 @@ describe("sync: syncStatus (perspectiveSyncStatus)", () => {
 
         await syncModule.catchUp();
 
-        assert.deepEqual(syncModule.syncStatus(), { cursor: 0, roomHead: 0, heldEntries: 0, lastPullAt: syncModule.syncStatus().lastPullAt });
+        assert.deepEqual(syncModule.syncStatus(), {
+            cursor: 0,
+            roomHead: 0,
+            heldEntries: 0,
+            waitingForKey: 0,
+            lastPullAt: syncModule.syncStatus().lastPullAt,
+        });
     });
 
     it("a failed pull leaves the last good pull's time", async () => {
@@ -1119,5 +1125,68 @@ describe("sync: syncStatus (perspectiveSyncStatus)", () => {
         await assert.rejects(() => syncModule.catchUp());
 
         assert.equal(syncModule.syncStatus().lastPullAt, good);
+    });
+
+    it("waitingForKey is 1 while entries are held for a key", () => {
+        setup();
+        store.hold(1, 2);
+
+        assert.equal(syncModule.syncStatus().waitingForKey, 1);
+    });
+
+    it("waitingForKey is 0 when nothing is held and the key ring has the room's newest version", async () => {
+        const { server } = setup();
+        const newer = generateRoomKey();
+        keyRing = new Map([[1, TEST_KEY], [2, newer]]);
+        await server.commit({ additions: [makeLink()] }, newer, 2);
+        await syncModule.catchUp();
+
+        assert.equal(store.heldEntries().length, 0);
+        assert.equal(syncModule.syncStatus().waitingForKey, 0);
+    });
+
+    it("waitingForKey is 1 when the ring lacks the room's newest key version and nothing is held", async () => {
+        const { server } = setup();
+        const newer = generateRoomKey();
+        keyRing = new Map([[1, TEST_KEY], [2, newer]]);
+        await server.commit({ additions: [makeLink()] }, newer, 2);
+        await syncModule.catchUp();
+        assert.equal(store.heldEntries().length, 0);
+
+        keyRing = new Map([[1, TEST_KEY]]);
+
+        assert.equal(syncModule.syncStatus().waitingForKey, 1);
+    });
+
+    it("waitingForKey is 1 after a commit the ring has no key for, and 0 before that commit", async () => {
+        setup();
+        keyRing = null;
+        assert.equal(store.heldEntries().length, 0);
+        assert.equal(syncModule.syncStatus().waitingForKey, 0);
+
+        await assert.rejects(() => syncModule.commit({ additions: [makeLink()], removals: [] }), /no room key/);
+
+        assert.equal(syncModule.syncStatus().waitingForKey, 1);
+    });
+
+    it("waitingForKey is 0 after a reset drops the entries that named a key version the ring lacks", async () => {
+        const { server } = setup();
+        const newer = generateRoomKey();
+        keyRing = new Map([[1, TEST_KEY]]);
+        await server.commit({ additions: [makeLink()] }, newer, 2);
+        await server.commit({ additions: [makeLink({ source: "also-new" })] }, newer, 2);
+        await syncModule.catchUp();
+        assert.equal(syncModule.syncStatus().waitingForKey, 1);
+        assert.equal(store.cursorSequence(), 2);
+
+        // The server lost those entries. The rebuilt room names only version 1, and its head is below the cursor.
+        server.wipe();
+        await server.commit({ additions: [makeLink({ source: "rebuilt" })] }, TEST_KEY, 1);
+
+        await syncModule.catchUp();
+
+        assert.equal(store.heldEntries().length, 0);
+        assert.equal(store.cursorSequence(), 1);
+        assert.equal(syncModule.syncStatus().waitingForKey, 0);
     });
 });

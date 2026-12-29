@@ -264,6 +264,8 @@ function receive(entry: Entry, fromRender: boolean): Promise<void> {
         if (fromRender ? entry.sequence <= at : _rendering || entry.sequence !== at + 1) return;
         const commit = isBatchCommit(entry) ? entry : null;
         if (!commit) console.error(`[server-link-language] skipping entry ${entry.sequence}: it is not a batch commit`);
+        // The entry names a room key version, opened or not. Status reads it later.
+        if (commit) seeRoomKeyVersion(commit.batch.key_version);
         const opened = commit ? await openWireBatch(entry.sequence, commit.batch) : UNOPENABLE;
         const links = opened && opened !== UNOPENABLE ? await named(opened, commit!.added, commit!.removed) : null;
         if (links) {
@@ -413,8 +415,14 @@ export async function commit(diff: PerspectiveDiff): Promise<void> {
     const keyRing = deps().getKeyRing();
     const version = keyRing ? latestKeyVersion(keyRing) : 0;
     const key = keyRing?.get(version);
-    // There is no plaintext mode: a diff without a key does not leave.
-    if (!key) throw new Error("commit: no room key to encrypt with yet");
+    // There is no plaintext mode: a diff without a key does not leave. The
+    // executor keeps it, so status can say the commit is waiting for a key.
+    if (!key) {
+        noteKeylessCommit();
+        throw new Error("commit: no room key to encrypt with yet");
+    }
+    clearKeylessCommit();
+    seeRoomKeyVersion(version);
     const sealed = await sealBatch(diff, key, version);
     const post = () => withToken((token) => api.commitDiff(config, token, sealed));
     await post().catch(async (err) => {
@@ -517,8 +525,10 @@ async function tail(): Promise<boolean> {
 
 /**
  * One pull: a render when there is no cursor, then the log from the cursor.
- * A room whose head is below the cursor gets the cursor dropped and one
- * render again. While entries are held it re-reads the key ring, then
+ * A room whose head is below the cursor gets the cursor, the held entries
+ * and the room key versions those entries named dropped, and one render
+ * again. The render names the versions the rebuilt room still has. While
+ * entries are held it re-reads the key ring, then
  * retries them against whatever ring it has. It keeps none of the links it
  * emits: a first pull of a large room passes each page's links on and lets
  * them go.
@@ -532,7 +542,11 @@ async function pull(): Promise<void> {
             `[server-link-language] the room's head is below this member's cursor ${store.cursorSequence()}: ` +
             "the server lost entries; rendering the room again",
         );
-        await inOrder(async () => store.resetCursor());
+        await inOrder(async () => {
+            store.resetCursor();
+            // The entries that named the version are gone. The render names the versions the rebuilt room still has.
+            _roomKeyVersion = null;
+        });
     }
 
     const { refreshKeyRing } = deps();
@@ -562,14 +576,64 @@ function seeHead(sequence: number): void {
 let _lastPullAt: number | null = null;
 
 /**
+ * Highest room key version an applied entry or a sealed commit named.
+ * Null until then, and after a reset drops the entries that named it: a
+ * version this module has not seen is not a lack.
+ */
+let _roomKeyVersion: number | null = null;
+
+/** A commit was refused because the ring had no key, until the ring holds one a commit can seal with. */
+let _commitNeedsKey = false;
+
+/** The public commit path refused a diff before `commit`, because the ring is not ready. */
+export function noteKeylessCommit(): void {
+    _commitNeedsKey = true;
+}
+
+/** The ring now holds a key a commit can seal with. */
+export function clearKeylessCommit(): void {
+    _commitNeedsKey = false;
+}
+
+function seeRoomKeyVersion(version: number): void {
+    if (Number.isSafeInteger(version) && version > (_roomKeyVersion ?? 0)) _roomKeyVersion = version;
+}
+
+function currentRing(): KeyRing | null {
+    return _deps ? _deps.getKeyRing() : null;
+}
+
+/** Whether `ring` holds a key `commit` can seal with (`latestKeyVersion`). */
+function ringHasUsableKey(ring: KeyRing | null): boolean {
+    if (!ring) return false;
+    const version = latestKeyVersion(ring);
+    return version > 0 && ring.has(version);
+}
+
+/**
+ * 1 when this module knows a key is missing: an entry is held for one, the ring
+ * has no version of the newest room key it has seen, or a commit is waiting
+ * because the ring has no key. 0 when none of those is true. A null ring alone
+ * is not a wait, and a room key version not yet seen is not a lack.
+ */
+function waitingForKey(): number {
+    if (store.heldEntries().length > 0) return 1;
+    const ring = currentRing();
+    if (_roomKeyVersion !== null && !ring?.has(_roomKeyVersion)) return 1;
+    if (_commitNeedsKey && !ringHasUsableKey(ring)) return 1;
+    return 0;
+}
+
+/**
  * The figures of `perspectiveSyncStatus()` this module knows, from memory and the
- * language's storage: the cursor, the room's head, the held entries and the last pull.
- * A value it does not know yet is left out.
+ * language's storage: the cursor, the room's head, the held entries, whether it
+ * waits for a room key, and the last pull. A value it does not know yet is left out.
  */
 export function syncStatus(): Record<string, number> {
     const status: Record<string, number> = {
         cursor: store.cursorSequence(),
         heldEntries: store.heldEntries().length,
+        waitingForKey: waitingForKey(),
     };
     if (_roomHead !== null) status.roomHead = _roomHead;
     if (_lastPullAt !== null) status.lastPullAt = _lastPullAt;
@@ -624,6 +688,8 @@ export function _resetSyncStateForTests(): void {
     _pull.reset();
     _roomHead = null;
     _lastPullAt = null;
+    _roomKeyVersion = null;
+    _commitNeedsKey = false;
 }
 
 // ---------------------------------------------------------------------------
