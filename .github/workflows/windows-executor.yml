@@ -65,6 +65,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-all-crates: true
+          cache-on-failure: true
           shared-key: windows-executor-v1
 
       - uses: actions/setup-go@v5
@@ -113,7 +114,10 @@ jobs:
       - name: Build the executor and the CLI client
         env:
           RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
-          RUSTFLAGS: -C target-feature=+crt-static
+          # Run 1 (52575547155): everything compiled; the link failed with LNK2005/LNK1169, std::exception_ptr
+          # defined by libv8 (exception.obj) and again by oxrocksdb-sys (backup_engine.o). Same identical STL code in
+          # both, so let the linker keep the first definition of a duplicate.
+          RUSTFLAGS: -C target-feature=+crt-static -C link-arg=/FORCE:MULTIPLE
         run: cargo build --release -p ad4m
 
       - name: The executor answers
