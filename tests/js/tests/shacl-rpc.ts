@@ -552,6 +552,55 @@ export default function shaclRpcTests(testContext: TestContext) {
                 });
             });
 
+            it("getFlow() and flows() read a flow with its states and transitions in one call each", async () => {
+                await withPerspective("shacl-rpc-flows", async (p) => {
+                    const make = (name: string, namespace: string) => {
+                        const flow = new SHACLFlow(name, namespace);
+                        flow.inputTypes = ["ad4m://Task"];
+                        flow.addState({ name: "ready", value: 0, interpretationHint: "Waiting" });
+                        flow.addState({ name: "doing", value: 1, consensusRule: { n: 2 } });
+                        flow.addState({ name: "done", value: 2 });
+                        flow.addTransition({ actionName: "Start", fromState: "ready", toState: "doing", actions: [] });
+                        flow.addTransition({ actionName: "Finish", fromState: "doing", toState: "done", actions: [] });
+                        return flow;
+                    };
+                    await p.addFlow("Todo", make("Todo", "todo://"));
+                    await p.addFlow("Review", make("Review", "review://"));
+
+                    const todo = (await p.getFlow("Todo"))!;
+                    expect(todo.toJSON()).to.deep.equal(make("Todo", "todo://").toJSON());
+                    expect(todo.transitions.map((t) => `${t.fromState}->${t.toState}:${t.actionName}`))
+                        .to.deep.equal(["ready->doing:Start", "doing->done:Finish"]);
+                    expect(await p.getFlow("Missing")).to.equal(null);
+
+                    const all = await p.flows();
+                    expect(all.map((f) => f.name)).to.deep.equal(["Review", "Todo"]);
+                    expect(all[1].flow.toJSON()).to.deep.equal(todo.toJSON());
+                    expect((await p.flows(["Review", "Missing"])).map((f) => f.name)).to.deep.equal(["Review"]);
+                });
+            });
+
+            it("shapes(names, { links: true }) adds every link on the shape nodes, foreign ones too", async () => {
+                await withPerspective("shacl-rpc-shape-links", async (p) => {
+                    const shape = new SHACLShape("zoo://Cat");
+                    shape.addProperty({ name: "name", path: "zoo://name", datatype: "http://www.w3.org/2001/XMLSchema#string", maxCount: 1 });
+                    await p.registerShapes([shape]);
+                    const [plain] = await p.shapes(["Cat"]);
+                    expect("links" in plain).to.equal(false);
+
+                    const nodeShape = plain.shape.nodeShapeUri;
+                    await p.add(new Link({ source: nodeShape, predicate: "app://label", target: "literal://string:Cats" }));
+                    const [withLinks] = await p.shapes(["Cat"], { links: true });
+                    const links = withLinks.links!;
+                    expect(links.some((l) => l.data.source === nodeShape && l.data.predicate === "app://label")).to.equal(true);
+                    expect(links.some((l) => l.data.source === nodeShape && l.data.predicate === "http://www.w3.org/ns/shacl#property")).to.equal(true);
+                    const direct = await p.get(new LinkQuery({ source: nodeShape }));
+                    for (const link of direct) {
+                        expect(links.some((l) => l.data.target === link.data.target && l.data.predicate === link.data.predicate && l.data.source === nodeShape)).to.equal(true);
+                    }
+                });
+            });
+
             it("shapes() keeps the parentShapes of a registered class", async () => {
                 await withPerspective("shacl-rpc-parents", async (p) => {
                     const shape = new SHACLShape("zoo://Dog");

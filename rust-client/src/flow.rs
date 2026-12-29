@@ -19,7 +19,7 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::literal::{Literal, LiteralValue};
@@ -55,12 +55,18 @@ pub struct ConsensusRule {
     pub from_role: Option<FlowModelQuery>,
 }
 
+fn nan_from_null<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))
+}
+
 /// One state of a flow — TS `FlowState`, executor `FlowState`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FlowState {
     pub name: String,
-    /// Ordering value: `states[0]` after the value-then-name sort is the
-    /// initial state.
+    /// Ordering value: `states[0]` after the executor's value-then-name
+    /// sort is the initial state. A value the executor could not decode is
+    /// NaN, which JSON writes as `null`.
+    #[serde(deserialize_with = "nan_from_null")]
     pub value: f64,
     #[serde(
         rename = "interpretationHint",
@@ -84,12 +90,16 @@ pub struct FlowState {
     pub consensus_rule: Option<ConsensusRule>,
 }
 
-/// A state edge — TS `FlowTransition`. The executor's `SHACLFlow` serde
-/// keeps the snake_case field names; that is its flow JSON.
+/// A state edge — TS `FlowTransition`. Serialization keeps the executor's
+/// snake_case `SHACLFlow` JSON; `perspective.flows` answers the camelCase
+/// keys the TS SDK reads, which the aliases accept.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowTransition {
+    #[serde(alias = "actionName")]
     pub action_name: String,
+    #[serde(alias = "fromState")]
     pub from_state: String,
+    #[serde(alias = "toState")]
     pub to_state: String,
     #[serde(default)]
     pub actions: Vec<Ad4mAction>,
@@ -131,6 +141,14 @@ pub struct ShaclFlow {
     pub consensus_rule: Option<ConsensusRule>,
 }
 
+/// One entry of the `perspective.flows` reply: the name asked for (or, for
+/// an unmapped flow, its own name) and the flow it finds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowSummary {
+    pub name: String,
+    pub flow: ShaclFlow,
+}
+
 impl ShaclFlow {
     pub fn new(name: impl Into<String>, namespace: impl Into<String>) -> Self {
         Self {
@@ -169,128 +187,6 @@ impl ShaclFlow {
             urlencoding::encode(to_state),
             urlencoding::encode(action_name)
         )
-    }
-
-    /// Sort `states` into the canonical order both runtimes enforce on read:
-    /// `value` ascending, NaN last, ties by state name (UTF-8 byte order —
-    /// TS `compareCodePoints`). `states[0]` is the initial state.
-    fn sort_states(&mut self) {
-        self.states
-            .sort_by(|a, b| match (a.value.is_nan(), b.value.is_nan()) {
-                (false, false) => a
-                    .value
-                    .partial_cmp(&b.value)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.name.cmp(&b.name)),
-                (true, true) => a.name.cmp(&b.name),
-                (true, false) => std::cmp::Ordering::Greater,
-                (false, true) => std::cmp::Ordering::Less,
-            });
-    }
-
-    /// Rebuild a flow from its stored links — the client-side twin of TS
-    /// `SHACLFlow.fromLinks` and executor `parse_flow_from_links`: the same
-    /// predicates, the same decoders, the same state sort. Malformed
-    /// literals leave their field unset, as both runtimes read them.
-    pub fn from_links(links: &[LinkExpression], flow_uri: &str) -> Result<Self> {
-        let without_suffix = flow_uri
-            .strip_suffix("Flow")
-            .ok_or_else(|| anyhow!("Invalid flow URI: {flow_uri} (must end with 'Flow')"))?;
-        let split_idx = without_suffix.rfind(['/', ':']).map(|i| i + 1).unwrap_or(0);
-        let (namespace, name) = without_suffix.split_at(split_idx);
-        let mut flow = Self::new(name, namespace);
-
-        let find = |source: &str, predicate: &str| -> Option<&LinkExpression> {
-            links
-                .iter()
-                .find(|l| l.data.source == source && l.data.predicate.as_deref() == Some(predicate))
-        };
-        let find_all = |source: &str, predicate: &str| -> Vec<&LinkExpression> {
-            links
-                .iter()
-                .filter(|l| {
-                    l.data.source == source && l.data.predicate.as_deref() == Some(predicate)
-                })
-                .collect()
-        };
-
-        if let Some(l) = find(flow_uri, "ad4m://interpretationHint") {
-            flow.interpretation_hint =
-                decode_literal_string(&l.data.target).filter(|s| !s.is_empty());
-        }
-        if let Some(l) = find(flow_uri, "ad4m://inputTypes") {
-            flow.input_types = decode_string_array(&l.data.target).unwrap_or_default();
-        }
-        if let Some(l) = find(flow_uri, "ad4m://outputTypes") {
-            flow.output_types = decode_string_array(&l.data.target).unwrap_or_default();
-        }
-        if let Some(l) = find(flow_uri, "ad4m://creationHint") {
-            flow.creation_hint = decode_literal_string(&l.data.target).filter(|s| !s.is_empty());
-        }
-        if let Some(l) = find(flow_uri, "ad4m://context") {
-            flow.context = decode_json_literal(&l.data.target);
-        }
-        if let Some(l) = find(flow_uri, "ad4m://consensusRule") {
-            flow.consensus_rule = decode_json_literal(&l.data.target);
-        }
-
-        // States — distinct `hasState` targets (a repeated edge is one state).
-        let mut state_uri_to_name: HashMap<String, String> = HashMap::new();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        for state_link in find_all(flow_uri, "ad4m://hasState") {
-            let state_uri = &state_link.data.target;
-            if !seen.insert(state_uri.clone()) {
-                continue;
-            }
-            let state_name = find(state_uri, "ad4m://stateName")
-                .and_then(|l| decode_literal_string(&l.data.target))
-                .unwrap_or_default();
-            state_uri_to_name.insert(state_uri.clone(), state_name.clone());
-            // A missing stateValue link is 0.0 (TS/Rust agree); a present
-            // one decodes on the shared grammar, NaN when it does not fit.
-            let value = find(state_uri, "ad4m://stateValue")
-                .map(|l| decode_state_value(&l.data.target))
-                .unwrap_or(0.0);
-            flow.states.push(FlowState {
-                name: state_name,
-                value,
-                interpretation_hint: find(state_uri, "ad4m://interpretationHint")
-                    .and_then(|l| decode_literal_string(&l.data.target))
-                    .filter(|s| !s.is_empty()),
-                requires: find(state_uri, "ad4m://requires")
-                    .and_then(|l| decode_json_literal(&l.data.target)),
-                semantic_check: find(state_uri, "ad4m://semanticCheck")
-                    .and_then(|l| decode_literal_string(&l.data.target))
-                    .filter(|s| !s.is_empty()),
-                consensus_rule: find(state_uri, "ad4m://consensusRule")
-                    .and_then(|l| decode_json_literal(&l.data.target)),
-            });
-        }
-        flow.sort_states();
-
-        // Transitions — endpoints resolve through the state-name index.
-        for t_link in find_all(flow_uri, "ad4m://hasTransition") {
-            let uri = &t_link.data.target;
-            let action_name = find(uri, "ad4m://actionName")
-                .and_then(|l| decode_literal_string(&l.data.target))
-                .unwrap_or_default();
-            let from_state = find(uri, "ad4m://fromState")
-                .and_then(|l| state_uri_to_name.get(&l.data.target).cloned())
-                .unwrap_or_default();
-            let to_state = find(uri, "ad4m://toState")
-                .and_then(|l| state_uri_to_name.get(&l.data.target).cloned())
-                .unwrap_or_default();
-            let actions = find(uri, "ad4m://transitionActions")
-                .and_then(|l| decode_json_literal(&l.data.target))
-                .unwrap_or_default();
-            flow.transitions.push(FlowTransition {
-                action_name,
-                from_state,
-                to_state,
-                actions,
-            });
-        }
-        Ok(flow)
     }
 
     /// The definition's link set — TS `SHACLFlow.toLinks()`, the `wanted`
@@ -527,53 +423,6 @@ fn decode_literal_string(target: &str) -> Option<String> {
     }
 }
 
-/// A `literal:string:` target carrying URL-encoded JSON — the writer format
-/// `toLinks` uses for `inputTypes`, `requires`, `transitionActions`, …
-fn decode_json_literal<T: serde::de::DeserializeOwned>(target: &str) -> Option<T> {
-    let payload = target.strip_prefix("literal:string:")?;
-    let decoded = urlencoding::decode(payload).ok()?;
-    serde_json::from_str(&decoded).ok()
-}
-
-/// `string[]` out of a JSON literal — every element must be a non-empty
-/// string, or the field stays unset, as TS `fromLinks` reads it.
-fn decode_string_array(target: &str) -> Option<Vec<String>> {
-    let strings: Vec<String> = decode_json_literal(target)?;
-    (strings.iter().all(|s| !s.is_empty())).then_some(strings)
-}
-
-/// The stateValue grammar — shared verbatim with the executor's
-/// `decode_state_value` and TS `decodeStateValue` (#1202): `literal:number:`,
-/// percent-decoded, ASCII decimal or `inf`/`infinity` (any case); anything
-/// else is NaN.
-fn decode_state_value(target: &str) -> f64 {
-    use regex::Regex;
-    use std::sync::LazyLock;
-    static DECIMAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$").expect("static")
-    });
-    static INFINITE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[+-]?[iI][nN][fF](?:[iI][nN][iI][tT][yY])?$").expect("static")
-    });
-    let Some(payload) = target.strip_prefix("literal:number:") else {
-        return f64::NAN;
-    };
-    let Ok(payload) = urlencoding::decode(payload) else {
-        return f64::NAN;
-    };
-    if DECIMAL.is_match(&payload) {
-        return payload.parse().unwrap_or(f64::NAN);
-    }
-    if INFINITE.is_match(&payload) {
-        return if payload.starts_with('-') {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-    }
-    f64::NAN
-}
-
 /// The flow's human-readable name from its canonical URI — the inverse of
 /// `flow_uri()`: `${namespace}${name}Flow` → `name`. `None` for URIs that
 /// do not carry the suffix (a stale record's flow, for one) — TS
@@ -771,8 +620,8 @@ impl FlowApi {
                     .filter(|l| is_definition_link(l, STATE_AND_TRANSITION_PREDICATES)),
             );
         }
-        // A name points at one flow: `get_flow` reads the first flow_uri
-        // link, so every flow_uri link of this name is taken and one left
+        // A name points at one flow: `perspective.flows` reads one flow_uri
+        // link per name, so every flow_uri link of this name is taken and one left
         // from an earlier namespace is removed rather than kept beside the
         // new one.
         stored.extend(
@@ -844,51 +693,56 @@ impl FlowApi {
         Ok(())
     }
 
-    /// `getFlow` — load a definition by name from the perspective's links
-    /// (`ad4m://has_flow` names a `literal:` name; `ad4m://flow_uri` maps it
-    /// to the flow URI; `ad4m://hasState`/`ad4m://hasTransition` to the
-    /// children). `None` when no flow answers to `name`.
+    /// `getFlow` — the flow `name` names, in one `perspective.flows` call.
+    /// `None` when no flow answers to `name`.
     pub async fn get_flow(&self, name: &str) -> Result<Option<ShaclFlow>> {
-        let name_literal = Literal::from_string(name.to_string()).to_url()?;
-        let flow_uri_links = self
-            .query_links(Some(&name_literal), None, Some("ad4m://flow_uri"))
-            .await?;
-        let Some(flow_uri) = flow_uri_links.first().map(|l| l.data.target.clone()) else {
-            return Ok(None);
-        };
-        let flow_links = self.query_links(Some(&flow_uri), None, None).await?;
-        let mut all = flow_links.clone();
-        for l in &flow_links {
-            let p = l.data.predicate.as_deref();
-            if p == Some("ad4m://hasState") || p == Some("ad4m://hasTransition") {
-                all.extend(self.query_links(Some(&l.data.target), None, None).await?);
-            }
-        }
-        Ok(Some(ShaclFlow::from_links(&all, &flow_uri)?))
+        Ok(self
+            .flows(Some(&[name.to_string()]))
+            .await?
+            .into_iter()
+            .next()
+            .map(|f| f.flow))
+    }
+
+    /// `perspective.flows` — the flows `names` names (every flow for `None`),
+    /// read by the executor in one call. A name finds the flow its valid
+    /// `<name literal> ad4m://flow_uri <flow URI>` link points to; an unknown
+    /// name is left out. With no names, a flow no name maps comes under its
+    /// own name.
+    pub async fn flows(&self, names: Option<&[String]>) -> Result<Vec<FlowSummary>> {
+        self.ws
+            .call(
+                "perspective.flows",
+                json!({ "uuid": self.uuid, "names": names }),
+            )
+            .await
     }
 
     /// The registered flow whose URI is `flow_uri`, found through the
     /// registration links (`<name literal> ad4m://flow_uri <flow_uri>`) —
     /// not by parsing a name out of the URI: the registered name need not
     /// be the definition's `name`, and a namespace such as `urn:example:`
-    /// has no `/` or `#` to split on. `None` when no registered name
-    /// currently resolves to this URI (unregistered, or the name now
-    /// points at another flow).
+    /// has no `/` or `#` to split on. Two calls: the registration links,
+    /// then one `perspective.flows` for their names. `None` when no
+    /// registered name currently resolves to this URI (unregistered, or the
+    /// name now points at another flow).
     async fn registered_flow_by_uri(&self, flow_uri: &str) -> Result<Option<ShaclFlow>> {
         let registrations = self
             .query_links(None, Some(flow_uri), Some("ad4m://flow_uri"))
             .await?;
-        for link in registrations {
-            let Some(name) = decode_literal_string(&link.data.source) else {
-                continue;
-            };
-            if let Some(flow) = self.get_flow(&name).await? {
-                if flow.flow_uri() == flow_uri {
-                    return Ok(Some(flow));
-                }
-            }
+        let names: Vec<String> = registrations
+            .iter()
+            .filter_map(|l| decode_literal_string(&l.data.source))
+            .collect();
+        if names.is_empty() {
+            return Ok(None);
         }
-        Ok(None)
+        Ok(self
+            .flows(Some(&names))
+            .await?
+            .into_iter()
+            .map(|f| f.flow)
+            .find(|flow| flow.flow_uri() == flow_uri))
     }
 
     /// Every flow name registered on the perspective — `sdnaFlows`: the
@@ -908,21 +762,26 @@ impl FlowApi {
     /// least one of the expression's subject-class URIs must appear.
     /// `subject_classes` is the caller-supplied list of the expression's
     /// registered class URIs (the Rust client has no `subjectClassesOf` —
-    /// see NOTES).
+    /// see NOTES). Two calls: the registered names, then one
+    /// `perspective.flows` for all of them; the result keeps the order of
+    /// [`sdna_flows`](Self::sdna_flows).
     pub async fn available_flows(&self, expr_classes: &[String]) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        for name in self.sdna_flows().await? {
-            let Some(flow) = self.get_flow(&name).await? else {
-                continue;
-            };
-            if flow.input_types.is_empty()
-                || flow.input_types.iter().any(|t| t == "any")
-                || expr_classes.iter().any(|c| flow.input_types.contains(c))
-            {
-                out.push(name);
-            }
+        let names = self.sdna_flows().await?;
+        if names.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let flows = self.flows(Some(&names)).await?;
+        Ok(names
+            .into_iter()
+            .filter(|name| {
+                flows.iter().any(|f| {
+                    f.name == *name
+                        && (f.flow.input_types.is_empty()
+                            || f.flow.input_types.iter().any(|t| t == "any")
+                            || expr_classes.iter().any(|c| f.flow.input_types.contains(c)))
+                })
+            })
+            .collect())
     }
 
     /// `perspective.flowStates` — this agent's derived state per instance.
@@ -1404,128 +1263,194 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn lit(target: &str, predicate: &str, literal: &str) -> LinkExpression {
-        LinkExpression {
-            author: "did:test".into(),
-            timestamp: "2026-01-01T00:00:00Z".into(),
-            status: None,
-            data: crate::types::Link {
-                source: target.to_string(),
-                predicate: Some(predicate.to_string()),
-                target: literal.to_string(),
-            },
-            proof: crate::types::ExpressionProof {
-                invalid: None,
-                key: None,
-                signature: None,
-                valid: None,
-            },
-        }
-    }
-
     fn enc_str(s: &str) -> String {
         format!("literal:string:{}", urlencoding::encode(s))
     }
 
-    fn enc_num(n: &str) -> String {
-        format!("literal:number:{}", n)
-    }
-
-    /// The links `toLinks` writes for a small two-state one-edge flow.
-    fn delivery_links() -> Vec<LinkExpression> {
-        let flow_uri = "coasys://DeliveryFlow";
-        let s0 = "coasys://Delivery.Identified";
-        let s1 = "coasys://Delivery.Done";
-        let t = "coasys://Delivery.transition/Identified/Done/Accept";
-        vec![
-            lit(flow_uri, "ad4m://flowName", &enc_str("Delivery")),
-            lit(flow_uri, "ad4m://inputTypes", &enc_str("[\"Task\"]")),
-            lit(flow_uri, "ad4m://hasState", s0),
-            lit(s0, "ad4m://stateName", &enc_str("Identified")),
-            lit(s0, "ad4m://stateValue", &enc_num("0")),
-            lit(flow_uri, "ad4m://hasState", s1),
-            lit(s1, "ad4m://stateName", &enc_str("Done")),
-            lit(s1, "ad4m://stateValue", &enc_num("1")),
-            lit(
-                s1,
-                "ad4m://requires",
-                &enc_str("[{\"className\":\"Task\"}]"),
-            ),
-            lit(flow_uri, "ad4m://hasTransition", t),
-            lit(t, "ad4m://actionName", &enc_str("Accept")),
-            lit(t, "ad4m://fromState", s0),
-            lit(t, "ad4m://toState", s1),
-            lit(t, "ad4m://transitionActions", &enc_str("[]")),
-        ]
-    }
-
-    #[test]
-    fn from_links_rebuilds_the_definition() {
-        let flow = ShaclFlow::from_links(&delivery_links(), "coasys://DeliveryFlow").unwrap();
-        assert_eq!(flow.name, "Delivery");
-        assert_eq!(flow.namespace, "coasys://");
-        assert_eq!(flow.input_types, vec!["Task".to_string()]);
-        assert_eq!(
-            flow.states
+    /// `flow` as `perspective.flows` writes it: the executor's JSON with
+    /// camelCase transition keys.
+    fn flow_reply(flow: &ShaclFlow) -> Value {
+        let mut json = serde_json::to_value(flow).unwrap();
+        json["transitions"] = Value::Array(
+            flow.transitions
                 .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Identified", "Done"]
+                .map(|t| {
+                    json!({
+                        "actionName": t.action_name,
+                        "fromState": t.from_state,
+                        "toState": t.to_state,
+                        "actions": t.actions,
+                    })
+                })
+                .collect(),
         );
-        assert_eq!(flow.transitions.len(), 1);
-        let t = &flow.transitions[0];
-        assert_eq!(t.action_name, "Accept");
-        assert_eq!(t.from_state, "Identified");
-        assert_eq!(t.to_state, "Done");
-        assert_eq!(flow.states[1].requires.as_ref().unwrap().len(), 1);
+        json
     }
 
-    #[test]
-    fn state_sort_orders_by_value_then_name_nan_last() {
-        let mut flow = ShaclFlow::new("F", "ns://");
+    fn two_state_flow(name: &str, namespace: &str, input_types: &[&str]) -> ShaclFlow {
+        let mut flow = ShaclFlow::new(name, namespace);
+        flow.input_types = input_types.iter().map(|t| t.to_string()).collect();
         flow.states = vec![
             FlowState {
-                name: "c".into(),
-                value: 2.0,
+                name: "Open".into(),
+                value: 0.0,
                 ..Default::default()
             },
             FlowState {
-                name: "b".into(),
-                value: f64::NAN,
-                ..Default::default()
-            },
-            FlowState {
-                name: "z".into(),
-                value: 1.0,
-                ..Default::default()
-            },
-            FlowState {
-                name: "a".into(),
+                name: "Done".into(),
                 value: 1.0,
                 ..Default::default()
             },
         ];
-        flow.sort_states();
-        assert_eq!(
-            flow.states
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["a", "z", "c", "b"]
-        );
+        flow.transitions = vec![FlowTransition {
+            action_name: "Finish".into(),
+            from_state: "Open".into(),
+            to_state: "Done".into(),
+            actions: vec![],
+        }];
+        flow
     }
 
-    #[test]
-    fn decode_state_value_grammar() {
-        assert_eq!(decode_state_value(&enc_num("1.5")), 1.5);
-        assert_eq!(decode_state_value(&enc_num("-0")), -0.0);
-        assert_eq!(decode_state_value(&enc_num("1e2")), 100.0);
-        assert_eq!(decode_state_value(&enc_num("inf")), f64::INFINITY);
-        assert_eq!(decode_state_value(&enc_num("-Infinity")), f64::NEG_INFINITY);
-        assert!(decode_state_value(&enc_num("1abc")).is_nan());
-        assert!(decode_state_value(&enc_num("NaN")).is_nan());
-        assert!(decode_state_value("not-a-literal").is_nan());
-        assert!(decode_state_value(&enc_str("3")).is_nan());
+    /// `get_flow` is one `perspective.flows` call naming the flow, and it
+    /// reads the camelCase transition keys and a NaN state value (`null`).
+    #[tokio::test]
+    async fn get_flow_is_one_flows_call() {
+        use crate::testkit::FakeExecutor;
+
+        let server = FakeExecutor::start().await;
+        let ws = Arc::new(WsRpcClient::connect(server.url(), "").await.unwrap());
+        let api = FlowApi::new(&ws, "p1");
+        let flow = two_state_flow("Delivery", "coasys://", &["Task"]);
+        let mut reply = flow_reply(&flow);
+        reply["states"][1]["value"] = Value::Null;
+
+        let task = tokio::spawn({
+            let api = api.clone();
+            async move { api.get_flow("Delivery").await }
+        });
+        let req = server.next_request().await;
+        assert_eq!(req["type"], "perspective.flows");
+        assert_eq!(req["params"]["uuid"], "p1");
+        assert_eq!(req["params"]["names"], json!(["Delivery"]));
+        server
+            .reply(&req, json!([{"name": "Delivery", "flow": reply}]))
+            .await;
+        let got = task.await.unwrap().unwrap().unwrap();
+        assert_eq!(got.transitions, flow.transitions);
+        assert_eq!(got.states[0], flow.states[0]);
+        assert!(got.states[1].value.is_nan());
+        assert_eq!(got.input_types, flow.input_types);
+
+        let task = tokio::spawn({
+            let api = api.clone();
+            async move { api.get_flow("Nope").await }
+        });
+        let req = server.next_request().await;
+        server.reply(&req, json!([])).await;
+        assert_eq!(task.await.unwrap().unwrap(), None);
+    }
+
+    /// `available_flows` reads every registered name's flow in one
+    /// `perspective.flows` call and keeps the registration order.
+    #[tokio::test]
+    async fn available_flows_reads_all_names_in_one_call() {
+        use crate::testkit::{FakeExecutor, LinkStore};
+
+        let server = FakeExecutor::start().await;
+        let ws = Arc::new(WsRpcClient::connect(server.url(), "").await.unwrap());
+        let api = FlowApi::new(&ws, "p1");
+        let mut store = LinkStore::default();
+        for name in ["Zed", "Any", "Other", "Open"] {
+            store.seed(
+                "ad4m://self",
+                "ad4m://has_flow",
+                &Literal::from_string(name.into()).to_url().unwrap(),
+            );
+        }
+        let flows = [
+            ("Zed", two_state_flow("Zed", "z://", &["Task"])),
+            ("Any", two_state_flow("Any", "a://", &["any"])),
+            ("Other", two_state_flow("Other", "o://", &["Note"])),
+            ("Open", two_state_flow("Open", "p://", &[])),
+        ];
+
+        let mut task = tokio::spawn({
+            let api = api.clone();
+            async move { api.available_flows(&["Task".to_string()]).await }
+        });
+        let mut flows_calls = 0;
+        let got = loop {
+            tokio::select! {
+                req = server.next_request() => {
+                    let result = if req["type"] == "perspective.flows" {
+                        flows_calls += 1;
+                        assert_eq!(req["params"]["names"], json!(["Zed", "Any", "Other", "Open"]));
+                        // The executor sorts by name; the client keeps its own order.
+                        let mut sorted: Vec<_> = flows.iter().collect();
+                        sorted.sort_by_key(|(n, _)| *n);
+                        json!(sorted
+                            .iter()
+                            .map(|(n, f)| json!({"name": n, "flow": flow_reply(f)}))
+                            .collect::<Vec<_>>())
+                    } else {
+                        assert_eq!(req["type"], "perspective.queryLinks");
+                        store.handle(&req).unwrap()
+                    };
+                    server.reply(&req, result).await;
+                }
+                r = &mut task => break r.unwrap().unwrap(),
+            }
+        };
+        assert_eq!(flows_calls, 1);
+        assert_eq!(got, ["Zed", "Any", "Open"]);
+    }
+
+    /// `registered_flow_by_uri` names every registration of the URI in one
+    /// `perspective.flows` call and returns the flow whose URI matches (a
+    /// name that now maps another flow is passed over).
+    #[tokio::test]
+    async fn registered_flow_by_uri_picks_the_matching_uri() {
+        use crate::testkit::{FakeExecutor, LinkStore};
+
+        let server = FakeExecutor::start().await;
+        let ws = Arc::new(WsRpcClient::connect(server.url(), "").await.unwrap());
+        let api = FlowApi::new(&ws, "p1");
+        let mut store = LinkStore::default();
+        let lit = |n: &str| Literal::from_string(n.into()).to_url().unwrap();
+        store.seed(&lit("Old"), "ad4m://flow_uri", "urn:example:DeliveryFlow");
+        store.seed(
+            &lit("Shipping"),
+            "ad4m://flow_uri",
+            "urn:example:DeliveryFlow",
+        );
+        let other = two_state_flow("Other", "urn:example:", &[]);
+        let delivery = two_state_flow("Delivery", "urn:example:", &[]);
+
+        let mut task = tokio::spawn({
+            let api = api.clone();
+            async move { api.registered_flow_by_uri("urn:example:DeliveryFlow").await }
+        });
+        let mut flows_calls = 0;
+        let got = loop {
+            tokio::select! {
+                req = server.next_request() => {
+                    let result = if req["type"] == "perspective.flows" {
+                        flows_calls += 1;
+                        assert_eq!(req["params"]["names"], json!(["Old", "Shipping"]));
+                        json!([
+                            {"name": "Old", "flow": flow_reply(&other)},
+                            {"name": "Shipping", "flow": flow_reply(&delivery)},
+                        ])
+                    } else {
+                        store.handle(&req).unwrap()
+                    };
+                    server.reply(&req, result).await;
+                }
+                r = &mut task => break r.unwrap().unwrap(),
+            }
+        };
+        assert_eq!(flows_calls, 1);
+        assert_eq!(got.unwrap().flow_uri(), "urn:example:DeliveryFlow");
     }
 
     /// TS `addFlow` replaces a re-registered flow: the stored links that
@@ -1826,6 +1751,7 @@ mod tests {
         async fn serve<T>(
             server: &FakeExecutor,
             store: &mut LinkStore,
+            flow: &ShaclFlow,
             task: &mut tokio::task::JoinHandle<T>,
         ) -> T {
             loop {
@@ -1842,6 +1768,10 @@ mod tests {
                                 "totalCount": 2,
                             }).to_string()),
                             Some("perspective.flowStates") => json!([]),
+                            Some("perspective.flows") => {
+                                assert_eq!(req["params"]["names"], json!(["Shipping"]));
+                                json!([{"name": "Shipping", "flow": flow_reply(flow)}])
+                            }
                             _ => store.handle(&req).unwrap_or(Value::Bool(true)),
                         };
                         server.reply(&req, result).await;
@@ -1856,13 +1786,13 @@ mod tests {
             let flow = flow.clone();
             async move { api.add_flow("Shipping", &flow).await }
         });
-        serve(&server, &mut store, &mut add).await.unwrap();
+        serve(&server, &mut store, &flow, &mut add).await.unwrap();
 
         let mut find = tokio::spawn({
             let api = api.clone();
             async move { FlowInstance::find_all(&api, None).await }
         });
-        let runs = serve(&server, &mut store, &mut find).await.unwrap();
+        let runs = serve(&server, &mut store, &flow, &mut find).await.unwrap();
         let ids: Vec<&str> = runs.iter().map(|r| record_id(&r.record)).collect();
         assert_eq!(
             ids,

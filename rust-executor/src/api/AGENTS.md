@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-277 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 57, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 24.
+278 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 57, Owns 67, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 24.
 
 | Method | Guard |
 |---|---|
@@ -375,6 +375,7 @@ the guard checked:
 | `perspective.flowFired` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.flows` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |

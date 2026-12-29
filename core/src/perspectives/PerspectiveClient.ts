@@ -26,7 +26,7 @@ import type { PerspectiveStatus } from "../generated/api/PerspectiveStatus";
 import type { LanguageLog } from "../generated/api/LanguageLog";
 import type { LanguageLogLevel } from "../generated/api/LanguageLogLevel";
 import type {
-    MutateOp, PerspectiveMutateResult, RegisterResult, Returns, ShapeJson, ShapeSummary,
+    FlowSummary, MutateOp, PerspectiveMutateResult, RegisterResult, Returns, ShapeJson, ShapeSummary,
 } from "../generated/api";
 import type { AddAutoProcessorConfig, InterpretationOverlayInfo, RawScope, RunInterpretationObserveOptions } from "./AutoProcessor";
 // FlowInstance.ts owns the flow-proposal result types so they sit next to the
@@ -642,9 +642,17 @@ export class PerspectiveClient {
         return this.#wrote(uuid, this.#apiClient.call('perspective.registerShapes', { uuid, shapes }))
     }
 
-    /** The registered classes (only those in `names` when given), sorted by name. */
-    async shapes(uuid: string, names?: string[]): Promise<ShapeSummary[]> {
-        return this.#apiClient.call('perspective.shapes', { uuid, names })
+    /**
+     * The registered classes (only those in `names` when given), sorted by name. With
+     * `links`, each also has the links on its node shape and property shapes.
+     */
+    async shapes(uuid: string, names?: string[], links?: boolean): Promise<ShapeSummary[]> {
+        return this.#apiClient.call('perspective.shapes', links ? { uuid, names, links } : { uuid, names })
+    }
+
+    /** The flows added under `names` (all flows when not given), sorted by name. */
+    async flows(uuid: string, names?: string[]): Promise<FlowSummary[]> {
+        return this.#apiClient.call('perspective.flows', { uuid, names })
     }
 
     /**

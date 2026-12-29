@@ -444,3 +444,110 @@ async fn expressions_get_many_rejects_more_than_the_cap() {
     assert_eq!(err.code, 400);
     assert!(err.message.contains("the limit is"), "{}", err.message);
 }
+
+#[tokio::test]
+async fn shapes_links_param_adds_the_shape_node_links() {
+    let p = registered_perspective(&[("Todo", TODO_SDNA)]).await;
+    let plain = call("perspective.shapes", json!({ "uuid": p.0 }), admin_ctx())
+        .await
+        .unwrap();
+    assert!(plain[0].get("links").is_none(), "no links unasked");
+    let explicit_false = call(
+        "perspective.shapes",
+        json!({ "uuid": p.0, "links": false }),
+        admin_ctx(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(explicit_false, plain);
+
+    let with = call(
+        "perspective.shapes",
+        json!({ "uuid": p.0, "names": ["Todo"], "links": true }),
+        admin_ctx(),
+    )
+    .await
+    .unwrap();
+    let mut without_links = with[0].clone();
+    let links = without_links
+        .as_object_mut()
+        .unwrap()
+        .remove("links")
+        .expect("links asked for");
+    assert_eq!(without_links, plain[0], "the rest of the entry is the same");
+    let node_shape = plain[0]["shape"]["node_shape_uri"].as_str().unwrap();
+    assert!(
+        links
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["data"]["source"] == node_shape),
+        "a link of the node shape {node_shape}: {links}"
+    );
+    assert!(
+        links[0]["proof"].is_object(),
+        "LinkExpressions, as perspective.get answers"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flows_rpc_answers_the_flow_in_the_sdk_form() {
+    use crate::perspectives::shacl_parser::parse_flow_to_links;
+    use crate::types::{Link, LinkStatus};
+
+    let (mut perspective, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let flow = json!({
+        "name": "Todo",
+        "namespace": "todo://",
+        "states": [{ "name": "ready", "value": 0.0 }, { "name": "done", "value": 1.0 }],
+        "transitions": [
+            { "action_name": "Finish", "from_state": "ready", "to_state": "done", "actions": [] }
+        ],
+    })
+    .to_string();
+    let mut links = parse_flow_to_links(&flow, "Todo").unwrap();
+    links.push(Link {
+        source: ad4m_literal::Literal::from_string("Todo".into())
+            .to_url()
+            .unwrap(),
+        predicate: Some("ad4m://flow_uri".into()),
+        target: "todo://TodoFlow".into(),
+    });
+    for link in links {
+        perspective
+            .add_link(link, LinkStatus::Local, None, &ctx)
+            .await
+            .unwrap();
+    }
+    let uuid = perspective.persisted.load().uuid.clone();
+    crate::perspectives::register_perspective(uuid.clone(), perspective);
+    let p = Registered(uuid);
+
+    let all = call("perspective.flows", json!({ "uuid": p.0 }), admin_ctx())
+        .await
+        .unwrap();
+    let named = call(
+        "perspective.flows",
+        json!({ "uuid": p.0, "names": ["Todo", "Unknown"] }),
+        admin_ctx(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(all, named);
+    assert_eq!(all[0]["name"], "Todo");
+    assert_eq!(all[0]["flow"]["transitions"][0]["actionName"], "Finish");
+    assert_eq!(all[0]["flow"]["states"][1]["name"], "done");
+    let none = call(
+        "perspective.flows",
+        json!({ "uuid": p.0, "names": ["Unknown"] }),
+        admin_ctx(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(none, json!([]));
+    let err = call("perspective.flows", json!({ "uuid": p.0 }), no_cap_ctx())
+        .await
+        .expect_err("no capability");
+    assert_eq!(err.code, 403);
+}

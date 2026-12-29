@@ -199,7 +199,8 @@ export type { SessionRole } from "./SessionRole";
 export type { SignSessionStatementParams } from "./SignSessionStatementParams";
 export type { SignedKeyStatement } from "./SignedKeyStatement";
 export type { UnsignedKeyStatement } from "./UnsignedKeyStatement";
-// Class registration (perspective.registerShapes, perspective.shapes).
+// Class registration (perspective.registerShapes, perspective.shapes) and the flow read (perspective.flows).
+export type { FlowSummary } from "./FlowSummary";
 export type { PropertyShapeJson } from "./PropertyShapeJson";
 export type { RegisterResult } from "./RegisterResult";
 export type { ShapeAction } from "./ShapeAction";
