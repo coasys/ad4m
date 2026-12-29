@@ -75,7 +75,7 @@
 //! bodyHash(body: Uint8Array): string;
 //! requestBytes(req): Uint8Array;  requestHeader(req, sig): string;
 //! openRecord(sealed, receipt, chain: KelHandle, stores: string[], seen: Seen | undefined, keyId, enc: EncKey): { record: PrivateRecord, seen: Seen };
-//! pickerDevices(record): { keyId, name, kind, address }[];
+//! pickerDevices(record, chain: KelHandle): { keyId, name, kind, address }[];
 //! statementBytes(statement): Uint8Array;  signedStatement(statement, sig): { statement, sig }; // client.kind "web" only
 //! ```
 //!
@@ -900,9 +900,10 @@ pub fn open_record(
 }
 
 /// The devices of an opened record that run an executor: `{ keyId, name, kind, address }[]`.
+/// `chain` is the log the record was opened with; a key with the bot mark is left out.
 #[wasm_bindgen(js_name = pickerDevices)]
-pub fn picker_devices(record: JsValue) -> Result<JsValue, JsValue> {
-    json_of(&device::picker_devices(&typed(&record)?))
+pub fn picker_devices(record: JsValue, chain: &KelHandle) -> Result<JsValue, JsValue> {
+    json_of(&device::picker_devices(&typed(&record)?, &chain.chain))
 }
 
 /// The bytes the device key signs for a key statement (login or renew).

@@ -652,6 +652,11 @@ fn apply(record: &mut PrivateRecord, chain: &KelChain, change: &SiteChange) -> R
         SiteChange::Bot { name, .. } => {
             entry.name = name_or(name, key_id);
             entry.kind = DeviceKind::Bot;
+            // Another writer can have called the key a host, which a bot never is.
+            entry.place = None;
+            entry.address = None;
+            entry.runs_executor = false;
+            entry.operator = None;
         }
         SiteChange::Host {
             name,
@@ -694,7 +699,7 @@ fn keep_valid(record: &mut PrivateRecord, chain: &KelChain) {
 }
 
 /// The entries of `record` that run an executor at an address [`host_url`] takes, under a key
-/// still valid in the log, in key id order.
+/// still valid in the log and without the bot mark, in key id order.
 fn hosts(record: &PrivateRecord, chain: &KelChain) -> Vec<Host> {
     let state = chain.state();
     let head = chain.head().seq;
@@ -702,7 +707,10 @@ fn hosts(record: &PrivateRecord, chain: &KelChain) -> Vec<Host> {
         .devices
         .iter()
         .filter(|(id, d)| {
-            d.runs_executor && state.keys.contains_key(*id) && state.key_valid_at(id, head)
+            d.runs_executor
+                && state.keys.contains_key(*id)
+                && !state.is_bot(id)
+                && state.key_valid_at(id, head)
         })
         .filter_map(|(id, d)| {
             let (url, loopback) = host_url(d.address.as_deref()?)?;

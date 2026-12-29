@@ -28442,7 +28442,7 @@ async fn a_browser_is_linked_through_the_device_module_alone() {
     .unwrap();
     assert_eq!(opened.devices[&key_id].name, "Chrome");
     // The browser runs no executor, so the picker leaves it out.
-    assert!(device::picker_devices(&opened)
+    assert!(device::picker_devices(&opened, &chain)
         .iter()
         .all(|d| d.key_id != key_id));
 }

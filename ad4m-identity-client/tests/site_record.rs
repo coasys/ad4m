@@ -590,6 +590,46 @@ async fn a_bot_is_listed_by_name_and_takes_no_other_entry() {
     );
 }
 
+/// A record another device wrote can say that a bot runs an executor at an address. No page offers
+/// it as a host, and the page's own bot entry takes the host fields away.
+#[tokio::test]
+async fn a_bot_that_the_record_calls_a_host_is_none() {
+    let (router, _dir) = store();
+    let mut phone = Phone::created(&router, 74).await;
+    let (host_id, host) = phone.join_host(75).await;
+    let (id, _) = phone.join(76, true).await;
+    phone.save(&[]).await;
+    let did = did_of(&phone.browser.scid);
+    let change = Change::Device {
+        key_id: id.clone(),
+        entry: DeviceEntry {
+            place: Some(Place::Server),
+            address: Some("https://bot.example".into()),
+            runs_executor: true,
+            operator: Some(did.clone()),
+            ..entry("Bot", DeviceKind::Server)
+        },
+    };
+    client_record::write(&host, &MemoryVault::new(), &did, &[change], &OsRandom)
+        .await
+        .unwrap();
+    phone
+        .save(&[host_change(&host_id, "Host", "https://host.example")])
+        .await;
+    let listed = phone.list().await.unwrap().unwrap();
+    assert!(listed.record.devices[&id].runs_executor);
+    let hosts: Vec<_> = listed.hosts.iter().map(|h| &h.key_id).collect();
+    assert_eq!(hosts, [&host_id]);
+
+    let bot = SiteChange::Bot {
+        key_id: id.clone(),
+        name: "Data".into(),
+    };
+    phone.save(&[bot]).await;
+    let listed = phone.list().await.unwrap().unwrap();
+    assert_eq!(listed.record.devices[&id], entry("Data", DeviceKind::Bot));
+}
+
 /// The record as the client library's recovery path opens it.
 async fn words_open(router: &Router, scid: &str, entropy: u8, index: u32) -> PrivateRecord {
     let seed = words::seed(&words::from_entropy(&[entropy; 16]));
