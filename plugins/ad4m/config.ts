@@ -39,6 +39,7 @@ export function isLoopbackEndpoint(endpoint: string): boolean {
 
 /**
  * Reject after `ms` instead of waiting forever.
+ * `promise` itself goes on: what it does or answers later is the caller's to handle.
  * The executor accepts the socket even when it cannot answer (locked wallet,
  * mid-restart), so an unbounded await here blocks plugin service startup —
  * and with it the gateway's control channel.
