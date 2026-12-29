@@ -23,7 +23,7 @@ The seed's language-language, neighbourhood language and file storage language a
 `@ad4m-universe:bootstrapStoreGateway@` with the gateway of `universes.json` (`local.bootstrapStoreGateway`,
 `http://127.0.0.1:8787`), so the local universe differs from them by that URL only. They keep the
 spaces, languages and files in the gateway (`bootstrap-store-gateway/`), so every executor of the universe finds
-what another published, with no shared folder.
+the spaces, languages and files another published. Only the agent language still uses a shared folder.
 
 The executor reads every system language through its language-language, so the gateway must hold them: `pnpm local up`
 starts it and then puts them there (`publishLocalLanguages` in `languages.mjs`: each bundle under its address, its meta

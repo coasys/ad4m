@@ -97,8 +97,8 @@ const SYNC_TIMEOUT = 90_000;
  * Two executors share a space through the link server: A publishes a perspective as a neighbourhood with the seed's
  * link language (the one that declares `SERVER_URL`, which is what WE picks), B joins it, and a link added on either
  * side reaches the other. The link server must then hold the room, with both agents as members and authors.
- * The executors share no folder: B finds the neighbourhood and the language A made only through the universe's gateway,
- * which the test also reads.
+ * The executors share only the agent language's folder (`writeLanguageSettings`): B finds the neighbourhood and the
+ * language A made only through the universe's gateway, which the test also reads.
  */
 async function syncPhase(universe) {
   const { ctx } = universe;
