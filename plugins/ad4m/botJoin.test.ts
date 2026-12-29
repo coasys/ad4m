@@ -308,6 +308,8 @@ describe("readCredentialFile", () => {
     const file = path.join(dir, "admin");
     fs.writeFileSync(file, `${CREDENTIAL}\n`, { mode: 0o600 });
     expect(readCredentialFile(file)).toBe(CREDENTIAL);
+    // Windows has no POSIX mode, so nothing is refused for it there.
+    if (process.platform === "win32") return;
     fs.chmodSync(file, 0o640);
     expect(() => readCredentialFile(file)).toThrow("chmod 600");
   });
