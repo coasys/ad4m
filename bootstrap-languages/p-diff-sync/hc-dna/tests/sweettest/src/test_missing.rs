@@ -151,3 +151,25 @@ async fn test_missing_of_no_links_is_empty() {
     assert!(missing(&conductor, &cell, vec![]).await.is_empty());
     conductor.shutdown().await;
 }
+
+/// A chain of many commits, asked about in batches as the executor does: every
+/// committed link is held, whatever its distance from the chain head.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_missing_finds_every_link_of_a_long_chain_in_batches() {
+    let (mut conductor, cell) = setup_1_conductor().await;
+    create_did_link(&conductor, &cell, "did:test:alice").await;
+    let mut committed = Vec::new();
+    for _ in 0..150 {
+        let input = create_commit_input_multi("alice", 20);
+        committed.extend(input.diff.additions.clone());
+        let _: ActionHash = call_zome(&conductor, &cell, "commit", input).await;
+    }
+
+    let mut lacking = Vec::new();
+    for batch in committed.chunks(500) {
+        lacking.extend(missing(&conductor, &cell, batch.to_vec()).await);
+    }
+
+    assert_eq!(lacking.len(), 0, "of {} committed links", committed.len());
+    conductor.shutdown().await;
+}
