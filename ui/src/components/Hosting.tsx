@@ -2022,10 +2022,9 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                           </>
                         ) : (
                           <>
-                            No code sent yet — press{" "}
-                            <strong>Resend</strong> to mail one to{" "}
-                            <strong>{hostReg.email}</strong>, then paste it
-                            below.
+                            Enter the code from the mail for{" "}
+                            <strong>{hostReg.email}</strong>, or press{" "}
+                            <strong>Resend</strong> for a new one.
                           </>
                         )}
                       </j-text>
