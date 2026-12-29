@@ -10,6 +10,9 @@
  * the host refuses everybody but an owner (`requiredScopes`; it gives `senderIsOwner` only to
  * bundled plugins). Which person may add the bot is the executor's own rule: its operator record.
  *
+ * A link belongs to the conversation it came in ({@link askerOf}) and to the AD4M agent that the
+ * plugin's tools act as (`BotJoin.agent`): nothing goes on for another one.
+ *
  * The link holds a secret: it is in no log line and no answer ({@link scrub}).
  */
 
@@ -19,6 +22,8 @@ import { declareBot } from "./agent";
 import { isLoopbackEndpoint, withTimeout } from "./config";
 
 export const BOT_COMMAND = "ad4m_bot";
+/** The host's owner rule: an owner in a chat, or a gateway client with this scope. */
+const OWNER_SCOPE = "operator.admin";
 
 /** `OFFER_STRING_PREFIX` of ad4m-identity-core's `link.rs`. */
 const OFFER_PREFIX = "coasys:offer:1:";
@@ -124,8 +129,10 @@ export interface BotJoinDeps {
   /** The admin credential, read when it is needed. Throws words for the owner. */
   credential: () => string;
   connect: (executorUrl: string, token: string) => any;
-  /** Wakes the agent with a text. */
-  wake: (text: string) => Promise<boolean>;
+  /** The DID of the agent the plugin's tools act as. */
+  toolAgent: () => Promise<string>;
+  /** Wakes the agent `agentId` of the gateway with a text. */
+  wake: (text: string, agentId: string) => Promise<boolean>;
   /** The `declareBot` config: whether the profile may say that the agent is a bot. */
   markAsBot: boolean;
   /** The plugin's state folder, once a service has started. */
@@ -133,24 +140,60 @@ export interface BotJoinDeps {
   logger: any;
 }
 
+/** Who runs the command, and where. */
+export interface Asker {
+  /** The conversation and the sender in one text: two messages are of the same asker or not. */
+  key: string;
+  /** The gateway's agent that was asked. */
+  agentId: string;
+}
+
+/**
+ * The asker of a command, from the host's context. `null` when the host leaves out a part that
+ * every conversation has. The account, the chat's address and the thread count when they are there.
+ * A gateway client such as the Control UI can have no sender: with the admin scope it is the
+ * operator, and its session is the conversation.
+ */
+export function askerOf(ctx: any): Asker | null {
+  const { agentId, sessionKey, channel, senderId, accountId, from, to, messageThreadId } = ctx ?? {};
+  const operator = ctx?.gatewayClientScopes?.includes?.(OWNER_SCOPE) ? OWNER_SCOPE : undefined;
+  const needed = [agentId, sessionKey, channel, senderId ?? operator];
+  if (!needed.every((part) => typeof part === "string" && part.trim())) return null;
+  const parts = [...needed, accountId, from, to, messageThreadId];
+  return { key: JSON.stringify(parts.map((part) => String(part ?? ""))), agentId };
+}
+
+/** The tools and the admin credential, or a claim and the node, are of two agents. */
+class OtherAgent extends Error {}
+
+/** A connection with the admin credential. */
+interface Node {
+  client: any;
+  credential: string;
+}
+
 interface Waiting {
   offer: Offer;
-  /** Who sent the link, and where: only the same one says yes to it. */
-  from: string;
+  /** Only the same asker says yes to it. */
+  from: Asker;
+  /** The DID of the agent that the link was shown for. */
+  agent: string;
   since: number;
 }
 interface Claim {
   offerId: string;
   did: string;
-  /** Who sent the link, and where: only the same one says no to it. */
-  from: string;
+  /** Only the same asker says no to it and sees its code; the result wakes that agent. */
+  from: Asker;
+  /** The DID of the agent that claimed. */
+  agent: string;
   /** "" while `asked`. */
   code: string;
   /** When the offer expires (unix seconds). */
   expires: number;
   /** `asked`: the node was asked to claim and has not answered, so the claim may exist. */
   state: "asked" | "waiting" | "joined" | "ended";
-  /** `no` came while the node knew no claim yet: its late answer is cancelled. */
+  /** `no` came: nobody follows the claim any more, whether or not the node has cancelled it. */
   unwanted?: boolean;
   /** The result, until the gateway has taken the wake with it. */
   wake?: string;
@@ -186,6 +229,8 @@ export function stopBotJoin(): void {
   _stops += 1;
   _claiming = false;
   _claim = null;
+  // The next start can have another config, so another node.
+  _waiting = null;
 }
 
 /** The claim that waits, so that a restart of the gateway does not lose it. It holds no secret. */
@@ -196,6 +241,13 @@ const STOPPED =
 const UNKNOWN =
   "My node did not answer, so I do not know whether it took the link. Do not press Add in your app. " +
   "/ad4m_bot yes asks it again, /ad4m_bot no stops it.";
+const NOT_CANCELLED =
+  "My node did not cancel the link. I do not follow it any more, so I do not join. " +
+  "Press Cancel in your app, and send /ad4m_bot no again.";
+const ADDED = "I am added already. Remove me in the list of your devices, in the app that added me.";
+const NO_LINK = "There is no link to go on with. Send /ad4m_bot <link> first.";
+const NO_ASKER =
+  "OpenClaw does not tell me who writes this and in which chat, so I do nothing. Use another chat, for example a direct one.";
 const INTERRUPTED = "I was stopped before this was done. Send /ad4m_bot status when I run again.";
 
 const USAGE =
@@ -220,6 +272,14 @@ export class BotJoin {
     }
   }
 
+  /** {@link resume} for a start that still waits for something: a stop before then cancels it. */
+  resumer(): () => void {
+    const stops = _stops;
+    return () => {
+      if (_stops === stops) this.resume();
+    };
+  }
+
   /**
    * Follows a claim a stopped gateway left. The executor binds the agent only when it is asked
    * for the claim's state (`identity.joinStatus`), so without this a confirmation would be lost.
@@ -237,64 +297,84 @@ export class BotJoin {
       _watch = this.deliver((_claim = claim));
       return;
     }
-    if (claim.state === "asked") {
-      // Nobody saw its code, so nothing is to be followed; `no` can still cancel it.
+    if (claim.state === "asked" || claim.unwanted) {
+      // Nobody saw its code, or somebody said no: nothing to follow, but `no` can still cancel it.
       if (over(claim)) this.save(null);
       else _claim = claim;
       return;
     }
-    // The admin credential goes to this machine only. The claim stays saved for a later start.
-    if (!isLoopbackEndpoint(deps.executorUrl)) {
-      deps.logger.warn("[ad4m-bot] Not following the saved claim: executorUrl is not on loopback");
-      return;
+    _watch = this.follow((_claim = claim));
+  }
+
+  /**
+   * The one place that reads the admin credential and connects with it. It goes to this machine
+   * only, and the executor cancels a claim for a caller on its own machine only.
+   */
+  private open(): Node {
+    if (!isLoopbackEndpoint(this.deps.executorUrl)) {
+      throw new Error("I can do this only with a node on my own machine (executorUrl is not on loopback).");
     }
-    try {
-      _watch = this.follow((_claim = claim), deps.credential());
-    } catch (e: any) {
-      _claim = null;
-      deps.logger.warn(`[ad4m-bot] Could not follow the saved claim: ${e?.message ?? e}`);
+    const credential = this.deps.credential();
+    return { client: this.deps.connect(this.deps.executorUrl, credential), credential };
+  }
+
+  /**
+   * The DID of the agent that a claim adds. The claim is of the node's main agent, and the tools
+   * can be of another node or of a user account on it: then the wrong agent would join.
+   */
+  private async agent(client: any): Promise<string> {
+    const [node, tools] = await Promise.all([
+      this.call<any>(client.agent.status(), "agent.status"),
+      this.call(this.deps.toolAgent(), "get_my_did"),
+    ]);
+    if (!node?.did || !tools.startsWith("did:")) {
+      throw new Error("I can not find out which agent the link would add. Is my node unlocked, and am I logged in to it?");
     }
+    if (node.did !== tools) {
+      throw new OtherAgent(`I act as ${tools}, but the admin credential is of the node's main agent ${node.did}, and the link would add that one.`);
+    }
+    return tools;
+  }
+
+  private warn(e: any, credential = ""): string {
+    const message = scrub(String(e?.message ?? e), credential);
+    this.deps.logger.warn(`[ad4m-bot] ${message}`);
+    return message;
   }
 
   /** The answer to `/ad4m_bot <args>` of `from`. Never rejects. */
-  async run(args: string, from: string): Promise<string> {
+  async run(args: string, from: Asker | null): Promise<string> {
+    if (!from) return NO_ASKER;
     const word = args.trim();
-    let credential = "";
-    let client: any;
+    let node: Node | undefined;
     try {
       if (!word || word === "help") return USAGE;
-      if (word === "no") {
-        const claim = this.current();
-        const holder = claim ? claim.from : _waiting?.from;
-        if (claim?.state !== "joined" && holder !== undefined && holder !== from) {
-          return "Only the one who sent the link can say no to it, in the same chat.";
-        }
-        if (!claim) {
-          _waiting = null;
-          return "Stopped. Nothing was changed.";
-        }
-      }
       const offer = readOffer(word);
       if (!offer && !["yes", "no", "status"].includes(word)) {
         return `This is not a link of “Add a bot”.\n${USAGE}`;
       }
-      // The admin credential goes to this machine only, and the executor cancels a claim for a
-      // caller on its own machine only.
-      if (!isLoopbackEndpoint(this.deps.executorUrl)) {
-        return "I can do this only with a node on my own machine (executorUrl is not on loopback).";
+      const claim = this.current();
+      if (word === "no") {
+        if (claim?.state === "joined") return ADDED;
+        const holder = claim ? claim.from : _waiting?.from;
+        if (holder && holder.key !== from.key) {
+          return "Only the one who sent the link can say no to it, in the same chat.";
+        }
+        _waiting = null;
+        if (!claim) return "Stopped. Nothing was changed.";
+        // Before anything that can fail: from here on nobody follows the claim.
+        claim.unwanted = true;
+        this.save(claim);
       }
-      credential = this.deps.credential();
-      client = this.deps.connect(this.deps.executorUrl, credential);
-      if (offer) return await this.look(client, offer, from);
-      if (word === "yes") return await this.claim(client, from, credential);
-      if (word === "no") return await this.cancel(client);
-      return await this.status(client);
+      node = this.open();
+      if (offer) return await this.look(node, offer, from);
+      if (word === "yes") return await this.claim(node, from);
+      if (word === "no") return await this.cancel(node, claim!);
+      return await this.status(node, from);
     } catch (e: any) {
-      const message = scrub(String(e?.message ?? e), credential);
-      this.deps.logger.warn(`[ad4m-bot] ${message}`);
-      return explainRefusal(message, _waiting?.offer.did ?? "<did:scid of the person>");
+      return explainRefusal(this.warn(e, node?.credential), _waiting?.offer.did ?? "<did:scid of the person>");
     } finally {
-      client?.close?.();
+      node?.client?.close?.();
     }
   }
 
@@ -305,19 +385,24 @@ export class BotJoin {
   /** The claim that is or may be at the node, or that joined; `null` when there is none. */
   private current(): Claim | null {
     if (!_claim || _claim.state === "ended") return null;
-    return _claim.state === "asked" && !_claiming && over(_claim) ? null : _claim;
+    const open = _claim.state === "asked" || _claim.unwanted;
+    return open && !_claiming && over(_claim) ? null : _claim;
+  }
+
+  /** Why no other link than `offerId` can be taken now; "" when it can. */
+  private busy(offerId = ""): string {
+    const claim = this.current();
+    if (claim?.state === "asked" && (claim.offerId !== offerId || claim.unwanted)) {
+      return "My node did not answer yet whether it took another link. /ad4m_bot no stops that.";
+    }
+    return claim?.state === "waiting" ? "I wait for the confirmation of another link. /ad4m_bot no stops that." : "";
   }
 
   /** Says whom the link names. Claims nothing. */
-  private async look(client: any, offer: Offer, from: string): Promise<string> {
+  private async look({ client }: Node, offer: Offer, from: Asker): Promise<string> {
     const stops = _stops;
-    const claim = this.current();
-    if (claim?.state === "asked") {
-      return "My node did not answer yet whether it took another link. /ad4m_bot no stops that.";
-    }
-    if (claim?.state === "waiting") {
-      return "I wait for the confirmation of another link. /ad4m_bot no stops that.";
-    }
+    const busy = this.busy();
+    if (busy) return busy;
     const status: any = await this.call(client.identity.status(), "identity.status");
     if (status.did && status.revoked == null && status.unlinked == null) {
       return `I am a bot of a Coasys ID already: ${status.did}`;
@@ -326,9 +411,14 @@ export class BotJoin {
     if (status.store?.url && base(status.store.url) !== base(offer.store)) {
       return explainRefusal("offer-store", offer.did);
     }
-    if (_stops !== stops) return INTERRUPTED;
-    _waiting = { offer, from, since: Date.now() };
+    const since = Date.now();
+    const agent = await this.agent(client);
     const name = await this.nameOf(client, offer.did);
+    if (_stops !== stops) return INTERRUPTED;
+    const taken = this.busy();
+    if (taken) return taken;
+    // Only now: a "yes" that came meanwhile was not for this link.
+    _waiting = { offer, from, agent, since };
     return (
       `This link is of ${name ? `“${name}” (the name in their profile), ` : ""}${offer.did}\n` +
       `If I go on, I become this person's bot: what I write, and what I wrote before with this key, ` +
@@ -356,47 +446,58 @@ export class BotJoin {
     }
   }
 
-  private async claim(client: any, from: string, credential: string): Promise<string> {
+  private async claim(node: Node, from: Asker): Promise<string> {
+    const { client, credential } = node;
     const waiting = _waiting;
     if (_claiming) return "I am doing it.";
-    if (!waiting) return "There is no link to go on with. Send /ad4m_bot <link> first.";
-    if (waiting.from !== from) return "Only the one who sent the link can say yes to it, in the same chat.";
+    if (!waiting) return NO_LINK;
+    if (waiting.from.key !== from.key) return "Only the one who sent the link can say yes to it, in the same chat.";
     if (Date.now() - waiting.since > OFFER_TTL_MS) {
       _waiting = null;
       return explainRefusal("expired", waiting.offer.did);
     }
     const stops = _stops;
     const { offerId, did, text } = waiting.offer;
-    // Kept before the call: the node can take the link and its answer be late or lost.
-    const claim: Claim = { offerId, did, from, code: "", expires: now() + OFFER_TTL_MS / 1000, state: "asked" };
+    const busy = this.busy(offerId);
+    if (busy) return busy;
     _claiming = true;
-    _claim = claim;
-    this.save(claim);
     try {
+      const agent = await this.agent(client);
+      if (_stops !== stops) return INTERRUPTED;
+      if (_waiting !== waiting) return NO_LINK;
+      if (agent !== waiting.agent) {
+        _waiting = null;
+        return "I am another agent now than when you sent the link. Send it again.";
+      }
+      // Kept before the call: the node can take the link and its answer be late or lost.
+      const claim: Claim = { offerId, did, from, agent, code: "", expires: now() + OFFER_TTL_MS / 1000, state: "asked" };
+      _claim = claim;
+      this.save(claim);
       let claimed: any;
       try {
         claimed = await this.call(client.identity.claimOffer(text, "OpenClaw bot"), "identity.claimOffer");
       } catch (e: any) {
         if (_stops !== stops) return INTERRUPTED;
         if (_claim !== claim) return STOPPED;
-        const message = String(e?.message ?? e);
         // Only a refusal by the node says that there is no claim.
-        if (/RPC error 4\d\d/.test(message)) {
+        if (/RPC error 4\d\d/.test(String(e?.message ?? e))) {
           _claim = null;
           this.save(null);
           throw e;
         }
-        this.deps.logger.warn(`[ad4m-bot] ${scrub(message, credential)}`);
-        return UNKNOWN;
+        this.warn(e, credential);
+        return claim.unwanted ? NOT_CANCELLED : UNKNOWN;
       }
       if (_stops !== stops) return INTERRUPTED;
       if (_claim !== claim) return STOPPED;
       _waiting = null;
-      if (claim.unwanted) return await this.cancel(client);
+      if (claim.unwanted) return await this.cancel(node, claim);
       // The kind is not in the link; the claim's answer says it. A device key would speak as the
       // person themselves.
       if (claimed.kind !== "bot") {
-        await this.cancel(client);
+        claim.unwanted = true;
+        this.save(claim);
+        await this.cancel(node, claim);
         this.deps.logger.warn(`[ad4m-bot] Refused an offer of kind ${claimed.kind}`);
         return (
           "I refuse this link: it would add me as one of your own devices, and I would speak as you. " +
@@ -407,12 +508,13 @@ export class BotJoin {
         await this.call(client.identity.acceptJoin(offerId), "identity.acceptJoin");
         if (_stops !== stops) return INTERRUPTED;
         if (_claim !== claim) return STOPPED;
+        if (claim.unwanted) return await this.cancel(node, claim);
       }
       claim.code = claimed.matchCode;
       claim.expires = Number(claimed.expires);
       claim.state = "waiting";
       this.save(claim);
-      _watch = this.follow(claim, credential);
+      _watch = this.follow(claim, true);
       this.deps.logger.info(`[ad4m-bot] Claimed a bot offer of ${did}; waiting for the confirmation`);
       return (
         `My code is ${claim.code}\n` +
@@ -424,10 +526,13 @@ export class BotJoin {
     }
   }
 
-  /** Follows `claim` until the person confirms or the offer ends, then wakes the agent. */
-  private async follow(claim: Claim, credential: string): Promise<void> {
-    const text = await this.outcome(claim, credential);
-    if (!text || _claim !== claim) return;
+  /**
+   * Follows `claim` until the person confirms or the offer ends, then wakes the agent. `checked`:
+   * the agent was compared with the claim's just now.
+   */
+  private async follow(claim: Claim, checked = false): Promise<void> {
+    const text = await this.outcome(claim, checked);
+    if (!text || _claim !== claim || claim.unwanted) return;
     claim.wake = text;
     this.save(claim);
     await this.deliver(claim);
@@ -436,28 +541,46 @@ export class BotJoin {
   /** Wakes the agent with the result of `claim`, again until the gateway takes it. */
   private async deliver(claim: Claim): Promise<void> {
     for (let wait = WAKE_RETRY_MS; _claim === claim; wait = Math.min(wait * 2, WAKE_RETRY_MAX_MS)) {
-      const taken = await this.deps.wake(claim.wake!);
+      const taken = await this.deps.wake(claim.wake!, claim.from.agentId);
       if (_claim !== claim) return;
       if (taken) return this.save(null);
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }
 
-  /** Waits for the end of `claim` and says it in the words of the wake; "" when nobody follows it. */
-  private async outcome(claim: Claim, credential: string): Promise<string> {
+  /**
+   * Waits for the end of `claim` and says it in the words of the wake; "" when nobody follows it.
+   * A claim that this node or agent may not follow stays saved for a later start.
+   */
+  private async outcome(claim: Claim, checked: boolean): Promise<string> {
     const { deps } = this;
-    let client: any;
+    let node: Node;
+    try {
+      node = this.open();
+    } catch (e: any) {
+      this.warn(`Not following the saved claim: ${e?.message ?? e}`);
+      return "";
+    }
+    const { client, credential } = node;
+    const followed = () => _claim === claim && !claim.unwanted;
+    // An answer ends the wait, not a node that is still starting.
+    const patience = now() + CONFIRM_GRACE_S;
     let end = "The time for it is over. Ask for a new link of “Add a bot”.";
     try {
-      client = deps.connect(deps.executorUrl, credential);
       let until = claim.expires + CONFIRM_GRACE_S;
       let confirmed = false;
       // Asks once more after the deadline: the person may have confirmed while the gateway was down.
-      for (let late = false; _claim === claim && !late; ) {
+      for (let late = false; followed() && !late; ) {
         late = now() > until;
         try {
+          if (!checked) {
+            const agent = await this.agent(client);
+            if (agent !== claim.agent) throw new OtherAgent(`The saved claim is of ${claim.agent}, and I am ${agent}`);
+            if (!followed()) return "";
+            checked = true;
+          }
           const join: any = await this.call(client.identity.joinStatus(claim.offerId), "identity.joinStatus");
-          if (_claim !== claim) return "";
+          if (!followed()) return "";
           if (join.state === "spent") {
             if (!confirmed) {
               // The offer's deadline no longer counts; the check of the mark gets its own time.
@@ -467,7 +590,7 @@ export class BotJoin {
               end = "The person confirmed, but my node did not say whether the log lists its key as a bot. /ad4m_bot status asks it again.";
             }
             const marked = Boolean(join.keyId) && (await this.hasBotMark(client));
-            if (_claim !== claim) return "";
+            if (!followed()) return "";
             if (marked) {
               claim.state = "joined";
               if (deps.markAsBot) await declareBot(client, deps.logger);
@@ -487,18 +610,16 @@ export class BotJoin {
           }
         } catch (e: any) {
           // The store or the node can be away for a moment; the deadline ends the wait.
-          deps.logger.warn(`[ad4m-bot] ${scrub(String(e?.message ?? e), credential)}`);
+          this.warn(e, credential);
+          if (e instanceof OtherAgent) return "";
+          if (now() < patience) late = false;
         }
         if (!late) await new Promise((resolve) => setTimeout(resolve, POLL_MS));
       }
-      if (_claim !== claim) return "";
+      if (!followed()) return "";
       claim.state = "ended";
       deps.logger.warn(`[ad4m-bot] Not joined: ${end}`);
       return `Becoming a bot of ${claim.did} did not work. ${end} Tell your person.`;
-    } catch (e: any) {
-      claim.state = "ended";
-      deps.logger.error(`[ad4m-bot] ${scrub(String(e?.message ?? e), credential)}`);
-      return "";
     } finally {
       client?.close?.();
     }
@@ -509,42 +630,55 @@ export class BotJoin {
     return devices.some((d) => d.thisDevice && d.bot);
   }
 
-  private async cancel(client: any): Promise<string> {
-    const claim = _claim!;
-    if (claim.state === "joined") {
-      return "I am added already. Remove me in the list of your devices, in the app that added me.";
-    }
+  /** Cancels `claim`, which is `unwanted` already, at the node. */
+  private async cancel({ client, credential }: Node, claim: Claim): Promise<string> {
     const stops = _stops;
     try {
       await this.call(client.identity.cancelJoin(claim.offerId), "identity.cancelJoin");
     } catch (e: any) {
-      // The node may still get to the claim it was asked for.
-      if (claim.state !== "asked" || !/not-found/.test(String(e?.message ?? e))) throw e;
-      claim.unwanted = true;
-      return (
-        "My node has no claim of that link yet, but I do not know whether it is still taking it. " +
-        "Press Cancel in your app, and send /ad4m_bot no again in a minute."
-      );
+      if (_stops !== stops) return INTERRUPTED;
+      const message = this.warn(e, credential);
+      if (message.includes("already-joined")) {
+        // The "no" came too late, so the result is still to be told. A new object: the watch of
+        // the old one ends.
+        if (_claim === claim) {
+          _claim = { ...claim, state: "waiting", unwanted: false };
+          this.save(_claim);
+          _watch = this.follow(_claim);
+        }
+        return ADDED;
+      }
+      if (!message.includes("not-found")) return NOT_CANCELLED;
+      if (claim.state === "asked") {
+        // The node may still get to the claim it was asked for.
+        return (
+          "My node has no claim of that link yet, but I do not know whether it is still taking it. " +
+          "Press Cancel in your app, and send /ad4m_bot no again in a minute."
+        );
+      }
     }
     if (_stops !== stops) return INTERRUPTED;
     if (_claim === claim) {
       this.save(null);
       _claim = null;
-      _waiting = null;
     }
     return STOPPED;
   }
 
-  private async status(client: any): Promise<string> {
+  private async status({ client }: Node, from: Asker): Promise<string> {
     const status: any = await this.call(client.identity.status(), "identity.status");
-    if (status.did && status.revoked == null && status.unlinked == null) {
-      const mark = (await this.hasBotMark(client)) ? "as a bot" : "but NOT marked as a bot";
-      return `I am in the Coasys ID ${status.did} (key ${status.keyId}), ${mark}.`;
-    }
+    const member = status.did && status.revoked == null && status.unlinked == null;
     const claim = this.current();
-    if (claim?.state === "asked") return UNKNOWN;
-    if (claim?.state === "waiting") return `I wait for the confirmation. My code is ${claim.code}`;
-    return "I am nobody's bot.";
+    if (!member && claim?.unwanted) return NOT_CANCELLED;
+    if (!member && claim?.state === "asked") return UNKNOWN;
+    if (!member && claim?.state === "waiting") {
+      const code = claim.from.key === from.key ? `My code is ${claim.code}` : "The one who sent the link has the code.";
+      return `I wait for the confirmation. ${code}`;
+    }
+    await this.agent(client);
+    if (!member) return "I am nobody's bot.";
+    const mark = (await this.hasBotMark(client)) ? "as a bot" : "but NOT marked as a bot";
+    return `I am in the Coasys ID ${status.did} (key ${status.keyId}), ${mark}.`;
   }
 }
 
@@ -557,10 +691,9 @@ export function registerBotCommand(api: any, deps: BotJoinDeps): BotJoin {
     description: "Add me as a bot to your Coasys ID",
     acceptsArgs: true,
     requireAuth: true,
-    // The host's owner rule: an owner in a chat, or a gateway client with this scope.
-    requiredScopes: ["operator.admin"],
+    requiredScopes: [OWNER_SCOPE],
     handler: async (ctx: any) => ({
-      text: await join.run(ctx?.args ?? "", `${ctx?.channel ?? ""}|${ctx?.senderId ?? ""}`),
+      text: await join.run(ctx?.args ?? "", askerOf(ctx)),
     }),
   });
   return join;

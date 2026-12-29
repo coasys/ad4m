@@ -5,6 +5,7 @@ import path from "path";
 import {
   _resetBotJoin,
   _watchForTests,
+  type Asker,
   BotJoin,
   explainRefusal,
   readCredentialFile,
@@ -15,6 +16,7 @@ import {
 } from "./botJoin";
 import { AGENT_KIND_BOT } from "./agent";
 import ad4mPlugin, { _resetModuleState, _setAgentClientForTests } from "./index";
+import { sendWake } from "./wakerHelpers";
 import manifest from "./openclaw.plugin.json";
 
 const SCID = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
@@ -22,7 +24,8 @@ const MIRA = `did:scid:coasys:1:${SCID}`;
 const STORE = "https://store.example";
 const SECRET = "SecretOfTheOfferThatNobodyMaySee";
 const CREDENTIAL = "admin-credential-of-the-node";
-const ME = "telegram|1";
+const AGENT = "did:key:zAgent";
+const ME: Asker = { key: "telegram|1", agentId: "main" };
 
 function base58(text: string): string {
   const abc = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -46,6 +49,7 @@ function makeNode() {
     devices: vi.fn().mockResolvedValue([{ keyId: "d2", thisDevice: true, bot: true }]),
   };
   const agent = {
+    status: vi.fn().mockResolvedValue({ did: AGENT }),
     byDID: vi.fn().mockResolvedValue({ perspective: { links: [{ data: { predicate: "we://first_name", target: "literal:string:Mira" } }] } }),
     setKind: vi.fn().mockResolvedValue({}),
   };
@@ -74,6 +78,7 @@ function setup(node = makeNode(), over: object = {}) {
     executorUrl: "http://127.0.0.1:12000",
     credential: () => CREDENTIAL,
     connect,
+    toolAgent: async () => AGENT,
     wake,
     markAsBot: true,
     stateDir: () => dir,
@@ -136,7 +141,7 @@ describe("/ad4m_bot", () => {
   it("yes counts only from the one who sent the link", async () => {
     const { node, join } = setup();
     await join.run(LINK, ME);
-    expect(await join.run("yes", "telegram|2")).toContain("Only the one who sent the link");
+    expect(await join.run("yes", { key: "telegram|2", agentId: "main" })).toContain("Only the one who sent the link");
     expect(node.identity.claimOffer).not.toHaveBeenCalled();
   });
 
@@ -293,6 +298,7 @@ describe("a saved claim and a node that is not on this machine", () => {
     expect(credential).not.toHaveBeenCalled();
     expect(remote.connect).not.toHaveBeenCalled();
     expect(saved()).toHaveLength(1);
+    stopBotJoin();
 
     const local = setup();
     local.node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
@@ -365,6 +371,7 @@ describe("a claim without an answer", () => {
     node.identity.claimOffer.mockReturnValue(answer.promise);
     await join.run(LINK, ME);
     const yes = join.run("yes", ME);
+    await vi.advanceTimersByTimeAsync(0);
     node.identity.cancelJoin.mockRejectedValueOnce(new Error("RPC error 404: not-found: no claim of this agent"));
     await join.run("no", ME);
     answer.resolve(CLAIMED);
@@ -501,7 +508,7 @@ describe("a failure that passes", () => {
 
 describe("no", () => {
   it("counts only from the one who sent the link, also after a restart", async () => {
-    const other = "telegram|2";
+    const other: Asker = { key: "telegram|2", agentId: "main" };
     const first = setup();
     await first.join.run(LINK, ME);
     expect(await first.join.run("no", other)).toContain("Only the one who sent the link");
@@ -514,6 +521,270 @@ describe("no", () => {
     expect(first.node.identity.cancelJoin).not.toHaveBeenCalled();
     expect(node.identity.cancelJoin).not.toHaveBeenCalled();
     expect(await join.run("no", ME)).toContain("I join nothing");
+  });
+});
+
+/** What the host says of a message: Mira's direct chat with the agent `main`. */
+const CHAT = { agentId: "main", sessionKey: "agent:main:main", channel: "telegram", accountId: "default", senderId: "1", from: "telegram:1", to: "telegram:1" };
+/** `/ad4m_bot <args>` as the host runs it. */
+function commandOf(world: ReturnType<typeof setup>) {
+  const api = { registerCommand: vi.fn() };
+  const join = registerBotCommand(api, world.deps);
+  const { handler } = api.registerCommand.mock.calls[0][0];
+  const say = async (args: string, over: object = {}): Promise<string> => (await handler({ ...CHAT, args, ...over })).text;
+  return { ...world, join, say };
+}
+const NOT_FOUND = new Error("RPC error 404: not-found: no claim of this agent");
+const OTHER_CHATS: [string, object][] = [
+  ["another sender", { senderId: "2" }],
+  ["another account", { accountId: "work" }],
+  ["another chat", { from: "telegram:group:-5", to: "telegram:-5" }],
+  ["another thread", { messageThreadId: 7 }],
+  ["another session", { sessionKey: "agent:main:telegram:group:-5" }],
+  ["another agent of the gateway", { agentId: "code" }],
+];
+
+describe("the conversation a link came in", () => {
+  it.each(OTHER_CHATS)("neither yes nor no nor the code goes to %s", async (_what, over) => {
+    const { node, say } = commandOf(setup());
+    await say(LINK);
+    expect(await say("yes", over)).toContain("in the same chat");
+    expect(await say("no", over)).toContain("in the same chat");
+    expect(node.identity.claimOffer).not.toHaveBeenCalled();
+    expect(await say("yes")).toContain("R7K Q2M");
+    expect(await say("no", over)).toContain("in the same chat");
+    expect(node.identity.cancelJoin).not.toHaveBeenCalled();
+    const status = await say("status", over);
+    expect(status).toContain("I wait for the confirmation");
+    expect(status).not.toContain("R7K Q2M");
+    expect(await say("status")).toContain("R7K Q2M");
+  });
+
+  it.each(["agentId", "sessionKey", "channel", "senderId"])("does nothing when the host does not say the %s", async (field) => {
+    const { connect, say } = commandOf(setup());
+    for (const args of [LINK, "yes", "no", "status"]) expect(await say(args, { [field]: undefined })).toContain("does not tell me");
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it("a gateway client without a sender is the operator, by its scope and its session", async () => {
+    const { node, say } = commandOf(setup());
+    const ui = { senderId: undefined, channel: "webchat", accountId: undefined, from: undefined, to: undefined };
+    const operator = { ...ui, gatewayClientScopes: ["operator.admin"] };
+    expect(await say(LINK, { ...ui, gatewayClientScopes: ["operator.write"] })).toContain("does not tell me");
+    await say(LINK, operator);
+    expect(await say("yes", { ...operator, sessionKey: "agent:main:other" })).toContain("in the same chat");
+    expect(node.identity.claimOffer).not.toHaveBeenCalled();
+    expect(await say("yes", operator)).toContain("R7K Q2M");
+  });
+
+  it("no before the node is asked claims nothing", async () => {
+    const { node, say } = commandOf(setup());
+    await say(LINK);
+    const yes = say("yes");
+    await say("no");
+    expect(await yes).toContain("no link");
+    expect(node.identity.claimOffer).not.toHaveBeenCalled();
+    expect(saved()).toEqual([]);
+  });
+
+  it("two yes at once claim once", async () => {
+    const { node, say } = commandOf(setup());
+    await say(LINK);
+    await Promise.all([say("yes"), say("yes")]);
+    expect(node.identity.claimOffer).toHaveBeenCalledOnce();
+  });
+
+  it("a start that a stop overtook follows nothing", async () => {
+    const first = commandOf(setup());
+    await first.say(LINK);
+    await first.say("yes");
+    stopBotJoin();
+    const { connect, join } = commandOf(setup());
+    const resume = join.resumer();
+    stopBotJoin();
+    resume();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(connect).not.toHaveBeenCalled();
+    expect(saved()).toHaveLength(1);
+  });
+
+  it("the result wakes the agent that was asked, also after a restart", async () => {
+    const first = commandOf(setup());
+    await first.say(LINK, { agentId: "code" });
+    await first.say("yes", { agentId: "code" });
+    stopBotJoin();
+    const next = commandOf(setup());
+    next.node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
+    next.join.resume();
+    await _watchForTests();
+    expect(next.wake).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("You are now a bot"), "code");
+  });
+
+  it("a link does not outlive a stop: the next start may be of another node", async () => {
+    const { node, say } = commandOf(setup());
+    await say(LINK);
+    stopBotJoin();
+    expect(await say("yes")).toContain("no link");
+    expect(node.identity.claimOffer).not.toHaveBeenCalled();
+  });
+
+  it("yes is for the link that was shown last, not for one still looked up", async () => {
+    const { node, say } = commandOf(setup());
+    await say(LINK);
+    const name = later<any>();
+    node.agent.byDID.mockReturnValueOnce(name.promise);
+    const second = say(offerString({ offerId: "o2" }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await say("yes")).toContain("R7K Q2M");
+    expect(node.identity.claimOffer).toHaveBeenCalledExactlyOnceWith(offerString(), "OpenClaw bot");
+    name.resolve(null);
+    expect(await second).toContain("another link");
+    expect(await say("yes")).toContain("no link");
+    expect(saved()).toMatchObject([{ offerId: "o1", state: "waiting" }]);
+  });
+});
+
+describe("the agent that joins", () => {
+  const TENANT = "did:key:zTenant";
+
+  it("is the one the tools act as, or nothing is claimed", async () => {
+    const { node, say } = commandOf(setup(makeNode(), { toolAgent: async () => TENANT }));
+    const answer = await say(LINK);
+    expect(answer).toContain(TENANT);
+    expect(answer).toContain(AGENT);
+    expect(await say("yes")).toContain("no link");
+    expect(node.identity.claimOffer).not.toHaveBeenCalled();
+  });
+
+  it("is asked again at yes", async () => {
+    const toolAgent = vi.fn().mockResolvedValue(AGENT);
+    const { node, say } = commandOf(setup(makeNode(), { toolAgent }));
+    await say(LINK);
+    toolAgent.mockResolvedValue(TENANT);
+    expect(await say("yes")).toContain(TENANT);
+    toolAgent.mockResolvedValue(TENANT);
+    node.agent.status.mockResolvedValue({ did: TENANT });
+    expect(await say("yes")).toContain("another agent");
+    expect(node.identity.claimOffer).not.toHaveBeenCalled();
+    expect(saved()).toEqual([]);
+  });
+
+  it.each([["the tools", { toolAgent: async () => "" }, AGENT], ["the node", {}, null]])("is not guessed when %s do not say it", async (_who, over, did) => {
+    const node = makeNode();
+    node.agent.status.mockResolvedValue({ did });
+    const { say } = commandOf(setup(node, over));
+    expect(await say(LINK)).toContain("which agent");
+    expect(await say("yes")).toContain("no link");
+  });
+
+  it("a saved claim is not followed for another agent, and stays saved", async () => {
+    const first = commandOf(setup());
+    await first.say(LINK);
+    await first.say("yes");
+    stopBotJoin();
+    const other = commandOf(setup(makeNode(), { toolAgent: async () => TENANT }));
+    other.node.agent.status.mockResolvedValue({ did: TENANT });
+    other.node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
+    other.join.resume();
+    await vi.advanceTimersByTimeAsync(700_000);
+    await _watchForTests();
+    expect(other.node.identity.joinStatus).not.toHaveBeenCalled();
+    expect(other.wake).not.toHaveBeenCalled();
+    expect(saved()).toHaveLength(1);
+  });
+
+  it("a saved claim past its deadline waits for a node that is not up yet", async () => {
+    const first = commandOf(setup());
+    await first.say(LINK);
+    await first.say("yes");
+    stopBotJoin();
+    await vi.advanceTimersByTimeAsync(700_000);
+    const toolAgent = vi.fn().mockRejectedValueOnce(new Error("away")).mockResolvedValue(AGENT);
+    const { node, wake, join } = commandOf(setup(makeNode(), { toolAgent }));
+    node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
+    join.resume();
+    await vi.advanceTimersByTimeAsync(2000);
+    await _watchForTests();
+    expect(wake.mock.calls[0][0]).toContain("You are now a bot");
+  });
+});
+
+describe("no is final", () => {
+  it("nothing is followed any more, also when the node does not cancel, and after a restart", async () => {
+    const { node, wake, say } = commandOf(setup());
+    await say(LINK);
+    await say("yes");
+    node.identity.cancelJoin.mockRejectedValue(new Error("away"));
+    const answer = await say("no");
+    expect(answer).toContain("I do not follow it any more");
+    expect(answer).not.toContain("Stopped");
+    node.identity.joinStatus.mockClear();
+    node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    stopBotJoin();
+    const next = commandOf(setup());
+    next.join.resume();
+    await vi.advanceTimersByTimeAsync(10_000);
+    for (const n of [node, next.node]) expect(n.identity.joinStatus).not.toHaveBeenCalled();
+    expect(wake).not.toHaveBeenCalled();
+    expect(await next.say("no")).toContain("Stopped");
+    expect(next.node.identity.cancelJoin).toHaveBeenCalledWith("o1");
+    expect(saved()).toEqual([]);
+  });
+
+  it("holds during acceptJoin", async () => {
+    const { node, say } = commandOf(setup());
+    const accepted = later<any>();
+    node.identity.claimOffer.mockResolvedValue({ ...CLAIMED, needsAccept: true });
+    node.identity.acceptJoin.mockReturnValue(accepted.promise);
+    node.identity.cancelJoin.mockRejectedValueOnce(new Error("away"));
+    await say(LINK);
+    const yes = say("yes");
+    await vi.advanceTimersByTimeAsync(0);
+    await say("no");
+    accepted.resolve({ accepted: true });
+    expect(await yes).not.toContain("R7K Q2M");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(node.identity.joinStatus).not.toHaveBeenCalled();
+  });
+
+  it("holds with a node that is no longer on this machine", async () => {
+    const first = commandOf(setup());
+    await first.say(LINK);
+    await first.say("yes");
+    stopBotJoin();
+    const remote = commandOf(setup(makeNode(), { executorUrl: "https://node.example" }));
+    remote.join.resume();
+    expect(await remote.say("no")).toContain("my own machine");
+    expect(remote.connect).not.toHaveBeenCalled();
+    stopBotJoin();
+    const local = commandOf(setup());
+    local.join.resume();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(local.node.identity.joinStatus).not.toHaveBeenCalled();
+  });
+
+  it("comes too late once the node has joined, and the result is still told once", async () => {
+    const { node, wake, say } = commandOf(setup());
+    await say(LINK);
+    await say("yes");
+    await vi.advanceTimersByTimeAsync(0);
+    node.identity.cancelJoin.mockRejectedValue(new Error("RPC error 409: already-joined: the main agent speaks for this claim's identity"));
+    node.identity.joinStatus.mockResolvedValue({ state: "spent", keyId: "d2" });
+    expect(await say("no")).toContain("added already");
+    await vi.advanceTimersByTimeAsync(5000);
+    await _watchForTests();
+    expect(wake).toHaveBeenCalledOnce();
+    expect(wake.mock.calls[0][0]).toContain("You are now a bot");
+  });
+
+  it("clears a claim that the node does not know", async () => {
+    const { node, say } = commandOf(setup());
+    await say(LINK);
+    await say("yes");
+    node.identity.cancelJoin.mockRejectedValue(NOT_FOUND);
+    expect(await say("no")).toContain("Stopped");
+    expect(saved()).toEqual([]);
   });
 });
 
@@ -548,9 +819,25 @@ it("the manifest accepts the credential's file", () => {
 
 describe("the command in the plugin", () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     _setAgentClientForTests(null);
     _resetModuleState();
   });
+  /** An MCP server whose `get_my_did` answers `did`; keeps the tokens it was asked with. */
+  function mcp(did: string): string[] {
+    const tokens: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: any) => {
+      const { id, method, params } = JSON.parse(init.body);
+      if (method === "tools/call") {
+        expect(params.name).toBe("get_my_did");
+        tokens.push(new Headers(init.headers).get("authorization") ?? "");
+      }
+      const result = method === "tools/call" ? { content: [{ type: "text", text: did }] } : {};
+      const headers = { "content-type": "application/json", "mcp-session-id": "s1" };
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), { headers });
+    });
+    return tokens;
+  }
   function command(pluginConfig: object): (args: string) => Promise<string> {
     const api = {
       pluginConfig,
@@ -562,7 +849,7 @@ describe("the command in the plugin", () => {
     };
     ad4mPlugin(api);
     const { handler } = api.registerCommand.mock.calls[0][0];
-    return async (args) => (await handler({ args, channel: "telegram", senderId: "1" })).text;
+    return async (args) => (await handler({ ...CHAT, args })).text;
   }
 
   it("uses the admin credential of the file, never the app token", async () => {
@@ -570,8 +857,31 @@ describe("the command in the plugin", () => {
     _setAgentClientForTests(connect);
     const adminCredentialFile = path.join(dir, "admin");
     fs.writeFileSync(adminCredentialFile, CREDENTIAL, { mode: 0o600 });
+    const tokens = mcp(AGENT);
     expect(await command({ mode: "external", token: "app-token", adminCredentialFile })(LINK)).toContain(MIRA);
+    expect(tokens).toEqual(["Bearer app-token"]);
     expect(connect).toHaveBeenCalledWith("http://localhost:12000", CREDENTIAL);
+  });
+
+  it("refuses when the token is of a user account and not of the node's main agent", async () => {
+    const node = makeNode();
+    _setAgentClientForTests(() => node);
+    const adminCredentialFile = path.join(dir, "admin");
+    fs.writeFileSync(adminCredentialFile, CREDENTIAL, { mode: 0o600 });
+    mcp("did:key:zTenant");
+    const say = command({ mode: "external", token: "user-token", adminCredentialFile });
+    expect(await say(LINK)).toContain("did:key:zTenant");
+    expect(await say("yes")).toContain("no link");
+    expect(node.identity.claimOffer).not.toHaveBeenCalled();
+  });
+
+  it("names the agent in the wake", async () => {
+    const fetched = vi.fn(async (_url: string, _init: any) => new Response("{}"));
+    vi.stubGlobal("fetch", fetched);
+    const logger = { info: vi.fn(), error: vi.fn() };
+    const config = { wakeUrl: "http://localhost:18789/hooks/wake", wakeToken: "t" };
+    expect(await sendWake(config as any, "hello", logger, "code")).toBe(true);
+    expect(JSON.parse(fetched.mock.calls[0][1].body)).toEqual({ text: "hello", mode: "now", agentId: "code" });
   });
 
   it("without that file external mode asks for it and connects nowhere", async () => {

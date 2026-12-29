@@ -76,9 +76,17 @@ export async function postWake(
   return sendWake(config, message, logger);
 }
 
-/** Wakes the agent with `text`; false when the gateway did not take it. */
-export async function sendWake(config: PluginConfig, text: string, logger: any): Promise<boolean> {
-  const body = JSON.stringify({ text, mode: "now" });
+/**
+ * Wakes the gateway's agent `agentId` (its default agent without one) with `text`; false when the
+ * gateway did not take it.
+ */
+export async function sendWake(
+  config: PluginConfig,
+  text: string,
+  logger: any,
+  agentId?: string,
+): Promise<boolean> {
+  const body = JSON.stringify({ text, mode: "now", agentId });
   try {
     const resp = await fetch(config.wakeUrl!, {
       method: "POST",

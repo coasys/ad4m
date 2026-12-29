@@ -1258,7 +1258,8 @@ Notes:
       throw new Error("Admin credential needed");
     },
     connect: (url, token) => _connectAgentClient(url, token),
-    wake: (text) => sendWake(config, text, logger),
+    toolAgent: async () => String(extractMcpResultData(await callToolWithRetry("get_my_did", {}))),
+    wake: (text, agentId) => sendWake(config, text, logger, agentId),
     markAsBot: providedConfig.declareBot !== false,
     stateDir: () => _stateDir,
     logger,
@@ -1353,6 +1354,7 @@ Notes:
       }
 
       logger.info(`[ad4m] Starting MCP bridge service (mode=${mode})`);
+      const resumeBotClaim = botJoin.resumer();
 
       // ── Mode-specific initialization ──
 
@@ -1473,8 +1475,6 @@ Notes:
         );
       }
 
-      botJoin.resume();
-
       // Update config with resolved token
       config.token = _authToken || undefined;
 
@@ -1492,6 +1492,8 @@ Notes:
           `[ad4m] Make sure ad4m-executor is running with --enable-mcp true and the credential is correct.`,
         );
       }
+      // After the session above: it asks a tool which agent the plugin acts as.
+      resumeBotClaim();
     },
     stop() {
       closeMarkingClients();
