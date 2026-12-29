@@ -2719,6 +2719,8 @@ workflows:
       - integration-tests-local-universe:
           requires:
             - build
+          # The seed names the gateway at 127.0.0.1:8787, so two runs on one host would clash on that port.
+          serial-group: << pipeline.project.slug >>/local-universe
       - integration-tests-host-tenants:
           requires:
             - build

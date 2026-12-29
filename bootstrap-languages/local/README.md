@@ -33,7 +33,8 @@ for the integration tests (`tests/js`), which run without a gateway.
 
 `gateway-language-language.js`, `gateway-neighbourhood-language.js`, `gateway-file-storage-language.js` and
 `server-link-language.js` are build outputs, not hand-written files. `built-languages.json` records the SHA-256 of each build
-and of the files it is built from (`BUILT_LANGUAGES` in `languages.mjs`). The seed script refuses to write or check the `local` seed
+and of the files it is built from (`BUILT_LANGUAGES` in `languages.mjs`), with the `local` entry of `universes.json`
+(the URLs the build writes into the bundle). The seed script refuses to write or check the `local` seed
 when a hash differs. CI runs that check on every pull request (`deploy-scripts`). Rebuild one after you change its
 sources, `universe-build.ts`, `ad4m-ldk/js` or the URL it names:
 

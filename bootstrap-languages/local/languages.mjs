@@ -145,8 +145,8 @@ export function localLanguageFields(dir = LOCAL_DIR) {
 // The files each build below is made from (`AD4M_UNIVERSE=local`), relative to the repository root. A change to one
 // of them makes the committed build old: `checkLanguageBuilds` then fails until it is rebuilt.
 // `universe-build.ts` is what every `esbuild.ts` builds through: it writes the universe header and replaces the
-// `@ad4m-universe:` tokens. `universes.json` is not listed: the seed check compares the link server the build
-// names with the seed's.
+// `@ad4m-universe:` tokens. Of `universes.json`, the `local` entry counts (`buildSourceHash`): the build writes its
+// URLs into every bundle.
 const BUILD_COMMON = ["bootstrap-languages/universe-build.ts", "ad4m-ldk/js/package.json", "ad4m-ldk/js/src"];
 const buildSources = (folder) => [`${folder}/index.ts`, `${folder}/esbuild.ts`, `${folder}/package.json`, ...BUILD_COMMON];
 export const BUILT_LANGUAGES = {
@@ -169,6 +169,8 @@ export function buildSourceHash(root, file) {
     for (const source of BUILT_LANGUAGES[file]) walk(join(root, source));
     const hash = createHash("sha256");
     for (const name of files.sort()) hash.update(`${name}\0`).update(readFileSync(join(root, name))).update("\0");
+    // The build writes the local universe's URLs (gateway, link server) into the bundle, so they count as a source.
+    hash.update(JSON.stringify(JSON.parse(readFileSync(join(root, "universes.json"), "utf8")).universes.local));
     return hash.digest("hex");
 }
 

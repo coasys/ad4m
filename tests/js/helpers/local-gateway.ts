@@ -48,10 +48,13 @@ export async function startLocalGateway(gatewayUrl: string): Promise<LocalGatewa
         server.once("error", reject);
         server.listen(Number(port), hostname, resolve);
     });
-    await publishLocalLanguages(gatewayUrl);
-    return {
-        url: gatewayUrl,
-        stored,
-        stop: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }),
-    };
+    const stop = () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); });
+    try {
+        await publishLocalLanguages(gatewayUrl);
+    } catch (error) {
+        // The caller gets no handle on a failure, so free the port here.
+        await stop();
+        throw error;
+    }
+    return { url: gatewayUrl, stored, stop };
 }
