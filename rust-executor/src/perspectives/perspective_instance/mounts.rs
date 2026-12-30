@@ -37,7 +37,7 @@ use super::mount_entry::{
     languages_in_force, mounts_in_force, EntryLink, PurposeInForce, MOUNT_ENTRY_PREDICATE,
     MOUNT_ENTRY_SOURCE,
 };
-use super::mount_gates::{mount_message, pause, MountPoint};
+use super::mount_gates::{pause, MountPoint};
 use super::mount_lifecycle::{MountPhase, MountSlot};
 use super::mount_links::MountWritten;
 use super::PerspectiveInstance;
@@ -64,6 +64,8 @@ use std::time::Duration;
 use super::mount_classes::parse_mount_shapes;
 #[cfg(not(target_arch = "wasm32"))]
 use super::mount_entry::SharedMount;
+#[cfg(not(target_arch = "wasm32"))]
+use super::mount_gates::mount_message;
 #[cfg(not(target_arch = "wasm32"))]
 use super::mount_lifecycle::next_mount_seq;
 #[cfg(not(target_arch = "wasm32"))]

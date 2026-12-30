@@ -4,9 +4,13 @@
 //! deactivating every language nothing in force names. `restore_mounts` is
 //! the startup pass; `mount_resync_loop` the periodic one.
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::perspectives::perspective_instance::shapes::RegisterWrite;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::perspectives::perspective_instance::sign_link_batch;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::perspectives::perspective_instance::LinksChanged;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::types::LinkStatus;
 
 impl PerspectiveInstance {
