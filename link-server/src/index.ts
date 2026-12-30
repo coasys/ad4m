@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { parseStoreKeys } from "./membrane.js";
 import { isLoopbackHost, readOperatorToken } from "./operator.js";
 import { buildServer } from "./server.js";
 
@@ -7,6 +8,7 @@ interface CliArgs {
   host: string;
   dataDir: string;
   autoAdmit: boolean;
+  membraneStoreKeys: string[];
   operatorPort?: number;
   operatorHost: string;
   operatorTokenFile?: string;
@@ -24,6 +26,10 @@ Options:
   --data <dir>       Directory for the SQLite database (default: ./data)
   --host <address>   Address to bind (default: 0.0.0.0)
   --auto-admit       Admit every agent that authenticates (default: allowlist)
+  --membrane-store-keys <keys>
+                     Multikeys (comma-separated) of the identity store whose
+                     pass a request needs to create a room or to join by
+                     --auto-admit (default: none, no pass needed)
   --operator-port <number>
                      Also serve the operator admission UI and API on this
                      port (loopback only; off by default)
@@ -41,7 +47,7 @@ Options:
   -h, --help         Show this help
 
 Each option also reads an environment variable: PORT, DATA_DIR, HOST,
-AUTO_ADMIT, OPERATOR_PORT, OPERATOR_HOST, OPERATOR_TOKEN_FILE,
+AUTO_ADMIT, MEMBRANE_STORE_KEYS, OPERATOR_PORT, OPERATOR_HOST, OPERATOR_TOKEN_FILE,
 OPERATOR_ORIGINS (comma-separated), OPERATOR_LABEL.
 `;
 
@@ -62,6 +68,7 @@ function parseArgs(argv: string[]): CliArgs {
   let host = process.env.HOST ?? "0.0.0.0";
   let dataDir = process.env.DATA_DIR ?? "./data";
   let autoAdmit = envBool("AUTO_ADMIT");
+  let membraneStoreKeys = parseStoreKeys(process.env.MEMBRANE_STORE_KEYS);
   // The operator port must be fixed: a reverse proxy points at it.
   let operatorPort = process.env.OPERATOR_PORT ? parsePort("OPERATOR_PORT", process.env.OPERATOR_PORT, 1) : undefined;
   let operatorHost = process.env.OPERATOR_HOST ?? "127.0.0.1";
@@ -100,6 +107,9 @@ function parseArgs(argv: string[]): CliArgs {
         dataDir = value;
         break;
       }
+      case "--membrane-store-keys":
+        membraneStoreKeys = parseStoreKeys(requireValue("--membrane-store-keys", argv[++i]));
+        break;
       case "--operator-port":
         operatorPort = parsePort("--operator-port", argv[++i], 1);
         break;
@@ -145,7 +155,7 @@ function parseArgs(argv: string[]): CliArgs {
     }
   }
 
-  return { port, host, dataDir, autoAdmit, operatorPort, operatorHost, operatorTokenFile, operatorOrigins, operatorLabel };
+  return { port, host, dataDir, autoAdmit, membraneStoreKeys, operatorPort, operatorHost, operatorTokenFile, operatorOrigins, operatorLabel };
 }
 
 function parsePort(name: string, value: string | undefined, min = 0): number {
@@ -172,6 +182,7 @@ async function main(): Promise<void> {
   const { app, operatorApp } = await buildServer({
     dataDir: args.dataDir,
     autoAdmit: args.autoAdmit,
+    membraneStoreKeys: args.membraneStoreKeys,
     logger: true,
     operator:
       operatorToken !== undefined

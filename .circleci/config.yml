@@ -781,6 +781,23 @@ commands:
             fi
             echo "export PATH=\"$bin:\$PATH\"" >> "$BASH_ENV"
 
+  build_identity_wasm:
+    description: >-
+      `@coasys/identity-wasm` (identity-wasm/pkg): Rust built for wasm32 with the wasm-bindgen
+      CLI that Cargo.lock pins. The CLI goes in a root of this workdir, never ~/.cargo/bin: jobs
+      on one runner share that folder, and the agent-language build installs another version there.
+    steps:
+      - run:
+          name: Build identity-wasm (wasm32, the pinned wasm-bindgen CLI)
+          command: |
+            rustup target add wasm32-unknown-unknown
+            WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+            export WASM_BINDGEN_BIN=$PWD/target/wasm-tools/bin/wasm-bindgen
+            if ! "$WASM_BINDGEN_BIN" --version 2>/dev/null | grep -q " $WASM_BINDGEN\$"; then
+              cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked --root target/wasm-tools
+            fi
+            pnpm --filter @coasys/identity-wasm run build
+
 jobs:
   build:
     machine: true
@@ -1380,6 +1397,8 @@ jobs:
       - run:
           name: Install core dependencies
           command: cd ./core && pnpm install --no-frozen-lockfile
+      # The link server's tests start it with membrane store keys, which loads `@coasys/identity-wasm`.
+      - build_identity_wasm
       - run:
           # The root `pnpm test` minus the two cargo packages, which run in rust-tests.
           name: JS unit tests
@@ -1555,6 +1574,36 @@ jobs:
           path: test-artifacts
           destination: test-logs
 
+  # Calls through a real TURN relay with the logins the relay-login service grants
+  # (tests/js/tests/sfu-turn.test.ts): coturn in Docker, the relay-login Worker with
+  # `TURN_URLS` and `TURN_SECRET`, a real identity-store, a relay-only SFU call, and the wind tunnel's W5
+  # and F3 with a granted login. One executor, local languages. Nightly only. It
+  # builds its own binaries: that pipeline has no `build` job. The runner needs
+  # Docker; the test fails without it.
+  integration-tests-sfu-turn:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - setup_integration_test_environment:
+          local: true
+          build_binaries: true
+      # The relay-login Worker checks the membrane with identity-wasm.
+      - build_identity_wasm
+      - run:
+          name: Install the relay-login wrangler
+          command: pnpm --filter relay-login install
+      - run:
+          name: Run the TURN relay tests
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-main-sfu-turn 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
+          no_output_timeout: 20m
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
+
   # What the executor spends on calls of 3, 8 and 16 participants in real
   # Chromium tabs (tests/js/tests/sfu-capacity.test.ts): its CPU, the UDP
   # datagrams the SFU sends and the passes of its media loop, per second. The
@@ -1635,8 +1684,9 @@ jobs:
 
   # Identity end to end: a real identity-store and three executors (create, link,
   # first-link refusal, revoke, a store restored behind the cache, cache after restart), then
-  # the web login suite (a master-signed login from identity-wasm, the code and PKCE) and
-  # the custody service's live tests against the same binaries.
+  # the web login suite (a master-signed login from identity-wasm, the code and PKCE), the
+  # membrane suite (identity store, link server and the gateway Worker under wrangler check the
+  # pass of each write) and the custody service's live tests against the same binaries.
   # No Holochain. The suite builds identity-store and the holder example with cargo.
   integration-tests-identity:
     machine: true
@@ -1649,26 +1699,35 @@ jobs:
           # build's stash); this installs the native better-sqlite3 module its runtime needs.
           name: Install link-server dependencies
           command: pnpm --filter @coasys/link-server install
+      # The web login suite signs with `@coasys/identity-wasm`'s `signWebLogin`, as the coasys.id
+      # site does.
+      - build_identity_wasm
       - run:
-          # The web login suite signs with `@coasys/identity-wasm`'s `signWebLogin`, as the
-          # coasys.id site does: Rust built for wasm32 with the wasm-bindgen CLI that Cargo.lock pins.
-          # The CLI goes in a root of this workdir, never ~/.cargo/bin: jobs on one runner share that
-          # folder, and the agent-language build installs another version there.
-          name: Build identity-wasm (wasm32, the pinned wasm-bindgen CLI)
-          command: |
-            rustup target add wasm32-unknown-unknown
-            WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
-            export WASM_BINDGEN_BIN=$PWD/target/wasm-tools/bin/wasm-bindgen
-            if ! "$WASM_BINDGEN_BIN" --version 2>/dev/null | grep -q " $WASM_BINDGEN\$"; then
-              cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked --root target/wasm-tools
-            fi
-            pnpm --filter @coasys/identity-wasm run build
+          # The gateway with the real identity-wasm verifier, against the shared membrane vectors.
+          name: bootstrap-store-gateway test with identity-wasm
+          command: node --test bootstrap-store-gateway/src/wasm.test.mjs
+      - run:
+          name: relay-login test with identity-wasm
+          command: node --test relay-login/src/wasm.test.mjs
       - run:
           name: Run identity integration tests (identity-store, three executors)
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
             cd ./tests/js && pnpm run test-main-identity 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
+          no_output_timeout: 30m
+      - run:
+          # The gateway Worker runs under the package's own wrangler (a devDependency).
+          name: Install the gateway's wrangler
+          command: pnpm --filter bootstrap-store-gateway --filter relay-login install
+      - run:
+          # The membrane of the infra services: a vouching service in the test (tests/js/helpers/vouch.ts),
+          # no identity-services checkout.
+          name: Run membrane integration tests (identity-store, link server, gateway Worker, two executors)
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-main-membrane 2>&1 | tee "$TEST_ARTIFACTS/membrane.log"
           no_output_timeout: 30m
       - run:
           # The custody service end to end (ad4m-custody/tests/live.rs) against the same
@@ -1739,12 +1798,15 @@ jobs:
           # module that the link server and the e2e's room check need.
           name: Install link-server dependencies
           command: pnpm --filter @coasys/link-server install
+      # The gateway Worker checks the membrane with `@coasys/identity-wasm`. The shared workdir can hold
+      # an older `pkg/` from another branch, which the e2e would not rebuild.
+      - build_identity_wasm
       - run:
-          name: Local universe end to end (identity with the email check, the local captcha, spaces syncing through the link server, down)
+          name: Local universe end to end (identity with the email check, the local captcha, spaces syncing through the link server and the gateway, down)
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
-            pnpm run local:e2e --captcha off,local --api-only --no-hosting-index --no-gateway --identity-services "$PWD/.ci/identity-services" 2>&1 | tee "$TEST_ARTIFACTS/local-universe.log"
+            pnpm run local:e2e --captcha off,local --api-only --no-hosting-index --identity-services "$PWD/.ci/identity-services" 2>&1 | tee "$TEST_ARTIFACTS/local-universe.log"
           no_output_timeout: 20m
       - store_artifacts:
           when: always
@@ -2664,7 +2726,10 @@ jobs:
       - run:
           # The bootstrap store gateway answers as the bootstrap languages call it. No network.
           name: bootstrap-store-gateway test
-          command: node --test bootstrap-store-gateway/src/index.test.mjs
+          command: node --test bootstrap-store-gateway/src/gateway.test.mjs
+      - run:
+          name: relay-login test
+          command: node --test relay-login/src/relay-login.test.mjs
       - run:
           # The packaged executor build-we.sh checks is found in the Linux and the macOS layout.
           name: find-packaged-executor.sh test
@@ -2719,6 +2784,8 @@ workflows:
       - integration-tests-local-universe:
           requires:
             - build
+          # The seed names the gateway at 127.0.0.1:8787, so two runs on one host would clash on that port.
+          serial-group: << pipeline.project.slug >>/local-universe
       - integration-tests-host-tenants:
           requires:
             - build
@@ -2763,6 +2830,8 @@ workflows:
           serial-group: << pipeline.project.slug >>/nightly-sfu
       - integration-tests-sfu-browsers:
           serial-group: << pipeline.project.slug >>/nightly-sfu-browsers
+      - integration-tests-sfu-turn:
+          serial-group: << pipeline.project.slug >>/nightly-sfu-turn
       - integration-tests-sfu-capacity:
           serial-group: << pipeline.project.slug >>/nightly-sfu-capacity
       - coasys-spaces:

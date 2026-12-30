@@ -10,12 +10,12 @@ use ad4m_identity_client::{
     Clock, ExecutorRpc, HttpClient, HttpError, HttpRequest, HttpResponse, MemoryVault, OsRandom,
     SoftEncKey, StoreEndpoint, SystemClock, ViaExecutor, ViaStore,
 };
-use ad4m_identity_core::browser_link::sign_revoke;
 use ad4m_identity_core::build::{self, Signer};
 use ad4m_identity_core::device::{self, EncKey};
+use ad4m_identity_core::device_link::sign_revoke;
 use ad4m_identity_core::holder::{self, Failure, MasterKey};
 use ad4m_identity_core::record::{
-    held_master, DeviceEntry, DeviceKind, HoldsMaster, PrivateRecord, Seen,
+    held_master, DeviceEntry, DeviceKind, HoldsMaster, Place, PrivateRecord, Seen,
 };
 use ad4m_identity_core::site_key::OwnKeyLink;
 use ad4m_identity_core::site_record::{
@@ -364,8 +364,18 @@ impl Phone {
 
     /// `hostJoin`: the site's node offer, claimed by a host that runs the client library.
     async fn join_host(&mut self, seed: u8) -> (String, ViaExecutor<ViaStore>) {
+        self.join(seed, false).await
+    }
+
+    /// [`Phone::join_host`], or with `bot` the page's bot offer, claimed the same way.
+    async fn join(&mut self, seed: u8, bot: bool) -> (String, ViaExecutor<ViaStore>) {
         let router = self.browser.router.clone();
-        let opened = holder::open_offer(
+        let open = if bot {
+            holder::open_bot_offer
+        } else {
+            holder::open_offer
+        };
+        let opened = open(
             &self.master,
             &self.events().await,
             STORE_URL,
@@ -391,13 +401,13 @@ impl Phone {
             .find(|l| l["offer"]["offer"]["offerId"] == claimed["offerId"])
             .unwrap();
         let view = serde_json::from_value(ours["state"]["claim"].clone()).unwrap();
-        let add = holder::sign_add(
-            &self.master,
-            &self.events().await,
-            &opened.signed_offer,
-            &view,
-        )
-        .unwrap();
+        let sign = if bot {
+            holder::sign_bot_add
+        } else {
+            holder::sign_add
+        };
+        let events = self.events().await;
+        let add = sign(&self.master, &events, &opened.signed_offer, &view).unwrap();
         self.publish(&add).await;
         let host = app(&router, seed, Some(&self.browser.scid));
         let id = host.status().await.unwrap().key_id.unwrap();
@@ -481,6 +491,143 @@ fn browser_change(key_id: &str, name: &str) -> SiteChange {
         key_id: key_id.to_string(),
         name: name.to_string(),
     }
+}
+
+/// An app that a page linked is in the list by name, without an address, and no page offers it as a
+/// host. A key that was already a desktop-app host keeps its address, place and operator when the
+/// page names it as an app. A linked browser's key is never listed as one.
+#[tokio::test]
+async fn an_app_is_listed_by_name_and_is_no_host() {
+    let (router, _dir) = store();
+    let mut phone = Phone::created(&router, 61).await;
+    let (id, _) = phone.join_host(62).await;
+    let app = |key_id: &str| SiteChange::App {
+        key_id: key_id.to_string(),
+        name: "A computer".into(),
+    };
+    phone.save(&[app(&id)]).await;
+    let listed = phone.list().await.unwrap().unwrap();
+    let entry = &listed.record.devices[&id];
+    assert_eq!(
+        (entry.kind, entry.runs_executor),
+        (DeviceKind::DesktopApp, true)
+    );
+    assert_eq!((entry.name.as_str(), &entry.address), ("A computer", &None));
+    assert!(listed.hosts.is_empty() && !listed.unlisted.contains(&id));
+
+    // A desktop app already listed as a host keeps the address a page signs in at, and its
+    // place and operator. The rename sets the name only, on top of the kind it already has.
+    let operator = did_of(&phone.browser.scid);
+    phone
+        .save(&[SiteChange::Host {
+            key_id: id.clone(),
+            name: "Home".into(),
+            kind: DeviceKind::DesktopApp,
+            address: "http://127.0.0.1:12000".into(),
+            operator: Some(operator.clone()),
+        }])
+        .await;
+    let before = phone.list().await.unwrap().unwrap();
+    assert_eq!(before.hosts.len(), 1);
+    assert_eq!(before.hosts[0].url, "http://127.0.0.1:12000");
+    assert!(before.hosts[0].loopback);
+    phone.save(&[app(&id)]).await;
+    let listed = phone.list().await.unwrap().unwrap();
+    let entry = &listed.record.devices[&id];
+    assert_eq!(entry.name, "A computer");
+    assert_eq!(
+        (
+            entry.place.clone(),
+            entry.address.clone(),
+            entry.operator.clone()
+        ),
+        (
+            Some(Place::Computer),
+            Some("http://127.0.0.1:12000".into()),
+            Some(operator),
+        )
+    );
+    assert_eq!(listed.hosts.len(), 1);
+    assert_eq!(listed.hosts[0].url, "http://127.0.0.1:12000");
+
+    let computer = Browser::new(&router, &phone.browser.scid, 63, "Firefox", None);
+    let browser = phone.link(&computer).await;
+    let refused = phone.build(&[app(&browser)]).await;
+    assert_eq!(refused.err().unwrap().reason, "NotAnApp");
+}
+
+/// A bot is in the list as the desktop app lists one: by name, no host, and it reads nothing. Its
+/// key takes no other entry, and no other key takes a bot's.
+#[tokio::test]
+async fn a_bot_is_listed_by_name_and_takes_no_other_entry() {
+    let (router, _dir) = store();
+    let mut phone = Phone::created(&router, 71).await;
+    let (host, _) = phone.join_host(72).await;
+    let (id, _) = phone.join(73, true).await;
+    let bot = |key_id: &str| SiteChange::Bot {
+        key_id: key_id.to_string(),
+        name: "Data".into(),
+    };
+    phone.save(&[bot(&id)]).await;
+    let listed = phone.list().await.unwrap().unwrap();
+    let entry = &listed.record.devices[&id];
+    assert_eq!((entry.kind, entry.runs_executor), (DeviceKind::Bot, false));
+    assert_eq!((entry.name.as_str(), &entry.address), ("Data", &None));
+    assert!(listed.hosts.is_empty() && !listed.unlisted.contains(&id));
+
+    let reason = |refused: Result<_, Failure>| refused.err().map(|f| f.reason);
+    assert_eq!(
+        reason(phone.build(&[bot(&host)]).await.map(drop)).as_deref(),
+        Some("NotABot")
+    );
+    let app = SiteChange::App {
+        key_id: id,
+        name: "A computer".into(),
+    };
+    assert_eq!(
+        reason(phone.build(&[app]).await.map(drop)).as_deref(),
+        Some("NotListed")
+    );
+}
+
+/// A record another device wrote can say that a bot runs an executor at an address. No page offers
+/// it as a host, and the page's own bot entry takes the host fields away.
+#[tokio::test]
+async fn a_bot_that_the_record_calls_a_host_is_none() {
+    let (router, _dir) = store();
+    let mut phone = Phone::created(&router, 74).await;
+    let (host_id, host) = phone.join_host(75).await;
+    let (id, _) = phone.join(76, true).await;
+    phone.save(&[]).await;
+    let did = did_of(&phone.browser.scid);
+    let change = Change::Device {
+        key_id: id.clone(),
+        entry: DeviceEntry {
+            place: Some(Place::Server),
+            address: Some("https://bot.example".into()),
+            runs_executor: true,
+            operator: Some(did.clone()),
+            ..entry("Bot", DeviceKind::Server)
+        },
+    };
+    client_record::write(&host, &MemoryVault::new(), &did, &[change], &OsRandom)
+        .await
+        .unwrap();
+    phone
+        .save(&[host_change(&host_id, "Host", "https://host.example")])
+        .await;
+    let listed = phone.list().await.unwrap().unwrap();
+    assert!(listed.record.devices[&id].runs_executor);
+    let hosts: Vec<_> = listed.hosts.iter().map(|h| &h.key_id).collect();
+    assert_eq!(hosts, [&host_id]);
+
+    let bot = SiteChange::Bot {
+        key_id: id.clone(),
+        name: "Data".into(),
+    };
+    phone.save(&[bot]).await;
+    let listed = phone.list().await.unwrap().unwrap();
+    assert_eq!(listed.record.devices[&id], entry("Data", DeviceKind::Bot));
 }
 
 /// The record as the client library's recovery path opens it.

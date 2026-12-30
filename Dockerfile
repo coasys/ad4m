@@ -17,8 +17,10 @@
 #   RUN_HOLOCHAIN=true    — include Holochain conductor (false = standalone mode)
 #
 # The image runs the `local` universe (AD4M_UNIVERSE=local): loopback services and the plain-JS
-# languages of bootstrap-languages/local, which need no Holochain and no store. A /data volume
-# from another universe is refused; use a new volume.
+# languages of bootstrap-languages/local, which need no Holochain. Its language-language, neighbourhood
+# language and file storage language keep their data in the local universe's bootstrap store gateway
+# (127.0.0.1:8787, scripts/local-universe/README.md): the container needs that gateway reachable on
+# that address. A /data volume from another universe is refused; use a new volume.
 # =============================================================================
 
 ARG RUST_VERSION=1.92

@@ -336,6 +336,8 @@ async fn publish_from_seed<R: ExecutorRpc>(
             }
             _ => None,
         };
+        // The token goes with the kept incept too: a first publish the store refused for the
+        // token (expired) is tried again with the new one.
         let created = publish_kept(executor, vault, &status, pending, vouch_token).await?;
         return Ok((created, installed));
     }

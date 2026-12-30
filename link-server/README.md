@@ -9,21 +9,21 @@ A self-hostable link language server for [AD4M](https://github.com/coasys/ad4m).
 ## Quickstart
 
 ```bash
-npx @coasys/link-server --port 3456 --data ./my-data
-```
-
-Or with Docker:
-
-```bash
 cd link-server
 docker compose up -d
+```
+
+Or from a checkout of this repository (see [Development](#development)):
+
+```bash
+node dist/index.js --port 3456 --data ./my-data
 ```
 
 The server generates its own JWT signing secret on first run (`<data-dir>/data.sqlite`) and creates rooms on demand — there's no separate provisioning step.
 
 ## Run with Docker
 
-Build and start the server:
+Build and start the server. The image builds from the repo root (compose does that): it compiles the membrane check, the Rust code of `ad4m-identity-core`, to WASM, so the first build takes a few minutes and needs the whole checkout. Without compose: `docker build -f link-server/Dockerfile -t link-server .` from the repo root.
 
 ```bash
 cd link-server
@@ -61,6 +61,7 @@ Control the server through environment variables or CLI flags:
 | `PORT` | `--port` | `3456` | Listen port |
 | `DATA_DIR` | `--data` | `./data` | Storage directory (SQLite database) |
 | `AUTO_ADMIT` | `--auto-admit` | `false` | Admit every agent automatically when they authenticate |
+| `MEMBRANE_STORE_KEYS` (comma-separated) | `--membrane-store-keys` | none | Multikeys of an identity store. When set, creating a room and joining by auto-admit need a [membrane](#membrane). Unset: no membrane, as before |
 | `BODY_LIMIT` | `--body-limit` | `10485760` | Maximum HTTP request body size in bytes (10 MiB) |
 | `OPERATOR_PORT` | `--operator-port` | off | Also serve the [admission UI](#admission-ui-operator-listener) and its API on this port (1-65535; the proxy needs a fixed port) |
 | `OPERATOR_HOST` | `--operator-host` | `127.0.0.1` | Address of the operator listener; must be loopback |
@@ -82,6 +83,12 @@ The server runs in one of two modes. It logs the mode at startup (`admission mod
 | **auto** | `AUTO_ADMIT=true` or `--auto-admit` | is added to the ACL when it proves its key, and joins at once. |
 
 In both modes, the first DID to authenticate against a new room creates it and becomes its admin.
+
+### Membrane
+
+A server of a Coasys universe runs with `--membrane-store-keys <the universe's identity store keys>` (`identityStore.keys` of its seed). Then the second step of `POST /rooms/:roomId/auth` (the one with the signed challenge) must carry the header `X-Coasys-Membrane` when it would create the room, or add the DID to the ACL by auto-admit. The header holds a pass that one of the keys signed for a vouched identity, and a request signature by the device key the pass names. The request names this server's `Host` header, `POST`, the path and the hash of the body, and it expires within 120 seconds. A reverse proxy must pass the `Host` header on. A DID that the ACL lists signs in without the header. The server makes no network call to check it. The room keeps only the device DID as its admin; the identity store maps that key to its `did:scid`.
+
+Without a valid header the answer is `401 {"error":"membrane-required","reason":"<reason>"}`: `missing`, `malformed`, `pass-expired`, `pass-too-long`, `request-expired`, `request-too-long`, `audience`, `method`, `path`, `body`, `pass-signature` or `request-signature`. The server makes no room and no ACL entry then. Without `--membrane-store-keys` a self-hosted server runs with no membrane.
 
 ### Approving DIDs (allowlist mode)
 
@@ -331,6 +338,7 @@ Client -> server: `auth { token }` (first message only), `telepresence-signal { 
 ## Development
 
 ```bash
+pnpm --filter @coasys/identity-wasm build   # once, for `npm test` and for a server with membrane store keys (needs Rust, the wasm32 target and the wasm-bindgen CLI of Cargo.lock); a server without keys never loads it
 npm install       # NODE_ENV must not be "production" or devDependencies won't install
 npm test          # node's built-in test runner, tests/*.test.ts
 npm run build     # tsc -> dist/
