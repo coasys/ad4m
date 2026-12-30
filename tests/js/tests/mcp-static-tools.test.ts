@@ -375,6 +375,16 @@ describe("MCP static instance tools (dynamicClassTools off)", function() {
     // 2. describe_perspective — schema as data
     // ========================================================================
 
+    describe("1b. Documentation pages", function() {
+        it("serves a topic and the pages below it, and names a near one for a name nothing serves", async function() {
+            const read = (topic: string) => callMcpTool(mcpBaseUrl, "get_documentation", { topic }, mcpSessionId);
+            expect(await read("views")).to.match(/^# Writing a view/);
+            expect(await read("components")).to.contain("- we:button: ");
+            expect(await read("components/we:button")).to.match(/^# we:button\n/);
+            expect(JSON.stringify(await read("components/calendar"))).to.contain("Did you mean components/we:Calendar?");
+        });
+    });
+
     describe("2. describe_perspective", function() {
         it("returns classes with typed properties, cardinality, collections and hints", async function() {
             const desc = await callMcpTool(mcpBaseUrl, 'describe_perspective', {
