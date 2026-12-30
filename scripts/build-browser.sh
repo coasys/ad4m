@@ -62,8 +62,8 @@ case "$target" in
   web) ;;
   electron-linux) [ "$(uname -s)" = Linux ] || fail "electron-linux builds on Linux" ;;
   electron-mac) [ "$(uname -s)" = Darwin ] || fail "electron-mac builds on macOS" ;;
-  electron-windows) case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) ;; *) fail "electron-windows builds on Windows" ;; esac ;;
-  *) fail "usage: build-browser.sh <web|electron-linux|electron-mac|electron-windows>" ;;
+  # A Windows target (electron-windows) comes with its checks in check-browser-build.sh.
+  *) fail "usage: build-browser.sh <web|electron-linux|electron-mac>" ;;
 esac
 
 pin="$(tr -d '[:space:]' <"$root/browser.ref")"

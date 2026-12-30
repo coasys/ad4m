@@ -75,7 +75,7 @@ No signing or full multi-platform app build is claimed by those checks.
 
 ## Optional Marvin GitHub runners
 
-The four Linux build jobs (`executor-linux`, `electron-linux`, `web`) select
+The three Linux build jobs (`executor-linux`, `electron-linux`, `web`) select
 `[self-hosted, linux, x64, marvin-gh]` **only** when unpublished, repository variable
 `USE_SELF_HOSTED` is exactly `true`, and either there is no PR event (push/dispatch) or
 the PR head repository's full name equals `github.repository`. Missing PR-head metadata

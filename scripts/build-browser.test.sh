@@ -95,6 +95,7 @@ build() { (cd "$TMP" && env -u COASYS_UNIVERSE BROWSER_DIR="$browser" CI= "$root
 echo "arguments"
 expect_fail "no target" "usage: build-browser.sh" build
 expect_fail "an unknown target" "usage: build-browser.sh" build android
+expect_fail "a target with no checks" "usage: build-browser.sh" build electron-windows
 if [ "$(uname -s)" = Linux ]; then
   expect_fail "electron-mac off macOS" "electron-mac builds on macOS" build electron-mac
 fi
@@ -108,7 +109,7 @@ make_browser "$other"
 echo "x" >"$other/web/more"
 git -C "$other" add -A
 git -C "$other" -c user.name=t -c user.email=t@t commit -qm second
-expect_pass "a checkout at another commit builds with a warning" bash -c "cd '$TMP' && env -u COASYS_UNIVERSE CI= BROWSER_DIR='$other' '$root/scripts/build-browser.sh' web 2>&1 | grep -q 'warning: .* pins $head'"
+expect_pass "a checkout at another commit builds with a warning" bash -c "set -o pipefail && cd '$TMP' && env -u COASYS_UNIVERSE CI= BROWSER_DIR='$other' '$root/scripts/build-browser.sh' web 2>&1 | grep 'warning: .* pins $head' >/dev/null"
 expect_fail "a checkout at another commit fails in CI" "but browser.ref pins" bash -c "cd '$TMP' && env -u COASYS_UNIVERSE CI=true BROWSER_DIR='$other' '$root/scripts/build-browser.sh' web"
 
 echo "the universe"
