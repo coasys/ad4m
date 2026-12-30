@@ -478,10 +478,11 @@ export class SfuManager {
     /**
      * Read the executor's ICE servers again. A TURN credential expires, and
      * the relay refuses a new allocation with an expired one, so each new
-     * connection (a join, a rebuild) reads them first, and an ICE restart
-     * applies them to its connection before the executor is asked to restart.
-     * A read that fails or takes too long keeps the servers the call has: it
-     * never holds up a join.
+     * connection (a join, a rebuild) reads them first. An ICE restart starts
+     * a read and does not wait for it: the servers go to its connection when
+     * the read ends, if that connection is still the call's. A read that
+     * fails or takes too long keeps the servers the call has: it never holds
+     * up a join.
      */
     private refreshIceServers(): Promise<void> {
         return this.timeBoxed(async () => {
