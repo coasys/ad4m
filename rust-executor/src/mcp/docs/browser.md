@@ -1,4 +1,4 @@
-<!-- Made by scripts/agent-docs.mjs of coasys/coasys-browser@e3c0584b6e1128c50b49bd4ab27b1ae441653902. Do not change it by hand. -->
+<!-- Made by scripts/agent-docs.mjs of coasys/coasys-browser@259cc4671f017b4b5cbf56b9bf8129b2d90a1621. Do not change it by hand. -->
 <!-- topic: views -->
 # Writing a view for the Coasys Browser
 
@@ -88,7 +88,7 @@ The node does not check the text. A view that can not be read is left out, and o
 
 A view from a space is never trusted. The browser checks it, and leaves out what it may not have. It sends nothing by itself: when somebody presses a button, the browser asks that person in its own words first. A view of the person's own comes before the space's, and that before the browser's.
 
-(From coasys-browser e3c0584b6. A browser of another version can have a few parts more or less; for one it does not have it draws a sentence.)
+(From coasys-browser 259cc4671. A browser of another version can have a few parts more or less; for one it does not have it draws a sentence.)
 <!-- topic: views/examples -->
 # Examples of views
 
@@ -295,7 +295,7 @@ With USES ( PREFIX html, ADDRESS builtin:html ), plain and without a look (get_d
 
 Only for views that come with the browser: we:iframe, we:location-picker, we:popover, we:modal, we:drawer, we:EditableImage, we:ImageLightbox, we:AudioVisualiser, we:CaptureBar, we:CapturePad, we:ToastContainer, we:RecordForm, coasys:DnaMap, coasys:CallMedia, coasys:CallConnection.
 
-(From coasys-browser e3c0584b6. A browser of another version can have a few parts more or less; for one it does not have it draws a sentence.)
+(From coasys-browser 259cc4671. A browser of another version can have a few parts more or less; for one it does not have it draws a sentence.)
 <!-- topic: components/look -->
 # Place and look
 
