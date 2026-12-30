@@ -742,6 +742,93 @@ mod tests {
         );
     }
 
+    thread_local! {
+        /// How [`signal_then_wait`] reports that this thread's connection found the lock
+        /// taken, and how long it waits. SQLite takes a plain `fn`, so it cannot capture them.
+        static BLOCKED: std::cell::RefCell<Option<(std::sync::mpsc::Sender<()>, std::time::Duration)>> =
+            const { std::cell::RefCell::new(None) };
+        static BLOCKED_SINCE: std::cell::Cell<Option<std::time::Instant>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A busy handler that says the lock was hit, then waits as long as the busy timeout it
+    /// replaces.
+    fn signal_then_wait(tries: i32) -> bool {
+        if tries == 0 {
+            BLOCKED_SINCE.set(Some(std::time::Instant::now()));
+        }
+        let timeout = BLOCKED.with_borrow(|blocked| {
+            blocked.as_ref().map(|(signal, timeout)| {
+                let _ = signal.send(());
+                *timeout
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        matches!((timeout, BLOCKED_SINCE.get()), (Some(t), Some(since)) if since.elapsed() < t)
+    }
+
+    /// The stress test above can pass with every insert falling between two transactions of
+    /// the writer. Here the writer holds its lock until the insert has run into it, so the
+    /// insert succeeds only if it waits.
+    #[test]
+    fn tenant_insert_blocked_by_another_writer_waits_for_its_commit() {
+        let bound = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ad4m_db.sqlite");
+        let db = Ad4mDb::new(path.to_str().unwrap()).unwrap();
+        let mut other = Connection::open(&path).unwrap();
+        other
+            .execute_batch("CREATE TABLE chain_scratch (n INTEGER)")
+            .unwrap();
+        let timeout_ms: u64 = db
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+
+        let (holding_tx, holding_rx) = std::sync::mpsc::channel();
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let tx = other
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute("INSERT INTO chain_scratch VALUES (1)", [])
+                .unwrap();
+            holding_tx.send(()).unwrap();
+            // Without the signal, dropping `tx` rolls back and frees the lock.
+            let blocked = blocked_rx.recv_timeout(bound).is_ok();
+            if blocked {
+                tx.commit().unwrap();
+            }
+            blocked
+        });
+        holding_rx.recv_timeout(bound).unwrap();
+
+        BLOCKED.set(Some((
+            blocked_tx,
+            std::time::Duration::from_millis(timeout_ms),
+        )));
+        db.conn.busy_handler(Some(signal_then_wait)).unwrap();
+        let tenant = row("t1", "did:scid:coasys:1:Qm1", "pending");
+        let inserted = db.insert_tenant_spending(&tenant, None);
+        // Drops the sender: a holder that got no signal stops waiting now.
+        BLOCKED.set(None);
+        let blocked = holder.join().unwrap();
+
+        assert!(
+            matches!(inserted, Ok(Promotion::Done)),
+            "the insert did not wait for the other writer: {:?}",
+            inserted.map_err(|e| e.to_string())
+        );
+        assert!(blocked, "the insert never found the database locked");
+        let rows: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM tenants WHERE id = 't1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
     #[test]
     fn delete_agent_rows_removes_only_that_agents_tasks_sessions_and_notifications() {
         let db = Ad4mDb::new(":memory:").unwrap();
