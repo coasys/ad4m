@@ -141,66 +141,87 @@ fn register_owners_in_background(
     tokio::spawn(async move { perspective.update_local_agents().await });
 }
 
+/// The open perspective whose `shared_url` is `url`.
+fn loaded_neighbourhood(
+    url: &str,
+) -> Option<crate::perspectives::perspective_instance::PerspectiveInstance> {
+    all_perspectives()
+        .into_iter()
+        .find(|p| p.persisted.snapshot().shared_url.as_deref() == Some(url))
+}
+
+/// The stored handle whose `shared_url` is `url`, opened or not.
+fn stored_neighbourhood(url: &str) -> Result<Option<PerspectiveHandle>, AnyError> {
+    Ok(crate::db_backend::db_backend()
+        .get_all_perspectives()
+        .map_err(|e| anyhow!(e))?
+        .into_iter()
+        .find(|handle| handle.shared_url.as_deref() == Some(url)))
+}
+
+/// Adds `context` as an owner of a neighbourhood this executor already has.
+/// The handle write is under the perspective's lock, so concurrent joins
+/// cannot overwrite each other's owner.
+async fn join_loaded_neighbourhood(
+    perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
+    url: &str,
+    context: &crate::agent::AgentContext,
+) -> Result<PerspectiveHandle, AnyError> {
+    let owner_did = did_for_context(context)?;
+    log::info!(
+        "Adding agent {:?} to existing neighbourhood {}",
+        context,
+        url
+    );
+    crate::db_backend::db_backend().add_owner_to_neighbourhood(url, &owner_did)?;
+    let handle = update_perspective_with(&perspective.uuid, |h| h.add_owner(&owner_did))
+        .await
+        .map_err(|e| anyhow!(e))?;
+    register_owners_in_background(perspective);
+    log::info!(
+        "Added agent {} to existing neighbourhood {}. Registering the new owners with the link language in the background.",
+        owner_did,
+        url
+    );
+    Ok(handle)
+}
+
+/// Adds `context` as an owner of a stored neighbourhood whose perspective did
+/// not open. The row is that neighbourhood: a second perspective is not created.
+async fn join_stored_neighbourhood(
+    url: &str,
+    context: &crate::agent::AgentContext,
+) -> Result<PerspectiveHandle, AnyError> {
+    let owner_did = did_for_context(context)?;
+    log::info!(
+        "Adding agent {:?} to existing neighbourhood {} before its perspective is open",
+        context,
+        url
+    );
+    crate::db_backend::db_backend().add_owner_to_neighbourhood(url, &owner_did)?;
+    stored_neighbourhood(url)?
+        .ok_or_else(|| anyhow!("Perspective with shared_url '{}' not found", url))
+}
+
 pub async fn install_neighbourhood_with_context(
     url: String,
     context: &crate::agent::AgentContext,
 ) -> Result<PerspectiveHandle, AnyError> {
     let _total = span(format!("join {}", url));
-    let perspectives = all_perspectives();
 
-    // Check if neighbourhood already exists
-    for p in perspectives.iter() {
-        let handle = p.persisted.snapshot();
-        if handle.shared_url == Some(url.clone()) {
-            // Neighbourhood exists - add this user as owner if it's a user context
-            log::info!(
-                "Adding agent {:?} to existing neighbourhood {}",
-                context,
-                url
-            );
-            if let Some(user_did) = context.managed_did().map(str::to_string) {
-                // Update database
-                crate::db_backend::db_backend().add_owner_to_neighbourhood(&url, &user_did)?;
-
-                // Add user to owners list, under the perspective's lock so
-                // concurrent joins cannot overwrite each other's owner
-                let handle = update_perspective_with(&p.uuid, |h| h.add_owner(&user_did))
-                    .await
-                    .map_err(|e| anyhow!(e))?;
-
-                // Update link language with new owners list
-                register_owners_in_background(p);
-
-                log::info!(
-                    "Added agent {} to existing neighbourhood {}. Registering the new owners with the link language in the background.",
-                    user_did,
-                    url
-                );
-                return Ok(handle.clone());
-            } else {
-                // Main agent trying to join existing neighbourhood
-                // Add main agent to owners list for access control
-                let main_agent_did = crate::agent::did_for_context(context)?;
-
-                // Update database
-                crate::db_backend::db_backend()
-                    .add_owner_to_neighbourhood(&url, &main_agent_did)?;
-
-                // Add main agent to owners list, under the perspective's lock
-                let handle = update_perspective_with(&p.uuid, |h| h.add_owner(&main_agent_did))
-                    .await
-                    .map_err(|e| anyhow!(e))?;
-
-                // Update link language with new owners list
-                register_owners_in_background(p);
-
-                log::info!(
-                    "Added main agent to existing neighbourhood {}. Registering the new owners with the link language in the background.",
-                    url
-                );
-                return Ok(handle.clone());
-            }
+    // One address is one perspective. The in-memory registry is filled from
+    // the database at start-up (`open_at_start`), after a join can arrive.
+    // A row for this address is that neighbourhood even while its instance
+    // is not in the registry yet: wait for the fill, then join that one.
+    if let Some(existing) = loaded_neighbourhood(&url) {
+        return join_loaded_neighbourhood(&existing, &url, context).await;
+    }
+    if stored_neighbourhood(&url)?.is_some() {
+        crate::perspectives::opened().await;
+        if let Some(existing) = loaded_neighbourhood(&url) {
+            return join_loaded_neighbourhood(&existing, &url, context).await;
         }
+        return join_stored_neighbourhood(&url, context).await;
     }
 
     let expression_ref = ExpressionRef::try_from(url.to_string())?;

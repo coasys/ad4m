@@ -18,7 +18,7 @@ Publish (`neighbourhood.publish(perspectiveUuid, linkLanguage, meta)`):
 
 Join (`neighbourhood.join(url)`):
 
-1. If any perspective already has this `shared_url`: add the caller's DID to its `owners` (memory and SQLite), and return that handle. A background task (`register_owners_in_background`) calls `update_local_agents`, which reads the owners when it sends.
+1. If any perspective already has this `shared_url`: add the caller's DID to its `owners` (memory and SQLite), and return that handle. A `shared_url` only in SQLite waits until start-up has opened the registry (`open_at_start`); the stored perspective is returned, and no second one is created. A background task (`register_owners_in_background`) calls `update_local_agents`, which reads the owners when it sends.
 2. Otherwise fetch the `Neighbourhood` and create a new perspective with name and `shared_url` = the URL, `owners` = [caller], state `NeighbourhoodJoinInitiated`. The join returns here. `ensure_link_language` installs the link language in the background. The state then moves to `LinkLanguageInstalledButNotSynced` and `Synced`, or to `LinkLanguageFailedToInstall`.
 3. The background loops take over ([Neighbourhood sync](sync.md)).
 
