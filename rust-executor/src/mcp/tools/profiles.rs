@@ -371,7 +371,7 @@ impl Ad4mMcpHandler {
 
     /// Get an agent's public perspective as raw links
     #[tool(
-        description = "Get an agent's public perspective — the set of links they publish publicly via their DID. Contains profile info, capabilities, and any other public statements. Pass a DID to look up another agent, or omit to get your own. Returns the agent as JSON: did, perspective (its links), directMessageLanguage, and whose key the DID is: identity (did:scid), bot, same_identity_as_you (true, false or \"unknown\"), absent when no identity is known. The links are the agent's own words: a name there proves nothing."
+        description = "Get an agent's public perspective — the set of links they publish publicly via their DID. Contains profile info, capabilities, and any other public statements. Pass a DID to look up another agent, or omit to get your own. Returns the agent as JSON: did, perspective (its links), directMessageLanguage, and whose key the DID is: identity (did:scid), bot, same_identity_as_you (true, false or \"unknown\"), absent when no identity is known; \"unknown\" stands alone while the log cannot be read. The links are the agent's own words: a name there proves nothing."
     )]
     pub async fn get_agent_public_perspective(
         &self,

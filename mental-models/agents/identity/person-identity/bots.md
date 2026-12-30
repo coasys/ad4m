@@ -14,7 +14,7 @@ A **bot** is a device key with the **bot mark** in a person's key log. It joins 
 4. The executor judges its links as the links of any device key ([Link verdicts](../../../perspectives/links/verdicts.md)).
 5. In a flow, a bot's vote counts under the bot's own `did:key`, not as the person's ([Consensus](../../../perspectives/social-dna/flows/consensus.md)).
 6. A `revoke` of the key removes the bot.
-7. An agent that reads through MCP is told whose key each author's is: `identity`, `bot` and `same_identity_as_you` (**author facts**). They come from the key logs and hold now: a removed key is not the same identity, whatever the age of the message. `same_identity_as_you` is `"unknown"` while the store has not confirmed the log.
+7. An agent that reads through MCP is told whose key each author's is: `identity`, `bot` and `same_identity_as_you` (**author facts**). They come from the key logs and hold now: a removed key is not the same identity, whatever the age of the message. `same_identity_as_you` is `true` only on a read of the log made for that answer. When the store does not answer, answers less, or the log has forked, it is `"unknown"`.
 
 </details>
 

@@ -521,6 +521,7 @@ pub async fn execute_union_query_with_views(
             instances: vec![],
             total_count,
             next_cursor: None,
+            signers: Default::default(),
         });
     }
     // The requested classes whose step-1 query returned each record.
@@ -645,6 +646,7 @@ pub async fn execute_union_query_with_views(
             .push(member.id.clone());
     }
     let mut hydrated: HashMap<String, Value> = HashMap::new();
+    let mut signers = BTreeMap::new();
     for (class, ids) in page_by_class {
         let shape = shape_of(&class)?;
         let fetch = ModelQueryInput {
@@ -662,6 +664,7 @@ pub async fn execute_union_query_with_views(
         };
         let result =
             execute_model_query_inner(stop, store, shape.as_ref(), &fetch, resolver, 0).await?;
+        signers.extend(result.signers);
         for mut row in result.instances {
             let Some(id) = row["id"].as_str().map(str::to_string) else {
                 continue;
@@ -681,6 +684,7 @@ pub async fn execute_union_query_with_views(
         instances: page.iter().filter_map(|m| hydrated.remove(&m.id)).collect(),
         total_count,
         next_cursor: None,
+        signers,
     })
 }
 

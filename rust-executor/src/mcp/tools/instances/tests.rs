@@ -6275,3 +6275,110 @@ async fn every_read_says_whose_key_an_author_is() {
     })
     .await;
 }
+
+/// A block whose class computes `author` with a getter: a peer chooses what it answers.
+/// Registration refuses the name, so the test writes the class as a peer's links, with
+/// `claimed` renamed.
+const GETTER_AUTHOR_SDNA: &str = r#"{
+  "target_class": "we://Block",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
+  ],
+  "properties": [
+    {"path":"we://kind","name":"kind","has_value":"we://block","min_count":1,"max_count":1},
+    {"path":"we://text","name":"text","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://text","target":"value"}]},
+    {"path":"we://claimed","name":"claimed","max_count":1,
+     "getter":"SELECT ?target WHERE { <Base> <we://claimed> ?target }"}
+  ]
+}"#;
+
+/// A guest's record whose getter names the person as its author: every read gives the signer of
+/// the links, and no facts about the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_getter_named_author_does_not_change_who_is_attributed() {
+    use crate::agent::session::{Principal, Session};
+    use crate::agent::signatures::TestSigner;
+    use crate::identity::authors::tests::Family;
+    use crate::mcp::tools::test_support::handler_as;
+
+    let family = Family::new(72);
+    let person = TestSigner::from_key(&family.log.device);
+    let guest = TestSigner::generate();
+    let thread = "ad4m://thread-posing";
+    let (_operator, uuid, _guard) = setup_with(&[], false).await;
+    let id = "ad4m://posing";
+    let renamed = |text: &str| {
+        text.replace("claimed", "author")
+            .replace("we://author", "we://claimed")
+    };
+    let mut links: Vec<_> =
+        crate::perspectives::shacl_parser::parse_shacl_to_links(GETTER_AUTHOR_SDNA, "Block")
+            .unwrap()
+            .iter()
+            .map(|l| {
+                let predicate = l.predicate.clone().unwrap_or_default();
+                signed_link(
+                    &guest,
+                    &renamed(&l.source),
+                    &predicate,
+                    &renamed(&l.target),
+                    0,
+                )
+            })
+            .collect();
+    links.extend([
+        signed_link(&guest, thread, "ad4m://has_child", id, 1),
+        signed_link(&guest, id, "we://kind", "we://block", 1),
+        signed_link(&guest, id, "we://text", "literal:string:hello", 1),
+        signed_link(&guest, id, "we://claimed", &person.did, 1),
+    ]);
+    crate::perspectives::get_perspective(&uuid)
+        .unwrap()
+        .diff_from_link_language(crate::types::PerspectiveDiff::from_additions(links))
+        .await
+        .expect("diff_from_link_language");
+
+    let handler = handler_as(Session::for_test(Principal::Operator).with_did(&family.me));
+    crate::identity::with_test_resolver(family.resolver.clone(), async {
+        let got = parse(
+            &handler
+                .instance_get(Parameters(InstanceGetParams {
+                    perspective_id: uuid.clone(),
+                    class_name: "Block".into(),
+                    base_uri: id.into(),
+                }))
+                .await,
+        );
+        assert_eq!(got["author"], guest.did.as_str(), "{got}");
+        assert!(got.get("__author").is_none(), "{got}");
+
+        let queried = parse(
+            &handler
+                .instance_query(Parameters(InstanceQueryParams {
+                    perspective_id: uuid.clone(),
+                    class_name: "Block".into(),
+                    filter: None,
+                    parent: Some(thread.into()),
+                    limit: None,
+                    offset: None,
+                }))
+                .await,
+        );
+        assert_eq!(
+            queried["instances"][0]["author"],
+            guest.did.as_str(),
+            "{queried}"
+        );
+        assert!(queried.get("authors").is_none(), "{queried}");
+
+        let read = handler
+            .instance_transcript(Parameters(transcript(&uuid, thread)))
+            .await;
+        assert!(
+            read.contains(guest.did.as_str()) && !read.contains(person.did.as_str()),
+            "{read}"
+        );
+    })
+    .await;
+}

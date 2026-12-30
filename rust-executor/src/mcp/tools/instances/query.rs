@@ -49,7 +49,7 @@ pub struct InstanceGetParams {
 impl Ad4mMcpHandler {
     /// Query instances of any subject class, with typed property values.
     #[tool(
-        description = "List instances of a subject class with their property values. class_name is one of the class names from describe_perspective. Optional filter is a where clause on property values: exact match {\"status\": \"open\"}, IN {\"status\": [\"open\", \"doing\"]}, operators {\"count\": {\"gt\": 5}} / {\"title\": {\"contains\": \"mcp\"}} / {\"owner\": {\"not\": \"…\"}}, combinators \"OR\" / \"AND\" / \"NOT\"; \"id\" filters on the instance URI. Optional parent restricts to what one node contains (e.g. messages of a channel): its ad4m://has_child children, plus the children of its class's own children relation (e.g. a block's we://child), whatever the node is. Paginate with limit (default 100) and offset; total_count reports the full match count. Each instance has id (its base_uri), author, timestamp, and one key per property. authors gives, by author DID, whose key it is: identity (the root identity, did:scid), bot, and same_identity_as_you (true, false or \"unknown\"); an author with no known identity is not in it."
+        description = "List instances of a subject class with their property values. class_name is one of the class names from describe_perspective. Optional filter is a where clause on property values: exact match {\"status\": \"open\"}, IN {\"status\": [\"open\", \"doing\"]}, operators {\"count\": {\"gt\": 5}} / {\"title\": {\"contains\": \"mcp\"}} / {\"owner\": {\"not\": \"…\"}}, combinators \"OR\" / \"AND\" / \"NOT\"; \"id\" filters on the instance URI. Optional parent restricts to what one node contains (e.g. messages of a channel): its ad4m://has_child children, plus the children of its class's own children relation (e.g. a block's we://child), whatever the node is. Paginate with limit (default 100) and offset; total_count reports the full match count. Each instance has id (its base_uri), author, timestamp, and one key per property. authors gives, by author DID, whose key it is: identity (the root identity, did:scid), bot, and same_identity_as_you (true, false or \"unknown\"); an author whose key has no known identity is not in it; \"unknown\" stands alone while the log cannot be read."
     )]
     pub async fn instance_query(&self, params: Parameters<InstanceQueryParams>) -> String {
         let p = &params.0;
@@ -99,7 +99,7 @@ impl Ad4mMcpHandler {
 
     /// Read one instance of any subject class.
     #[tool(
-        description = "Get one instance of a subject class by its base_uri, with all property values and collections resolved. __author says whose key its author's is: identity (did:scid), bot, same_identity_as_you (true, false or \"unknown\"); absent when no identity is known. class_name is one of the class names from describe_perspective. Returns an error if no instance of that class exists at the URI."
+        description = "Get one instance of a subject class by its base_uri, with all property values and collections resolved. __author says whose key its author's is: identity (did:scid), bot, same_identity_as_you (true, false or \"unknown\"); absent when no identity is known; \"unknown\" stands alone while the log cannot be read. class_name is one of the class names from describe_perspective. Returns an error if no instance of that class exists at the URI."
     )]
     pub async fn instance_get(&self, params: Parameters<InstanceGetParams>) -> String {
         let p = &params.0;

@@ -204,12 +204,17 @@ read tools say whose it is, from the log and never from a name:
 
 - `identity`: the root identity (`did:scid`) the key belongs to.
 - `bot`: whether the log marks the key as a bot's.
-- `same_identity_as_you`: `true`, `false`, or `"unknown"` when the log could not be
-  checked just now. `"unknown"` is not `false`: ask again later.
+- `same_identity_as_you`: `true`, `false`, or `"unknown"`. `true` needs a read of your
+  identity's log made for this answer: when the store does not answer in 2 seconds,
+  answers less than before, or the log has forked, it is `"unknown"`. `"unknown"` is not
+  `false`: ask again later. An entry can hold only `"unknown"`, with no `identity`.
 - `key_removed: true`: the key was revoked or unlinked. It is then never the same
   identity as yours.
 
 No facts for an author means that no identity is known for that key.
+
+In the `instance_*` reads and the transcript, `author` is always who signed the
+instance's earliest link, whatever a class computes under that name.
 
 | Where | How |
 | --- | --- |

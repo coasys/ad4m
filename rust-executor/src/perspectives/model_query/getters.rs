@@ -345,6 +345,7 @@ pub(super) fn evaluate_getters(
         .iter()
         .filter(|p| p.getter.is_some() && (deep_query || p.is_collection || p.is_scalar_relation))
         .filter(|p| returned.is_none_or(|keep| keep.contains(&p.name)))
+        .filter(|p| !super::hydration::ALWAYS_KEPT.contains(&p.name.as_str()))
         .collect();
 
     if getter_props.is_empty() || instances.is_empty() {

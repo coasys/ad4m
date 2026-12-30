@@ -670,6 +670,7 @@ pub(super) async fn execute_model_query_inner(
             instances: vec![],
             total_count: query_input.count.unwrap_or(false).then_some(0),
             next_cursor: None,
+            signers: Default::default(),
         });
     }
 
@@ -790,6 +791,7 @@ async fn execute_model_query_once(
             instances: vec![],
             total_count: None,
             next_cursor: None,
+            signers: Default::default(),
         });
     }
     let count_only_can_skip_the_walk = !matches!(
@@ -819,6 +821,7 @@ async fn execute_model_query_once(
                 instances: vec![],
                 total_count: Some(count),
                 next_cursor: None,
+                signers: Default::default(),
             });
         }
     }
@@ -1124,6 +1127,14 @@ async fn execute_model_query_once(
 
     let grouped = group_results_by_source(&raw_results, shape);
     let mut instances = hydrate_instances(shape, &grouped);
+    // Read before any getter runs: hydration's `author` is the links' own.
+    let signers = match query_input.signers {
+        true => instances
+            .iter()
+            .filter_map(|i| Some((i["id"].as_str()?.into(), i["author"].as_str()?.into())))
+            .collect(),
+        false => BTreeMap::new(),
+    };
 
     // group_results_by_source uses BTreeMap (alphabetical by source IRI), so
     // after hydration the instances are in lexicographic IRI order, not the
@@ -1407,6 +1418,7 @@ async fn execute_model_query_once(
         instances: final_instances,
         total_count,
         next_cursor,
+        signers,
     })
 }
 

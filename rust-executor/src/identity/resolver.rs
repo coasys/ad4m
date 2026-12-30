@@ -1049,6 +1049,22 @@ impl Resolver {
         }
     }
 
+    /// The log of `scid` as the store answers it now, up to its trusted head: one read, so what
+    /// it says about two keys holds at one time. `None` when the store does not answer, answers
+    /// less or another branch, or a fork of the log is recorded.
+    pub(crate) async fn confirmed_log(&self, scid: &str) -> Option<TrustedLog> {
+        let did = did_of(scid);
+        self.cache.refresh(self.backend.as_ref(), &did).await.ok()?;
+        if !self.cache.forks(scid).await.ok()?.is_empty() {
+            return None;
+        }
+        let (chain, trusted) = self.cache.trusted(scid).await.ok()??;
+        Some(TrustedLog {
+            state: chain.state().clone(),
+            trusted,
+        })
+    }
+
     /// The key map every lookup fills.
     pub(crate) fn key_map(&self) -> &Arc<KeyMap> {
         self.cache.key_map()
