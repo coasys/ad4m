@@ -35,6 +35,16 @@ impl ApiError {
         )
     }
 
+    /// `401 {error: "membrane-required", reason}`: the write of a service that takes a membrane
+    /// has none that verifies (the answer of the other Coasys services; `reason` names the
+    /// failed check).
+    pub fn membrane_required(reason: &str) -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "membrane-required", "reason": reason }),
+        )
+    }
+
     /// `404`.
     pub fn not_found(detail: impl Into<String>) -> Self {
         Self::new(

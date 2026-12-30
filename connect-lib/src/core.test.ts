@@ -246,6 +246,46 @@ describe('Ad4mConnect.connect', () => {
   });
 });
 
+describe('the executor the last sign-in used', () => {
+  it('is named to the signer on the next sign-in, and not on the first', async () => {
+    const first = new Ad4mConnect(options());
+    await pump(first.connect());
+    expect(signer.connects[0]).not.toHaveProperty('host');
+
+    // A reload: a new object on the same page storage.
+    signer.onConnect = async () => ({ executor: 'wss://other.example:1', code: 'c2', did: 'did:key:a' });
+    const reloaded = new Ad4mConnect(options());
+    await pump(reloaded.connect());
+    expect(signer.connects[1].host).toBe(EXECUTOR);
+
+    // The next sign-in names the executor the second one answered.
+    const again = new Ad4mConnect(options());
+    await pump(again.connect());
+    expect(signer.connects[2].host).toBe('wss://other.example:1');
+  });
+
+  it('is forgotten by disconnect()', async () => {
+    const connect = new Ad4mConnect(options());
+    await pump(connect.connect());
+    await pump(connect.disconnect());
+    await pump(connect.connect());
+    expect(signer.connects[1]).not.toHaveProperty('host');
+  });
+
+  it('is kept when the session ends without a sign-out', async () => {
+    const connect = new Ad4mConnect(options());
+    await pump(connect.connect());
+    renewSession = async () => {
+      throw new Error('refused');
+    };
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await vi.advanceTimersByTimeAsync(3700 * 1000);
+    expect(connect.authState).toBe('unauthenticated');
+    await pump(connect.connect());
+    expect(signer.connects[1].host).toBe(EXECUTOR);
+  });
+});
+
 describe('Ad4mConnect session', () => {
   async function connected() {
     const connect = new Ad4mConnect(options());

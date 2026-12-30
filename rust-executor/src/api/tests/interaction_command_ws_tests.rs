@@ -187,8 +187,12 @@ async fn mutate_reports_a_malformed_constructor_result_without_an_address() {
 /// The delta applier is not part of interaction commands yet. Seed the mirrored flag as
 /// a mount would, so validated updates/deletes and row reads find the record.
 async fn mirror_flag(p: &Registered, id: &str) {
+    mirror_flag_for(p, id, None).await;
+}
+async fn mirror_flag_for(p: &Registered, id: &str, viewer: Option<&str>) {
     crate::perspectives::get_perspective(&p.0)
         .unwrap()
+        .viewed_as(viewer)
         .add_link(
             crate::types::Link {
                 source: id.to_string(),
@@ -248,8 +252,8 @@ async fn mutate_set_add_remove_and_delete_interact_as_the_writer() {
     )
     .await
     .unwrap();
-    mirror_flag(&p, &id).await;
     let alice = "did:key:z6MkAliceInteractionCommandUser";
+    mirror_flag_for(&p, &id, Some(alice)).await;
     crate::perspectives::get_perspective(&p.0)
         .unwrap()
         .persisted

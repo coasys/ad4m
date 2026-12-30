@@ -252,4 +252,35 @@ describe('PopupSigner.redirectUrl', () => {
       return: 'https://app.example/page',
     });
   });
+
+  it('names the host when the request has one, and leaves it out when not', () => {
+    const signer = new PopupSigner('coasys.id', 'a', opener);
+    const { signal: _signal, ...req } = request({ host: 'wss://exec.example:12000' });
+    const url = new URL(signer.redirectUrl(req, 'https://app.example/page'));
+    expect(url.searchParams.get('host')).toBe('wss://exec.example:12000');
+    const { host: _host, ...without } = req;
+    expect(new URL(signer.redirectUrl(without, 'https://app.example/page')).searchParams.has('host')).toBe(false);
+  });
+});
+
+describe('PopupSigner.connect host', () => {
+  async function posted(extra: object) {
+    const signer = new PopupSigner('coasys.id', 'a', opener);
+    signer.begin();
+    const answer = signer.connect(request(extra));
+    deliver({ type: 'ready' });
+    await flush();
+    const message = popup.posted[0].message;
+    deliver({ type: 'connected', state: 's1', executor: 'https://e.example', code: 'c', did: 'did:key:a' });
+    await answer;
+    return message;
+  }
+
+  it('puts the host in the connect message when the request has one', async () => {
+    expect((await posted({ host: 'https://e.example' })).host).toBe('https://e.example');
+  });
+
+  it('leaves the host out of the connect message when the request has none', async () => {
+    expect(await posted({})).not.toHaveProperty('host');
+  });
 });

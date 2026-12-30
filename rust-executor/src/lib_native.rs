@@ -712,6 +712,12 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         if let Err(e) = settings.check() {
             return failed_start(e);
         }
+        if let Some(warning) = crate::sfu::turn_grant::relay_secret_warning(
+            crate::runtime_service::active_seed().relay_login.as_deref(),
+            config.sfu_ice_servers.as_deref().unwrap_or_default(),
+        ) {
+            log::warn!("{warning}");
+        }
         if let Err(e) = crate::identity::init(&db_path, &settings) {
             return failed_start(format!("Could not open the key-log cache: {e}"));
         }

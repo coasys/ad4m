@@ -108,6 +108,11 @@ impl StoreKey {
         }
     }
 
+    /// The store key's 64-byte Ed25519 signature of `bytes` (a membrane pass, `pass.rs`).
+    pub fn sign_bytes(&self, bytes: &[u8]) -> [u8; 64] {
+        ed25519_dalek::Signer::sign(&self.key, bytes).to_bytes()
+    }
+
     /// The receipt for the record write `sealed` of `scid` the store accepted at the log head `at`
     /// at `time` (domain `coasys:record-receipt`): readers check that their log holds that head,
     /// check the record's writer at its seq, and distrust it when a revoke's `since` is at or
