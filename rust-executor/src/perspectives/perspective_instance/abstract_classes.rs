@@ -543,6 +543,7 @@ impl PerspectiveInstance {
                                 Some(base),
                                 one,
                                 &where_,
+                                class,
                             )?;
                         }
                     }
@@ -868,6 +869,7 @@ impl PerspectiveInstance {
                     Some(&base),
                     serde_json::Map::new(),
                     &where_,
+                    class,
                 )?;
                 // An identical interaction of another class is one interaction that
                 // writes for both: it keeps both classes.

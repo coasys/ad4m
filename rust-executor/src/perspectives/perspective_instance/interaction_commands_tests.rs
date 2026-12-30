@@ -914,7 +914,8 @@ async fn execute_commands_refuses_an_interaction_before_writing_anything() {
 
 /// Final review P1-1: an interaction knows the classes it writes for, so the
 /// mount engine can check that the interaction's language is held by a purpose
-/// that claims each of them.
+/// that claims each of them. The class is named apart from `where_`: a member
+/// name with a dot would corrupt a class recovered from the label.
 #[test]
 fn a_language_interaction_run_names_the_classes_it_writes_for() {
     let command: Command = serde_json::from_value(json!({
@@ -924,9 +925,14 @@ fn a_language_interaction_run_names_the_classes_it_writes_for() {
         "target": "{}",
     }))
     .unwrap();
-    let run =
-        PerspectiveInstance::language_interaction_run(&command, None, Map::new(), "Task.title")
-            .unwrap();
+    let run = PerspectiveInstance::language_interaction_run(
+        &command,
+        None,
+        Map::new(),
+        "Task.profile.title",
+        "Task",
+    )
+    .unwrap();
     assert_eq!(run.classes, vec!["Task".to_string()]);
 
     let mut groups = BTreeMap::new();
@@ -936,6 +942,7 @@ fn a_language_interaction_run_names_the_classes_it_writes_for() {
         None,
         Map::new(),
         "Task.title",
+        "Task",
     )
     .unwrap();
     PerspectiveInstance::group_language_interaction(
@@ -944,6 +951,7 @@ fn a_language_interaction_run_names_the_classes_it_writes_for() {
         None,
         Map::new(),
         "Note.body",
+        "Note",
     )
     .unwrap();
     let runs: Vec<interaction_commands::LanguageInteractionRun> = groups
@@ -970,6 +978,7 @@ fn an_identical_interaction_of_two_classes_is_one_interaction() {
         Some("l://x"),
         Map::new(),
         "Task.destructor",
+        "Task",
     )
     .unwrap();
     let b = PerspectiveInstance::language_interaction_run(
@@ -977,6 +986,7 @@ fn an_identical_interaction_of_two_classes_is_one_interaction() {
         Some("l://x"),
         Map::new(),
         "Note.destructor",
+        "Note",
     )
     .unwrap();
     assert!(a.same_interaction(&b));
@@ -1087,6 +1097,41 @@ async fn a_call_is_allowed_when_any_purpose_holding_its_language_claims_the_clas
         !interactions(&lang).await.is_empty(),
         "the language was not called"
     );
+}
+
+/// A property's `name` may contain a dot. The run must name the class the
+/// write names, not `where_` cut at its last dot: recovered that way the
+/// class would be `MountThing.profile`, and the mount authorisation would
+/// refuse a write its purpose does allow.
+#[tokio::test]
+async fn a_dotted_property_name_writes_for_its_own_class() {
+    let lang = load_mount_test_language().await;
+    let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
+    let update = shape["properties"][1]["setter"].clone();
+    shape["properties"].as_array_mut().unwrap().push(json!({
+        "path": "mounttest://profile.title",
+        "name": "profile.title",
+        "max_count": 1,
+        "writable": true,
+        "setter": update,
+    }));
+    let (mut p, ctx) = mounted("MountThing", shape.to_string()).await;
+    let base = created_thing(&lang, &ctx, &mut p).await;
+
+    p.update_subject_raw(
+        class("MountThing"),
+        base,
+        json!({"profile.title": "dotted"}),
+        None,
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    let served = interactions(&lang).await;
+    let updates: Vec<&Value> = served.iter().filter(|c| c["name"] == "update").collect();
+    assert_eq!(updates.len(), 1, "the update never ran: {served:?}");
+    assert_eq!(updates[0]["params"], json!({"profile.title": "dotted"}));
 }
 
 /// An abstract write is refused for an unheld call

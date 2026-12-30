@@ -190,15 +190,6 @@ impl LanguageInteractionRun {
     }
 }
 
-/// The class a `where_` label ("{class}.{member}") names.
-fn class_of_where(where_: &str) -> String {
-    where_
-        .rsplit_once('.')
-        .map(|(class, _)| class)
-        .unwrap_or(where_)
-        .to_string()
-}
-
 /// Add `class` to the sorted, deduplicated `classes`.
 fn add_class(classes: &mut Vec<String>, class: String) {
     if let Err(at) = classes.binary_search(&class) {
@@ -335,7 +326,7 @@ impl PerspectiveInstance {
         let where_ = format!("{class}.{property}");
         let (interact_commands, _) = Self::partition_actions(actions, &where_)?;
         for command in interact_commands {
-            Self::language_interaction_run(&command, Some(base), Map::new(), &where_)?;
+            Self::language_interaction_run(&command, Some(base), Map::new(), &where_, class)?;
         }
         Ok(())
     }
@@ -375,6 +366,7 @@ impl PerspectiveInstance {
                     Some(base),
                     values,
                     &where_,
+                    &class,
                 )?;
             }
         }
@@ -464,12 +456,14 @@ impl PerspectiveInstance {
     /// The resolved `LanguageInteractionRun` of one interaction command:
     /// `source` resolved ("this" → the instance URL `instance`, an error
     /// when there is none yet), the interaction name from `predicate`, the
-    /// fixed `target` params with `values` merged over them.
+    /// fixed `target` params with `values` merged over them. `class` is the
+    /// class whose action list held `command`; `where_` labels it for errors.
     pub(super) fn language_interaction_run(
         command: &Command,
         instance: Option<&str>,
         values: Map<String, Value>,
         where_: &str,
+        class: &str,
     ) -> Result<LanguageInteractionRun, AnyError> {
         let (source, name) = Self::language_interaction_key(command, instance, where_)?;
         let mut params =
@@ -480,7 +474,7 @@ impl PerspectiveInstance {
             source,
             name,
             params,
-            classes: vec![class_of_where(where_)],
+            classes: vec![class.to_string()],
         })
     }
 
@@ -498,6 +492,7 @@ impl PerspectiveInstance {
         instance: Option<&str>,
         values: Map<String, Value>,
         where_: &str,
+        class: &str,
     ) -> Result<(), AnyError> {
         let (source, name) = Self::language_interaction_key(command, instance, where_)?;
         let defaults = Self::language_interaction_target_object(command.target.as_deref(), where_)?;
@@ -506,14 +501,14 @@ impl PerspectiveInstance {
             .and_modify(|g| {
                 g.defaults.extend(defaults.clone());
                 g.values.extend(values.clone());
-                add_class(&mut g.classes, class_of_where(where_));
+                add_class(&mut g.classes, class.to_string());
             })
             .or_insert(LanguageInteractionGroup {
                 source,
                 name,
                 defaults,
                 values,
-                classes: vec![class_of_where(where_)],
+                classes: vec![class.to_string()],
             });
         Ok(())
     }
@@ -807,7 +802,7 @@ impl PerspectiveInstance {
         for command in &interact_commands {
             // A constructor has no instance for `source: "this"` to mean.
             let mut interaction =
-                Self::language_interaction_run(command, None, values.clone(), &where_)?;
+                Self::language_interaction_run(command, None, values.clone(), &where_, class_name)?;
             interaction.constructor = true;
             interactions.push(interaction);
         }

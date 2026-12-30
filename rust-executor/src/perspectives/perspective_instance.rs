@@ -6440,6 +6440,7 @@ impl PerspectiveInstance {
                                 Some(&expression_address),
                                 one,
                                 &where_,
+                                &class_name,
                             )?;
                         }
                         link_setters.push((prop, setter_commands, value));
@@ -6696,6 +6697,7 @@ impl PerspectiveInstance {
                         Some(&expression_address),
                         one,
                         &where_,
+                        &class_name,
                     )?;
                 }
                 if !setter_commands.is_empty() {
