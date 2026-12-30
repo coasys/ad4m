@@ -5,9 +5,10 @@ Self-hostable link language server for AD4M. Fastify + ws + better-sqlite3, sing
 ## Build / run / test
 
 ```bash
+pnpm --filter @coasys/identity-wasm build   # first for `npm test` and for a server with --membrane-store-keys: they load identity-wasm/pkg at start (`tsc` and a server without keys do not)
 npm install        # NODE_ENV must not be "production", or npm skips devDependencies
                     # (typescript, tsx) and both `npm run build` and `npm test` break.
-npm run build       # tsc -> dist/, then chmod +x dist/index.js (keeps the npx shebang usable)
+npm run build       # tsc -> dist/, then chmod +x dist/index.js
 npm test            # node --import tsx --test tests/*.test.ts (node:test, no mocks of the server)
 npm run dev          # tsx src/index.ts directly, no build step
 node dist/index.js --port 3456 --data ./my-data
@@ -21,7 +22,7 @@ Deploys: the same run calls
 `deploy/services/deploy.sh` on the environment's host over SSH (a push to `staging` deploys staging at once,
 a push to `main` deploys production after the `production` environment's reviewers approve); the host's env file sets
 `PORT`, `AUTO_ADMIT`, the operator variables; `/health` is the gate. Host setup and rollback by
-hand: `deploy/services/README.md`. `docker-compose.yml` stays for a community's own host.
+hand: `deploy/services/README.md`. `docker-compose.yml` stays for a community's own host. The image builds from the repo root (`docker build -f link-server/Dockerfile .`): its `wasm` stage builds `identity-wasm/pkg` from `ad4m-identity-core`, and its `test` stage runs `npm test` (the workflow runs that stage first). The server and the package sit at `/app/link-server` and `/app/identity-wasm/pkg`, as in the repo.
 
 ## Architecture
 
@@ -85,6 +86,7 @@ There's no "enable E2E" endpoint and no per-room E2E state. **Every room is E2E 
 - Every `/api` call carries the signed-in login (`X-Forwarded-User`, set by the proxy; trusted only because the listener is loopback). Every ACL change is stored in `acl_changes` with that login. The `/acl` route stores the admin DID.
 - Every POST carries an allowed `Origin` (or `Referer`), as a CSRF guard for the cookie sign-in.
 - Removal goes through `removeMember()` in `routes.ts` (ACL row, sessions and sockets together). The page script builds DOM with `textContent` only, because room ids and DIDs are client-chosen strings (log lines carry them too).
+- Membrane (`tests/membrane.test.ts`, `src/membrane.ts`): with `membraneStoreKeys` (`--membrane-store-keys`, `MEMBRANE_STORE_KEYS`) the second step of `POST /rooms/:roomId/auth` needs a valid `X-Coasys-Membrane` header to create a room or to join by auto-admit; a listed member needs none. `src/membrane.ts` loads `@coasys/identity-wasm` (`../../identity-wasm/pkg`, the Rust code of `ad4m-identity-core/src/membrane.rs`, the same as the gateway and relay-login run) and maps its error to `MembraneError`. The vectors (`ad4m-identity-core/vectors/membrane.json`) are tested in Rust and in `identity-wasm`; `tests/membrane.test.ts` pins only that the route uses the verifier and answers its reasons. The route keeps the raw body (`keepBody`, at most 16 KiB) because the request signature covers its hash. A room keeps no identity: `rooms.admin_did` names the device, and the identity store maps it to its `did:scid`. There are no quotas by identity.
 - Admission (`tests/admission.test.ts`): allowlist unless `autoAdmit`. The mode is logged at startup and returned by `/api/whoami`; the page shows it. The server keeps no queue of refused joins: the operator admits a DID the person sends them.
 - `GET /api/logs` (`tests/log-stream.test.ts`) streams `LogTail` as Server-Sent Events and hijacks the reply, so the `onSend` hook does not run for it: it sets its own headers. Its open streams are ended in a `preClose` hook, or `close()` would wait on them. Events carry no id: every (re)connect gets the whole buffer and the page clears its list on `open`, keeping at most as many rows as `LogTail` holds (1000), so a row goes when its line leaves the buffer. Both apps log through one tee destination (`server.ts`); tests pass `logger: true` with a `logDestination` sink to keep stdout quiet.
 

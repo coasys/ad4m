@@ -99,6 +99,8 @@ declare module "fastify" {
     authClaims?: AuthClaims;
     /** The bytes of the body received so far (routes.ts, `countBody`). */
     receivedBytes?: number;
+    /** The body of an auth request as received (routes.ts, `keepBody`), for the membrane's body hash. */
+    rawBody?: Uint8Array;
   }
 }
 
