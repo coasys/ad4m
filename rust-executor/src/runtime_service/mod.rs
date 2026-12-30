@@ -56,6 +56,14 @@ pub struct BootstrapSeed {
         skip_serializing_if = "Option::is_none"
     )]
     pub identity_services: Option<String>,
+    /// The base URL (no path) of the universe's relay-login service: `{url}/v1/login` gives a
+    /// vouched identity a TURN login (`sfu::turn_grant`). None: the universe has no relay.
+    #[serde(
+        rename = "relayLogin",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub relay_login: Option<String>,
     #[serde(rename = "unytTrustedSigners")]
     pub unyt_trusted_signers: Vec<String>,
     /// Unyt transport URLs for a trusted signer that is not the MainNet signer (optional; only
@@ -83,6 +91,24 @@ pub struct BootstrapSeed {
 }
 
 impl BootstrapSeed {
+    /// The URLs of the universe's own services that a language may write to: the bootstrap store
+    /// gateway, the link server, the hosting index, the identity store, and the identity-services
+    /// and relay-login services when the seed names them. A write to one of them carries the
+    /// membrane (`identity::membrane`). A new service URL of the seed goes into this list. The
+    /// Holochain and Unyt URLs name network infrastructure, not services of the universe.
+    pub fn service_urls(&self) -> impl Iterator<Item = &str> {
+        [
+            Some(self.bootstrap_store_gateway.as_str()),
+            Some(self.link_server.as_str()),
+            Some(self.hosting_index.as_str()),
+            Some(self.identity_store.url.as_str()),
+            self.identity_services.as_deref(),
+            self.relay_login.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     /// The seed's Unyt transport URLs, per field: each one fills only the field a
     /// provision's `network_config` leaves out, so a seed may set only `unytAuthUrl`.
     /// Bootstrap and relay stay required for a join (`unyt_join::authenticate_provision`
@@ -297,6 +323,7 @@ pub fn universe_info() -> crate::types::UniverseDescriptor {
         link_server: public_url(&seed.link_server),
         bootstrap_store_gateway: public_url(&seed.bootstrap_store_gateway),
         identity_services: seed.identity_services.as_deref().map(public_url),
+        relay_login: seed.relay_login.as_deref().map(public_url),
         unyt_trusted_signers: seed.unyt_trusted_signers.clone(),
         unyt_bootstrap_url: seed.unyt_bootstrap_url.as_deref().map(public_url),
         unyt_relay_url: seed.unyt_relay_url.as_deref().map(public_url),
@@ -842,6 +869,52 @@ mod tests {
         assert!(reported.is_some());
     }
 
+    /// The development and staging seeds name their relay-login service (the TURN logins of
+    /// vouched identities), production and local name none, and `runtime.info` reports the seed's.
+    #[test]
+    fn the_seed_names_the_relay_login_and_the_descriptor_reports_it() {
+        let relay_login = |universe| {
+            let seed: BootstrapSeed = serde_json::from_str(embedded_seed(universe)).unwrap();
+            seed.relay_login
+        };
+        assert_eq!(
+            relay_login(Universe::Development).as_deref(),
+            Some("https://relay-dev.coasys.app")
+        );
+        assert_eq!(
+            relay_login(Universe::Staging).as_deref(),
+            Some("https://relay-staging.coasys.app")
+        );
+        assert_eq!(relay_login(Universe::Production), None);
+        assert_eq!(relay_login(Universe::Local), None);
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::mem::replace(
+            &mut *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap(),
+            None,
+        );
+        let reported = universe_info().relay_login;
+        *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = previous;
+        assert_eq!(reported, relay_login(selected_universe()));
+        // A seed's relay-login URL is public, so it is stripped like every other URL.
+        let mut seed: BootstrapSeed =
+            serde_json::from_str(embedded_seed(Universe::Development)).unwrap();
+        seed.relay_login = Some("https://user:SECRETPW@relay.seed/p?token=SECRETQ#SECRETF".into());
+        let previous_service = RUNTIME_INSTANCE.lock().unwrap().take();
+        *RUNTIME_INSTANCE.lock().unwrap() = Some(RuntimeService {
+            seed,
+            seed_hash: "sha256:test".into(),
+        });
+        let json = serde_json::to_string(&universe_info()).unwrap();
+        *RUNTIME_INSTANCE.lock().unwrap() = previous_service;
+        assert!(
+            json.contains("\"relayLogin\":\"https://relay.seed/p\""),
+            "{json}"
+        );
+        for secret in ["user", "SECRET", "token"] {
+            assert!(!json.contains(secret), "{secret} leaked: {json}");
+        }
+    }
+
     /// `runtime.info` is open to anonymous callers: no URL it publishes may carry the user
     /// name, password, query or fragment of a configured or seeded URL.
     #[test]
@@ -1014,8 +1087,8 @@ mod tests {
         }
     }
 
-    /// A built universe's language-language bundle carries that universe's own store gateway,
-    /// and the local universe's carries no address outside this computer.
+    /// Every universe's language-language bundle carries that universe's own store gateway and
+    /// no other universe's (the local universe's names the loopback gateway of its seed).
     #[test]
     fn each_language_language_bundle_carries_its_own_universes_gateway() {
         let seeds: Vec<BootstrapSeed> = Universe::ALL
@@ -1032,14 +1105,11 @@ mod tests {
         for seed in &seeds {
             let bundle = &seed.language_language_bundle;
             assert!(
-                bundle.starts_with(&format!("// ad4m-universe: {}\n", seed.universe.as_str()))
-                    || seed.universe == Universe::Local,
+                bundle.starts_with(&format!("// ad4m-universe: {}\n", seed.universe.as_str())),
                 "{:?} bundle has no universe banner",
                 seed.universe
             );
-            if seed.universe != Universe::Local {
-                assert!(bundle.contains(host(&seed.bootstrap_store_gateway).as_str()));
-            }
+            assert!(bundle.contains(host(&seed.bootstrap_store_gateway).as_str()));
             for other in seeds.iter().filter(|o| o.universe != seed.universe) {
                 assert!(
                     !bundle.contains(host(&other.bootstrap_store_gateway).as_str()),

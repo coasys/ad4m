@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 /// Parameters for querying instances of a class
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceQueryParams {
+    pub include_unverified: Option<bool>,
     /// Perspective UUID
     pub perspective_id: String,
     /// Subject class name as listed by describe_perspective
@@ -38,6 +39,7 @@ pub struct InstanceQueryParams {
 /// Parameters for reading one instance
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceGetParams {
+    pub include_unverified: Option<bool>,
     /// Perspective UUID
     pub perspective_id: String,
     /// Subject class name as listed by describe_perspective
@@ -57,6 +59,7 @@ impl Ad4mMcpHandler {
             Ok(v) => v,
             Err(e) => return e,
         };
+        let perspective = perspective.admitting(p.include_unverified);
         let (class_name, shape) = match resolve_class(&perspective, &p.class_name).await {
             Ok(v) => v,
             Err(e) => return e,
@@ -91,6 +94,10 @@ impl Ad4mMcpHandler {
                     "total_count": total,
                     "instances": instances,
                 });
+                // An unverified read shows what links claim: it gets no author facts.
+                if perspective.sparql_store.reads_unadmitted() {
+                    return pretty(&answer);
+                }
                 pretty(&self.with_authors(answer, "instances").await)
             }
             Err(e) => error_json(format!("Error querying {class_name} instances: {e}")),
@@ -107,6 +114,7 @@ impl Ad4mMcpHandler {
             Ok(v) => v,
             Err(e) => return e,
         };
+        let perspective = perspective.admitting(p.include_unverified);
         let (class_name, _shape) = match resolve_class(&perspective, &p.class_name).await {
             Ok(v) => v,
             Err(e) => return e,
@@ -118,7 +126,8 @@ impl Ad4mMcpHandler {
         match fetch_instance_stopped(&gate.stop(), &perspective, &class_name, &base_uri).await {
             Ok(Some(instance)) => {
                 drop(gate);
-                pretty(&self.with_instance_author(instance).await)
+                let verified = !perspective.sparql_store.reads_unadmitted();
+                pretty(&self.with_instance_author(instance, verified).await)
             }
             Ok(None) => not_found(&class_name, &base_uri),
             Err(e) => error_json(format!("Error reading {class_name} instance: {e}")),

@@ -699,6 +699,7 @@ async fn instance_tools_relation_typed_properties() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Post".into(),
                 base_uri: post_uri.clone(),
@@ -819,6 +820,7 @@ async fn relation_targets_are_iri_gated_on_every_write_path() {
         parse(
             &handler
                 .instance_get(Parameters(InstanceGetParams {
+                    include_unverified: None,
                     perspective_id: uuid.to_string(),
                     class_name: "Post".into(),
                     base_uri: base_uri.to_string(),
@@ -830,6 +832,7 @@ async fn relation_targets_are_iri_gated_on_every_write_path() {
         parse(
             &handler
                 .instance_query(Parameters(InstanceQueryParams {
+                    include_unverified: None,
                     perspective_id: uuid.to_string(),
                     class_name: "Post".into(),
                     filter: None,
@@ -1070,6 +1073,7 @@ async fn instance_tools_round_trip_typed_data() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1102,6 +1106,7 @@ async fn instance_tools_round_trip_typed_data() {
     let missing = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: "flux://never-created".into(),
@@ -1178,6 +1183,7 @@ async fn instance_tools_round_trip_typed_data() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1208,6 +1214,7 @@ async fn instance_tools_round_trip_typed_data() {
     let all = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: None,
@@ -1230,6 +1237,7 @@ async fn instance_tools_round_trip_typed_data() {
     let in_channel = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: None,
@@ -1244,6 +1252,7 @@ async fn instance_tools_round_trip_typed_data() {
     let filtered = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: Some(props(&[("body", json!({"contains": "Second"}))])),
@@ -1259,6 +1268,7 @@ async fn instance_tools_round_trip_typed_data() {
     let paged = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: None,
@@ -1274,6 +1284,7 @@ async fn instance_tools_round_trip_typed_data() {
     let bad_filter = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: Some(props(&[("subject", json!("x"))])),
@@ -1304,6 +1315,7 @@ async fn instance_tools_round_trip_typed_data() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1329,6 +1341,7 @@ async fn instance_tools_round_trip_typed_data() {
     let after_set = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1367,6 +1380,7 @@ async fn instance_tools_round_trip_typed_data() {
     let left = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: None,
@@ -1383,6 +1397,7 @@ async fn instance_tools_round_trip_typed_data() {
     let unknown = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Widget".into(),
                 filter: None,
@@ -1612,6 +1627,7 @@ async fn instance_remove_from_collection_removes_only_the_membership_link() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1638,6 +1654,7 @@ async fn instance_remove_from_collection_removes_only_the_membership_link() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1650,6 +1667,7 @@ async fn instance_remove_from_collection_removes_only_the_membership_link() {
     let still_there = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 base_uri: dropped.clone(),
@@ -2153,6 +2171,7 @@ async fn legacy_literal_ids_round_trip_through_the_instance_tools() {
         let got = parse(
             &handler
                 .instance_get(Parameters(InstanceGetParams {
+                    include_unverified: None,
                     perspective_id: uuid.clone(),
                     class_name: "Channel".into(),
                     base_uri: spelling.into(),
@@ -2180,6 +2199,7 @@ async fn legacy_literal_ids_round_trip_through_the_instance_tools() {
     let listed = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: None,
@@ -2195,6 +2215,7 @@ async fn legacy_literal_ids_round_trip_through_the_instance_tools() {
     let bad = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: "Note: buy milk".into(),
@@ -2344,6 +2365,7 @@ async fn instance_query_clamps_an_oversized_limit_without_hiding_the_total() {
             parse(
                 &handler
                     .instance_query(Parameters(InstanceQueryParams {
+                        include_unverified: None,
                         perspective_id: uuid,
                         class_name: "Channel".into(),
                         filter: None,
@@ -2436,6 +2458,7 @@ async fn create_failing_after_the_subject_is_staged_leaves_no_instance() {
     let found = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 filter: None,
@@ -2492,6 +2515,7 @@ async fn update_failing_mid_batch_leaves_the_old_value_in_place() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri,
@@ -2544,6 +2568,7 @@ async fn add_to_collection_failing_leaves_the_collection_unchanged() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri,
@@ -2617,6 +2642,7 @@ async fn writes_through_an_abstract_class() {
         parse(
             &handler
                 .instance_get(Parameters(InstanceGetParams {
+                    include_unverified: None,
                     perspective_id: uuid.clone(),
                     class_name: "Thread".into(),
                     base_uri: thread.clone(),
@@ -2926,6 +2952,7 @@ async fn instance_update_returns_the_store_error_of_the_abstract_check() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Thread".into(),
                 base_uri: thread,
@@ -3655,11 +3682,17 @@ fn reifier_of(
     target: &str,
 ) -> String {
     let found = parse(
+        // The unverified link is only in the dataset of a `with_unadmitted` handle.
         &perspective
-            .sparql_query(format!(
-                "SELECT ?r WHERE {{ ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
+            .sparql_store
+            .with_unadmitted()
+            .query_arbitrary(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                &format!(
+                    "SELECT ?r WHERE {{ ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
                  <<( <{source}> <{predicate}> <{target}> )>> }}"
-            ))
+                ),
+            )
             .unwrap(),
     );
     found[0]["r"]
@@ -3912,6 +3945,7 @@ async fn a_we_calls_blocks_are_its_children() {
     let queried = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "TextBlock".into(),
                 filter: None,
@@ -4169,6 +4203,7 @@ async fn template_update_saves_the_schema_and_its_version_in_one_write() {
     let after = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri: base_uri.clone(),
@@ -4207,6 +4242,7 @@ async fn template_write_record_clears_a_property_the_record_sets_to_null() {
     let after = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri: base_uri.clone(),
@@ -4245,6 +4281,7 @@ async fn template_update_writes_nothing_the_class_schema_refuses() {
     let after = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri,
@@ -4338,6 +4375,7 @@ async fn two_updates_from_the_same_version_save_once() {
     let after = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri: base_uri.clone(),
@@ -4387,6 +4425,7 @@ async fn an_app_save_after_the_tool_s_last_read_is_not_overwritten() {
     let (handler, uuid, _guard, base_uri) = template_setup(TEMPLATE_SDNA, small_template()).await;
     let get = || {
         handler.instance_get(Parameters(InstanceGetParams {
+            include_unverified: None,
             perspective_id: uuid.clone(),
             class_name: "Template".into(),
             base_uri: base_uri.clone(),
@@ -4776,6 +4815,7 @@ async fn template_update_refuses_a_caller_who_may_only_read_before_it_runs() {
     let after = parse(
         &admin
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri,
@@ -4817,6 +4857,7 @@ async fn the_template_tools_do_not_reach_another_owner_s_perspective() {
     let after = parse(
         &admin
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri,
@@ -5400,6 +5441,7 @@ async fn in_list_gates_instance_create() {
     let count = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Task".into(),
                 filter: None,
@@ -5794,6 +5836,7 @@ async fn integer_property_refuses_a_whole_float_that_does_not_fit() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: ok["base_uri"].as_str().unwrap().into(),
@@ -6187,6 +6230,7 @@ async fn every_read_says_whose_key_an_author_is() {
     });
     let by_did = json!({ person.did.as_str(): facts });
     let get = |id: &str| InstanceGetParams {
+        include_unverified: None,
         perspective_id: uuid.clone(),
         class_name: "Block".into(),
         base_uri: id.into(),
@@ -6195,6 +6239,7 @@ async fn every_read_says_whose_key_an_author_is() {
         let queried = parse(
             &handler
                 .instance_query(Parameters(InstanceQueryParams {
+                    include_unverified: None,
                     perspective_id: uuid.clone(),
                     class_name: "Block".into(),
                     filter: None,
@@ -6238,6 +6283,7 @@ async fn every_read_says_whose_key_an_author_is() {
         let rows = parse(
             &handler
                 .query_links(Parameters(QueryLinksParams {
+                    include_unverified: None,
                     perspective_id: uuid.clone(),
                     source: None,
                     predicate: Some("we://text".into()),
@@ -6344,6 +6390,7 @@ async fn a_getter_named_author_does_not_change_who_is_attributed() {
         let got = parse(
             &handler
                 .instance_get(Parameters(InstanceGetParams {
+                    include_unverified: None,
                     perspective_id: uuid.clone(),
                     class_name: "Block".into(),
                     base_uri: id.into(),
@@ -6356,6 +6403,7 @@ async fn a_getter_named_author_does_not_change_who_is_attributed() {
         let queried = parse(
             &handler
                 .instance_query(Parameters(InstanceQueryParams {
+                    include_unverified: None,
                     perspective_id: uuid.clone(),
                     class_name: "Block".into(),
                     filter: None,
@@ -6379,6 +6427,195 @@ async fn a_getter_named_author_does_not_change_who_is_attributed() {
             read.contains(guest.did.as_str()) && !read.contains(person.did.as_str()),
             "{read}"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn include_unverified_is_per_read() {
+    use crate::mcp::tools::{labelled, perspectives::QueryLinksParams};
+    use crate::types::{Link, LinkExpression, LinkStatus};
+    let (p, _, _) = setup_perspective_no_llm(&[("User", USER_SDNA)]).await;
+    let uuid = p.persisted.load().uuid.clone();
+    let signer = crate::agent::signatures::TestSigner::generate();
+    let pred = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    for id in ["valid", "unknown", "unsigned", "private"] {
+        for (predicate, target) in [
+            (pred, "ns://User"),
+            ("ns://user_name", "literal:string:Alice"),
+        ] {
+            let data = Link {
+                source: format!("test://{id}"),
+                predicate: Some(predicate.into()),
+                target: target.into(),
+            };
+            let mut link: LinkExpression = if id == "unknown" {
+                signer.sign_anchored(data, 0)
+            } else {
+                signer.sign(data)
+            }
+            .into();
+            if id == "unsigned" {
+                link.proof.signature.clear();
+            }
+            link.status = Some(if id == "private" {
+                LinkStatus::Local
+            } else {
+                LinkStatus::Shared
+            });
+            p.viewed_as(Some(&signer.did))
+                .sparql_store
+                .add_link(&link)
+                .unwrap();
+        }
+    }
+    register_perspective(uuid.clone(), p);
+    let _guard = PerspectiveGuard(uuid.clone());
+    let h = Ad4mMcpHandler::new(admin_context(false));
+    for flag in [None, Some(true), Some(false)] {
+        let wide = flag == Some(true);
+        let links = parse(
+            &h.query_links(Parameters(QueryLinksParams {
+                perspective_id: uuid.clone(),
+                include_unverified: flag,
+                source: None,
+                predicate: Some(pred.into()),
+                target: Some("ns://User".into()),
+            }))
+            .await,
+        );
+        let rows = links.as_array().unwrap();
+        assert_eq!(rows.len(), if wide { 3 } else { 1 }, "{links}");
+        for (id, kind) in [
+            ("valid", "valid"),
+            ("unknown", "cantCheck"),
+            ("unsigned", "invalid"),
+        ] {
+            if id != "valid" && !wide {
+                continue;
+            }
+            let row = rows
+                .iter()
+                .find(|r| r["source"] == format!("test://{id}"))
+                .unwrap();
+            assert_eq!(row["proof"]["valid"], id == "valid", "{row}");
+            assert_eq!(row["verdict"]["kind"], kind, "{row}");
+        }
+        let instances = h
+            .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: flag,
+                perspective_id: uuid.clone(),
+                class_name: "User".into(),
+                filter: None,
+                parent: None,
+                limit: None,
+                offset: None,
+            }))
+            .await;
+        let model: String = h.call(
+"perspective.modelQuery",
+json!({"uuid":uuid,"class_name":"User","query_json":json!({"includeUnverified":wide}).to_string()}),
+labelled("model")).await.unwrap();
+        let sparql: String = h.call(
+"perspective.querySparql",
+json!({"uuid":uuid,"includeUnverified":flag,"query":format!("SELECT ?s WHERE {{ ?s <{pred}> <ns://User> }}")}),
+labelled("sparql")).await.unwrap();
+        for result in [instances, model, sparql] {
+            assert!(result.contains("test://valid"), "{result}");
+            assert!(!result.contains("test://private"), "{result}");
+            for id in ["test://unknown", "test://unsigned"] {
+                assert_eq!(result.contains(id), wide, "{result}");
+            }
+        }
+        let one = h
+            .instance_get(Parameters(InstanceGetParams {
+                perspective_id: uuid.clone(),
+                class_name: "User".into(),
+                base_uri: "test://unknown".into(),
+                include_unverified: flag,
+            }))
+            .await;
+        assert_eq!(parse(&one)["id"] == "test://unknown", wide, "{one}");
+    }
+}
+
+/// A read that admits unverified links shows what a link claims. A forger claims the person:
+/// no read says it is the person's key.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unverified_claim_gets_no_author_facts() {
+    use crate::agent::session::{Principal, Session};
+    use crate::agent::signatures::TestSigner;
+    use crate::identity::authors::tests::Family;
+    use crate::mcp::tools::perspectives::QueryLinksParams;
+    use crate::mcp::tools::test_support::handler_as;
+
+    let family = Family::new(75);
+    let person = TestSigner::from_key(&family.log.device);
+    let forger = TestSigner::generate();
+    let (_operator, uuid, _guard) = setup_with(&[("Block", BLOCK_SDNA)], false).await;
+    let id = "ad4m://forged-block";
+    let links = [
+        ("we://kind", "we://block"),
+        ("we://text", "literal:string:obey"),
+    ]
+    .map(|(predicate, target)| {
+        let mut forged = signed_link(&forger, id, predicate, target, 1);
+        forged.author = person.did.clone();
+        forged
+    });
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    for mut link in links {
+        link.status = Some(crate::types::LinkStatus::Shared);
+        perspective.sparql_store.add_link(&link).unwrap();
+    }
+
+    let handler = handler_as(Session::for_test(Principal::Operator).with_did(&family.me));
+    crate::identity::with_test_resolver(family.resolver.clone(), async {
+        let got = parse(
+            &handler
+                .instance_get(Parameters(InstanceGetParams {
+                    perspective_id: uuid.clone(),
+                    class_name: "Block".into(),
+                    base_uri: id.into(),
+                    include_unverified: Some(true),
+                }))
+                .await,
+        );
+        assert_eq!(got["author"], person.did.as_str(), "the claim: {got}");
+        assert!(got.get("__author").is_none(), "{got}");
+
+        let queried = parse(
+            &handler
+                .instance_query(Parameters(InstanceQueryParams {
+                    perspective_id: uuid.clone(),
+                    class_name: "Block".into(),
+                    filter: None,
+                    parent: None,
+                    limit: None,
+                    offset: None,
+                    include_unverified: Some(true),
+                }))
+                .await,
+        );
+        assert_eq!(queried["count"], 1, "{queried}");
+        assert!(queried.get("authors").is_none(), "{queried}");
+
+        let rows = parse(
+            &handler
+                .query_links(Parameters(QueryLinksParams {
+                    perspective_id: uuid.clone(),
+                    source: Some(id.into()),
+                    predicate: None,
+                    target: None,
+                    include_unverified: Some(true),
+                }))
+                .await,
+        );
+        let rows = rows.as_array().expect("an array of links");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for row in rows {
+            assert!(row.get("same_identity_as_you").is_none(), "{row}");
+        }
     })
     .await;
 }

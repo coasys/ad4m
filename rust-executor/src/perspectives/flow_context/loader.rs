@@ -450,7 +450,6 @@ pub async fn load_shacl_flows(
         from_date: None,
         until_date: None,
         limit: None,
-        include_unverified: None,
     };
     let mut type_links = perspective
         .get_links_stopped(stop, &type_query)
@@ -484,7 +483,6 @@ pub async fn load_shacl_flows(
             from_date: None,
             until_date: None,
             limit: None,
-            include_unverified: None,
         };
         let mut flow_links = match perspective.get_links_stopped(stop, &flow_query).await {
             Ok(l) => l,
@@ -516,7 +514,6 @@ pub async fn load_shacl_flows(
                 from_date: None,
                 until_date: None,
                 limit: None,
-                include_unverified: None,
             };
             match perspective.get_links_stopped(stop, &child_query).await {
                 Ok(child_links) => bag.extend(

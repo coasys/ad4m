@@ -29,6 +29,27 @@ impl PerspectivesClient {
         &self.ws
     }
 
+    pub async fn get_include_unverified_by_default(&self, uuid: &str) -> Result<bool> {
+        self.ws
+            .call(
+                "perspective.getIncludeUnverifiedByDefault",
+                serde_json::json!({"uuid":uuid}),
+            )
+            .await
+    }
+    pub async fn set_include_unverified_by_default(
+        &self,
+        uuid: &str,
+        enabled: bool,
+    ) -> Result<bool> {
+        self.ws
+            .call(
+                "perspective.setIncludeUnverifiedByDefault",
+                serde_json::json!({"uuid":uuid,"enabled":enabled}),
+            )
+            .await
+    }
+
     pub async fn all(&self) -> Result<Vec<PerspectiveHandle>> {
         self.ws.call("perspective.all", serde_json::json!({})).await
     }

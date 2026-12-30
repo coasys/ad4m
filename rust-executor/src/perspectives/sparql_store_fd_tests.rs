@@ -133,7 +133,7 @@ fn store_opened_with_n_ssts_persists_the_derived_max_open_files() {
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("sparql_store");
     std::fs::create_dir_all(&store_dir).unwrap();
-    std::fs::write(store_dir.join("AD4M_FORMAT"), "1").unwrap();
+    std::fs::write(store_dir.join("AD4M_FORMAT"), "3").unwrap();
     // Names RocksDB does not parse as its own table files (`000123.sst`).
     // The counter still sees the `.sst` suffix. 200 * 3/2 + 10 = 310.
     const N: u64 = 200;

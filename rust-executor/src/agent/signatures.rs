@@ -244,8 +244,13 @@ pub struct TestSigner {
 #[cfg(test)]
 impl TestSigner {
     pub fn generate() -> Self {
-        use did_key::Ed25519KeyPair;
-        Self::of(did_key::generate::<Ed25519KeyPair>(None))
+        Self::with_seed(None)
+    }
+
+    /// The signer of `seed`: the same key, and so the same DID, on every run. A fixture that
+    /// names its authors as constant DIDs uses this.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self::with_seed(Some(&seed))
     }
 
     /// The signer that holds `secret`: a key a test's key log lists.
@@ -255,6 +260,11 @@ impl TestSigner {
             &public,
             Some(&secret.to_bytes()),
         ))
+    }
+
+    fn with_seed(seed: Option<&[u8]>) -> Self {
+        use did_key::Ed25519KeyPair;
+        Self::of(did_key::generate::<Ed25519KeyPair>(seed))
     }
 
     fn of(keypair: PatchedKeyPair) -> Self {

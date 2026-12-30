@@ -213,6 +213,10 @@ read tools say whose it is, from the log and never from a name:
 
 No facts for an author means that no identity is known for that key.
 
+A read that admits unverified links (`include_unverified`) gives no facts, and
+`query_links` gives them only on links with a valid proof: the `author` of any other
+link is only its claim.
+
 In the `instance_*` reads and the transcript, `author` is always who signed the
 instance's earliest link, whatever a class computes under that name.
 

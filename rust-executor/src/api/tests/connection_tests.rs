@@ -342,6 +342,7 @@ async fn a_closed_socket_ends_its_subscriptions_without_waiting_for_calls() {
                             uuid::Uuid::new_v4().to_string(),
                             ctx.connection_id.clone().unwrap(),
                             None,
+                            None,
                         )
                         .await
                         .unwrap();

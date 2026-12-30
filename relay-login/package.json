@@ -1,0 +1,11 @@
+{
+  "name": "relay-login",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test src/relay-login.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.127.1"
+  }
+}

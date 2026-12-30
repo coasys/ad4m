@@ -66,19 +66,35 @@ impl Ad4mMcpHandler {
         answer
     }
 
-    /// Puts the facts of each link's author into its row.
+    /// Puts the facts of each link's author into its row, for a row whose link is verified: the
+    /// author of any other is only what the link claims.
     pub(crate) async fn with_link_authors(&self, links: &mut [Value]) {
-        let authors = self.authors(&authors_in(links)).await;
+        let verified = |link: &Value| link["proof"]["valid"] == true;
+        let claimed: Vec<&str> = links
+            .iter()
+            .filter(|link| verified(link))
+            .filter_map(|link| link["author"].as_str())
+            .collect();
+        let authors = self.authors(&claimed).await;
         for link in links {
-            let facts = link["author"].as_str().and_then(|did| authors.get(did));
+            let facts = link["author"]
+                .as_str()
+                .filter(|_| verified(link))
+                .and_then(|did| authors.get(did));
             put_facts(link, facts);
         }
     }
 
     /// Sets `__author` of one `instance` to the facts of its author. A class may name a property
     /// `__author`: its value never stands there, with facts or without.
-    pub(crate) async fn with_instance_author(&self, mut instance: Value) -> Value {
-        let facts = match instance.get("author").and_then(Value::as_str) {
+    /// `verified`: the read admits verified links alone, so `author` is who signed. Without it
+    /// `author` is a claim, and no fact is given.
+    pub(crate) async fn with_instance_author(&self, mut instance: Value, verified: bool) -> Value {
+        let facts = match instance
+            .get("author")
+            .and_then(Value::as_str)
+            .filter(|_| verified)
+        {
             Some(did) => self.authors(&[did]).await.remove(did),
             None => None,
         };

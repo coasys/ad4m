@@ -7,6 +7,58 @@
 import { Buffer } from "node:buffer";
 globalThis.Buffer = Buffer;
 
+// A write to any service that the seed names (gateway, link server, identity store,
+// identity services, hosting index, relay login) carries `X-Coasys-Membrane`: a pass
+// of the identity store and a signature by the device key of the agent this call runs
+// for (identity/membrane.rs). The language does not build it, so the bootstrap
+// languages stay as they are. When the identity store gives no pass, the write goes
+// out without the header and the service decides. When it answers
+// `membrane-required`, the answer carries the store's reason in place of `missing`.
+// A write to the gateway carries the operator credential
+// (`Authorization: Bearer`, from `AD4M_GATEWAY_TOKEN`) instead when that is set.
+// Other requests go through unchanged.
+{
+    const plainFetch = globalThis.fetch;
+    const bodyBytes = async (request, init) => {
+        const body = init && init.body !== undefined && init.body !== null ? init.body : undefined;
+        if (body === undefined) {
+            return request ? new Uint8Array(await request.clone().arrayBuffer()) : new Uint8Array(0);
+        }
+        if (typeof body === "string") return new TextEncoder().encode(body);
+        if (body instanceof ArrayBuffer) return new Uint8Array(body);
+        if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        // A stream or a form has no bytes to hash before it is sent.
+        return null;
+    };
+    globalThis.fetch = async function fetch(input, init) {
+        const request = typeof Request !== "undefined" && input instanceof Request ? input : null;
+        const method = String((init && init.method) || (request && request.method) || "GET").toUpperCase();
+        if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+            return plainFetch(input, init);
+        }
+        const bytes = await bodyBytes(request, init);
+        if (bytes === null) return plainFetch(input, init);
+        const url = request ? request.url : String(input);
+        const { header, authorization, bare } = await globalThis.__ad4mMembrane(method, url, bytes);
+        const membraneRequired = (reason) =>
+            new Response(JSON.stringify({ error: "membrane-required", reason }), {
+                status: 401,
+                headers: { "content-type": "application/json" },
+            });
+        if (bare) {
+            const answer = await plainFetch(input, init);
+            if (answer.status !== 401) return answer;
+            const body = await answer.clone().json().catch(() => null);
+            return body && body.error === "membrane-required" ? membraneRequired(bare) : answer;
+        }
+        if (!header && !authorization) return plainFetch(input, init);
+        const headers = new Headers((init && init.headers) || (request && request.headers) || undefined);
+        if (header) headers.set("x-coasys-membrane", header);
+        if (authorization) headers.set("authorization", authorization);
+        return plainFetch(request ? new Request(request, { headers }) : input, { ...init, headers });
+    };
+}
+
 // A language's console output goes to the executor's log: console.log and
 // console.debug at debug, console.info at info, console.warn and
 // console.error at warn and error. Deno's own console wrote to stdout at no
