@@ -32,7 +32,9 @@ fail() {
 target="${1:-}"
 universe="${2:-}"
 dir="${3:-}"
-[ -n "$target" ] && [ -n "$universe" ] && [ -d "$dir" ] || fail "usage: check-browser-build.sh <target> <development|staging|production> <folder>"
+if [ -z "$target" ] || [ -z "$universe" ] || [ ! -d "$dir" ]; then
+  fail "usage: check-browser-build.sh <target> <development|staging|production> <folder>"
+fi
 
 case "$universe" in
   development) product="Coasys Dev" app_id="org.coasys.browser.dev" site="dev.coasys.id" ;;
@@ -95,7 +97,9 @@ case "$target" in
     mkdir "$scratch/zip"
     unzip -q "$dir/Coasys.zip" -d "$scratch/zip" || fail "Coasys.zip does not unpack"
     apps=("$scratch/zip"/*.app)
-    [ "${#apps[@]}" -eq 1 ] && [ -d "${apps[0]}" ] || fail "Coasys.zip does not hold exactly one app"
+    if [ "${#apps[@]}" -ne 1 ] || [ ! -d "${apps[0]}" ]; then
+      fail "Coasys.zip does not hold exactly one app"
+    fi
     [ "$(basename "${apps[0]}")" = "$product.app" ] || fail "the app is $(basename "${apps[0]}"), not $product.app of the $universe universe"
     plist="${apps[0]}/Contents/Info.plist"
     [ -f "$plist" ] || fail "the app has no Info.plist"
