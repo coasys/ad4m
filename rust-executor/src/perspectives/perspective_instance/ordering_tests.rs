@@ -454,9 +454,11 @@ async fn a_shared_add_leaves_a_local_member_out_of_the_chain() {
     );
 }
 
-/// A member that has a counting Local link and a counting Shared link stays
-/// on the Shared chain. A Local-only member still does not: `n` follows `m`,
-/// and `l` is not on the chain.
+/// A member that has a counting Shared link and a later counting Local link
+/// stays on the Shared chain. The append reads links in timestamp order, so
+/// the Local link is last. A flag that keeps only the last link would drop
+/// the member. A Local-only member still does not: `n` follows `m`, and `l`
+/// is not on the chain.
 #[tokio::test]
 async fn a_shared_add_keeps_a_member_that_also_has_a_shared_link() {
     let mut perspective = ordered_collection_perspective().await;
@@ -472,7 +474,7 @@ async fn a_shared_add_keeps_a_member_that_also_has_a_shared_link() {
         parent,
         "we://children",
         "we://m",
-        LinkStatus::Local,
+        LinkStatus::Shared,
         at("2020-02-01T00:00:00.000Z"),
     );
     store_counted_link(
@@ -481,7 +483,7 @@ async fn a_shared_add_keeps_a_member_that_also_has_a_shared_link() {
         parent,
         "we://children",
         "we://m",
-        LinkStatus::Shared,
+        LinkStatus::Local,
         at("2020-02-02T00:00:00.000Z"),
     );
     store_counted_link(
@@ -493,9 +495,29 @@ async fn a_shared_add_keeps_a_member_that_also_has_a_shared_link() {
         LinkStatus::Local,
         at("2020-02-03T00:00:00.000Z"),
     );
-    assert_counting(&perspective, parent, "we://m", LinkStatus::Local).await;
     assert_counting(&perspective, parent, "we://m", LinkStatus::Shared).await;
+    assert_counting(&perspective, parent, "we://m", LinkStatus::Local).await;
     assert_counting(&perspective, parent, "we://l", LinkStatus::Local).await;
+    let seen = perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some("we://children".to_string()),
+            target: Some("we://m".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("both links for m");
+    assert_eq!(
+        seen.len(),
+        2,
+        "m has a Shared link and a later Local one: {seen:?}"
+    );
+    assert!(
+        seen[0].timestamp.as_str() < seen[1].timestamp.as_str()
+            && seen[0].status == Some(LinkStatus::Shared)
+            && seen[1].status == Some(LinkStatus::Local),
+        "the Local link is last in the list the append reads: {seen:?}"
+    );
 
     add_ordered_member(&mut perspective, parent, "we://n").await;
 
