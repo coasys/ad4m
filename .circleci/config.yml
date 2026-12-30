@@ -1400,9 +1400,11 @@ jobs:
       - fail_fast
 
   # The Coasys browser (the commit of browser.ref) against this commit, in scripts/browser-live.sh:
-  # its web app built by scripts/build-browser.sh with this commit's SDK, the checks its own CI runs
-  # (typecheck, units, cargo test, check.mjs, check-harm.mjs), and a smoke test that opens the built
-  # page headless against the executor `build` made (scripts/browser-smoke.mjs).
+  # its web app built by scripts/build-browser.sh with this commit's SDK, a typecheck of the page against
+  # that SDK (the browser's own CI runs its other checks), and a live test that opens the built
+  # page headless against two executors `build` made and a link server (scripts/browser-smoke.mjs,
+  # in the world of scripts/browser-live-world.mjs): it connects, writes, shows the write after a
+  # reload, and the second executor gets it.
   browser-live:
     machine: true
     resource_class: coasys/marvin-light
@@ -1413,19 +1415,19 @@ jobs:
       - setup_env
       - restore_binaries
       - run:
-          # The workdir persists across jobs: a browser/ left by an earlier run may be at another
+          # The runner persists across jobs: a checkout left by an earlier run may be at another
           # commit. scripts/build-browser.sh clones the commit of browser.ref into the empty folder.
           name: Clear the browser checkout
-          command: rm -rf browser
+          command: rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/coasys-browser"
       - run:
           name: Browser live checks
           command: scripts/browser-live.sh
           no_output_timeout: 30m
       - run:
-          # The workdir persists across jobs; the browser's node_modules and target/ would stay on the
-          # runner's disk.
+          # The runner persists across jobs; the browser's node_modules and target/ would stay on its
+          # disk.
           name: Remove the browser checkout
-          command: rm -rf browser
+          command: rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/coasys-browser"
           when: always
       - fail_fast
 

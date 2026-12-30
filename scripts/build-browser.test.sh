@@ -40,7 +40,7 @@ expect_pass() {
 # the fixture's
 root="$TMP/root"
 mkdir -p "$root/scripts" "$root/seeds" "$TMP/bin"
-cp "$here/build-browser.sh" "$here/check-browser-build.sh" "$here/find-packaged-executor.sh" "$here/universe-seed.cjs" "$root/scripts/"
+cp "$here/build-browser.sh" "$here/fetch-browser.sh" "$here/check-browser-build.sh" "$here/find-packaged-executor.sh" "$here/universe-seed.cjs" "$root/scripts/"
 cp "$here"/../seeds/*.json "$root/seeds/"
 echo development >"$root/seeds/default-universe.txt"
 echo '{"name":"fixture","version":"1.2.3"}' >"$root/package.json"
@@ -111,6 +111,14 @@ git -C "$other" add -A
 git -C "$other" -c user.name=t -c user.email=t@t commit -qm second
 expect_pass "a checkout at another commit builds with a warning" bash -c "set -o pipefail && cd '$TMP' && env -u COASYS_UNIVERSE CI= BROWSER_DIR='$other' '$root/scripts/build-browser.sh' web 2>&1 | grep 'warning: .* pins $head' >/dev/null"
 expect_fail "a checkout at another commit fails in CI" "but browser.ref pins" bash -c "cd '$TMP' && env -u COASYS_UNIVERSE CI=true BROWSER_DIR='$other' '$root/scripts/build-browser.sh' web"
+
+echo "the folder of the checkout"
+# The default folder is outside this checkout, keyed by the pin, and filled with a clone of it.
+cache="$TMP/cache"
+expect_pass "the default folder is a clone of the pin in the cache" bash -c "cd '$TMP' && env -u COASYS_UNIVERSE -u BROWSER_DIR CI= XDG_CACHE_HOME='$cache' BROWSER_REPO='file://$browser' '$root/scripts/build-browser.sh' web && [ \"\$(git -C '$cache/coasys-browser/$head' rev-parse HEAD)\" = '$head' ] && [ -f '$root/target/browser/web/index.html' ] && [ ! -e '$root/browser' ]"
+expect_fail "a BROWSER_DIR inside the checkout" "is inside this checkout" bash -c "cd '$TMP' && env -u COASYS_UNIVERSE CI= BROWSER_DIR='$root/browser' '$root/scripts/build-browser.sh' web"
+expect_fail "a relative BROWSER_DIR inside the checkout" "is inside this checkout" bash -c "cd '$root' && env -u COASYS_UNIVERSE CI= BROWSER_DIR=sub/browser '$root/scripts/build-browser.sh' web"
+[ ! -e "$root/browser" ] && [ ! -e "$root/sub" ] && ok "nothing was cloned inside the checkout" || fail "a folder was made inside the checkout"
 
 echo "the universe"
 expect_fail "a COASYS_UNIVERSE that is not the seed's" "a build has the universe of its seed" bash -c "cd '$TMP' && COASYS_UNIVERSE=staging CI= BROWSER_DIR='$browser' '$root/scripts/build-browser.sh' web"

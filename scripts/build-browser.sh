@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Builds one target of the Coasys browser (the commit of coasys/coasys-browser that `browser.ref`
-# pins, checked out in `browser/`) against the ad4m code of this checkout. The release workflows,
-# the PR check, CircleCI's browser-live job and a developer all run this script. A folder without a
-# web/package.json (the browser has no package.json at its root) is filled with a clone of the pinned
-# commit. The browser's own releases are the
-# browser's: this script only calls its entry script.
+# pins, checked out in ~/.cache/coasys-browser/<commit>) against the ad4m code of this checkout. The
+# release workflows, the PR check, CircleCI's browser-live job and a developer all run this script. A
+# folder without a web/package.json (the browser has no package.json at its root) is filled with a
+# clone of the pinned commit (scripts/fetch-browser.sh). The checkout must lie outside this one: pnpm
+# looks upward for a workspace file, and inside this checkout it would install ad4m's workspace instead
+# of the browser's. The browser's own releases are the browser's: this script only calls its entry script.
 #
 #   scripts/build-browser.sh <web|electron-linux|electron-mac|...>
 #
@@ -27,9 +28,11 @@
 # The files to release are copied to target/browser/<target>/.
 #
 # Environment:
-#   BROWSER_DIR      the browser checkout (default: browser/ of this checkout; a relative path is
-#                    read from the folder you run the script in). A checkout at another commit than
+#   BROWSER_DIR      the browser checkout (default: ${XDG_CACHE_HOME:-~/.cache}/coasys-browser/<commit of
+#                    browser.ref>; a relative path is read from the folder you run the script in; a
+#                    folder inside this checkout is refused). A checkout at another commit than
 #                    browser.ref is built with a warning, and fails in CI (CI=true)
+#   BROWSER_REPO     where scripts/fetch-browser.sh clones from (default: the browser's GitHub repository)
 #   AD4M_EXECUTOR    electron: the executor to package (default target/release/ad4m-executor, from
 #                    `pnpm build-libs`)
 #   AD4M_CUSTODY     electron: the ad4m-custody to package (default: built here)
@@ -40,10 +43,10 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-browser="${BROWSER_DIR:-$root/browser}"
+browser="${BROWSER_DIR:-}"
 # The script changes directory: a relative path must name the same place afterwards.
 case "$browser" in
-  /*) ;;
+  "" | /*) ;;
   *) browser="$PWD/$browser" ;;
 esac
 custody="${AD4M_CUSTODY:-}"
@@ -70,13 +73,18 @@ pin="$(tr -d '[:space:]' <"$root/browser.ref")"
 case "$pin" in
   *[!0-9a-f]* | "") fail "browser.ref does not hold a commit hash" ;;
 esac
-if [ ! -f "$browser/web/package.json" ]; then
-  echo "── build-browser: clone the Coasys browser at $pin into $browser"
-  mkdir -p "$browser"
-  git -C "$browser" init --quiet
-  git -C "$browser" fetch --quiet --depth 1 https://github.com/coasys/coasys-browser.git "$pin"
-  git -C "$browser" checkout --quiet FETCH_HEAD
-fi
+[ -n "$browser" ] || browser="${XDG_CACHE_HOME:-$HOME/.cache}/coasys-browser/$pin"
+case "$browser" in
+  /*) ;;
+  *) browser="$PWD/$browser" ;; # a relative XDG_CACHE_HOME
+esac
+root_physical="$(cd "$root" && pwd -P)"
+case "$browser/" in
+  "$root/"* | "$root_physical/"*)
+    fail "the browser checkout $browser is inside this checkout: pnpm would install the ad4m workspace there instead of the browser's own. Use a folder outside of it (BROWSER_DIR)"
+    ;;
+esac
+"$root/scripts/fetch-browser.sh" "$browser" "$pin"
 browser="$(cd "$browser" 2>/dev/null && pwd)" || fail "BROWSER_DIR ${BROWSER_DIR:-} is not a directory"
 browser_head="$(git -C "$browser" rev-parse HEAD 2>/dev/null || true)"
 if [ "$browser_head" != "$pin" ]; then

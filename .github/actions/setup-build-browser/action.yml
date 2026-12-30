@@ -1,8 +1,9 @@
 name: Set up a Coasys browser build
 description: >-
   The coasys-browser checkout at the commit of browser.ref, Node, pnpm and the Rust toolchain and
-  wasm-bindgen CLI that its wasm engine needs, for scripts/build-browser.sh. Sets VERSION (the
-  version of this checkout) for the later steps.
+  wasm-bindgen CLI that its wasm engine needs, for scripts/build-browser.sh. The checkout is
+  outside the workspace (BROWSER_DIR). Sets VERSION (the version of this checkout) for the later
+  steps.
 
 runs:
   using: composite
@@ -12,20 +13,24 @@ runs:
       shell: bash
       run: echo "ref=$(tr -d '[:space:]' < browser.ref)" >> "$GITHUB_OUTPUT"
 
+    # Outside the workspace: pnpm looks upward for a workspace file, and inside this checkout it
+    # would install ad4m's workspace instead of the browser's. A repository that needs a token is
+    # cloned by scripts/fetch-browser.sh: that is where a token goes.
     - name: Fetch the Coasys browser
-      uses: actions/checkout@v4
-      with:
-        repository: coasys/coasys-browser
-        ref: ${{ steps.pin.outputs.ref }}
-        path: browser
-        fetch-depth: 1
-        clean: true
-        persist-credentials: ${{ runner.environment != 'self-hosted' }}
+      id: browser
+      shell: bash
+      run: |
+        dir="$RUNNER_TEMP/coasys-browser"
+        rm -rf "$dir"
+        scripts/fetch-browser.sh "$dir" "${{ steps.pin.outputs.ref }}"
+        echo "BROWSER_DIR=$dir" >> "$GITHUB_ENV"
+        # The browser's page is built with the pnpm its web/package.json names. The checkout is
+        # outside the workspace, so pnpm/action-setup gets the version as a value.
+        echo "pnpm=$(sed -n 's/.*"packageManager": *"pnpm@\([0-9.]*\).*/\1/p' "$dir/web/package.json")" >> "$GITHUB_OUTPUT"
 
-    # The browser's page is built with the pnpm its web/package.json names.
     - uses: pnpm/action-setup@v4
       with:
-        package_json_file: browser/web/package.json
+        version: ${{ steps.browser.outputs.pnpm }}
         dest: ${{ runner.temp }}/setup-pnpm
 
     - uses: actions/setup-node@v4
@@ -37,7 +42,7 @@ runs:
     # the browser does).
     - name: Install the browser's Rust toolchain and wasm-bindgen
       shell: bash
-      working-directory: browser
+      working-directory: ${{ env.BROWSER_DIR }}
       run: |
         toolchain=$(sed -n 's/^channel = "\([^" ]*\)"$/\1/p' rust-toolchain.toml)
         test -n "$toolchain"

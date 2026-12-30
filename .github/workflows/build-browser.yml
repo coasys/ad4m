@@ -18,6 +18,7 @@ on:
       - .github/actions/fetch-ci-executor/**
       - .github/actions/seal-universe/**
       - scripts/build-browser.sh
+      - scripts/fetch-browser.sh
       - scripts/check-browser-build.sh
       - scripts/find-packaged-executor.sh
       - .github/actions/require-secrets/**

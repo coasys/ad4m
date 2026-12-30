@@ -116,17 +116,27 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   whose base is not dev still runs them.
 - `browser-live` (light pool, after `build`, `heavy_gate`) runs `scripts/browser-live.sh`: does the
   Coasys browser (coasys/coasys-browser at the commit of `browser.ref`, cloned by
-  `scripts/build-browser.sh`) still work with this checkout? It (1) builds the browser's web app
-  against this checkout's packages (`scripts/build-browser.sh web`, development universe),
-  (2) runs what the browser's own `checks.yml` runs: `tsc --noEmit`, `scripts/units.mjs`,
-  `cargo test`, and its two page checks (`check.mjs`, `check-harm.mjs`) on the served checks
-  build, and (3) starts this checkout's executor (`target/release/ad4m-executor`, restored by
-  `restore_binaries`) with the browser's `scripts/ad4m-world.mjs` and opens the page headless
-  against it (`scripts/browser-smoke.mjs`, through the `#ad4m=<url>&token=<token>` link of the
-  browser's `web/src/ad4m/door.ts`). It passes when the page settles, its connection to the
-  executor carries frames both ways, the executor sends no error and the page logs no console
-  error. The runner needs Chrome at `/usr/bin/chromium` (the browser's checks name that path;
-  `CHROME` overrides it for the smoke test) and Rust with `wasm32-unknown-unknown`.
+  `scripts/build-browser.sh` into `~/.cache/coasys-browser/<commit>`, outside this checkout) still
+  work with this checkout? It (1) builds the browser's web app against this checkout's packages
+  (`scripts/build-browser.sh web`, development universe), (2) type-checks the page against this
+  checkout's `@coasys/ad4m` and `@coasys/connect` (`tsc --noEmit`; the rest of the browser's own
+  `checks.yml` (units, `cargo test`, `check.mjs`, `check-harm.mjs`) does not depend on ad4m and
+  runs in the browser's CI), (3) builds the link server (`link-server/dist`; `build` stashes it for other jobs, this
+  job does not restore it) and starts two executors of this checkout
+  (`target/release/ad4m-executor`, restored by `restore_binaries`) with it
+  (`scripts/browser-live-world.mjs`, local universe: the executors share their languages,
+  neighbourhoods and profiles through folders, and a space `Live` is shared over the link server
+  with the seed's server link language; the browser's `scripts/ad4m-world.mjs` starts one
+  executor only), and (4) opens the page headless against the first one
+  (`scripts/browser-smoke.mjs`, through the `#ad4m=<url>&token=<token>` link of the browser's
+  `web/src/ad4m/door.ts`, with the browser's `scripts/lib.mjs`). With a read token it passes when
+  the page settles, its connection to the executor carries frames both ways, the executor answers
+  with a result and the page logs no console error. With a token that may write it makes a record
+  in `Live` the way the browser's `check-write.mjs` does, and it passes when the executor has the
+  record, the page shows it again after a reload, and the second executor (which joined `Live`
+  by its neighbourhood URL) has it too (the write reached it over the link server). Ports: five
+  from `AD4M_PORT` (default 14180). The runner needs Chrome at `/usr/bin/chromium` (the browser's `scripts/lib.mjs` names that
+  path; `CHROME` overrides it) and Rust with `wasm32-unknown-unknown`.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.
@@ -267,7 +277,10 @@ job left on the runner, and the host answers `store-unreachable`.
 
 `coasys-spaces` and `feed-scale` test the frozen WE app, not the Coasys browser: their `we-ref`
 parameter holds a fixed WE commit that nothing moves (the release no longer reads WE). They are
-candidates to move to the browser.
+candidates to move to the browser. When an ad4m change breaks one of them only through the frozen
+WE app (WE code that the browser does not use), the change's author says so in the PR, and Josh
+decides whether the suite is fixed, moved to the browser or retired. A break in the executor itself
+is a bug of the change, as before.
 
 `coasys-spaces` runs WE's product suite (`pnpm --filter @we/app-web test:spaces`,
 WE `apps/we-web/tests/live/coasys-spaces/`): a Coasys space, a call, its

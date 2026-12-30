@@ -115,6 +115,3 @@ rust-executor/CUSTOM_DENO_SNAPSHOT.inputs
 
 # Multi-machine verification config (contains SSH hosts / network details)
 tests/js/helpers/sfu/multi-machine.config.json
-
-# A local Coasys browser checkout (scripts/build-browser.sh clones the commit of browser.ref here)
-/browser/

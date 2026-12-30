@@ -34,7 +34,7 @@ before you work there.
 | `docs-src/` | `docs-src/README.md` (the docs site, built and deployed by the release workflows, never committed) and the language interface specs (`language-interface-spec.md`, `host-contract.md`) |
 | `mental-models/` | `mental-models/README.md` (the mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code) |
 | `planning/` | Dated design specs |
-| `browser.ref`, `browser/` | `browser.ref` pins the commit of the Coasys browser (the Coasys apps, https://github.com/coasys/coasys-browser). `browser/` is a git-ignored checkout of it, not part of this repo's pnpm or Cargo workspace |
+| `browser.ref` | pins the commit of the Coasys browser (the Coasys apps, https://github.com/coasys/coasys-browser). Its checkout lives outside this tree (`~/.cache/coasys-browser/<commit>`, or `BROWSER_DIR`): inside it, pnpm would install this workspace instead of the browser's |
 
 ## The browser pin
 
@@ -42,7 +42,7 @@ ad4m pins the commit of the Coasys browser (coasys/coasys-browser) in `browser.r
 the release builds the Coasys app from that commit against this checkout's packages and
 executor. The browser is not a submodule: the jobs that build it fetch it
 (`.github/actions/setup-build-browser`), and `scripts/build-browser.sh` clones the pinned commit
-into an empty `browser/` (or `BROWSER_DIR`). `scripts/build-browser.sh <target>` (`web`,
+(`scripts/fetch-browser.sh`) into `~/.cache/coasys-browser/<commit>` (or `BROWSER_DIR`, which may not be inside this checkout). `scripts/build-browser.sh <target>` (`web`,
 `electron-linux`, `electron-mac`) builds the `@coasys/*` packages of this checkout, then runs the
 browser's `scripts/release.sh <target>` with the universe of `seeds/default-universe.txt`, this
 checkout's executor and `ad4m-custody`; it checks the result (`scripts/check-browser-build.sh`) and
