@@ -71,10 +71,12 @@ pub async fn authors_of(me: &str, dids: &[&str]) -> BTreeMap<String, AuthorFacts
 /// [`authors_of`] through `resolver` at the unix time `now`, waiting at most `wait` for it.
 ///
 /// Asks the store only for what an answer needs: the keys the key map does not know (`me` among
-/// them, each once, at most [`super::resolver::DISCOVERY_PER_BATCH`] in one answer), and one read
+/// them, each once, at most [`super::resolver::DISCOVERY_PER_BATCH`] in one answer), another
+/// identity's log once it is older than [`super::resolver::ADMIT_FRESHNESS`], and one read
 /// of `me`'s own log when an author is listed in it, the only thing a `true` rests on. A
 /// confirmation from an earlier read does not serve: the store may be gone or forked since. A key
-/// never leaves its log, so another identity's cached log is enough for `false`.
+/// never leaves its log, so another identity's cached log is enough for `false`; it is re-read
+/// for `key_removed`.
 pub(crate) async fn authors_at(
     resolver: &Arc<Resolver>,
     me: &str,
@@ -115,17 +117,27 @@ pub(crate) async fn authors_at(
                 KeyLookup::Listed { scid, .. } => Some(scid),
                 _ => None,
             };
-            let confirmed = match me_key.as_deref().and_then(listed) {
-                Some(mine)
-                    if author_keys
-                        .iter()
-                        .any(|k| listed(k).as_ref() == Some(&mine)) =>
+            let mine = me_key.as_deref().and_then(listed);
+            // The other identities' logs: a removed key shows once its log is read again.
+            let mut others: Vec<String> = author_keys
+                .iter()
+                .filter_map(|key| listed(key))
+                .filter(|scid| Some(scid) != mine.as_ref())
+                .collect();
+            others.sort_unstable();
+            others.dedup();
+            let confirm = async {
+                let mine = mine.clone()?;
+                if !author_keys
+                    .iter()
+                    .any(|k| listed(k).as_ref() == Some(&mine))
                 {
-                    let log = resolver.confirmed_log(&mine).await;
-                    log.map(|log| (mine, log))
+                    return None;
                 }
-                _ => None,
+                let log = resolver.confirmed_log(&mine).await;
+                log.map(|log| (mine, log))
             };
+            let ((), confirmed) = tokio::join!(resolver.reread_stale(&others, now), confirm);
             // The hold keeps what was read in the map until the answer is made.
             (hold, confirmed)
         }
@@ -212,6 +224,7 @@ pub(crate) mod tests {
     use ad4m_identity_core::build::{revoke, unlink_self};
     use serde_json::{json, Value};
     use std::sync::atomic::Ordering;
+    use tokio::sync::Notify;
 
     thread_local! {
         /// Runs once, after [`facts_of`] read the author's log.
@@ -520,6 +533,46 @@ pub(crate) mod tests {
             facts[&family.person].same_identity_as_you,
             SameIdentity::Yes
         );
+    }
+
+    /// Another identity's cached log is re-read once it is stale, so its removed key says so.
+    #[tokio::test]
+    async fn a_stale_log_of_another_identity_is_read_again() {
+        let mut family = Family::new(81);
+        family.me = TestSigner::generate().did;
+        let told = family.told(&family.person).await;
+        assert!(told.get("key_removed").is_none(), "{told}");
+        family.revoke("d1");
+        let told = family
+            .told_at(&family.person, now() + ADMIT_FRESHNESS + 5)
+            .await;
+        assert_eq!(told["key_removed"], true, "{told}");
+    }
+
+    /// Answers that wait on a failing read share the failure of the next one: the queue ends
+    /// after two reads, however many wait.
+    #[tokio::test]
+    async fn answers_waiting_on_a_failing_store_do_not_read_it_one_by_one() {
+        let family = Family::new(84);
+        accept_signed(&family.resolver_cache(), &family.log.events).await;
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *family.store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let scid = family.log.scid();
+        let ask = || {
+            let (resolver, scid) = (family.resolver.clone(), scid.clone());
+            tokio::spawn(async move { resolver.confirmed_log(&scid).await.is_some() })
+        };
+        let first = ask();
+        entered.notified().await;
+        let waiting = [ask(), ask(), ask()];
+        // One thread: each runs up to the gate before this task goes on.
+        tokio::task::yield_now().await;
+        family.store.store_down.store(true, Ordering::SeqCst);
+        release.notify_one();
+        for answer in std::iter::once(first).chain(waiting) {
+            assert!(!answer.await.unwrap());
+        }
+        assert_eq!(family.store.log_calls.load(Ordering::SeqCst), 2);
     }
 
     /// A store that takes the call and never answers holds the answer for `wait` at most.

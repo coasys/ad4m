@@ -1054,7 +1054,10 @@ impl Resolver {
     /// less or another branch, or a fork of the log is recorded.
     pub(crate) async fn confirmed_log(&self, scid: &str) -> Option<TrustedLog> {
         let did = did_of(scid);
-        self.cache.refresh(self.backend.as_ref(), &did).await.ok()?;
+        self.cache
+            .refresh_or_give_up(self.backend.as_ref(), &did)
+            .await
+            .ok()?;
         if !self.cache.forks(scid).await.ok()?.is_empty() {
             return None;
         }
@@ -1063,6 +1066,26 @@ impl Resolver {
             state: chain.state().clone(),
             trusted,
         })
+    }
+
+    /// Reads the log of each of `scids` again when it was last read more than
+    /// [`ADMIT_FRESHNESS`] before `now`: what it says about a key may have changed since. A
+    /// read that fails leaves the cached log to answer.
+    pub(crate) async fn reread_stale(&self, scids: &[String], now: u64) {
+        for scid in scids {
+            if self.cache.refreshed_within(scid, now, ADMIT_FRESHNESS) {
+                continue;
+            }
+            let did = did_of(scid);
+            if let Err(e) = self
+                .cache
+                .refresh_or_give_up(self.backend.as_ref(), &did)
+                .await
+            {
+                log::info!("identity: refresh of {did} failed ({e})");
+                self.cache.note_refreshed(scid, now);
+            }
+        }
     }
 
     /// The key map every lookup fills.
