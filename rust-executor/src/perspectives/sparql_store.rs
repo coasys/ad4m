@@ -530,7 +530,7 @@ const ONT_STATUS: &str = "ad4m://ontology/status";
 /// what [`storage_term_to_target_string`] renders for the stored term. See
 /// [`signed_target_annotation`].
 const ONT_WIRE_TARGET: &str = "ad4m://ontology/wireTarget";
-/// The mounted language that wrote a link (`add_mount_links`): the mount's
+/// The mounted language that wrote a link (`replace_mount_links`): the mount's
 /// ownership ledger. Only the mount engine writes it; a link in this
 /// vocabulary is refused on every write, so no caller can claim it.
 const ONT_MOUNTED_BY: &str = "ad4m://ontology/mountedBy";
@@ -4858,59 +4858,6 @@ impl SparqlStore {
         Ok(DiffResult { counts, deltas })
     }
 
-    /// Store `links` (each with its status) as written by the mount of
-    /// `lang`: one transaction writes each link and marks its reifier with
-    /// [`ONT_MOUNTED_BY`]. The mark goes with the reifier: removing the
-    /// link removes it.
-    #[cfg(test)]
-    pub(crate) fn add_mount_links(
-        &self,
-        links: &[LinkExpression],
-        lang: &str,
-    ) -> Result<(), Error> {
-        if self.peer.is_none() {
-            let Some(first) = links.iter().next() else {
-                return Ok(Default::default());
-            };
-            let did = self.local_owner(&first.author);
-            return self.private_for_write(&did)?.add_mount_links(links, lang);
-        }
-
-        for link in links {
-            refuse_link_metadata(link)?;
-        }
-        let _writer = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let mut tx = self.store.start_transaction()?;
-        let delta = added_delta(&tx, links)?;
-        let mounted_by = NamedNodeRef::new_unchecked(ONT_MOUNTED_BY);
-        let owner = Literal::new_simple_literal(lang);
-        for link in links {
-            let status = link
-                .status
-                .as_ref()
-                .ok_or_else(|| anyhow!("Refusing to store a mount link without a status"))?;
-            let admitted = write_link_quads(&mut tx, link, status, false)?;
-            tx.insert(QuadRef::new(
-                make_reifier_iri(link).as_ref(),
-                mounted_by,
-                owner.as_ref(),
-                link_graph(admitted).as_ref(),
-            ));
-        }
-        type_index::refresh(
-            &mut tx,
-            self.peer_store(),
-            &self.type_rules(),
-            link_keys(links),
-        )?;
-        self.commit_indexed(tx, &diff_of(links))?;
-        self.note_write(delta);
-        Ok(())
-    }
-
     /// Remove `removals` and store `additions` as the mount of `lang`, in
     /// one transaction. An addition whose reifier is already stored, and is
     /// not already marked for `lang`, is left as stored and omitted from the
@@ -5002,7 +4949,7 @@ impl SparqlStore {
         Ok((written, removed))
     }
 
-    /// The reifiers the mount of `lang` wrote ([`Self::add_mount_links`]),
+    /// The reifiers the mount of `lang` wrote ([`Self::replace_mount_links`]),
     /// as [`Self::reifier_of`] names them.
     pub(crate) fn mount_written(&self, lang: &str) -> Result<HashSet<String>, Error> {
         if self.peer.is_none() {
@@ -5112,31 +5059,6 @@ impl SparqlStore {
         langs.sort();
         langs.dedup();
         Ok(langs)
-    }
-
-    /// Mark `link`'s reifier as written by `lang`, without rewriting the link.
-    /// Tests use it to store a link that is both signed and mount-marked.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn mark_reifier_mounted_for_test(
-        &self,
-        link: &LinkExpression,
-        lang: &str,
-    ) -> Result<(), Error> {
-        let _writer = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let mut tx = self.store.start_transaction()?;
-        let owner = Literal::new_simple_literal(lang);
-        tx.insert(QuadRef::new(
-            make_reifier_iri(link).as_ref(),
-            NamedNodeRef::new_unchecked(ONT_MOUNTED_BY),
-            owner.as_ref(),
-            GraphNameRef::DefaultGraph,
-        ));
-        tx.commit()?;
-        Ok(())
     }
 
     /// The name of `link`'s reifier, as [`Self::mount_written`] lists it.

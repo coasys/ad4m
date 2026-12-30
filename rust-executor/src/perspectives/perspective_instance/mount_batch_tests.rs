@@ -71,7 +71,7 @@ async fn mount_resync_batches_changed_record_reads_and_matches_deltas() {
             status: Some(LinkStatus::Local),
         };
         p.sparql_store
-            .add_mount_links(&[duplicate.clone()], &lang)
+            .replace_mount_links(&[], &[duplicate.clone()], &lang)
             .unwrap();
         let mut foreign = duplicate;
         foreign.author = "mounttest://user/foreign".to_string();
@@ -379,7 +379,8 @@ async fn mount_equal_timestamp_resync_keeps_same_provenance_as_delta() {
     for p in [&batched, &reference] {
         crate::perspectives::unregister_mount(&lang, &p.uuid);
         p.sparql_store
-            .add_mount_links(
+            .replace_mount_links(
+                &[],
                 &[LinkExpression {
                     author: "mounttest://user/a".to_string(),
                     timestamp: timestamp.to_string(),
@@ -481,7 +482,9 @@ async fn mount_equal_timestamp_winner_is_independent_of_reader_order() {
         .collect();
     for (p, batch) in [(&mut batched, true), (&mut reference, false)] {
         crate::perspectives::unregister_mount(&lang, &p.uuid);
-        p.sparql_store.add_mount_links(&copies, &lang).unwrap();
+        p.sparql_store
+            .replace_mount_links(&[], &copies, &lang)
+            .unwrap();
         let mut current = if batch {
             p.sparql_store
                 .with_unadmitted()
@@ -580,7 +583,7 @@ async fn mount_batch_read_does_not_doom_a_mirror_beside_its_shared_copy() {
         crate::perspectives::unregister_mount(&lang, &p.uuid);
         p.sparql_store.add_link(&shared).unwrap();
         p.sparql_store
-            .add_mount_links(&[mirror.clone()], &lang)
+            .replace_mount_links(&[], &[mirror.clone()], &lang)
             .unwrap();
     }
     for (p, batch) in [(&mut batched, true), (&mut reference, false)] {

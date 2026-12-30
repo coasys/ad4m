@@ -13,7 +13,7 @@ use crate::languages::mount_tests::load_mount_test_language;
 use serde_json::json;
 
 const EPOCH: &str = "1970-01-01T00:00:00.000Z";
-/// The mount ledger's mark (`SparqlStore::add_mount_links`).
+/// The mount ledger's mark (`SparqlStore::replace_mount_links`).
 const MOUNTED_BY: &str = "ad4m://ontology/mountedBy";
 
 /// `link` signed by the main agent at the Unix epoch, the timestamp A9's

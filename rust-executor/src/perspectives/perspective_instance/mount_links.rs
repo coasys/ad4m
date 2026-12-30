@@ -1,7 +1,7 @@
 //! The links a mount writes, told apart from everyone else's by a ledger
 //! in the store: every `Local` record link a mount writes is stored together with an
 //! `ad4m://ontology/mountedBy <lang>` mark on its reifier
-//! (`SparqlStore::add_mount_links`), in one transaction. The mark is in the
+//! (`SparqlStore::replace_mount_links`), in one transaction. The mark is in the
 //! store's own metadata vocabulary, which every link write and import
 //! refuses (`is_link_metadata`), so only the mount engine can set it; it
 //! goes with the reifier when the link is removed.
@@ -31,7 +31,7 @@ pub(super) static LEDGER_READS: std::sync::atomic::AtomicUsize =
 pub(super) struct MountWritten(HashSet<String>);
 
 impl MountWritten {
-    /// Record that the mount wrote `links` (`add_mount_links`' result).
+    /// Record that the mount wrote `links` (`replace_mount_links`' result).
     pub(super) fn extend(&mut self, links: &[LinkExpression]) {
         self.0.extend(links.iter().map(SparqlStore::reifier_of));
     }
@@ -121,15 +121,17 @@ impl PerspectiveInstance {
             });
         }
         let mirror = self.mirror_view()?;
-        {
+        let (written, _removed) = {
             let _persisting = self
                 .persist_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            mirror.sparql_store.add_mount_links(&expressions, lang)?;
-        }
+            mirror
+                .sparql_store
+                .replace_mount_links(&[], &expressions, lang)?
+        };
         let decorated = DecoratedPerspectiveDiff::from_additions(
-            expressions
+            written
                 .iter()
                 .cloned()
                 .map(|l| DecoratedLinkExpression::from((l, LinkStatus::Local)))
@@ -140,7 +142,7 @@ impl PerspectiveInstance {
         // private store holds it — the mount's owner — which is who its
         // queries can widen to see it.
         mirror.pubsub_publish_diff(&decorated).await;
-        Ok(expressions)
+        Ok(written)
     }
 
     /// Remove `removals` and write `links` in one store transaction
