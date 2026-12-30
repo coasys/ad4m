@@ -24,8 +24,8 @@ const CORS = {
   'access-control-allow-methods': 'GET, HEAD, POST, OPTIONS',
   'access-control-max-age': '86400',
 };
-// The largest value is a file that a person attaches in WE: at most 7 MiB (`MAX_FILE_BYTES` of WE's
-// `fileTable.ts`), which reaches file storage as base64 (x 4/3, about 9.33 MiB) inside JSON. A language
+// The largest value is a file that a person attaches in an app: at most 7 MiB,
+// which reaches file storage as base64 (x 4/3, about 9.33 MiB) inside JSON. A language
 // bundle is smaller (the largest bootstrap bundle is 1,444,938 bytes). The cap is 10 MiB.
 export const MAX_VALUE_BYTES = 10 * 1024 * 1024;
 // The body is JSON text of {key, value}. JSON can escape any character of the value as `\uXXXX`, so one

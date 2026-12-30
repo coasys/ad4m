@@ -292,8 +292,6 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Tombstone** (`ad4m://retracted`, `retraction_for`, `retraction_effects`): A signed link `<source> ad4m://retracted literal:string:<signature>` with which the author of a `Shared` link under a monotonic predicate ends that link. Each executor removes the named link from its store and stores no later copy of it. "Removal" is the local act of deleting a link; a tombstone is the signed link that other executors apply. Example: "The author's tombstone ends the accepted link on every executor." [Flows](perspectives/social-dna/flows/README.md)
 
-**Tool bundle** (`tool_bundles/`, `BundleSandbox`, `tool_bundles::builtin`): The JavaScript of an app's agent tools, which the executor runs in a sandbox isolate with no access to the executor. The executor compiles in one tool bundle, WE's, behind `template_read` and `template_update`. Example: "The tool bundle runs `template_read` in a sandbox isolate." [MCP server](agents/interfaces/mcp-server.md)
-
 **Transition guard** (`requires` on `FlowState`): A model query on a flow state. The executor proposes a transition into that state only when the query matches. Example: "The transition guard needs a `Deliverable` instance in the scope." [Flow spawn and transition guards](perspectives/social-dna/flows/spawn-and-guards.md)
 
 **Transition proposal** (`FlowTransitionProposal`): A set of signed links that proposes to move a flow instance to a state and carries the votes on it. Example: "Two DIDs voted on the transition proposal." [Flow consensus](perspectives/social-dna/flows/consensus.md)

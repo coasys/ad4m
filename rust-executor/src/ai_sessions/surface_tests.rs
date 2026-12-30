@@ -218,7 +218,6 @@ fn perspective_calls(p: &str, class: &str, name: &str) -> Vec<(String, Value)> {
         ),
         ("flow_valid_outputs", json!({"flow_name": "f"})),
         ("generate_waker_query", json!({"class_name": class})),
-        ("template_read", json!({"base_uri": base})),
         (
             "add_link",
             json!({
@@ -264,7 +263,6 @@ fn perspective_calls(p: &str, class: &str, name: &str) -> Vec<(String, Value)> {
             "execute_commands",
             json!({"commands": command, "expression_address": base}),
         ),
-        ("template_update", json!({"base_uri": base})),
         (
             "add_flow",
             json!({"flow_name": "planted", "shacl_json": "{}"}),

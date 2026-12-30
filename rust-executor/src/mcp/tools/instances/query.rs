@@ -28,7 +28,7 @@ pub struct InstanceQueryParams {
     /// Optional parent URI: only return instances contained in this node (e.g.
     /// the messages of one channel): its `ad4m://has_child` children, and the
     /// children of its own `children` relation when its class has one (a
-    /// block over `we://child`).
+    /// block over a predicate of its app).
     pub parent: Option<String>,
     /// Maximum number of instances to return (default 100).
     pub limit: Option<usize>,
@@ -51,7 +51,7 @@ pub struct InstanceGetParams {
 impl Ad4mMcpHandler {
     /// Query instances of any subject class, with typed property values.
     #[tool(
-        description = "List instances of a subject class with their property values. class_name is one of the class names from describe_perspective. Optional filter is a where clause on property values: exact match {\"status\": \"open\"}, IN {\"status\": [\"open\", \"doing\"]}, operators {\"count\": {\"gt\": 5}} / {\"title\": {\"contains\": \"mcp\"}} / {\"owner\": {\"not\": \"…\"}}, combinators \"OR\" / \"AND\" / \"NOT\"; \"id\" filters on the instance URI. Optional parent restricts to what one node contains (e.g. messages of a channel): its ad4m://has_child children, plus the children of its class's own children relation (e.g. a block's we://child), whatever the node is. Paginate with limit (default 100) and offset; total_count reports the full match count. Each instance has id (its base_uri), author, timestamp, and one key per property. authors gives, by author DID, whose key it is: identity (the root identity, did:scid), bot, and same_identity_as_you (true, false or \"unknown\"); an author whose key has no known identity is not in it; \"unknown\" stands alone for a key no log could be read for; with a log read before, identity and bot stay."
+        description = "List instances of a subject class with their property values. class_name is one of the class names from describe_perspective. Optional filter is a where clause on property values: exact match {\"status\": \"open\"}, IN {\"status\": [\"open\", \"doing\"]}, operators {\"count\": {\"gt\": 5}} / {\"title\": {\"contains\": \"mcp\"}} / {\"owner\": {\"not\": \"…\"}}, combinators \"OR\" / \"AND\" / \"NOT\"; \"id\" filters on the instance URI. Optional parent restricts to what one node contains (e.g. messages of a channel): its ad4m://has_child children, plus the children of its class's own children relation (e.g. a block's own child predicate), whatever the node is. Paginate with limit (default 100) and offset; total_count reports the full match count. Each instance has id (its base_uri), author, timestamp, and one key per property. authors gives, by author DID, whose key it is: identity (the root identity, did:scid), bot, and same_identity_as_you (true, false or \"unknown\"); an author whose key has no known identity is not in it; \"unknown\" stands alone for a key no log could be read for; with a log read before, identity and bot stay."
     )]
     pub async fn instance_query(&self, params: Parameters<InstanceQueryParams>) -> String {
         let p = &params.0;

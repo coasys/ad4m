@@ -133,7 +133,7 @@ time.
 A node contains its children through the built-in class `Container`: its
 `ad4m://has_child` links count whatever the node is, and when the node is an
 instance of a class whose `children` relation is its own (a block over
-`we://child`), that relation's links count too. A child can sit in several
+a predicate of its app), that relation's links count too. A child can sit in several
 containers. The root of a perspective's tree is `ad4m://self`. Every tool below
 answers from this one rule; none of them asks you for a predicate.
 
