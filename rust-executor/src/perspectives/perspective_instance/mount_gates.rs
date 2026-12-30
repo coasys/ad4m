@@ -141,10 +141,7 @@ pub(crate) mod gates {
 
     /// Record a reconcile's mount message for a test.
     pub(crate) fn record_message(level: log::Level, message: &str) {
-        MESSAGES
-            .lock()
-            .unwrap()
-            .push((level, message.to_string()));
+        MESSAGES.lock().unwrap().push((level, message.to_string()));
     }
 
     /// The recorded mount messages (level, text), drained.

@@ -1379,8 +1379,7 @@ async fn an_update_refuses_an_unheld_adder_call_before_resolving_link_values() {
         Err(failure) => failure,
         Ok(_) => panic!("an unheld call updated the instance"),
     };
-    let crate::perspectives::instances::InstanceError::Failed { error, .. } = failure.error
-    else {
+    let crate::perspectives::instances::InstanceError::Failed { error, .. } = failure.error else {
         panic!("expected a store failure: {failure:?}");
     };
     assert!(error.to_string().contains("no purpose in force"), "{error}");

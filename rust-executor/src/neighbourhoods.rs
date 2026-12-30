@@ -5,10 +5,10 @@ use uuid::Uuid;
 use crate::agent::{did_for_context, AgentContext};
 use crate::languages::LanguageController;
 use crate::logging::span;
+use crate::perspectives::perspective_instance::owner_context_of;
 use crate::perspectives::{
     add_perspective, all_perspectives, get_perspective, update_perspective_with,
 };
-use crate::perspectives::perspective_instance::owner_context_of;
 use crate::types::*;
 use crate::types::{Neighbourhood, Perspective, PerspectiveHandle, PerspectiveState};
 
@@ -97,8 +97,7 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
 /// (`single_mount_owner`).
 fn holds_mount_ownership(handle: &PerspectiveHandle, did: &str) -> bool {
     handle.is_owned_by(did)
-        || (handle.is_unowned()
-            && owner_context_of(Some(did.to_string())).is_main_agent())
+        || (handle.is_unowned() && owner_context_of(Some(did.to_string())).is_main_agent())
 }
 
 /// Refuses a publish by an agent who would become a second owner beside a
