@@ -214,16 +214,70 @@ async fn join_stored_neighbourhood(
 /// joins that both find no row each create a perspective. The guard is `Send`
 /// (`futures_util::lock`): a join is spawned, and the handler that awaits this
 /// function must stay `Send`.
-fn lock_for_address(url: &str) -> Arc<futures_util::lock::Mutex<()>> {
-    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<futures_util::lock::Mutex<()>>>>> =
-        OnceLock::new();
-    LOCKS
-        .get_or_init(StdMutex::default)
+///
+/// The map keeps an entry only while a join holds it. This guard's drop
+/// removes the entry when it is the last holder ([`Arc::strong_count`] == 2:
+/// the map's and the `Arc` this drop took out), under the map lock. The drop
+/// takes that `Arc` out before it counts and lets it go while the map lock is
+/// still held, so two drops at once cannot both count their own holds. A join
+/// still waiting holds its own `Arc`, so the first drop leaves the entry.
+struct AddressLock {
+    url: String,
+    lock: Option<Arc<futures_util::lock::Mutex<()>>>,
+}
+
+impl AddressLock {
+    async fn lock(&self) -> futures_util::lock::MutexGuard<'_, ()> {
+        self.lock.as_ref().unwrap().lock().await
+    }
+}
+
+impl Drop for AddressLock {
+    fn drop(&mut self) {
+        let Some(locks) = LOCKS.get() else {
+            return;
+        };
+        let mut map = locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(lock) = self.lock.take() else {
+            return;
+        };
+        if map
+            .get(&self.url)
+            .is_some_and(|held| Arc::ptr_eq(held, &lock))
+            && Arc::strong_count(&lock) == 2
+        {
+            map.remove(&self.url);
+        }
+    }
+}
+
+static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<futures_util::lock::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn lock_for_address(url: &str) -> AddressLock {
+    let locks = LOCKS.get_or_init(StdMutex::default);
+    let mut map = locks
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock = map
         .entry(url.to_string())
         .or_insert_with(|| Arc::new(futures_util::lock::Mutex::new(())))
-        .clone()
+        .clone();
+    AddressLock {
+        url: url.to_string(),
+        lock: Some(lock),
+    }
+}
+
+/// Address locks still in the map. A finished join must not leave one behind.
+#[cfg(test)]
+fn retained_address_locks() -> usize {
+    LOCKS
+        .get()
+        .map(|locks| locks.lock().unwrap_or_else(|p| p.into_inner()).len())
+        .unwrap_or(0)
 }
 
 pub async fn install_neighbourhood_with_context(
@@ -667,5 +721,47 @@ mod tests {
 
         crate::perspectives::set_opened(true);
         crate::perspectives::remove_perspective(&existing).await;
+    }
+
+    /// The address lock is taken before the URL is parsed, so a bad address
+    /// still enters the map. Distinct failures must not leave those entries:
+    /// nothing stored corresponds to them.
+    #[tokio::test]
+    async fn failed_join_attempts_do_not_keep_address_locks() {
+        crate::test_utils::setup_wallet();
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        AgentService::init_global_test_instance();
+        let before = super::retained_address_locks();
+        for i in 0..32 {
+            let url = format!("not-a-neighbourhood-{i}");
+            let err = install_neighbourhood_with_context(url, &AgentContext::main_agent())
+                .await
+                .expect_err("an address that is not a URL was joined");
+            assert!(err.to_string().contains("Couldn't parse"), "{err}");
+        }
+        assert_eq!(
+            super::retained_address_locks(),
+            before,
+            "failed joins left address locks behind"
+        );
+    }
+
+    /// Dropping one holder must leave the entry while another join of that
+    /// address still holds it, and the entry goes when the last holder drops.
+    #[test]
+    fn an_address_lock_stays_while_another_join_holds_it() {
+        let url = format!("neighbourhood://held-{}", Uuid::new_v4());
+        let before = super::retained_address_locks();
+        let first = super::lock_for_address(&url);
+        let second = super::lock_for_address(&url);
+        assert_eq!(super::retained_address_locks(), before + 1);
+        drop(first);
+        assert_eq!(
+            super::retained_address_locks(),
+            before + 1,
+            "dropped the lock a join still holds"
+        );
+        drop(second);
+        assert_eq!(super::retained_address_locks(), before);
     }
 }
