@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use ad4m_hash_chain::store::{SqliteChainStore, StoreError, StoredEntry};
-use ad4m_hash_chain::{verify_proof, ForkEvidence, Head, Multikey};
+use ad4m_hash_chain::{verify_proof, ForkEvidence, Hash, Head, Multikey};
 use ad4m_identity_core::{
     commitment, did_of, error_code, event_hash, pow, ChainError, ChainPolicy, Event, FoldError,
     FormatError, KelChain, KelPolicy, Op, KEL_DOMAIN,
@@ -119,7 +119,18 @@ fn listed_keys(event: &Event) -> Vec<&str> {
             .collect(),
         Op::Add { add, .. } => add.iter().map(|k| k.sign.as_str()).collect(),
         Op::Rotate { master, .. } => vec![master.as_str()],
-        Op::Revoke { .. } | Op::Unlink { .. } => Vec::new(),
+        Op::Recover { new_master, .. } => vec![new_master.as_str()],
+        Op::Revoke { .. } | Op::Unlink { .. } | Op::Guard { .. } => Vec::new(),
+    }
+}
+
+/// The next-key commitment of the event that added a master key: `Some(None)` is a `rotate`
+/// that ended the log; `None` is an event that adds no master key.
+fn next_commitment_of(op: Op) -> Option<Option<Hash>> {
+    match op {
+        Op::Incept { next, .. } | Op::Recover { next, .. } => Some(Some(next)),
+        Op::Rotate { next, .. } => Some(next),
+        Op::Add { .. } | Op::Revoke { .. } | Op::Unlink { .. } | Op::Guard { .. } => None,
     }
 }
 
@@ -156,7 +167,22 @@ fn indexed_signer(
                 .map(|id| (id, master.clone()))
                 .ok_or(FoldError::NextMismatch)
         }
-        _ => Ok((at.id, at.sign)),
+        // A `recover` has no proof by a key of the log: the master it names signs it. Which
+        // master that is, the guardians' approvals decide; the replay checks them.
+        Op::Recover { new_master, .. } => {
+            let named = match at.revoked {
+                Some(retired) => db::master_added_at(conn, scid, retired)?
+                    .filter(|successor| successor.sign == *new_master)
+                    .map(|successor| successor.id),
+                None => Some(format!("m{}", db::master_count(conn, scid)?)),
+            };
+            named
+                .map(|id| (id, new_master.clone()))
+                .ok_or(FoldError::NextMismatch)
+        }
+        Op::Add { .. } | Op::Revoke { .. } | Op::Unlink { .. } | Op::Guard { .. } => {
+            Ok((at.id, at.sign))
+        }
     })
 }
 
@@ -281,10 +307,10 @@ impl Store {
         else {
             return Ok(false);
         };
-        let next = match db::stored_event(conn, scid, added)?.map(|e| e.op) {
-            Some(Op::Incept { next, .. }) => Some(next),
-            Some(Op::Rotate { next, .. }) => next,
-            _ => return Ok(false),
+        let Some(next) =
+            db::stored_event(conn, scid, added)?.and_then(|e| next_commitment_of(e.op))
+        else {
+            return Ok(false);
         };
         if event.prev.as_ref() != held.hash_at(seq - 1) || event.scid != *held.id() {
             return Ok(true);
@@ -701,8 +727,9 @@ impl Store {
                     checked?;
                     spends.push((offer.clone(), event.seq));
                 }
-                (Op::Rotate { .. }, _) => supersede = true,
-                _ => {}
+                (Op::Rotate { .. } | Op::Recover { .. }, _) => supersede = true,
+                (Op::Incept { .. } | Op::Add { .. } | Op::Revoke { .. } | Op::Unlink { .. }, _)
+                | (Op::Guard { .. }, _) => {}
             }
         }
 
@@ -1016,5 +1043,46 @@ impl Store {
     pub fn key_entry(&self, multikey: &str) -> Result<Option<KeyIndexEntry>, ApiError> {
         let conn = self.db.lock()?;
         db::key_entry(&conn, multikey)
+    }
+}
+
+#[cfg(test)]
+mod op_tests {
+    use super::*;
+    use ad4m_identity_core::{GuardianPolicy, Op};
+
+    fn recover(next: &str) -> Op {
+        Op::Recover {
+            policy: GuardianPolicy {
+                guardians: Vec::new(),
+                threshold: 1,
+                delay_s: 0,
+                salt: String::new(),
+            },
+            new_master: "z6Mk".into(),
+            next: next.into(),
+            approvals: Vec::new(),
+            unlink: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_recover_adds_a_master_whose_next_commitment_the_fork_check_reads() {
+        assert_eq!(
+            next_commitment_of(recover("Qmnext")),
+            Some(Some("Qmnext".to_string()))
+        );
+        let rotate = Op::Rotate {
+            master: "z6Mk".into(),
+            salt: String::new(),
+            next: None,
+            unlink: Vec::new(),
+            recovery: None,
+        };
+        assert_eq!(next_commitment_of(rotate), Some(None));
+        let guard = Op::Guard {
+            recovery: "Qmpolicy".into(),
+        };
+        assert_eq!(next_commitment_of(guard), None);
     }
 }

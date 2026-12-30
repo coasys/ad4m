@@ -86,6 +86,23 @@
       }
     },
     {
+      "domain": "coasys:recover-approval",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "2fa2b8b58e33119037e9b7ae26b58a1fec195ffb3b3eeb16033abcc3bf0a19f7cb47470f375d19e1826ffd553db24841b54c6e94ad0ccb0712d0cca69dbe3108",
+      "signingBytes": "{\"domain\":\"coasys:recover-approval\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:recover-approval\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:recover-approval"
+      }
+    },
+    {
       "domain": "coasys:offer",
       "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
       "signature": "49b81f6df5f9058f5fdeb8a7a2c3a1ed269052c93b7190c47b3b778b61e3e779fa7f04b8eff94de360e871ff05095d366664968f918a7f917222c38caf53700a",
@@ -302,6 +319,11 @@
     },
     {
       "name": "coasys:vouch",
+      "owner": "identity",
+      "scheme": "domain-field"
+    },
+    {
+      "name": "coasys:recover-approval",
       "owner": "identity",
       "scheme": "domain-field"
     },
