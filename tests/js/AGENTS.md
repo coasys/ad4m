@@ -57,11 +57,16 @@ from all evidence. Not in any CI job (it needs real models); the unit tests
 
 ## Port Conflicts
 
-Sometimes an old `ad4m-executor` binary is still running from a previous test run, causing port conflicts. Before running tests, kill any lingering processes:
+Sometimes an executor that an earlier run of yours started is still running and holds a port.
+End only the executors that your own runs started:
 
 ```bash
-pkill -9 ad4m-executor
+cd tests/js && node scripts/cleanup.js   # ends the executors listed in tst-tmp/active-ports.json, by port
 ```
+
+If a port is still in use, find the owner with `ss -ltnp 'sport = :<port>'` and end that one process by its pid, after you check that your run started it.
+
+Never end executors by name (`pkill ad4m-executor`, `killall ad4m-executor`). A machine often runs more than one executor: another CI job, a person's node, or a shared development node. A kill by name ends all of them. On 30 Dec 2026 this ended a running development node and its online roster six times in one day.
 
 ## Rebuild Requirements
 
