@@ -4925,10 +4925,18 @@ impl SparqlStore {
         lang: &str,
     ) -> Result<(Vec<LinkExpression>, Vec<LinkExpression>), Error> {
         if self.peer.is_none() {
-            let Some(first) = additions.iter().chain(removals).next() else {
+            let mut owners = additions
+                .iter()
+                .chain(removals)
+                .map(|link| self.local_owner(&link.author));
+            let Some(did) = owners.next() else {
                 return Ok(Default::default());
             };
-            let did = self.local_owner(&first.author);
+            if owners.any(|owner| owner != did) {
+                return Err(anyhow!(
+                    "Refusing a mount batch whose links belong to more than one owner"
+                ));
+            }
             return self
                 .private_for_write(&did)?
                 .replace_mount_links(removals, additions, lang);
@@ -10534,6 +10542,59 @@ mod tests {
             .unwrap();
         assert!(graphs_of(&private.store).is_empty());
         assert!(visible(&owner.with_unadmitted()).is_empty());
+    }
+
+    /// On the perspective handle — no viewer — a mount batch routes to the
+    /// private store `local_owner` resolves, and one store transaction
+    /// writes it whole. A batch whose links belong to two owners cannot
+    /// land whole in either's store; the call refuses it instead of
+    /// writing the second owner's links under the first.
+    ///
+    /// Turns red on: `let did = self.local_owner(&first.author)` in
+    /// `replace_mount_links` (`peer.is_none()`), which reads the owner of
+    /// the first link alone.
+    #[test]
+    fn a_mount_batch_of_two_owners_is_refused() {
+        // Two managed agents: `local_owner` resolves each author's DID to
+        // itself, whatever the main agent's.
+        if crate::db::Ad4mDb::global_instance()
+            .lock()
+            .unwrap()
+            .is_none()
+        {
+            crate::db::Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        for did in ["mounttest://owner/one", "mounttest://owner/two"] {
+            crate::db_backend::db_backend()
+                .add_user_prehashed(did, None, None)
+                .unwrap();
+        }
+        let svc = new_service();
+        let lang = "mounttest://lang";
+        let mount_link = |author: &str, target: &str| LinkExpression {
+            author: author.to_string(),
+            timestamp: "2026-11-21T10:00:00.000Z".to_string(),
+            data: Link {
+                source: format!("{lang}/t1"),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
+                target: target.to_string(),
+            },
+            proof: ExpressionProof::default(),
+            status: Some(LinkStatus::Local),
+        };
+        let a = mount_link("mounttest://owner/one", "mounttest://A");
+        let b = mount_link("mounttest://owner/two", "mounttest://B");
+
+        let err = svc
+            .replace_mount_links(&[], &[a.clone(), b.clone()], lang)
+            .unwrap_err();
+        assert!(err.to_string().contains("more than one owner"), "{err}");
+        // The refusal wrote nothing under either owner.
+        for (did, link) in [("mounttest://owner/one", &a), ("mounttest://owner/two", &b)] {
+            if let Some(private) = svc.private.get(did) {
+                assert!(!holds_reifier(&private.store, link).unwrap());
+            }
+        }
     }
 
     /// Data this store did not write — hand-seeded rows, a foreign dump — can
