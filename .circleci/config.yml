@@ -1796,6 +1796,9 @@ jobs:
           # module that the link server and the e2e's room check need.
           name: Install link-server dependencies
           command: pnpm --filter @coasys/link-server install
+      # The gateway Worker checks the membrane with `@coasys/identity-wasm`. The shared workdir can hold
+      # an older `pkg/` from another branch, which the e2e would not rebuild.
+      - build_identity_wasm
       - run:
           name: Local universe end to end (identity with the email check, the local captcha, spaces syncing through the link server and the gateway, down)
           command: |
