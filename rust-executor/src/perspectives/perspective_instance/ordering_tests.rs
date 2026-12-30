@@ -340,12 +340,11 @@ async fn collection_setter_beats_an_ordering_entry_stamped_ahead_of_the_clock() 
 }
 
 /// An ordering entry whose proof does not count cannot move the stamp of
-/// the next save. `get_links` returns every verdict, and
-/// `parse_ordering_entries` / `reconstruct` do not drop any. A default
-/// model read does (`proof.valid == Some(true)`, the same cut as
-/// `counts()`). The stamp of an `add*` and of a setter has to use that
-/// cut: a pid on a link that does not count is not one millisecond before
-/// the entries this save writes.
+/// the next save. The entry is stored in the unadmitted graph, so the
+/// check that it does not count reads through `with_unadmitted`. A default
+/// `get_links` leaves it out. The stamp of an `add*` and of a setter
+/// follows that read: a pid on a link that does not count is not one
+/// millisecond before the entries this save writes.
 #[tokio::test]
 async fn stamp_source_a_non_counting_entry_does_not_move_the_next_save() {
     let mut perspective = ordered_collection_perspective().await;
@@ -736,7 +735,11 @@ fn store_uncounted_link(
 }
 
 async fn planted_counts(perspective: &PerspectiveInstance, parent: &str, pid: &str) -> bool {
+    // A link that does not count lives in the unadmitted graph. The default
+    // read omits it, so this check cannot tell a missing entry from one
+    // that is stored and does not count.
     let links = perspective
+        .with_unadmitted()
         .get_links(&LinkQuery {
             source: Some(parent.to_string()),
             predicate: Some(crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string()),
