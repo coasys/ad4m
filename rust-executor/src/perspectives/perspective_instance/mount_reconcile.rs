@@ -355,6 +355,8 @@ impl PerspectiveInstance {
                     break;
                 }
             }
+            #[cfg(test)]
+            RESYNC_PASSES.fetch_add(1, Ordering::Relaxed);
         }
 
         log::debug!("Mount resync loop ended for perspective {}", uuid);

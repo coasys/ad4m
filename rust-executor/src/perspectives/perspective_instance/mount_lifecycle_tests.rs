@@ -198,8 +198,13 @@ async fn two_concurrent_scalar_updates_leave_one_value() {
         .await
     });
     gate.arrived().await;
+    // `c` must reach the delta path while `b` still holds the apply lock —
+    // `DeltaReceived` pauses before `lock_current`, so its arrival proves `c`
+    // got there and is about to block on `b` (a `c` that starts late, after
+    // `b`, would not exercise the race).
+    let gate_c = gates::arm(&lang, MountPoint::DeltaReceived);
     let l = lang.clone();
-    let mut c = tokio::spawn(async move {
+    let c = tokio::spawn(async move {
         handle_mount_delta_from_language_impl(
             delta_for("t1", json!({"title": "c"})),
             l,
@@ -207,15 +212,13 @@ async fn two_concurrent_scalar_updates_leave_one_value() {
         )
         .await
     });
-    // Unserialized, `c` finishes while `b` is stopped; serialized, it waits
-    // for `b` (the timeout only bounds that wait, the outcome does not
-    // depend on it). Then `b` goes on, and `c` after it.
-    let _ = tokio::time::timeout(Duration::from_millis(500), &mut c).await;
+    tokio::time::timeout(Duration::from_secs(10), gate_c.arrived())
+        .await
+        .expect("the second delta never reached the apply path");
+    gate_c.release();
     gate.release();
     b.await.unwrap();
-    if !c.is_finished() {
-        c.await.unwrap();
-    }
+    c.await.unwrap();
 
     let titles = links_at(&p, &format!("{lang}://t1"), "mounttest://title").await;
     crate::perspectives::remove_perspective(&p.uuid).await;
@@ -564,10 +567,10 @@ async fn a_foreign_reifier_of_a_mount_triple_survives() {
     create(&lang, json!({"title": "a"})).await;
     let (mut p, ctx) = mounted(&lang).await;
     let source = format!("{lang}://t1");
-    // A link is its author, triple and timestamp. Both writers here are the
-    // main agent, so in the same millisecond as the mount's own title link
-    // this would be that link, not a second one.
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // A link is its author, triple and timestamp. The mount's title link is
+    // authored by the language address (`replace_mount_record`'s fallback)
+    // while `add_links` signs as the main agent, so this reifier can never
+    // be the mount's own link.
     let mine = p
         .add_links(
             vec![Link {
@@ -1063,8 +1066,8 @@ async fn a_delta_with_no_call_token_reaches_no_mirror() {
         )
         .await
         .unwrap();
-    // A routed delta applies asynchronously: give it a moment to land.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A mountDelta with no call token is dropped inside `ad4m_signal_emitted`,
+    // before routing: the awaited reply already proves the drop.
     let (in_alices, in_mains) = (things(&alices).await, things(&mains).await);
     crate::perspectives::remove_perspective(&alices.uuid).await;
     crate::perspectives::remove_perspective(&mains.uuid).await;

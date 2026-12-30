@@ -5,7 +5,6 @@
 //! serves `outsideChange`/`outsideRemove`/`setVersion` to drive syncs
 //! without depending on signals.
 
-use super::subscription_triggers;
 use super::*;
 use crate::languages::mount_tests::{interact, load_mount_test_language};
 use crate::languages::mount_types::MountSyncReport;
@@ -828,25 +827,14 @@ async fn a_subscription_fires_on_sync() {
     )
     .await
     .unwrap();
+
+    // The sync itself must schedule the delivery: run the loop that drains
+    // the change maps its record_write filled, and await the push.
+    let looper = p.clone();
+    let loop_handle = tokio::spawn(async move { looper.subscribed_queries_loop().await });
     p.sync_mount(&lang).await.unwrap();
 
-    // subscribed_queries_loop is not running; drive one pass over the
-    // links the sync wrote (its -a +b title change).
-    let mut writes = subscription_triggers::Writes::new();
-    writes.record(
-        &format!("{lang}://t1"),
-        "mounttest://title",
-        "literal:string:a",
-    );
-    writes.record(
-        &format!("{lang}://t1"),
-        "mounttest://title",
-        "literal:string:b",
-    );
-    p.check_subscribed_queries(ChangedPredicates::Specific(writes))
-        .await;
-
-    let update = tokio::time::timeout(Duration::from_secs(5), async {
+    let update = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let event = match rx.recv().await {
                 Ok(event) => event,
@@ -862,6 +850,7 @@ async fn a_subscription_fires_on_sync() {
     })
     .await
     .expect("the subscription never pushed the sync's change");
+    loop_handle.abort();
     assert!(
         update.contains("\"b\""),
         "update misses the new title: {update}"

@@ -115,10 +115,9 @@ async fn removing_the_perspective_stops_the_loop() {
     let stopped = tokio::time::timeout(Duration::from_secs(1), loop_handle).await;
     crate::perspectives::unregister_mount(&lang, &p.uuid);
     super::mounts::set_mount_resync_interval_for_test(Duration::from_secs(15));
-    assert!(
-        stopped.is_ok(),
-        "the resync loop did not stop within 1 s of teardown"
-    );
+    stopped
+        .expect("the resync loop did not stop within 1 s of teardown")
+        .expect("the resync loop panicked");
 }
 
 /// A `mountDelta` that does not parse is dropped with a warning: the
@@ -129,6 +128,8 @@ async fn an_invalid_delta_is_dropped_with_a_warning() {
     create(&lang, json!({"title": "a"})).await;
     let (p, _ctx) = mounted_and_registered(&lang).await;
 
+    // `ad4m_signal_emitted` parses the payload in the call itself: the
+    // awaited reply means the malformed delta was already dropped.
     interact(
         &format!("{lang}://project"),
         "emitRaw",
@@ -137,9 +138,6 @@ async fn an_invalid_delta_is_dropped_with_a_warning() {
     .await
     .unwrap();
 
-    // Were a malformed payload routed, its apply would be async — give it
-    // a moment to land before checking the store is unchanged.
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let instances = things(&p).await;
     assert_eq!(instances.len(), 1, "{instances:?}");
     assert_eq!(instances[0]["title"], "a");

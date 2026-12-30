@@ -194,11 +194,19 @@ async fn a_managed_users_raw_mount_link_mounts_nothing() {
     assert!(p.mounts().await.unwrap().is_empty());
     assert!(p.sync_mount(&lang).await.is_err(), "a sync ran on it");
 
-    // The resync loop activates nothing either.
+    // The resync loop activates nothing either: check after one whole pass
+    // ran, not after a delay that may cover none.
     super::mounts::set_mount_resync_interval_for_test(Duration::from_millis(200));
     let instance = p.clone();
+    let passes_before = super::mounts::RESYNC_PASSES.load(Ordering::SeqCst);
     let loop_handle = tokio::spawn(async move { instance.mount_resync_loop().await });
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while super::mounts::RESYNC_PASSES.load(Ordering::SeqCst) == passes_before {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the resync loop never completed a pass");
     let registered = crate::perspectives::perspectives_for_mount(&lang);
     crate::perspectives::unregister_mount(&lang, &p.uuid);
     p.teardown_background_tasks().await;

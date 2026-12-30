@@ -701,6 +701,15 @@ async fn apply_pushed_mount_delta(
             if !p.is_owned_as(&agent).await {
                 continue;
             }
+            // `DeltaReceived` here, not only inside `apply_mount_delta`:
+            // `active_mount_generation` takes the mount's apply lock, which
+            // another apply can hold, so a run stopped there is otherwise
+            // invisible to a test until the holder lets it go.
+            perspective_instance::mount_gates::pause(
+                &language_address,
+                perspective_instance::mount_gates::MountPoint::DeltaReceived,
+            )
+            .await;
             let result = match p.active_mount_generation(&language_address).await {
                 Some(generation) => {
                     p.apply_mount_delta(&language_address, &delta, generation, seq)

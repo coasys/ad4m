@@ -140,7 +140,11 @@ async fn remote_unmount_during_local_first_mirror_write_wins() {
     p.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(vec![link]))
         .unwrap();
     gate.release();
-    let _ = run.await.unwrap();
+    let error = run.await.unwrap().unwrap_err().to_string();
+    assert!(
+        error.contains("mount entry changed during activation"),
+        "{error}"
+    );
     assert!(p.active_mount_generation(&lang).await.is_none());
     assert!(lang_links(&p, &lang).await.is_empty());
     assert!(!crate::perspectives::perspectives_for_mount(&lang).contains(&p.uuid));
@@ -277,21 +281,30 @@ async fn a_replacing_mount_waits_out_the_entry_in_forces_millisecond() {
 }
 
 /// An unmount right after a mount signed in the same millisecond must not
-/// tie with it (a tie goes to the greater hash).
+/// tie with it (a tie goes to the greater hash): it waits the millisecond
+/// out first. The frozen mount clock puts the entry in force in the
+/// decision's millisecond every run; the gate proves the wait ran.
 #[tokio::test]
 async fn unmount_in_the_millisecond_of_the_entry_in_force_wins() {
     let lang = load_mount_test_language().await;
-    for _ in 0..8 {
-        let (mut p, ctx) = mounted(&lang).await;
-        crate::perspectives::unregister_mount(&lang, &p.uuid);
-        let purpose = p.purpose_of(&lang).await.unwrap().unwrap();
-        let classes = p.purposes_in_force().await.unwrap()[&purpose]
-            .classes()
-            .to_vec();
-        let now = chrono::Utc::now();
-        let this_ms = chrono::DateTime::from_timestamp_millis(now.timestamp_millis()).unwrap();
-        p.hold_purpose_at(&purpose, &lang, classes, this_ms).await;
-        p.unmount_purpose_by(&purpose, &ctx).await.unwrap();
-        assert_eq!(p.purpose_of(&lang).await.unwrap(), None);
-    }
+    let (p, ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let purpose = p.purpose_of(&lang).await.unwrap().unwrap();
+    let classes = p.purposes_in_force().await.unwrap()[&purpose]
+        .classes()
+        .to_vec();
+    let now = chrono::Utc::now();
+    let this_ms = chrono::DateTime::from_timestamp_millis(now.timestamp_millis()).unwrap();
+    let _frozen = gates::freeze_mount_clock(this_ms);
+    p.hold_purpose_at(&purpose, &lang, classes, this_ms).await;
+    let gate = gates::arm(&purpose, MountPoint::SameMsWait);
+    let mut unmounting = p.clone();
+    let (pu, c) = (purpose.clone(), ctx.clone());
+    let run = tokio::spawn(async move { unmounting.unmount_purpose_by(&pu, &c).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.arrived())
+        .await
+        .expect("the unmount did not enter the same-millisecond wait");
+    gate.release();
+    run.await.unwrap().unwrap();
+    assert_eq!(p.purpose_of(&lang).await.unwrap(), None);
 }

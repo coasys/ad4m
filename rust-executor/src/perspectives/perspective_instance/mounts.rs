@@ -115,6 +115,11 @@ pub(crate) fn set_mount_resync_interval_for_test(interval: Duration) {
 #[cfg(test)]
 pub(crate) static MIRROR_READS: AtomicU64 = AtomicU64::new(0);
 
+/// Test probe: how many resync passes `mount_resync_loop` has completed, so
+/// a test can wait for a pass instead of sleeping one interval's worth.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) static RESYNC_PASSES: AtomicU64 = AtomicU64::new(0);
+
 /// The wall clock the mount log rule reads: `mounts_in_force`'s `now`, the
 /// dated-in-the-future checks and the same-millisecond wait, so no two of
 /// them disagree about which millisecond it is. A test can freeze it
