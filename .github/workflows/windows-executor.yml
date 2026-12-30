@@ -111,19 +111,66 @@ jobs:
           name: deno-snapshot
           path: rust-executor/
 
+      # windows-2022 image 20261213 (Visual Studio 2022 17.14) ships the v143
+      # compiler as MSVC 14.44. `toolset: 14.44` is -vcvars_ver=14.44, so the
+      # latest 14.44 folder on the image is the one that compiles and links.
+      # The next step prints the full VCToolsVersion (the tools folder).
+      - name: Pin the MSVC toolset
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: "14.44"
+
+      - name: Print the pinned MSVC toolset
+        shell: cmd
+        run: |
+          echo VCToolsVersion=%VCToolsVersion%
+          echo VSCMD_ARG_VCVARS_VER=%VSCMD_ARG_VCVARS_VER%
+          echo VCToolsInstallDir=%VCToolsInstallDir%
+          cl
+          echo toolset_print_done
+
       - name: Build the executor and the CLI client
         env:
           RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
-          # Run 1 (52575547155): everything compiled; the link failed with LNK2005/LNK1169, std::exception_ptr
-          # defined by libv8 (exception.obj) and again by oxrocksdb-sys (backup_engine.o). Same identical STL code in
-          # both, so let the linker keep the first definition of a duplicate.
+          # Run 1 (52575547155): the link failed with LNK2005/LNK1169, std::exception_ptr
+          # defined by libv8 (exception.obj) and again by oxrocksdb-sys (backup_engine.o).
+          # /FORCE:MULTIPLE keeps the first definition. The link log must list every
+          # duplicate (LNK4006); the check step fails the job when one is outside that family.
+          # RUSTFLAGS stay as in run 2 so the crate cache is reused. The wrapper linker is
+          # passed only to the two final binaries (cargo rustc), which relinks them.
           RUSTFLAGS: -C target-feature=+crt-static -C link-arg=/FORCE:MULTIPLE
-        run: cargo build --release -p ad4m
+          VSLANG: "1033"
+        shell: cmd
+        run: |
+          set LINK_LOG=%RUNNER_TEMP%\link.log
+          echo VCToolsVersion=%VCToolsVersion%> "%LINK_LOG%"
+          echo VSCMD_ARG_VCVARS_VER=%VSCMD_ARG_VCVARS_VER%>> "%LINK_LOG%"
+          echo VCToolsInstallDir=%VCToolsInstallDir%>> "%LINK_LOG%"
+          cl /nologo /O2 /W3 /Fo%RUNNER_TEMP%\link-log.obj /Fe%RUNNER_TEMP%\link-log.exe .github\workflows\windows-link-log.c
+          if errorlevel 1 exit /b 1
+          cargo rustc --release -p ad4m --bin ad4m-executor -- -C linker=%RUNNER_TEMP%\link-log.exe
+          if errorlevel 1 exit /b 1
+          cargo rustc --release -p ad4m --bin ad4m -- -C linker=%RUNNER_TEMP%\link-log.exe
+          if errorlevel 1 exit /b 1
 
       - name: The executor answers
         run: |
           target\release\ad4m-executor.exe --version
           target\release\ad4m.exe --version
+
+      - name: Duplicate symbols stay inside std::exception_ptr
+        shell: cmd
+        run: python .github\workflows\windows_link_duplicates.py %RUNNER_TEMP%\link.log
+
+      - name: Link log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-link-log
+          path: ${{ runner.temp }}/link.log
+          if-no-files-found: warn
+          retention-days: 3
 
       - uses: actions/upload-artifact@v4
         with:
