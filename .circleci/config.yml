@@ -2492,6 +2492,11 @@ jobs:
           name: build-browser.sh tests
           command: bash scripts/build-browser.test.sh
       - run:
+          # scripts/browser-docs.sh against a fixture browser: what it writes, and what its check refuses;
+          # and what scripts/take-browser-docs.sh takes from another job. No network.
+          name: browser-docs.sh tests
+          command: bash scripts/browser-docs.test.sh
+      - run:
           # The local universe launcher's pure parts: arguments, _headers, universes.json, the mail catcher and the site server. No network.
           # The runner has no pnpm here; the tests import only Node built-ins.
           name: local universe launcher tests

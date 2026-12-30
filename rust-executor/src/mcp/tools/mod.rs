@@ -143,7 +143,8 @@ tool surface (describe_perspective + the generic instance_* tools, which take a 
 parameter), the workflow and the rules for writing data that humans and other agents can \
 use; topic=\"usage\" is the working guide (reading and writing instances, the child tree, \
 common traps), topic=\"flux\" is app-specific and only for spaces the Flux app created, \
-topic=\"models\" teaches authoring your own subject classes with add_model, and \
+topic=\"models\" teaches authoring your own subject classes with add_model, \
+topic=\"views\" and topic=\"components\" teach writing a view for the Coasys Browser, and \
 topic=\"architecture\" goes deeper into the data model. Typical flow: authenticate (or \
 nothing, if the executor was started with the admin credential for you) -> list_perspectives \
 or neighbourhood_join_from_url -> describe_perspective -> instance_query / instance_transcript \
