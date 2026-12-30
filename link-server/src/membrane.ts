@@ -36,7 +36,7 @@ export async function loadMembrane(packageDir: URL = PACKAGE_DIR): Promise<void>
   if (wasm) return;
   try {
     const loaded = (await import(new URL("identity.js", packageDir).href)) as IdentityWasm;
-    loaded.initSync({ module: readFileSync(new URL("identity_bg.wasm", packageDir)) });
+    loaded.initSync({ module: new Uint8Array(readFileSync(new URL("identity_bg.wasm", packageDir))) });
     wasm = loaded;
   } catch (e) {
     throw new Error(
