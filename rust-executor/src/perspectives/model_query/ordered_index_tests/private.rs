@@ -16,9 +16,9 @@ use crate::agent::signatures::TestSigner;
 use crate::perspectives::scope_index::test_support::{
     channel_link, flag_link, forged, signed, IN_CHANNEL, MESSAGE, T0, TYPE,
 };
-use crate::perspectives::sparql_store::candidates::MAX_UNINDEXED_NODES;
+use crate::perspectives::sparql_store::candidates::{flag_rule, Reader, MAX_UNINDEXED_NODES};
 use crate::perspectives::sparql_store::ordered::INDEX_OFF;
-use crate::perspectives::sparql_store::SparqlStore;
+use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::{LinkExpression, LinkStatus};
 
 /// The reader whose private store the tests fill.
@@ -506,6 +506,57 @@ async fn more_private_nodes_than_the_bound_go_to_sparql() {
     let plain = run_plain(&world, &reader, &q).await;
     assert_eq!(past_bound.instances, plain.instances);
     assert_eq!(past_bound.total_count, Some(6 + MAX_UNINDEXED_NODES));
+}
+
+/// A page's candidates are the page's members, not one more for each unindexed node: a scope
+/// read skips the unindexed nodes' entries instead of reading past them by their number. 100
+/// private members older than the 200 shared ones leave the newest 5 of the class with 5
+/// candidates, and the page is the plain path's.
+#[tokio::test]
+async fn unindexed_nodes_add_no_candidates_to_a_page() {
+    let world = World::empty();
+    let author = TestSigner::generate();
+    for i in 0..200 {
+        world.add(&flag_link(
+            &author,
+            &format!("si://m/{i:03}"),
+            T0 + 1000 + i,
+        ));
+    }
+    world.index();
+    let flags: Vec<LinkExpression> = (0..100)
+        .map(|i| flag_link(&author, &format!("si://m/p{i:03}"), T0 + i))
+        .collect();
+    add_local(&world, READER, &flags);
+    let store = world.indexed.view_for(READER);
+    let rule = flag_rule(&store, TYPE, MESSAGE)
+        .unwrap()
+        .expect("Message is indexed");
+    let reader = Reader::open(&store, &rule, vec![rule.class_scope()])
+        .unwrap()
+        .expect("100 unindexed nodes are within the bound");
+    assert_eq!(reader.unindexed().len(), 100);
+    let window = reader
+        .window(&EvalStop::none(), true, 5, &[])
+        .unwrap()
+        .expect("no millisecond holds a tie past the window");
+    assert!(!window.complete, "the window ends inside the scope");
+    let mut names = window.names;
+    names.sort();
+    assert_eq!(
+        names,
+        (195..200)
+            .map(|i| format!("si://m/{i:03}"))
+            .collect::<Vec<_>>(),
+        "the newest 5 shared members, and no other candidate"
+    );
+    let q = query(json!({"limit": 5, "count": true, "order": {"timestamp": "DESC"}}));
+    let (page, used) = run_counted(&world, &store, &q).await;
+    assert!(used, "the index gave the page");
+    let plain = run_plain(&world, &world.plain.view_for(READER), &q).await;
+    assert_eq!(page.instances, plain.instances);
+    assert_eq!(page.total_count, Some(300));
+    assert_eq!(page.total_count, plain.total_count);
 }
 
 /// The flag and both parent edges of message `id` at `ms`, each with a proof that does not

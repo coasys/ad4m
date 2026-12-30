@@ -19,8 +19,9 @@
 //!
 //! The caller places the unindexed nodes with its own query over them alone, [`PLACE_CHUNK`]
 //! nodes per read (see [`super::ordered`]): that gives the ones the query selects, with their
-//! earliest flag times in the dataset. [`Reader::window`] then reads each scope past the
-//! unindexed nodes, drops their entries, and adds the placed members. More than
+//! earliest flag times in the dataset. [`Reader::window`] then reads each scope, skips the
+//! unindexed nodes' entries (they count for nothing in the window's size, so the candidates are
+//! the page's and not one more per unindexed node), and adds the placed members. More than
 //! [`MAX_UNINDEXED_NODES`] unindexed nodes, private and unadmitted together, go to SPARQL.
 //!
 //! # Order and ties
@@ -67,10 +68,6 @@ pub(crate) const MAX_UNINDEXED_NODES: usize = 20_000;
 /// starts from the nodes and costs tens of microseconds per node; from 10 rows on it may start
 /// from the parent and scan its whole scope in every read.
 pub(crate) const PLACE_CHUNK: usize = 8;
-
-/// The most entries a scope read reserves room for before it reads: a larger window grows the
-/// list as it reads.
-const MAX_RESERVE: usize = 1024;
 
 /// When set, a scope read cancels its query's stop after 128 entries, as a caller that gives up
 /// during a long scan does.
@@ -226,9 +223,6 @@ impl<'a> Reader<'a> {
         need: usize,
         placed: &[(String, u64)],
     ) -> Result<Option<Window>, Error> {
-        // An unindexed node's entry gives way to its place in the dataset, so each scope is read
-        // past them.
-        let read_need = need.saturating_add(self.unindexed.len());
         let mut found: HashMap<String, u64> = HashMap::new();
         // The millisecond every scope read up to: a member past it may be missing from a list.
         let mut bound: Option<u64> = None;
@@ -236,8 +230,7 @@ impl<'a> Reader<'a> {
             if let Some(err) = stop.stopped_err("query") {
                 return Err(err);
             }
-            let Some((entries, reached)) = self.read_scope(stop, scope, newest_first, read_need)?
-            else {
+            let Some((entries, reached)) = self.read_scope(stop, scope, newest_first, need)? else {
                 return Ok(None);
             };
             if let Some(time) = reached {
@@ -247,12 +240,7 @@ impl<'a> Reader<'a> {
                     Some(have) => have.min(time),
                 });
             }
-            found.extend(
-                entries
-                    .into_iter()
-                    .filter(|(id, _)| !self.unindexed.contains(id))
-                    .map(|(id, key)| (id, key.t_ms())),
-            );
+            found.extend(entries.into_iter().map(|(id, key)| (id, key.t_ms())));
         }
         found.extend(placed.iter().cloned());
         let reaches = |time: u64| match bound {
@@ -285,10 +273,10 @@ impl<'a> Reader<'a> {
         Ok(Some(total))
     }
 
-    /// The first `need` entries of `scope` in the order asked, plus every later entry in the
-    /// last one's millisecond, and that millisecond when entries are left past it (`None`: the
-    /// scope was read whole). `None` when that millisecond holds more than [`MAX_TIE_READ`]
-    /// entries past `need`.
+    /// The first `need` entries of `scope` in the order asked that are not of unindexed nodes,
+    /// plus every later such entry in the last one's millisecond, and that millisecond when
+    /// entries are left past it (`None`: the scope was read whole). `None` when that millisecond
+    /// holds more than [`MAX_TIE_READ`] entries past `need`.
     #[allow(clippy::type_complexity)]
     fn read_scope(
         &self,
@@ -298,8 +286,7 @@ impl<'a> Reader<'a> {
         need: usize,
     ) -> Result<Option<(Vec<(String, MemberKey)>, Option<u64>)>, Error> {
         let reader = self.store.scope_reader();
-        // `need` comes from the caller's limit: reserve for a page, not for it.
-        let mut out: Vec<(String, MemberKey)> = Vec::with_capacity(need.min(MAX_RESERVE));
+        let mut out: Vec<(String, MemberKey)> = Vec::new();
         for item in reader.entries(scope.id(), None, None, newest_first) {
             if out.len().is_multiple_of(128) {
                 #[cfg(test)]
@@ -312,6 +299,10 @@ impl<'a> Reader<'a> {
                 }
             }
             let (member, key) = item?;
+            // An unindexed node's entry gives way to its place in the dataset.
+            if self.unindexed.contains(&member) {
+                continue;
+            }
             if out.len() >= need {
                 let boundary = out.last().map(|(_, k)| k.t_ms());
                 if boundary != Some(key.t_ms()) {

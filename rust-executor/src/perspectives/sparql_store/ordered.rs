@@ -805,42 +805,49 @@ fn with_count(pattern: &GraphPattern, aggregate: &Variable, count: usize) -> Gra
     }
 }
 
-/// The rows of `query` as JSON objects.
-fn rows_of(rendered: &Rendered) -> Result<Vec<Value>, Error> {
-    Ok(serde_json::from_str(&rendered.json)?)
+/// The rows of `query_of` over the unindexed nodes of `reader`, [`PLACE_CHUNK`] nodes per query.
+fn place(
+    reader: &Reader,
+    run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
+    query_of: impl Fn(&[String]) -> Query,
+) -> Result<Vec<Value>, Error> {
+    let nodes: Vec<String> = reader.unindexed().iter().cloned().collect();
+    let mut rows = Vec::new();
+    for chunk in nodes.chunks(PLACE_CHUNK) {
+        let rendered = run(query_of(chunk))?;
+        rows.extend(serde_json::from_str::<Vec<Value>>(&rendered.json)?);
+    }
+    Ok(rows)
 }
 
 /// The unindexed nodes `page` selects, each with its earliest flag time in ms in the dataset:
-/// the page's group over these nodes alone, [`PLACE_CHUNK`] at a time. `None` when one of those
-/// times is not a whole millisecond (see [`parse_timestamp`]): the index's order would not be
-/// SPARQL's.
+/// the page's group over these nodes alone. `None` when one of those times is not a whole
+/// millisecond (see [`parse_timestamp`]): the index's order would not be SPARQL's.
 fn place_page(
     page: &Page,
     reader: &Reader,
     select: &dyn Fn(GraphPattern) -> Query,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
 ) -> Result<Option<Vec<(String, u64)>>, Error> {
-    let mut nodes: Vec<String> = reader.unindexed().iter().cloned().collect();
-    nodes.sort();
-    let mut placed = Vec::new();
-    for chunk in nodes.chunks(PLACE_CHUNK) {
-        let query = select(GraphPattern::Project {
+    let rows = place(reader, run, |chunk| {
+        select(GraphPattern::Project {
             inner: Box::new(inject(&page.group, &values(&page.member, chunk))),
             variables: vec![page.member.clone(), page.first.clone()],
-        });
-        for row in rows_of(&run(query)?)? {
-            let (Some(id), Some(ts)) = (
-                row[page.member.as_str()].as_str(),
-                row[page.first.as_str()].as_str(),
-            ) else {
-                return Ok(None);
-            };
-            let (t_ms, canonical) = parse_timestamp(ts);
-            if !canonical {
-                return Ok(None);
-            }
-            placed.push((id.to_string(), t_ms));
+        })
+    })?;
+    let mut placed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (Some(id), Some(ts)) = (
+            row[page.member.as_str()].as_str(),
+            row[page.first.as_str()].as_str(),
+        ) else {
+            return Ok(None);
+        };
+        let (t_ms, canonical) = parse_timestamp(ts);
+        if !canonical {
+            return Ok(None);
         }
+        placed.push((id.to_string(), t_ms));
     }
     Ok(Some(placed))
 }
@@ -852,11 +859,8 @@ fn place_count(
     select: &dyn Fn(GraphPattern) -> Query,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
 ) -> Result<Vec<String>, Error> {
-    let mut nodes: Vec<String> = reader.unindexed().iter().cloned().collect();
-    nodes.sort();
-    let mut placed = Vec::new();
-    for chunk in nodes.chunks(PLACE_CHUNK) {
-        let query = select(GraphPattern::Distinct {
+    let rows = place(reader, run, |chunk| {
+        select(GraphPattern::Distinct {
             inner: Box::new(GraphPattern::Project {
                 inner: Box::new(GraphPattern::Join {
                     left: Box::new(values(&count.member, chunk)),
@@ -864,14 +868,12 @@ fn place_count(
                 }),
                 variables: vec![count.member.clone()],
             }),
-        });
-        for row in rows_of(&run(query)?)? {
-            if let Some(id) = row[count.member.as_str()].as_str() {
-                placed.push(id.to_string());
-            }
-        }
-    }
-    Ok(placed)
+        })
+    })?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| row[count.member.as_str()].as_str().map(str::to_string))
+        .collect())
 }
 
 fn read_page(
