@@ -1,12 +1,72 @@
-<!-- Made by scripts/agent-docs.mjs of coasys/coasys-browser@259cc4671f017b4b5cbf56b9bf8129b2d90a1621. Do not change it by hand. -->
+<!-- Made by scripts/agent-docs.mjs of coasys/coasys-browser@7dadf83f8e32050347256a3e1bc5c1a4235885bb. Do not change it by hand. -->
 <!-- topic: views -->
 # Writing a view for the Coasys Browser
 
-A view says how things of one class are drawn in the Coasys Browser. It is a tree, written as text. It has no code: it names components, loops, conditions, expressions, what it asks for, and what a press sends. It is a record in the space it is for, so everybody in that space gets it.
+A view says how things of one class are drawn in the Coasys Browser. It is a tree, written as text, with no code in it. It is a record in the space it is for.
+
+Write it as a draft ("draft": true) unless your person told you to put it in: a draft is drawn for nobody until a person takes it, any other view at once for everybody in the space. How: get_documentation(topic="views/put"). Read that before you write one.
+
+Pages, each asked for in the same way:
+- views/put: how a view is put into a space, changed and taken away
+- views/cards, views/rows: whole examples
+- views/words: every word and function
+- components: what it can be made of
 
 ## The form
 
-Children stand below their node, indented by two spaces, or in ( … ) on its line with commas between them. FORMAT is 1. FOR is the class it shows, by its name in describe_perspective. USES gives a library a prefix.
+```
+VIEW
+  FORMAT 1
+  NAME "Books"
+  USES ( PREFIX we, ADDRESS builtin:we )
+  FOR Book
+  BODY
+    we:Column
+      PROP ( NAME gap, VALUE "300" )
+      ASK ( NAME books, OF ( VALUE Book ) )
+      EACH
+        ITEMS <local/books>
+        AS book
+        we:Card ( KEY <book/id>, we:text ( TEXT <book/title> ) )
+```
+
+Children stand below their node, indented by two spaces, or in ( … ) on its line with commas between them. FORMAT is 1. FOR is the class, by its name in describe_perspective. USES gives a library a prefix.
+
+- ASK ( NAME books, OF ( VALUE Book ), ORDER ( OBJECT ( ENTRY ( NAME lastRead, VALUE asc ) ) ) ) on a component loads all things; below it they are <local/books>. asc puts the earliest first, and those without a value at the front or the end: say it with IF.
+- EACH has ITEMS, AS and one component. A field of the item is <book/title>, its address <book/id>.
+- A value is VALUE "text", VALUE 5, VALUE true, VALUE <book/title>, or EXPR "…" with an expression.
+- An expression uses dots: book.title, local.books, a ? b : c, && || ! == <, and `words ${book.title}`. Lists: local.books.filter(b, b.lastRead != null), .map(b, …), .exists(b, …), count(list). Dates are texts like 2026-12-31 and compare with <. today({ days: 0 }) is today, today({ days: 7 }) in a week. There is no other date function.
+- TEXT "words" or TEXT <book/title> or TEXT ( EXPR "…" ) is text inside a component.
+- A press: ON ( EVENT click ) with DO and in it SEND ( OP record.update, ARGS ( ARG Book, ARG <book/id>, ARG ( OBJECT ( ENTRY ( NAME lastRead, EXPR "today({ days: 0 })" ) ) ) ) ). Also record.create ( kind, object ) and record.delete ( kind, id ). There is nothing else to send. VALUE null empties a field: only for a button whose words say that.
+
+## The rules
+
+- Only described components and properties. No script, no CSS file.
+- Only classes and properties the space has: a wrong name is drawn as nothing, without a word.
+- Pictures come from https addresses.
+
+(From coasys-browser 7dadf83f8. A browser of another version can have a few parts more or less; for one it does not have it draws a sentence.)
+<!-- topic: views/put -->
+# Putting a view into a space
+
+<space> is the perspective_id, from list_perspectives.
+
+1. describe_perspective(perspective_id="<space>"). If it has no class View with the class_uri coasys://browser/View, register it: add_model(perspective_id="<space>", class_name="View", shacl_json="<JSON>"). shacl_json is a string: the JSON of get_documentation(topic="views/class") as text, unchanged.
+2. instance_create(perspective_id="<space>", class_name="View", properties={"name": "Books on a shelf", "whatFor": "one sentence", "key": "books-on-a-shelf", "version": 1, "draft": true, "madeWith": "your model", "body": "<the whole text>"}). properties is an object, and there is no parent.
+
+With "draft": true it is a proposal: nobody sees it drawn until a person looks at it on the DNA page of the space and puts it in. Without draft it is drawn for everybody in the space at once. So write a draft, unless the person you work for told you to put it in.
+
+To change a view, never update the record. Create another one with the same key, the next version and the whole new text. instance_query(perspective_id="<space>", class_name="View") shows what is there; of one key the highest version counts. To take it away, create the next version with "gone": true and no body.
+
+The node does not check the text. A view that can not be read is left out, and only the page of the space says why. Read yours once more against the form before you write it. At most 100,000 letters and 4,000 nodes. Not FOR PERSPECTIVE, NEIGHBOURHOOD, NODE, GROUP, RECORD, BAR, DESCRIPTION, person, view or *: these are the browser's own.
+
+## How the browser treats it
+
+A view from a space is never trusted. The browser checks it, and leaves out what it may not have. It sends nothing by itself: when somebody presses a button, the browser asks that person in its own words first. A view of the person's own comes before the space's, and that before the browser's.
+<!-- topic: views/cards -->
+# Examples of views: cards
+
+All things of a class as cards in a grid, with a button:
 
 ```
 VIEW
@@ -58,41 +118,27 @@ VIEW
           we:text ( PROP ( NAME color, VALUE "text-muted" ), TEXT "No books yet." )
 ```
 
-- ASK ( NAME books, OF ( VALUE Book ), ORDER ( OBJECT ( ENTRY ( NAME lastRead, VALUE asc ) ) ) ) on a component loads all things; below it they are <local/books>. asc puts the earliest first, and those without a value at the front or the end: say it with IF.
-- EACH has ITEMS, AS and one component. A field of the item is <book/title>, its address <book/id>.
-- A value is VALUE "text", VALUE 5, VALUE true, VALUE <book/title>, or EXPR "…" with an expression.
-- An expression uses dots: book.title, local.books, a ? b : c, && || ! == <, and `words ${book.title}`. Lists: local.books.filter(b, b.lastRead != null), .map(b, …), .exists(b, …), count(list). Dates are texts like 2026-12-31 and compare with <. today({ days: 0 }) is today, today({ days: 7 }) in a week. There is no other date function.
-- TEXT "words" or TEXT <book/title> or TEXT ( EXPR "…" ) is text inside a component.
-- A press: ON ( EVENT click ) with DO and in it SEND ( OP record.update, ARGS ( ARG Book, ARG <book/id>, ARG ( OBJECT ( ENTRY ( NAME lastRead, EXPR "today({ days: 0 })" ) ) ) ) ). Also record.create ( kind, object ) and record.delete ( kind, id ). There is nothing else to send. VALUE null empties a field: only for a button whose words say that.
+A small card for one thing. A FRAGMENT has SIZE small (a card on a level) or large (one is in the thing), and is put into a space like a VIEW. The thing is it: <it/title> is its name, <it/at> its address, <it/state> where it is in its flow, and <it/fields/…> its fields, all as text:
 
-More: get_documentation(topic="views/examples") (rows, a form, a switch, a small card), get_documentation(topic="views/words") (every word and function), get_documentation(topic="components") (what it can be made of).
-
-## The rules
-
-- Only the components in get_documentation(topic="components"), and only the properties described there. There is no script, no CSS file and no other HTML.
-- Only classes and properties the space has. The browser draws a wrong name as nothing, and says no word about it: read describe_perspective first.
-- At most 100,000 letters and 4,000 nodes. Not FOR PERSPECTIVE, NEIGHBOURHOOD, NODE, GROUP, RECORD, BAR, DESCRIPTION, person, view or *: these are the browser's own.
-- Pictures come from https addresses.
-
-## Putting it into a space
-
-1. describe_perspective. If there is no class View with the class_uri coasys://browser/View, register it: add_model(class_name="View", shacl_json=…) with the JSON of get_documentation(topic="views/class"), as it is.
-2. instance_create(class_name="View", properties={"name": "Books on a shelf", "whatFor": "one sentence", "key": "books-on-a-shelf", "version": 1, "draft": true, "madeWith": "your model", "body": "<the whole text>"}). No parent.
-3. To change it, never update the record. Create another one with the same key, the next version and the whole new text. instance_query(class_name="View") shows what is there; of one key the highest version counts. To take it away, create the next version with "gone": true and no body.
-
-With "draft": true it is a proposal: nobody sees it drawn until a person looks at it on the DNA page of the space and puts it in. Without draft it is drawn for everybody in the space at once. So write a draft, unless the person you work for told you to put it in.
-
-The node does not check the text. A view that can not be read is left out, and only the page of the space says why. Read yours once more against the form before you write it.
-
-## How the browser treats it
-
-A view from a space is never trusted. The browser checks it, and leaves out what it may not have. It sends nothing by itself: when somebody presses a button, the browser asks that person in its own words first. A view of the person's own comes before the space's, and that before the browser's.
-
-(From coasys-browser 259cc4671. A browser of another version can have a few parts more or less; for one it does not have it draws a sentence.)
-<!-- topic: views/examples -->
-# Examples of views
-
-Rows, a form and a switch:
+```
+FRAGMENT
+  FORMAT 1
+  NAME "Observation, small"
+  SIZE small
+  USES ( PREFIX we, ADDRESS builtin:we )
+  FOR Observation
+  BODY
+    we:Row
+      PROP ( NAME gap, VALUE "200" )
+      PROP ( NAME ay, VALUE "center" )
+      PROP ( NAME width, VALUE "100%" )
+      PROP ( NAME height, VALUE "100%" )
+      PROP ( NAME whiteSpace, VALUE "nowrap" )
+      we:text ( PROP ( NAME variant, VALUE "footnote" ), PROP ( NAME fontWeight, VALUE "semibold" ), TEXT ( EXPR "`${it.fields.level} m · ${it.fields.clear == 'true' ? 'clear' : 'not clear'}`" ) )
+      we:text ( PROP ( NAME variant, VALUE "footnote" ), PROP ( NAME color, VALUE "text-muted" ), TEXT <it/fields/tags> )
+```
+<!-- topic: views/rows -->
+# Example of a view: rows, a form and a switch
 
 ```
 VIEW
@@ -131,26 +177,6 @@ VIEW
           PROP ( NAME gap, VALUE "300" )
           we:text ( TEXT <loan/what> )
           we:badge ( PROP ( NAME tone, EXPR "loan.back ? 'success' : 'warning'" ), TEXT ( EXPR "loan.back ? 'back' : 'out'" ) )
-```
-
-A small card for one thing. A FRAGMENT has SIZE small (a card on a level) or large (one is in the thing), and is put into a space like a VIEW. The thing is it: <it/title> is its name, <it/at> its address, <it/state> where it is in its flow, and <it/fields/…> its fields, all as text:
-
-```
-FRAGMENT
-  FORMAT 1
-  NAME "Observation, small"
-  SIZE small
-  USES ( PREFIX we, ADDRESS builtin:we )
-  FOR Observation
-  BODY
-    we:Row
-      PROP ( NAME gap, VALUE "200" )
-      PROP ( NAME ay, VALUE "center" )
-      PROP ( NAME width, VALUE "100%" )
-      PROP ( NAME height, VALUE "100%" )
-      PROP ( NAME whiteSpace, VALUE "nowrap" )
-      we:text ( PROP ( NAME variant, VALUE "footnote" ), PROP ( NAME fontWeight, VALUE "semibold" ), TEXT ( EXPR "`${it.fields.level} m · ${it.fields.clear == 'true' ? 'clear' : 'not clear'}`" ) )
-      we:text ( PROP ( NAME variant, VALUE "footnote" ), PROP ( NAME color, VALUE "text-muted" ), TEXT <it/fields/tags> )
 ```
 <!-- topic: views/words -->
 # The words of a view
@@ -201,7 +227,7 @@ Those over a list take it first: count(local.books). filter, map, find, exists a
 <!-- topic: views/class -->
 # The class View
 
-What add_model takes as shacl_json, with class_name "View". Use it as it is: the browser finds views by these addresses. A space that has a view has it already. Do not register it there again: a class is written whole, and a newer browser may have given it more properties.
+What add_model takes as shacl_json, a string with this JSON in it, with class_name "View". Use it as it is: the browser finds views by these addresses. A space that has a view has it already. Do not register it there again: a class is written whole, and a newer browser may have given it more properties.
 
 ```
 {"target_class":"coasys://browser/View","interpretation_hint":"How things of one kind are drawn in the Coasys Browser: a tree as text. Never changed: a change is a new record with the same key and the next version. A record with draft true is only a proposal, which nobody sees until a person takes it.","properties":[{"path":"coasys://browser/type","name":"type","has_value":"coasys://browser/View","min_count":1,"max_count":1},{"path":"coasys://browser/view_name","name":"name","datatype":"http://www.w3.org/2001/XMLSchema#string","interpretation_hint":"What people call this view","max_count":1,"min_count":1,"writable":true,"setter":[{"action":"setSingleTarget","source":"this","predicate":"coasys://browser/view_name","target":"value"}]},{"path":"coasys://browser/view_whatFor","name":"whatFor","datatype":"http://www.w3.org/2001/XMLSchema#string","interpretation_hint":"One sentence: what the view is for","max_count":1,"writable":true,"setter":[{"action":"setSingleTarget","source":"this","predicate":"coasys://browser/view_whatFor","target":"value"}]},{"path":"coasys://browser/view_body","name":"body","datatype":"http://www.w3.org/2001/XMLSchema#string","interpretation_hint":"The whole text of the view, when it is not a file","max_count":1,"writable":true,"setter":[{"action":"setSingleTarget","source":"this","predicate":"coasys://browser/view_body","target":"value"}]},{"path":"coasys://browser/view_file","name":"file","datatype":"http://www.w3.org/2001/XMLSchema#string","interpretation_hint":"The address of the file with the text","max_count":1,"writable":true,"setter":[{"action":"setSingleTarget","source":"this","predicate":"coasys://browser/view_file","target":"value"}]},{"path":"coasys://browser/view_key","name":"key","datatype":"http://www.w3.org/2001/XMLSchema#string","interpretation_hint":"The same for all versions of one view","max_count":1,"writable":true,"setter":[{"action":"setSingleTarget","source":"this","predicate":"coasys://browser/view_key","target":"value"}]},{"path":"coasys://browser/view_version","name":"version","datatype":"http://www.w3.org/2001/XMLSchema#decimal","interpretation_hint":"Its number among them, from 1","max_count":1,"writable":true,"setter":[{"action":"setSingleTarget","source":"this","predicate":"coasys://browser/view_version","target":"value"}]},{"path":"coasys://browser/view_draft","name":"draft","datatype":"http://www.w3.org/2001/XMLSchema#boolean","interpretation_hint":"True for a proposal","max_count":1,"writable":true,"setter":[{"action":"setSingleTarget","source":"this","predicate":"coasys://browser/view_draft","target":"value"}]},{"path":"coasys://browser/view_gone","name":"gone","datatype":"http://www.w3.org/2001/XMLSchema#boolean","interpretation_hint":"True when the view was taken away with this version","max_count":1,"writable":true,"setter":[{"action":"setSingleTarget","source":"this","predicate":"coasys://browser/view_gone","target":"value"}]},{"path":"coasys://browser/view_madeWith","name":"madeWith","datatype":"http://www.w3.org/2001/XMLSchema#string","interpretation_hint":"The model that wrote it, when one did","max_count":1,"writable":true,"setter":[{"action":"setSingleTarget","source":"this","predicate":"coasys://browser/view_madeWith","target":"value"}]}],"constructor_actions":[{"action":"addLink","source":"this","predicate":"coasys://browser/type","target":"coasys://browser/View"}],"destructor_actions":[{"action":"removeLink","source":"this","predicate":"coasys://browser/type","target":"coasys://browser/View"}]}
@@ -209,9 +235,30 @@ What add_model takes as shacl_json, with class_name "View". Use it as it is: the
 <!-- topic: components -->
 # Components of a view
 
-Look one up before you use it, by its name: get_documentation(topic="components/we:button"). Place and look, which nearly all take: get_documentation(topic="components/look"). A property is PROP ( NAME variant, VALUE "soft" ), an event ON ( EVENT change, DO ( … ) ) with what it says in <event>: <event/detail> of a small part like we:input, <event> itself of one with a big first letter like we:Select, and a child goes into a slot with SLOT start. A property that is not described is left out.
+Look one up before you use it, by its name: get_documentation(topic="components/we:button"). What each is, in a sentence, is on the page of its group: get_documentation(topic="components/show"). Place and look, which nearly all take: get_documentation(topic="components/look").
 
-With USES ( PREFIX we, ADDRESS builtin:we ):
+A property is PROP ( NAME variant, VALUE "soft" ), an event ON ( EVENT change, DO ( … ) ) with what it says in <event>: <event/detail> of a small part like we:input, <event> itself of one with a big first letter like we:Select. A child goes into a slot with SLOT start. A property that is not described is left out.
+
+With USES ( PREFIX we, ADDRESS builtin:we ), each written like we:text:
+- components/show (to show: words, pictures, sound and film): text, icon, icon-tile, animated-icon, image, avatar, badge, tag, blockquote, code, markdown, html, number, timestamp, typewriter, link, divider, shape, field, network-field, skeleton, progress-bar, alert, live-cursor, audio, video
+- components/controls (to press, to write in, to choose): button, input, textarea, number-input, checkbox, radio, switch, slider, select, date-picker, color-picker, icon-picker, file-upload, form-field, pagination
+- components/lists (lists, tables, trees, and what one can carry): menu (with menu-item, menu-group), tabs (with tab), table (with table-row, table-cell), tree (with tree-item), sortable, draggable, drop-zone, move-handle, resize-handle
+- components/boxes (what holds others): Column, Row, Grid, Card, Canvas, Deck, CollapsedContent, FlipCard, scroll-area, tooltip, docked-drawer
+- components/larger (larger ones, that do a whole job): AvatarStack, Search, Select, Combobox, DropdownMenu, Calendar, CodeEditor, AgentSteps, CountMark, SignalControl, BlockRenderer, BlockComposer, GraphView, ImageCrop
+
+With USES ( PREFIX coasys, ADDRESS builtin:coasys ):
+- coasys:TreeCanvas: The things of a place as cards, and the connections between them as trees. It keeps itself right.
+
+With USES ( PREFIX html, ADDRESS builtin:html ), plain and without a look (get_documentation(topic="components/html")): button, div, span, p, a, ul, ol, li, section, header, footer, main, h1, h2, h3, h4, img, form, label, pre, code, strong, em.
+
+Only for views that come with the browser: we:iframe, we:location-picker, we:popover, we:modal, we:drawer, we:EditableImage, we:ImageLightbox, we:AudioVisualiser, we:CaptureBar, we:CapturePad, we:ToastContainer, we:RecordForm, coasys:DnaMap, coasys:CallMedia, coasys:CallConnection.
+
+(From coasys-browser 7dadf83f8. A browser of another version can have a few parts more or less; for one it does not have it draws a sentence.)
+<!-- topic: components/show -->
+# Components: to show: words, pictures, sound and film
+
+With USES ( PREFIX we, ADDRESS builtin:we ). Each has a page: get_documentation(topic="components/we:button").
+
 - we:text: Words, in one of the sizes of the theme.
 - we:icon: A drawing from the set of Phosphor, by its name.
 - we:icon-tile: An icon on a small coloured tile.
@@ -238,6 +285,11 @@ With USES ( PREFIX we, ADDRESS builtin:we ):
 - we:live-cursor: The pointer of somebody else, with the name.
 - we:audio: A player for a sound.
 - we:video: A player for a film.
+<!-- topic: components/controls -->
+# Components: to press, to write in, to choose
+
+With USES ( PREFIX we, ADDRESS builtin:we ). Each has a page: get_documentation(topic="components/we:button").
+
 - we:button: Something to press.
 - we:input: One line to write in.
 - we:textarea: Several lines to write in.
@@ -253,6 +305,11 @@ With USES ( PREFIX we, ADDRESS builtin:we ):
 - we:file-upload: A place to drop files, or to look for them.
 - we:form-field: A name, a sentence and what is wrong, around something to fill in.
 - we:pagination: The pages of something long.
+<!-- topic: components/lists -->
+# Components: lists, tables, trees, and what one can carry
+
+With USES ( PREFIX we, ADDRESS builtin:we ). Each has a page: get_documentation(topic="components/we:button").
+
 - we:menu (with menu-item, menu-group): A list of things to do.
 - we:tabs (with tab): Several pages in one place, and which one is open.
 - we:table (with table-row, table-cell): Rows and columns.
@@ -262,6 +319,11 @@ With USES ( PREFIX we, ADDRESS builtin:we ):
 - we:drop-zone: A place where something that is carried can be put down.
 - we:move-handle: Something to take hold of, that says how far it was moved.
 - we:resize-handle: An edge to take hold of, that says how far it was pulled.
+<!-- topic: components/boxes -->
+# Components: what holds others
+
+With USES ( PREFIX we, ADDRESS builtin:we ). Each has a page: get_documentation(topic="components/we:button").
+
 - we:Column: Things one under the other.
 - we:Row: Things beside each other.
 - we:Grid: Things in columns, as many as there is room for.
@@ -273,6 +335,11 @@ With USES ( PREFIX we, ADDRESS builtin:we ):
 - we:scroll-area: A box one can scroll in.
 - we:tooltip: A word that comes when the pointer rests on something.
 - we:docked-drawer: A sheet at the edge of its own box, over it or beside it.
+<!-- topic: components/larger -->
+# Components: larger ones, that do a whole job
+
+With USES ( PREFIX we, ADDRESS builtin:we ). Each has a page: get_documentation(topic="components/we:button").
+
 - we:AvatarStack: Several faces, one half behind the other.
 - we:Search: One line to look for something.
 - we:Select: One of a list that opens, with its name in front.
@@ -287,15 +354,6 @@ With USES ( PREFIX we, ADDRESS builtin:we ):
 - we:BlockComposer: The editor of WE: text, lists, pictures and more, block by block.
 - we:GraphView: Points and the lines between them. Here it draws those it is given (`static`), and the canvas of a template.
 - we:ImageCrop: A picture to cut, turn and flip.
-
-With USES ( PREFIX coasys, ADDRESS builtin:coasys ):
-- coasys:TreeCanvas: The things of a place as cards, and the connections between them as trees. It keeps itself right.
-
-With USES ( PREFIX html, ADDRESS builtin:html ), plain and without a look (get_documentation(topic="components/html")): button, div, span, p, a, ul, ol, li, section, header, footer, main, h1, h2, h3, h4, img, form, label, pre, code, strong, em.
-
-Only for views that come with the browser: we:iframe, we:location-picker, we:popover, we:modal, we:drawer, we:EditableImage, we:ImageLightbox, we:AudioVisualiser, we:CaptureBar, we:CapturePad, we:ToastContainer, we:RecordForm, coasys:DnaMap, coasys:CallMedia, coasys:CallConnection.
-
-(From coasys-browser 259cc4671. A browser of another version can have a few parts more or less; for one it does not have it draws a sentence.)
 <!-- topic: components/look -->
 # Place and look
 
@@ -1443,7 +1501,7 @@ Properties:
 
 It takes the properties for place and look too: get_documentation(topic="components/look").
 
-Events: click, selectedchange. Slots: children.
+Events: click, selectedchange.
 
 Example:
 ```
