@@ -159,6 +159,9 @@ thiserror = "2.0.12"
 # The SPARQL algebra oxigraph parses with, for rewriting a query: from the
 # workspace's oxigraph fork, so its terms are oxigraph's own `oxrdf` types.
 spargebra = { workspace = true, features = ["sparql-12"] }
+# Already in the lockfile as a transitive dependency: 128-bit scope and member
+# hashes of the scope index.
+blake3 = "1.8"
 ts-rs = { version = "12.0.1", features = ["serde-compat", "no-serde-warnings", "serde-json-impl", "chrono-impl", "url-impl"] }
 tower-service = "0.3"
 
@@ -277,8 +280,10 @@ portpicker = "0.1.1"
 # and my JsErrorClass impl on AnyhowWrapperError was against the wrong copy,
 # leaving the op2-generated code seeing an unimplemented trait.
 deno_error = "0.7"
-# The workspace's coasys/oxigraph fork.
-oxigraph = { workspace = true, features = ["rocksdb", "rdf-12"] }
+# The workspace's coasys/oxigraph fork. Its `aux-kv` feature is the auxiliary key-value space that holds the scope index
+# (`perspectives/scope_index/`). Stores opened with `aux-kv` cannot be opened
+# by an oxigraph without the feature.
+oxigraph = { workspace = true, features = ["rocksdb", "rdf-12", "aux-kv"] }
 # The evaluator's dataset trait: the overlay of a perspective's shared store and a caller's
 # private store (`perspectives/sparql_store/overlay.rs`) implements it.
 spareval = { workspace = true, features = ["sparql-12"] }
@@ -287,7 +292,7 @@ spareval = { workspace = true, features = ["sparql-12"] }
 # sockets, threads, RocksDB or native TLS.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { version = "1.25.0", features = ["sync", "macros", "rt", "time", "io-util"] }
-oxigraph = { workspace = true, features = ["rdf-12", "js"] }
+oxigraph = { workspace = true, features = ["rdf-12", "js", "aux-kv"] }
 spareval = { workspace = true, features = ["sparql-12"] }
 reqwest = { version = "0.11.20", features = ["json", "multipart"] }
 uuid = { version = "1.3.0", features = ["v4", "js"] }

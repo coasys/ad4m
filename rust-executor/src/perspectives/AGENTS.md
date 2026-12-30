@@ -11,10 +11,11 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 | `mod.rs` | Global registry `PERSPECTIVES` (uuid → `PerspectiveInstance`), `add/update/remove_perspective`, `get_perspective(uuid)`, `all_perspectives()`, link-language signal routing (`handle_*_from_link_language`), telepresence publish, import/export |
 | `perspective_instance.rs` (7.6k) | **The** instance: link CRUD + batches, neighbourhood sync/commit loops, SDNA/SHACL registration, subject create/update/read, `execute_commands`, query subscriptions, notifications, telepresence signals, Prolog facade, auto-processor tick. One `impl`; being split into `perspective_instance/` |
 | `sparql_store.rs` | Per-perspective oxigraph store. Links stored as reified triples. `add_link/remove_link`, `query_links`, `query_arbitrary` (read-only SPARQL from clients), custom SPARQL fns (`expression_data`, `strip_html`), named-graph → reifier migration |
-| `sparql_store/` | `facts.rs`: the typed terms of the facts on a link's reifier (author IRI, `xsd:dateTime`, `xsd:boolean`, `wireTimestamp`). The store holds links and nothing derived from them. `private.rs`: `PrivateStores`, one store per agent for its `Local` links under `{perspective}/private/{agent-key}/sparql_store` (opened on the agent's first Local write); `overlay.rs`: the dataset a read runs on, shared plus the viewer's private store. `SparqlStore::view_for(did)` is a caller's handle, `shared_only()` the background readers' and the link language's. `write_link`, `apply_diff` and the file import route by status: Shared to the shared store, Local to the private store of the agent that stores it (`local_owner`: the handle's viewer, whoever signed the link; with no viewer the signer if it is an agent of this executor, else the main agent); a removal or update acts in the shared store and that private store. A reader made for a caller goes through `PerspectiveInstance::for_caller`; an instance without a viewer reads the shared store only. No query reaches `ad4m://graph/unadmitted` by name: only a `with_unadmitted` handle reads those links, as part of the default graph |
+| `sparql_store/` | `facts.rs`: the typed terms of the facts on a link's reifier (author IRI, `xsd:dateTime`, `xsd:boolean`, `wireTimestamp`). The store holds links and their scope index entries, no derived graph. `private.rs`: `PrivateStores`, one store per agent for its `Local` links under `{perspective}/private/{agent-key}/sparql_store` (opened on the agent's first Local write); `overlay.rs`: the dataset a read runs on, shared plus the viewer's private store. `SparqlStore::view_for(did)` is a caller's handle, `shared_only()` the background readers' and the link language's. `write_link`, `apply_diff` and the file import route by status: Shared to the shared store, Local to the private store of the agent that stores it (`local_owner`: the handle's viewer, whoever signed the link; with no viewer the signer if it is an agent of this executor, else the main agent); a removal or update acts in the shared store and that private store. A reader made for a caller goes through `PerspectiveInstance::for_caller`; an instance without a viewer reads the shared store only. No query reaches `ad4m://graph/unadmitted` by name: only a `with_unadmitted` handle reads those links, as part of the default graph |
 | `types/prefixes.rs` | (in `src/types/`) The prefix table. Write entry points expand link terms before they sign; every SPARQL parser and evaluator declares the prefixes. Use `prefixes::sparql_parser()`, not `SparqlParser::new()` |
 | `write_log.rs` | The store's log of recent writes by generation: the links each one only added, or `Other` (`SparqlStore::additions_since`) |
-| `model_query/` | Typed queries over SHACL shapes: `shape.rs` loads `ModelShape` from SHACL triples → `sparql_builder.rs` → `SparqlStore` → `hydration.rs` → `filtering.rs` → `getters.rs`/`relations.rs`/`projection.rs`. Entry: `execute_model_query` (`query.rs`). `mod.rs` has the pipeline diagram. A query reads the dataset that `SparqlStore::for_query` builds from its `linkStatus`: the default graph normally holds admitted links only (a link that is not `valid` lives in `ad4m://graph/unadmitted`), and a `local` property reads `GRAPH <ad4m://graph/local>`. No pattern tests `proofValid` or the status. Class membership is the structural rule of `subject_classes_of.rs` (`membership_triples`) as triple patterns (`class_member` in `sparql_builder.rs`); the id phase of a page orders and pages in SPARQL |
+| `model_query/` | Typed queries over SHACL shapes: `shape.rs` loads `ModelShape` from SHACL triples → `sparql_builder.rs` → `SparqlStore` → `hydration.rs` → `filtering.rs` → `getters.rs`/`relations.rs`/`projection.rs`. Entry: `execute_model_query` (`query.rs`). `mod.rs` has the pipeline diagram. A query reads the dataset that `SparqlStore::for_query` builds from its `linkStatus`: the default graph normally holds admitted links only (a link that is not `valid` lives in `ad4m://graph/unadmitted`), and a `local` property reads `GRAPH <ad4m://graph/local>`. No pattern tests `proofValid` or the status. Class membership is the structural rule of `subject_classes_of.rs` (`membership_triples`) as triple patterns (`class_member` in `sparql_builder.rs`). `index_path.rs` gives the id phase from `scope_index/` when the query is one the index answers exactly (its module docs list the conditions); otherwise the id phase orders and pages in SPARQL. `index_path_tests.rs` checks the two paths agree on random queries |
+| `scope_index/` | Ordered member lists per class and per `(parent, relation)` in the store's auxiliary key space (coasys/oxigraph#1), written in the same transaction as the quads (`SparqlStore::commit_indexed`). `mod.rs`: keys (`E`/`M`/`C`/`F`/`B`/`V`), `ScopeReader`, readiness. `writer.rs`: `RuleTable::apply`. `build.rs`: the resumable first build (a batch holds the writer lock for at most 512 members or 50 ms, then waits 5 ms without it; one build per store at a time, the others queued). `compact.rs`: head-removal tracking. `import.rs`: the entries after a bulk import. A class is indexed when `PerspectiveShapeResolver::get_shape` answers a shape with a flag that `index_path::index_serves` accepts (its membership rule, `membership_triples`, is the flag alone; a member whose flag time is not a whole millisecond sends the class to SPARQL) — the call also restarts a build that failed, on a cache hit too; other shapes always use SPARQL and get no index. Native only: on wasm32 `ScopeIndex::open` returns the index off (no threads to build or compact with) |
 | `shacl_parser.rs` | Writer side: a class's links (`shape_links`; `parse_shacl_to_links` from JSON), which links on a class node are its own (`is_own_link`), links → shape (`shape_from_links`), `canonical_json`; flow JSON ↔ links (`parse_flow_to_links`, `parse_flow_from_links`). Types `SHACLShape`, `SHACLFlow`, `AD4MAction` |
 | `perspective_instance/shapes.rs` | Class registration: `register_shapes` (all-unchanged fast path over the cached registry link sets, otherwise a diff under `sdna_change_mutex`) and `shapes` / `class_names` over the cached registry |
 | `instances/` | Validated instance writes (create, update, remove, collection items) against a class's SHACL shape: the shared core of the MCP `instance_*` tools and the `perspective.mutate` RPC method. See `instances/AGENTS.md` |
@@ -47,7 +48,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   and the later steps do not run. A peer's diff goes through `ingest::persist_remote_diff`
   instead, which writes link by link and publishes only the links it wrote.
 - `SparqlStore::reload` clears and rewrites
-  the links in one transaction under the writer lock
+  the links and the scope index entries in one transaction under the writer lock
   (the receipts stay): a read in one SPARQL
   query or one store call never sees the store empty or half written, and a failed reload leaves
   the old contents. A read of several store calls (`for_each_matched_link`: a triple scan, then a
@@ -295,7 +296,8 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   store stays at 266. A 65536 limit leaves a pool of 32768, about eight stores at the 4106
   ceiling. An unreadable limit, a non-unix target and wasm32 grant no extra. The grant is
   a field of the store handle, after the RocksDB `Store`, so Drop closes the database and
-  then returns the extra. An open that never produces a store returns its claim
+  then returns the extra. A scope-index build or compaction holds that handle and keeps the
+  grant until it drops the store. An open that never produces a store returns its claim
   before it sleeps and tries again. A same-path re-open that claims while the old store is
   still closing sees a pool that still counts it and may get less than its derived value;
   the store keeps that allowance until its next open or import. Oxigraph's default (the process fd limit
@@ -330,14 +332,38 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   no step: RocksDB's recovery flushes the old log at open and drops it. Tests:
   `the_write_ahead_log_stays_bounded_over_link_writes`,
   `reopening_a_store_with_a_large_write_ahead_log_shrinks_it` (`sparql_store.rs`).
-- **Import.** `import_links_file` loads the file's links and writes nothing derived from them:
-  the store holds links only, so the next read sees them. The import fetches no key log, so an
+- **Import.** `import_links_file` loads the file's links; the scope index is the only thing
+  derived from them (see **Scope index writes**). The import fetches no key log, so an
   unanchored shared link of a signer the key map has not asked about is stored `cantCheck` and
   makes no member until the `CantCheck` re-check judges it valid. The file's `Local` links go
   through one bulk loader per private store (`private::PrivateLoads`), never a transaction per
   link; they commit after the shared load, and the re-check does not read them, so they are
   judged as a write judges them. The store's format is `AD4M_FORMAT` `4`: an older store is
   refused at open.
+- **Scope index writes.** Every store write path ends in `SparqlStore::commit_indexed`, under
+  the writer lock, so the index commits with the quads. `E`/`M`/`F` keys are put only when absent
+  and removed only with `aux_single_delete`; `C`/`B`/`V` keys only with `aux_delete` (a single
+  delete over a key put twice leaves the older value). Membership is a flag link with
+  `proofValid true`; a member's key is its earliest valid flag time. Read a class only when
+  `scope_index_readiness` is `Ready`. A verdict re-check that changes `proofValid`
+  (`SparqlStore::rejudge_link`) writes through `commit_indexed`, so membership follows it.
+  `SparqlStore::clear` empties the default graph, never the receipts graph, then the index.
+  The one write that skips `commit_indexed` is the file import (`import_links_file`, the bulk
+  loader): it sends every class back to building (`ScopeIndex::begin_rebuild`) before its
+  ingest, so no query reads the index over links it misses, and after the loader's commit it
+  writes the entries itself (`scope_index/import.rs`) and marks ready again the classes that were
+  ready. The import workers name the candidate members of each ready class (flag-link subjects;
+  objects of node links that are members already); a candidate with no flag record gets its
+  entries from the committed store in bounded transactions (same rules as `reconcile_member`:
+  `earliest_flag_time`, `pick_key`, `member_scopes`), one that has a record goes through
+  `reconcile_member`. A class that was building, one registered after, and a failed or
+  interrupted index step stay `Building` and use the background build (`import_tests.rs`,
+  `an_import_into_a_ready_class_ends_with_the_incremental_index`); `import_links_file` resumes
+  the unfinished builds. An unanchored shared link that waits for a key log makes no member until
+  its `CantCheck` re-check judges it valid
+  (`an_imported_link_that_waits_for_a_key_log_is_indexed_by_its_recheck`). The layout carries its
+  own version key in the auxiliary space. A store this executor opened has the auxiliary column
+  family: an executor without it cannot open the store.
 
 ## Do / don't
 
