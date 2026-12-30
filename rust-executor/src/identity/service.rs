@@ -741,6 +741,8 @@ impl IdentityService {
                 });
             }
         };
+        // The events can change the store's answer to a pass request (a vouching note, a key).
+        super::membrane::forget_refusal(&did).await;
         // From here on the store holds the events: no failure below is a refusal.
         self.take_into_cache(agent, &scid, &head, &events)
             .await

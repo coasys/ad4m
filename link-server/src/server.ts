@@ -6,6 +6,7 @@ import websocketPlugin from "@fastify/websocket";
 import { AuthManager, ChallengeStore } from "./auth.js";
 import { LinkServerDB } from "./db.js";
 import { LogTail, teeDestination } from "./log-tail.js";
+import { loadMembrane } from "./membrane.js";
 import { buildOperatorApp, type OperatorOptions } from "./operator.js";
 import { SlidingWindowLimiter } from "./rate-limit.js";
 import { registerRoutes, type RouteContext } from "./routes.js";
@@ -86,6 +87,8 @@ export interface BuiltServer {
  * `close()` to tear everything down (used heavily by tests).
  */
 export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
+  // Before the database opens: a missing package must stop the start with nothing half-built.
+  if ((opts.membraneStoreKeys ?? []).length > 0) await loadMembrane();
   const dbPath = opts.dataDir === ":memory:" ? ":memory:" : path.join(opts.dataDir, "data.sqlite");
   const db = new LinkServerDB(dbPath);
 

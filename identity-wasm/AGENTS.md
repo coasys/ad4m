@@ -23,7 +23,7 @@ record, the rotation and the key log file against a real store and the client li
 `ad4m-identity-client/tests/site_record.rs` and `tests/site_record/rotation.rs`.
 
 `verifyMembrane` (`wasm.rs`) is the one export that is not for the site: the Worker of
-`bootstrap-store-gateway` and `relay-login` import it to check `X-Coasys-Membrane` (they hold no key). `turnCredential` (`wasm.rs`) is the other one: `relay-login` mints the TURN login with it. `smoke.mjs`
+`bootstrap-store-gateway`, `relay-login` and the link server (`link-server/src/membrane.ts`, from `pkg/` by relative path; its image builds `pkg/` in a stage) import it to check `X-Coasys-Membrane` (they hold no key). `turnCredential` (`wasm.rs`) is the other one: `relay-login` mints the TURN login with it. `smoke.mjs`
 runs it over `ad4m-identity-core/vectors/membrane.json`.
 
 ## Rules

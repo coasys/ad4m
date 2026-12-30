@@ -32,7 +32,10 @@
 //! away stops no write that needs no pass. An agent that still holds a pass that has not ended
 //! uses it when the store is away; only a refusal drops it. The wait for a pass is at most
 //! [`PASS_TIMEOUT`], and a store that did not answer is not asked again for
-//! [`UNREACHABLE_FOR_S`].
+//! [`UNREACHABLE_FOR_S`]. A refusal is kept for the key it was given for, for [`REFUSED_FOR_S`]:
+//! every write in that time answers `Bare` with its reason, without a request to the store.
+//! [`forget_refusal`] drops it when this executor appends events to the identity's log (a
+//! vouching note), so a person who was just vouched does not wait.
 //!
 //! One exception: a write to the gateway carries `Authorization: Bearer` with the gateway's
 //! operator token, in place of a membrane, when [`GATEWAY_TOKEN_ENV`] is set
@@ -65,7 +68,13 @@ const PASS_TIMEOUT: Duration = Duration::from_secs(3);
 /// seconds, so not every write waits for it.
 const UNREACHABLE_FOR_S: u64 = 30;
 
-/// The reason of a write that does not go out because the identity store gave no pass and no
+/// After the store refused a key a pass, the store is not asked again for this key for this many
+/// seconds, and every write answers with the refusal's reason. Short: a person who was just
+/// vouched must not wait long ([`forget_refusal`] ends the wait at once for a note this executor
+/// attaches).
+const REFUSED_FOR_S: u64 = 60;
+
+/// The reason of a write that goes out bare because the identity store gave no pass and no
 /// refusal (it did not answer, or answered with something other than a pass or a `403`).
 pub const STORE_UNREACHABLE: &str = "store-unreachable";
 
@@ -96,10 +105,19 @@ struct Held {
     sig: String,
 }
 
-/// What one signing agent holds: its pass, and until when the store is taken as unreachable.
+/// A refusal of the store, kept for the key it was given for.
+struct Refused {
+    reason: String,
+    key: ad4m_identity_core::Multikey,
+    until: u64,
+}
+
+/// What one signing agent holds: its pass, the refusal of the store that is still kept, and
+/// until when the store is taken as unreachable.
 #[derive(Default)]
 struct Holding {
     held: Option<Held>,
+    refused: Option<Refused>,
     unreachable_until: u64,
 }
 
@@ -110,6 +128,16 @@ type Slot = Arc<tokio::sync::Mutex<Holding>>;
 fn slots() -> &'static Mutex<HashMap<String, Slot>> {
     static SLOTS: OnceLock<Mutex<HashMap<String, Slot>>> = OnceLock::new();
     SLOTS.get_or_init(Default::default)
+}
+
+/// Drops the refusal that is kept for the identity `did`, so the next write asks the store for a
+/// pass. Called when this executor appends events to the log of `did` (a vouching note, a new
+/// device key), which can change the store's answer.
+pub async fn forget_refusal(did: &str) {
+    let slot = slots().lock().unwrap().get(did).cloned();
+    if let Some(slot) = slot {
+        slot.lock().await.refused = None;
+    }
 }
 
 /// The authority (`host` or `host:port`) of `url`, as a service takes it for `aud`.
@@ -249,6 +277,14 @@ async fn sign(
             .held
             .take()
             .filter(|held| held.pass.key == position.key && held.pass.exp > now + REQUEST_TTL_S);
+        holding.refused = holding.refused.take().filter(|refused| refused.until > now);
+        if let Some(refused) = holding
+            .refused
+            .as_ref()
+            .filter(|refused| refused.key == position.key)
+        {
+            return Ok(Membrane::Bare(refused.reason.clone()));
+        }
         let renew = holding
             .held
             .as_ref()
@@ -258,6 +294,11 @@ async fn sign(
                 Ok(Fetched::Pass(pass)) => holding.held = Some(pass),
                 Ok(Fetched::Refused(reason)) => {
                     holding.held = None;
+                    holding.refused = Some(Refused {
+                        reason: reason.clone(),
+                        key: position.key.clone(),
+                        until: now + REFUSED_FOR_S,
+                    });
                     return Ok(Membrane::Bare(reason));
                 }
                 Err(why) => {
@@ -572,12 +613,97 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(refused, Membrane::Bare("denied".into()));
+        // The refusal ends: the dropped pass does not come back while the store is away.
+        let position = world
+            .service
+            .device_position(&world.agent)
+            .await
+            .unwrap()
+            .unwrap();
+        forget_refusal(&position.did).await;
         let (down, _) = mock_store("500 Internal Server Error", "oops".into()).await;
         use_store(&mut world, down);
         let after = sign(&world.service, &world.agent, "POST", &url, b"{}")
             .await
             .unwrap();
         assert_eq!(after, Membrane::Bare(STORE_UNREACHABLE.into()));
+    }
+
+    /// The slot of the identity at `position`.
+    fn slot_of(position: &DevicePosition) -> Slot {
+        slots().lock().unwrap()[&position.did].clone()
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_kept_so_that_the_next_writes_do_not_ask_the_store() {
+        let mut world = Bound::new(87).await;
+        let (store, seen) = mock_store(
+            "403 Forbidden",
+            r#"{"error":"not-vouched","detail":"no note"}"#.into(),
+        )
+        .await;
+        use_store(&mut world, store);
+        let url = url::Url::parse("http://g.example/").unwrap();
+        for _ in 0..2 {
+            let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
+                .await
+                .unwrap();
+            assert_eq!(answer, Membrane::Bare("not-vouched".into()));
+        }
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "one pass request for two writes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_refusal_and_an_ended_one_are_asked_again() {
+        let mut world = Bound::new(88).await;
+        let (store, seen) = mock_store(
+            "403 Forbidden",
+            r#"{"error":"not-vouched","detail":"no note"}"#.into(),
+        )
+        .await;
+        use_store(&mut world, store);
+        let url = url::Url::parse("http://g.example/").unwrap();
+        let position = world
+            .service
+            .device_position(&world.agent)
+            .await
+            .unwrap()
+            .unwrap();
+        let write = || sign(&world.service, &world.agent, "POST", &url, b"{}");
+        write().await.unwrap();
+        write().await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        forget_refusal(&position.did).await;
+        assert_eq!(write().await.unwrap(), Membrane::Bare("not-vouched".into()));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "asked again after the forget"
+        );
+
+        let slot = slot_of(&position);
+        slot.lock().await.refused.as_mut().unwrap().until = now() - 1;
+        write().await.unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "asked again after REFUSED_FOR_S"
+        );
+
+        // A refusal given for another key does not stand for this one.
+        let other = "z6MkAnotherKey".to_string();
+        slot.lock().await.refused.as_mut().unwrap().key = other;
+        write().await.unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            4,
+            "asked again for a changed key"
+        );
     }
 
     #[tokio::test]
