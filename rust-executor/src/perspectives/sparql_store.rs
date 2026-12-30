@@ -4970,7 +4970,7 @@ impl SparqlStore {
         }
         // Classify before the inserts: `added_delta` treats a reifier this
         // transaction just wrote as already stored.
-        let delta = if !removals.is_empty() {
+        let delta = if !removed.is_empty() {
             WriteDelta::Other
         } else {
             added_delta(&tx, &to_write)?
