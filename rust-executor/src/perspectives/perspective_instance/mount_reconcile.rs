@@ -4,6 +4,7 @@
 //! deactivating every language nothing in force names. `restore_mounts` is
 //! the startup pass; `mount_resync_loop` the periodic one.
 use super::*;
+use crate::perspectives::perspective_instance::shapes::RegisterWrite;
 use crate::perspectives::perspective_instance::sign_link_batch;
 use crate::perspectives::perspective_instance::LinksChanged;
 use crate::types::LinkStatus;
@@ -533,10 +534,12 @@ impl PerspectiveInstance {
                 .register_shapes_holding_sdna_lock(
                     parsed.clone(),
                     LinkMutations::default(),
-                    vec![signed.clone()],
-                    &dropped,
+                    RegisterWrite {
+                        presigned: vec![signed.clone()],
+                        drop_classes: &dropped,
+                        expected: std::slice::from_ref(&expected_log),
+                    },
                     context,
-                    std::slice::from_ref(&expected_log),
                 )
                 .await
             {

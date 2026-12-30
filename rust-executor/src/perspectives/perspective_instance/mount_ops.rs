@@ -2,6 +2,7 @@
 //! `unmount*` — and the first mirror write (`write_first_snapshot`).
 //! Native-only: the web executor has no language runtime.
 use super::*;
+use crate::perspectives::perspective_instance::shapes::RegisterWrite;
 
 impl PerspectiveInstance {
     /// `perspective.mount` for `caller`: refused unless `caller` is the perspective's single
@@ -440,10 +441,12 @@ impl PerspectiveInstance {
         self.register_shapes_holding_sdna_lock(
             Vec::new(),
             extra,
-            Vec::new(),
-            &classes,
+            RegisterWrite {
+                presigned: Vec::new(),
+                drop_classes: &classes,
+                expected: &[],
+            },
             caller,
-            &[],
         )
         .await?;
         drop(sdna_changing);

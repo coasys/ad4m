@@ -59,6 +59,19 @@ pub struct ShapeSummary {
     pub hash: String,
 }
 
+/// The parts of a `register_shapes` write beyond the shapes themselves:
+/// `presigned`, already signed expressions committed among the additions —
+/// a mount signs its entry itself so the log rule judges its real
+/// timestamp and hash before the diff commits it; `drop_classes`, the
+/// classes whose stored own links the same diff removes; and `expected`,
+/// the reads the commit must still find (`persist_link_diff_if` checks
+/// them under `persist_lock`).
+pub(crate) struct RegisterWrite<'a> {
+    pub(crate) presigned: Vec<LinkExpression>,
+    pub(crate) drop_classes: &'a [String],
+    pub(crate) expected: &'a [ExpectedLinks],
+}
+
 /// The identity of a stored triple: the target as the store reads it back,
 /// so `literal:string:a b` and `literal:string:a%20b` are one triple.
 pub(super) type Triple = (String, String, String);
@@ -311,9 +324,10 @@ impl PerspectiveInstance {
     }
 
     /// [`Self::register_shapes`], with `extra` mutations and the removal of
-    /// the own shape links of the classes in `drop_classes` committed in the
-    /// same diff (one `link_mutations` call, one link-language commit). A
-    /// mount writes its shapes and its entry this way (mount design §2.4).
+    /// the own shape links of the classes in `write.drop_classes` committed
+    /// in the same diff (one `link_mutations` call, one link-language
+    /// commit). A mount writes its shapes and its entry this way (mount
+    /// design §2.4).
     pub(crate) async fn register_shapes_with(
         &mut self,
         shapes: Vec<SHACLShape>,
@@ -321,49 +335,47 @@ impl PerspectiveInstance {
         drop_classes: &[String],
         context: &AgentContext,
     ) -> Result<RegisterResult, AnyError> {
-        self.register_shapes_inner(shapes, extra, Vec::new(), drop_classes, context, false, &[])
-            .await
+        self.register_shapes_inner(
+            shapes,
+            extra,
+            RegisterWrite {
+                presigned: Vec::new(),
+                drop_classes,
+                expected: &[],
+            },
+            context,
+            false,
+        )
+        .await
     }
 
     /// [`Self::register_shapes_with`] for a caller that already holds
     /// `sdna_change_mutex` (a mount checks its classes and writes them under
-    /// one hold, so no other registration lands in between). `presigned`
-    /// are already signed additions committed in the same diff — a mount
-    /// signs its entry itself so the log rule can judge its real timestamp
-    /// and hash before the diff commits it. `expected`, when given, is
-    /// checked under `persist_lock` (`persist_link_diff_if`): the diff
-    /// commits only while the expected links still stand.
+    /// one hold, so no other registration lands in between).
     pub(crate) async fn register_shapes_holding_sdna_lock(
         &mut self,
         shapes: Vec<SHACLShape>,
         extra: LinkMutations,
-        presigned: Vec<LinkExpression>,
-        drop_classes: &[String],
+        write: RegisterWrite<'_>,
         context: &AgentContext,
-        expected: &[ExpectedLinks],
     ) -> Result<RegisterResult, AnyError> {
-        self.register_shapes_inner(
-            shapes,
-            extra,
-            presigned,
-            drop_classes,
-            context,
-            true,
-            expected,
-        )
-        .await
+        self.register_shapes_inner(shapes, extra, write, context, true)
+            .await
     }
 
     async fn register_shapes_inner(
         &mut self,
         shapes: Vec<SHACLShape>,
         extra: LinkMutations,
-        presigned: Vec<LinkExpression>,
-        drop_classes: &[String],
+        write: RegisterWrite<'_>,
         context: &AgentContext,
         sdna_held: bool,
-        expected: &[ExpectedLinks],
     ) -> Result<RegisterResult, AnyError> {
+        let RegisterWrite {
+            presigned,
+            drop_classes,
+            expected,
+        } = write;
         let has_extra = !extra.additions.is_empty()
             || !extra.removals.is_empty()
             || !presigned.is_empty()
