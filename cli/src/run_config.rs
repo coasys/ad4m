@@ -279,7 +279,7 @@ pub struct RunArgs {
     )]
     pub custody_channel: Option<bool>,
     /// Write the executor's log to rotated files in this folder (`executor-0.log` is the
-    /// newest; the five newest files of at most 50 MiB each stay). Default: stdout.
+    /// newest; a file rotates at 50 MiB and the five newest stay). Default: stdout.
     #[arg(long, env = "AD4M_LOG_DIR", value_parser = non_empty(StringValueParser::new()))]
     pub log_dir: Option<String>,
     /// An origin clients reach this executor at (`public_origins`), e.g.

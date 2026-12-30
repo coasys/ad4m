@@ -1,5 +1,6 @@
-//! The executor's own log files (`--log-dir`): each file is capped in size, the
-//! newest files stay, and the newest lines are read back for `runtime.logTail`.
+//! The executor's own log files (`--log-dir`): a file rotates once it reaches a
+//! size, the newest files stay, and the newest lines are read back for
+//! `runtime.logTail`.
 //! A run whose file fills goes on in a new one — the index is the file's age,
 //! not the run's, so the parts of a run and whole runs age out alike:
 //!
@@ -9,6 +10,10 @@
 //! ...
 //! <log_dir>/executor-4.log   the oldest file kept
 //! ```
+//!
+//! These names and `executor-new.log` (the next file while a rotation runs)
+//! belong to the executor: a file under one of them is replaced or removed,
+//! whoever wrote it. Files with other names in the folder are left alone.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -17,9 +22,10 @@ use std::sync::OnceLock;
 
 /// The files that stay: the one being written and the four before it.
 pub const KEPT_FILES: usize = 5;
-/// A file stops growing here; the lines past it open a new file. A loop that
-/// logs without end cannot fill the disk: the folder stays within
-/// [`KEPT_FILES`] × this.
+/// The size at which a file rotates: the next line that does not fit opens a
+/// new file, so the folder holds about [`KEPT_FILES`] × this. It is a target,
+/// not a cap: while a rotation fails the file grows past it, and a single line
+/// longer than this goes whole into one file.
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// The most lines `runtime.logTail` returns.
 pub const MAX_TAIL_LINES: usize = 2000;
@@ -30,6 +36,15 @@ const MAX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 /// The next file while a rotation runs; `executor-0.log` once it is done.
 const NEW_FILE: &str = "executor-new.log";
 
+/// Held while files move one index up, and while [`tail`] opens its files: a
+/// rotation between two of its opens would move the file it just read to the
+/// next index, and its lines would come back twice.
+static MOVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn moving() -> std::sync::MutexGuard<'static, ()> {
+    MOVING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The file `index` files ago (0: the one being written).
 pub fn log_file(dir: &Path, index: usize) -> PathBuf {
     dir.join(format!("executor-{index}.log"))
@@ -38,6 +53,12 @@ pub fn log_file(dir: &Path, index: usize) -> PathBuf {
 /// Moves each kept file one index up and drops the oldest, so `executor-0.log`
 /// is free for a new file — at a run's start and each time the file fills.
 pub fn rotate(dir: &Path, keep: usize) -> io::Result<()> {
+    let _moving = moving();
+    shift(dir, keep)
+}
+
+/// [`rotate`], with [`MOVING`] held by the caller.
+fn shift(dir: &Path, keep: usize) -> io::Result<()> {
     if keep == 0 {
         return Ok(());
     }
@@ -117,13 +138,15 @@ impl LogFile {
     fn rotate(&mut self) -> io::Result<()> {
         let new = self.dir.join(NEW_FILE);
         let file = options().open(&new)?;
-        let moved = rotate(&self.dir, self.keep).and_then(|()| {
+        let moving = moving();
+        let moved = shift(&self.dir, self.keep).and_then(|()| {
             let first = log_file(&self.dir, 0);
             std::fs::rename(&new, &first).inspect_err(|_| {
                 // Give the file being written its place back.
                 let _ = std::fs::rename(log_file(&self.dir, 1), &first);
             })
         });
+        drop(moving);
         if let Err(e) = moved {
             let _ = std::fs::remove_file(&new);
             return Err(e);
@@ -180,19 +203,28 @@ pub fn tail(dir: &Path, lines: usize) -> io::Result<Vec<String>> {
     if lines == 0 {
         return Ok(Vec::new());
     }
+    // All files are opened while none moves; an open file reads the same lines
+    // after a rotation renames it, so the reads need no lock.
+    let files = {
+        let _moving = moving();
+        let mut files = Vec::new();
+        for index in 0..KEPT_FILES {
+            // A missing file is skipped: fewer files than kept.
+            match File::open(log_file(dir, index)) {
+                Ok(file) => files.push(file),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        files
+    };
     // Newest file first: the budget fills towards the older ones.
     let mut remaining = MAX_TAIL_BYTES;
     let mut chunks: Vec<Vec<u8>> = Vec::new();
-    for index in 0..KEPT_FILES {
+    for mut file in files {
         if remaining == 0 {
             break;
         }
-        // A missing file is skipped: a gap between rotations, or fewer files.
-        let mut file = match File::open(log_file(dir, index)) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
         let size = file.metadata()?.len();
         let start = size.saturating_sub(remaining);
         // From the byte before the window, so a first line that starts at the
@@ -338,9 +370,9 @@ mod tests {
         );
     }
 
-    /// A file the executor did not write is never rotated or removed.
+    /// A file under a name the executor does not use is never rotated or removed.
     #[test]
-    fn files_the_executor_did_not_write_stay() {
+    fn files_under_other_names_stay() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes.txt"), "mine\n").unwrap();
         std::fs::write(log_file(dir.path(), 9), "stray\n").unwrap();

@@ -199,11 +199,12 @@ pub(crate) struct ConnStats {
 /// the log's kept files.
 const RPC_ERROR_LINES_PER_MINUTE: u32 = 60;
 
-/// How many `rpc.error` lines all connections together write in a minute: about 170 MB a day
-/// at 400 bytes a line, so many failing clients need more than a day to push the warnings
-/// and operator actions out of the kept files ([`KEPT_FILES`](crate::log_files::KEPT_FILES) ×
-/// [`MAX_FILE_BYTES`](crate::log_files::MAX_FILE_BYTES)). No limit under test: the tests of
-/// one process share it.
+/// How many `rpc.error` lines all connections together write in a minute (432,000 a day). At
+/// that rate many failing clients push the warnings and operator actions out of the kept files
+/// ([`KEPT_FILES`](crate::log_files::KEPT_FILES) ×
+/// [`MAX_FILE_BYTES`](crate::log_files::MAX_FILE_BYTES), 250 MiB) in about a day and a half at
+/// 400 bytes a line, and in about 7 hours at the 2 KiB a line can reach
+/// (`an_rpc_error_line_is_bounded`). No limit under test: the tests of one process share it.
 const RPC_ERROR_LINES_PER_MINUTE_ALL: u32 = if cfg!(test) { u32::MAX } else { 300 };
 
 /// The `rpc.error` lines of all connections in the current minute.
@@ -231,6 +232,27 @@ fn error_budget(
     own.written += 1;
     all.written += 1;
     Some(std::mem::take(&mut own.suppressed))
+}
+
+/// The fields of a failed call's `rpc.error` line at `now`, if it is written: `shown` (whether
+/// the log filter writes a line of that text; its `/regex` reads the message) first, then
+/// [`error_budget`], whose count of suppressed lines goes into the fields. A line the filter
+/// hides spends no budget.
+fn rpc_error_line(
+    mut fields: Vec<(&'static str, String)>,
+    own: &std::sync::Mutex<ErrorLines>,
+    all: (&std::sync::Mutex<ErrorLines>, u32),
+    shown: impl FnOnce(&str) -> bool,
+    now: Instant,
+) -> Option<Vec<(&'static str, String)>> {
+    // Checked without `suppressed`: the budget sets it, and a filter that matches only on it
+    // is not a real case.
+    let shown = shown(&crate::call_diag::line("rpc.error", &fields));
+    let suppressed = error_budget(own, all, shown, now)?;
+    if suppressed > 0 {
+        fields.push(("suppressed", suppressed.to_string()));
+    }
+    Some(fields)
 }
 
 /// `rpc.error` lines, of one connection or of all: when the current minute started, the lines
@@ -1075,21 +1097,7 @@ impl Connection {
             let response = response.to_string();
             let done = Instant::now();
             let total = done.saturating_duration_since(received);
-            let line = rpc_event(total, response.len(), &outcome).and_then(|(level, event, reason)| {
-                let suppressed = if event == "rpc.error" {
-                    let shown = crate::call_diag::enabled(level, module_path!());
-                    error_budget(
-                        &stats.errors,
-                        (&ALL_ERROR_LINES, RPC_ERROR_LINES_PER_MINUTE_ALL),
-                        shown,
-                        done,
-                    )?
-                } else {
-                    0
-                };
-                Some((level, event, reason, suppressed))
-            });
-            if let Some((level, event, reason, suppressed)) = line {
+            if let Some((level, event, reason)) = rpc_event(total, response.len(), &outcome) {
                 let (queued_ms, handler_ms, total_ms) =
                     rpc_timing(received, handler_started.get().copied(), done);
                 let mut fields = vec![
@@ -1103,9 +1111,6 @@ impl Connection {
                     ("total_ms", total_ms.to_string()), ("response_bytes", response.len().to_string()),
                     ("outcome", outcome),
                 ];
-                if suppressed > 0 {
-                    fields.push(("suppressed", suppressed.to_string()));
-                }
                 // A model call's shape and class names can run to kilobytes: only `rpc.slow`
                 // carries them. Every field of `rpc.error` is bounded (the longest, `origin`, at
                 // 512 bytes), so a budget of lines bounds its bytes too.
@@ -1119,7 +1124,20 @@ impl Connection {
                     fields.push(("sparql_ms", crate::call_diag::phase_ms(&phases, "sparql").to_string()));
                     fields.push(("sparql_n", sparql_n.to_string()));
                 }
-                crate::call_diag::emit(level, module_path!(), event, &fields);
+                let fields = if event == "rpc.error" {
+                    rpc_error_line(
+                        fields,
+                        &stats.errors,
+                        (&ALL_ERROR_LINES, RPC_ERROR_LINES_PER_MINUTE_ALL),
+                        |line| crate::call_diag::shown(level, module_path!(), line),
+                        done,
+                    )
+                } else {
+                    Some(fields)
+                };
+                if let Some(fields) = fields {
+                    crate::call_diag::emit(level, module_path!(), event, &fields);
+                }
             }
             let _ = tx.send(response);
         });
@@ -1241,6 +1259,40 @@ mod size_trigger_tests {
         let next = start + Duration::from_secs(60);
         assert_eq!(line(false, next), None);
         assert_eq!(line(true, next), Some(1));
+    }
+
+    /// `RUST_LOG=info/method=test.keep`: the failed `test.noise` calls write no line, so they
+    /// spend no budget, and a failed `test.keep` call after them is still written.
+    #[test]
+    fn a_line_the_message_filter_hides_spends_no_budget() {
+        let filter = crate::log_filter::FilterState::for_test("info/method=test.keep");
+        let shown = |line: &str| {
+            filter.message_enabled(log::Level::Info, "rust_executor::api::ws_rpc", line)
+        };
+        let fields = |method: &str| -> Vec<(&'static str, String)> {
+            vec![
+                ("method", method.to_string()),
+                ("outcome", "error:500".to_string()),
+            ]
+        };
+        let (own, all) = Default::default();
+        let now = Instant::now();
+        // One line a minute over all connections: one noise line written would leave none.
+        for _ in 0..=RPC_ERROR_LINES_PER_MINUTE {
+            assert_eq!(
+                rpc_error_line(fields("test.noise"), &own, (&all, 1), shown, now),
+                None
+            );
+        }
+        assert_eq!(
+            rpc_error_line(fields("test.keep"), &own, (&all, 1), shown, now),
+            Some(fields("test.keep"))
+        );
+        // The next one is past the budget: the budget still counts the lines written.
+        assert_eq!(
+            rpc_error_line(fields("test.keep"), &own, (&all, 1), shown, now),
+            None
+        );
     }
 
     /// Every field `rpc.error` holds at its bound, in the characters that escaping makes

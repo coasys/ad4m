@@ -44,11 +44,14 @@ pub fn line(event: &str, fields: &[(&str, String)]) -> String {
     line
 }
 
-/// Whether the log filter writes a line at `level` under `target`, so a caller can keep a
-/// budget of lines for the ones that are written. Under test, every line is: `capture` keeps
-/// them all.
-pub fn enabled(level: log::Level, target: &str) -> bool {
-    cfg!(test) || log::log_enabled!(target: target, level)
+/// Whether the logger writes `line` at `level` under `target`, so a caller can keep a budget
+/// of lines for the ones that are written: the check the logger makes, the startup filter's
+/// `/regex` on the line included ([`crate::log_filter::FilterState::message_enabled`]). Under
+/// test, every line is: `capture` keeps them all.
+pub fn shown(level: log::Level, target: &str, line: &str) -> bool {
+    cfg!(test)
+        || (level <= log::max_level()
+            && crate::log_filter::state().message_enabled(level, target, line))
 }
 
 /// Log `event` with `fields` at `level` under `target` (the caller's module).
