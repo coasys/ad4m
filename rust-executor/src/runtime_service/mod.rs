@@ -49,7 +49,8 @@ pub struct BootstrapSeed {
     #[serde(rename = "bootstrapStoreGateway")]
     pub bootstrap_store_gateway: String,
     /// The base URL (no path) of the universe's identity services: `{url}/api/vouch` checks the
-    /// email address a new identity needs.
+    /// email address when the identity store requires a vouching token (`VOUCH_REQUIRED`); a store
+    /// without it admits a new identity by a proof of work.
     #[serde(
         rename = "identityServices",
         default,
@@ -835,8 +836,8 @@ mod tests {
         assert!(!info.unyt_trusted_signers.is_empty());
     }
 
-    /// Each deployed universe's seed names its own identity services (the email check a new
-    /// identity needs), the local universe the loopback ones, and `runtime.info` reports the seed's.
+    /// Each deployed universe's seed names its own identity services (the email check, when a
+    /// store requires a vouching token), the local universe the loopback ones, and `runtime.info` reports the seed's.
     #[test]
     fn the_seed_names_the_identity_services_and_the_descriptor_reports_them() {
         let services = |universe| {

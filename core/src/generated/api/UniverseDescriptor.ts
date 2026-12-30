@@ -41,7 +41,8 @@ linkServer: string,
 bootstrapStoreGateway: string, 
 /**
  * The base URL (no path) of the universe's identity services, when it has them: the email
- * check a new identity needs (the page `{identityServices}/email`).
+ * check (the page `{identityServices}/email`), which runs only when the identity store requires
+ * a vouching token; otherwise a new identity is admitted by a proof of work.
  */
 identityServices?: string | null, 
 /**
