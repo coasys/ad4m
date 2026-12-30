@@ -22,18 +22,28 @@ mod agent;
 use agent::{Device, Person, TEST_STORE_SECRET, UNOPENABLE_SEALED};
 
 const NOW: u64 = 1_800_000_000;
+/// The proof-of-work cost of these stores: low, so a test solves it at once.
+const POW_BITS: u8 = 8;
 
 fn open_store(dir: &tempfile::TempDir) -> Arc<Store> {
     Store::new(
         Db::open(dir.path().join("store.sqlite")).unwrap(),
         StoreKey::from_secret(TEST_STORE_SECRET),
         Arc::new(|| NOW),
-        Settings::default(),
+        Settings {
+            pow_bits: POW_BITS,
+            ..Settings::default()
+        },
     )
 }
 
 fn append(store: &Store, scid: &str, event: &Event) -> Result<(), ApiError> {
-    let body = serde_json::to_vec(&json!({ "events": [event] })).unwrap();
+    let mut body = json!({ "events": [event] });
+    if event.seq == 0 {
+        let proof = ad4m_identity_core::pow::solve(scid, POW_BITS);
+        body["pow"] = json!({ "nonce": proof.nonce, "bits": POW_BITS });
+    }
+    let body = serde_json::to_vec(&body).unwrap();
     let request: AppendRequest = serde_json::from_slice(&body).unwrap();
     store.append_without_token(scid, &request, &body).map(drop)
 }

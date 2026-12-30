@@ -51,6 +51,10 @@
 //!   approve(master, events: object[], claimView: object, typedCode: string, nowSeconds: number): object;
 //! }
 //! signRevoke(master, events: object[], keyIds: string[]): object;   // the `revoke` event
+//! powSolveRange(scid: string, bits: number, start: number, tries: number): string | undefined;
+//!   // `crate::pow::solve_range`: the base58 nonce of the first of the nonces start ..
+//!   // start + tries that meets `bits`, else undefined; start and tries are non-negative safe
+//!   // integers. A new log with no vouching token carries the proof (`AppendRequest.pow`).
 //! ```
 //!
 //! The linked browser's side (`crate::device`; none of it signs, the signature comes back in):
@@ -916,4 +920,31 @@ pub fn statement_bytes(statement: JsValue) -> Result<Vec<u8>, JsValue> {
 #[wasm_bindgen(js_name = signedStatement)]
 pub fn signed_statement(statement: JsValue, sig: &str) -> Result<JsValue, JsValue> {
     to_js(&device::signed_statement(&value_of(&statement)?, sig).map_err(device_failed)?)
+}
+
+/// A JS number that is a non-negative safe integer, as a `u64`; `None` for any other number.
+fn safe_count(n: f64) -> Option<u64> {
+    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+    (n.is_finite() && n >= 0.0 && n <= MAX_SAFE && n.fract() == 0.0).then_some(n as u64)
+}
+
+/// The base58 nonce of the first nonce in `[start, start + tries)` that gives `scid` a proof of
+/// `bits` leading zero bits (`crate::pow::solve_range`), else `undefined`. A page calls it in
+/// rounds so the tab stays alive, and sends `{ nonce, bits }` as `AppendRequest.pow`. Throws
+/// `malformed` for a `start` or `tries` that is not a non-negative safe integer.
+#[wasm_bindgen(js_name = powSolveRange)]
+pub fn pow_solve_range(
+    scid: &str,
+    bits: u32,
+    start: f64,
+    tries: f64,
+) -> Result<Option<String>, JsValue> {
+    let (Some(start), Some(tries)) = (safe_count(start), safe_count(tries)) else {
+        return Err(malformed("start and tries are non-negative safe integers"));
+    };
+    // No hash has more than 256 leading zero bits.
+    let Ok(bits) = u8::try_from(bits) else {
+        return Ok(None);
+    };
+    Ok(crate::pow::solve_range(scid, bits, u128::from(start), tries).map(|p| p.nonce))
 }

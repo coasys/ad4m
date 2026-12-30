@@ -2450,6 +2450,13 @@ pub(crate) mod tests {
         async fn append(&self, _: &str, _: &AppendRequest) -> Result<SignedHead, IdentityError> {
             unimplemented_call("append")
         }
+        async fn pow_params(&self) -> Result<ad4m_ldk::identity::PowParams, IdentityError> {
+            Ok(ad4m_ldk::identity::PowParams {
+                bits: 8,
+                previous_bits: 8,
+                changed_at: 0,
+            })
+        }
         async fn put_agent(
             &self,
             record: &AgentRecord,

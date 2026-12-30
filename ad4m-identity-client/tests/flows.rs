@@ -668,12 +668,19 @@ impl TestExecutor {
                     });
                 }
                 self.publishes.set(self.publishes.get() + 1);
+                // This store runs no vouching service, so the token is not passed on and a new
+                // log carries a proof instead.
+                let mut append = json!({ "events": p["events"] });
+                if events.iter().any(|e| e.seq == 0) {
+                    let proof = ad4m_identity_core::pow::solve(&scid, 8);
+                    append["pow"] = json!({ "nonce": proof.nonce, "bits": 8 });
+                }
                 let (code, body) = self
                     .store
                     .send(
                         "POST",
                         &format!("/v1/logs/{scid}/events"),
-                        Some(&json!({ "events": p["events"] })),
+                        Some(&append),
                         None,
                     )
                     .await;

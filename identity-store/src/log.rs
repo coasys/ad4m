@@ -71,7 +71,7 @@ fn events_of(body: &[u8]) -> Result<Vec<Event>, ApiError> {
 /// admission policy, of `docs-src/identity/did-scid-coasys-1.md`).
 #[derive(Clone, Copy)]
 pub enum Admission<'a> {
-    /// No vouching token: a proof of work, which `Settings::vouch_required` refuses.
+    /// No vouching token: a proof of work is required, and `Settings::vouch_required` refuses it.
     Open,
     /// A vouching token not yet redeemed: every check of the append runs, nothing is committed.
     VouchCheck,
@@ -81,9 +81,10 @@ pub enum Admission<'a> {
 
 /// How a new log with no vouching token is admitted. When the store requires a token
 /// (`Settings::vouch_required`) it is refused (`403 vouch-required`), a proof of work or none.
-/// Otherwise a proof that is sent must meet `pow_bits`, and none is needed: there is no brake yet
-/// (no bucket per address, no store-wide ceiling). It runs once event #0 has replayed and before
-/// the rest of the append replays.
+/// Otherwise a proof of work is required (`403 pow-required` without one) and it must meet
+/// `pow_bits` (`403 pow` otherwise). This is the brake on new logs; there is no bucket per
+/// address and no store-wide ceiling. It runs once event #0 has replayed and before the rest of
+/// the append replays.
 pub fn admit_new_log(
     scid: &str,
     proof: Option<&ad4m_ldk::identity::Pow>,
@@ -96,17 +97,21 @@ pub fn admit_new_log(
             "this store admits a new log only with a vouching token (an email check)",
         ));
     }
-    if let Some(proof) = proof {
-        let proof = pow::Pow {
-            nonce: proof.nonce.clone(),
-            bits: proof.bits,
-        };
-        if !pow::check(scid, &proof, bits) {
-            return Err(ApiError::forbidden(
-                "pow",
-                "the proof of work does not meet the store's bits",
-            ));
-        }
+    let Some(proof) = proof else {
+        return Err(ApiError::forbidden(
+            "pow-required",
+            "a new log without a vouching token needs a proof of work (GET /v1/pow)",
+        ));
+    };
+    let proof = pow::Pow {
+        nonce: proof.nonce.clone(),
+        bits: proof.bits,
+    };
+    if !pow::check(scid, &proof, bits) {
+        return Err(ApiError::forbidden(
+            "pow",
+            "the proof of work does not meet the store's bits",
+        ));
     }
     Ok(())
 }

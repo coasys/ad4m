@@ -16,6 +16,10 @@ pub const NONCE_LEN: usize = 16;
 /// decoding.
 const NONCE_TEXT_MAX: usize = 22;
 
+/// The most bits a client solves for a store's `GET /v1/pow` answer (16 times the cost of the
+/// store default, 22 bits). A store that asks for more is refused: the solver would not end.
+pub const MAX_SOLVE_BITS: u8 = 26;
+
 /// A proof of work, as `AppendRequest.pow` carries it. `nonce` is base58btc (no multibase
 /// prefix) of 16 bytes; `bits` is the cost the solver aimed at. The checker states its own
 /// `bits` and does not trust this one.

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use ad4m_identity_core::build::cosign;
 use ad4m_identity_core::link::{self, OfferString};
+use ad4m_identity_core::pow;
 use ad4m_identity_core::{did_of, Event, Op};
 use serde_json::Value;
 
@@ -713,10 +714,21 @@ impl IdentityService {
         let (events, scid, did) = self
             .checked_before_append(agent, params)
             .map_err(PublishFailure::refused)?;
+        // A new log with no vouching token carries a proof of work (the store ignores one for
+        // a log it holds, so only event #0 pays).
+        let pow = if params.vouch_token.is_none() && events.iter().any(|e| e.seq == 0) {
+            Some(
+                self.proof_of_work(&scid)
+                    .await
+                    .map_err(PublishFailure::refused)?,
+            )
+        } else {
+            None
+        };
         let request = ad4m_ldk::identity::AppendRequest {
             events: params.events.clone(),
             vouch: params.vouch_token.clone(),
-            pow: None,
+            pow,
         };
         let head = match self.backend.append(&did, &request).await {
             Ok(head) => head,
@@ -778,6 +790,30 @@ impl IdentityService {
             main_incept_check(record.as_ref(), &did).map_err(first_link_error)?;
         }
         Ok((events, scid, did))
+    }
+
+    /// A proof of work for the new log `scid` at the bits the store publishes. It solves on a
+    /// blocking thread, so no runtime thread waits for it. A store that asks for more than
+    /// [`pow::MAX_SOLVE_BITS`] is refused: the solver would not end.
+    async fn proof_of_work(&self, scid: &str) -> Result<ad4m_ldk::identity::Pow, WsRpcError> {
+        let bits = self.backend.pow_params().await.map_err(backend_error)?.bits;
+        if bits > pow::MAX_SOLVE_BITS {
+            return Err(error(
+                502,
+                format!(
+                    "the store asks for a proof of {bits} bits, more than the {} this executor solves",
+                    pow::MAX_SOLVE_BITS
+                ),
+            ));
+        }
+        let scid = scid.to_string();
+        let found = crate::rt::spawn_blocking(move || pow::solve(&scid, bits))
+            .await
+            .map_err(|e| error(500, format!("the proof of work did not finish: {e}")))?;
+        Ok(ad4m_ldk::identity::Pow {
+            nonce: found.nonce,
+            bits: found.bits,
+        })
     }
 
     /// Takes the events the store accepted into the cache, and records the identity for `agent`
@@ -1793,6 +1829,8 @@ mod tests {
         appends: std::sync::atomic::AtomicUsize,
         /// The `vouch` of every append request, in order.
         vouches: std::sync::Mutex<Vec<Option<String>>>,
+        /// The `pow` of every append request, in order.
+        pows: std::sync::Mutex<Vec<Option<ad4m_ldk::identity::Pow>>>,
         /// Answers every append `409` with the head of the log it holds, appending nothing.
         conflict: bool,
         /// Claims taken (each counts, whether or not its answer arrives).
@@ -1816,6 +1854,7 @@ mod tests {
                 inner: crate::identity::cache::tests::FakeStore::new(events),
                 appends: std::sync::atomic::AtomicUsize::new(0),
                 vouches: std::sync::Mutex::new(Vec::new()),
+                pows: std::sync::Mutex::new(Vec::new()),
                 conflict,
                 claims: std::sync::atomic::AtomicUsize::new(0),
                 claim_error: std::sync::Mutex::new(None),
@@ -1874,6 +1913,9 @@ mod tests {
         ) -> Result<Option<ad4m_ldk::identity::KeyIndexEntry>, IdentityError> {
             self.inner.key_owner(multikey, wait_s).await
         }
+        async fn pow_params(&self) -> Result<ad4m_ldk::identity::PowParams, IdentityError> {
+            self.inner.pow_params().await
+        }
         async fn append(
             &self,
             _did: &str,
@@ -1882,6 +1924,7 @@ mod tests {
             self.appends
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.vouches.lock().unwrap().push(req.vouch.clone());
+            self.pows.lock().unwrap().push(req.pow.clone());
             let fault = self.append_fault.lock().unwrap().take();
             if let Some((error, false)) = fault {
                 return Err(error);
@@ -2155,6 +2198,49 @@ mod tests {
             0,
             "the store was not asked"
         );
+    }
+
+    /// `identity.publish` of event #0 with no vouching token sends the proof of work the store's
+    /// bits ask for; with a token it sends none. The store here refuses nothing, so the result
+    /// of each publish does not matter: the append request is what the test reads.
+    #[tokio::test]
+    async fn publish_of_event_zero_sends_a_proof_of_work_unless_it_has_a_token() {
+        let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let main = AgentContext::main_agent();
+        let backend = Arc::new(RecordingStore::new(vec![], false));
+        let service = service_on(backend.clone());
+        Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
+        let cosigned = service
+            .cosign_incept(&main, &incept_listing(&main, 55), false)
+            .await
+            .unwrap();
+        let scid = Event::from_json(&cosigned).unwrap().scid;
+        for token in [None, Some("token-1".to_string())] {
+            let _ = service
+                .publish(
+                    &main,
+                    &PublishParams {
+                        events: vec![cosigned.clone()],
+                        vouch_token: token,
+                    },
+                )
+                .await;
+        }
+        let pows = backend.pows.lock().unwrap().clone();
+        assert_eq!(pows.len(), 2, "{pows:?}");
+        let sent = pows[0].clone().expect("no token: a proof of work");
+        assert_eq!(sent.bits, 8);
+        assert!(ad4m_identity_core::pow::check(
+            &scid,
+            &ad4m_identity_core::pow::Pow {
+                nonce: sent.nonce,
+                bits: sent.bits,
+            },
+            8
+        ));
+        assert_eq!(pows[1], None, "a vouching token and no proof");
     }
 
     /// A `409` replay whose store head lies past the submitted events (the log moved on since)

@@ -1887,10 +1887,18 @@ fn the_phone_makes_an_identity_from_new_words() {
         phone.master.prompts(),
         vec!["Confirm it's you to keep the master key on this phone".to_string()]
     );
-    // The incept went out with no proof, and only the incept.
+    // The incept went out with a proof of work at the store's bits (no vouching token), and
+    // only the incept.
     let appends = phone.http.appends.lock().unwrap().clone();
     assert_eq!(appends.len(), 1, "{appends:?}");
-    assert!(appends[0]["pow"].is_null(), "{appends:?}");
+    assert!(appends[0]["vouch"].is_null(), "{appends:?}");
+    assert_eq!(appends[0]["pow"]["bits"], 8, "{appends:?}");
+    let proof = ad4m_identity_core::pow::Pow {
+        nonce: appends[0]["pow"]["nonce"].as_str().unwrap().to_string(),
+        bits: 8,
+    };
+    let scid = appends[0]["events"][0]["scid"].as_str().unwrap();
+    assert!(ad4m_identity_core::pow::check(scid, &proof, 8));
     assert_eq!(appends[0]["events"][0]["seq"], 0);
 
     let member = phone

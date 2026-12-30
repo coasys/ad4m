@@ -229,11 +229,13 @@ publish with "the agent language does not serve identity-append". ad4m's identit
 
 ## The email check
 
-`create` checks an email address before it makes the identity, when the executor's universe sets
-`identityServices` (`runtime.info`). The check runs on that host's page, `<identityServices>/email`
-(the site and its API are one host, so no second setting). The check follows the confirmed words,
-because the DID is known from them and the executor's device key, and the vouching token is bound
-to the DID. Custody never sees the address or the code.
+`create` asks for no email check and no captcha: event #0 goes to the store with no token, and the
+executor (`identity.publish`) solves the store's proof of work for it. Only a store that requires a
+vouching token (`VOUCH_REQUIRED`) answers `vouch-required`, and then `create` runs the email check,
+when the executor's universe sets `identityServices` (`runtime.info`). The check runs on that host's
+page, `<identityServices>/email` (the site and its API are one host, so no second setting). It
+follows the confirmed words, because the DID is known from them and the executor's device key, and
+the vouching token is bound to the DID. Custody never sees the address or the code.
 
 `src/email_page.rs` binds `127.0.0.1:0` (a port of 1024 or more), makes a 32-character `state` of
 `A-Za-z0-9_-`, and opens `<site>/email?did=…&state=…&return=http://127.0.0.1:<port>/email` in the
@@ -250,9 +252,9 @@ opens the same page again; the window's Cancel ends the step. A cancel on the pa
 the check again with a new listener and state. When the store refuses event #0's token (`403
 forbidden: "vouch"`: spent or expired) or wants one (`400 invalid: vouch-required`;
 `needs_vouch` in `ad4m-identity-steps`, neither is refused for good) during a new identity's
-create, the check starts again for the same DID, with a `note`. The one-use token goes with event #0 as `identity.publish`'s
+create, the check starts for the same DID (with a `note` only after a token was sent and refused). The one-use token goes with event #0 as `identity.publish`'s
 `vouchToken`; the incept kept by a failed publish is published again with the new token
-(`CreateFlow` `finish`). A universe without `identityServices` (a custom seed) asks for no email. A kept
+(`CreateFlow` `finish`). A universe without `identityServices` (a custom seed) asks for no email, whatever the store answers. A kept
 incept that is published again (see below) goes without a token until the store answers
 `vouch-required` or `vouch`: `create` then runs the same check for the pending DID and publishes
 the incept with the new token. The vouching service answers the same note for the same address

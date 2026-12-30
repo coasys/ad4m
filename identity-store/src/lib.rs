@@ -11,9 +11,9 @@
 //! the events' own signatures again. Of inbox messages and records it keeps only ciphertext.
 //!
 //! A new log is admitted by a vouching token the store redeems at the identity services
-//! (`vouch.rs`, table `notes`) or, where no token is required, by a proof of work. The store has
-//! no brake buckets or sign-up pairing yet: see [`log::admit_new_log`] for where the brake
-//! attaches.
+//! (`vouch.rs`, table `notes`) or, with no token, by a proof of work (`403 pow-required` without
+//! one). The proof is the brake on new logs; the store has no brake buckets or sign-up pairing
+//! yet: see [`log::admit_new_log`] for where a further brake attaches.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -58,8 +58,8 @@ pub fn system_clock() -> Clock {
 /// What an operator configures.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// `POW_BITS`: the proof-of-work cost published at `GET /v1/pow` (default 22). Without a
-    /// brake a new log needs no proof; a proof that is sent must meet it.
+    /// `POW_BITS`: the proof-of-work cost published at `GET /v1/pow` (default 22). A new log
+    /// with no vouching token needs a proof that meets it (`403 pow-required`, `403 pow`).
     pub pow_bits: u8,
     /// `FEED_TOKEN`: the mirror token of `GET /v1/feed`. None: the feed answers `401` to all.
     pub feed_token: Option<String>,
@@ -100,7 +100,7 @@ pub struct Settings {
     /// and reads as `vouched`. Empty: the store takes the key the service answers at `GET /key`.
     pub vouch_keys: Vec<String>,
     /// `VOUCH_REQUIRED`: a new log needs a vouching token (`403 vouch-required` without one; a
-    /// proof of work does not replace it). Off: a proof of work (or none, with no brake) admits.
+    /// proof of work does not replace it). Off: a proof of work admits.
     pub vouch_required: bool,
 }
 

@@ -457,8 +457,8 @@ pub enum Screen {
     PendingRefused { did: String, message: String },
     /// The step stopped. Nothing was published unless the message says so.
     Failed { message: String },
-    /// The email check before a new identity runs on the identity services' page, in the system
-    /// browser. `urlOpened`: the browser was asked to open it (when not, the window says so, and
+    /// The email check runs on the identity services' page, in the system browser, when the
+    /// store requires a vouching token for a new identity. `urlOpened`: the browser was asked to open it (when not, the window says so, and
     /// [`StepInput::OpenEmailPage`] asks again). `note`: why the check starts again. The window
     /// sends [`StepInput::WaitEmailCheck`] and draws the screen until it is answered; Cancel
     /// ends the step. `discard`: the check is of an identity already made here and kept (the
@@ -2215,18 +2215,13 @@ async fn create_on<R: ExecutorRpc>(
         }
     }
 
-    // The universe's identity services check an email address before a new identity, on their
-    // page: the token the page gives is bound to the DID the words make, and goes to the store
-    // with event #0.
+    // A new identity asks for no email check: event #0 goes out with a proof of work. Only a
+    // store that requires a vouching token (`vouch-required`) sends the person to the identity
+    // services' page, below; the token it gives is bound to the DID the words make.
     let did = match flow.new_did(&status) {
         Ok(did) => did,
         Err(e) => return answer(reply, Ok(failed(&e))),
     };
-    match vouch_token(executor, &did, None, false, vault, address, rx, reply).await {
-        EmailCheck::Token(token) => flow.vouched_by(token.as_str()),
-        EmailCheck::NotAsked => {}
-        EmailCheck::Ended | EmailCheck::Discard => return,
-    }
 
     // A new identity's item goes where a new item goes. The macOS keychain asks when the item is
     // written. A sealed item: the passphrase comes first.
@@ -2244,27 +2239,22 @@ async fn create_on<R: ExecutorRpc>(
     // The create flow names the vault beside master #0 (`Vault::vault_id`) once the identity has
     // its scid; nothing is known of it here.
     let this = this_computer(None, true, None);
-    // A token the store refuses (it ran out its 30 minutes, or was spent) starts the check again
-    // for the same DID; the incept kept here is published with the new token.
+    // A store that wants a token (`vouch-required`), or refuses the one sent (it ran out its 30
+    // minutes, or was spent), starts the check for the same DID; the incept kept here is
+    // published with the new token.
+    let mut sent_token = false;
     let finished = loop {
         let finished = flow
             .finish(executor, &unlocking, this.clone(), &CLOCK, &RANDOM)
             .await;
         match &finished {
             Err(e) if ad4m_identity_steps::needs_vouch(e) => {
-                match vouch_token(
-                    executor,
-                    &did,
-                    Some(TOKEN_REFUSED),
-                    false,
-                    vault,
-                    address,
-                    rx,
-                    reply,
-                )
-                .await
-                {
-                    EmailCheck::Token(token) => flow.vouched_by(token.as_str()),
+                let note = sent_token.then_some(TOKEN_REFUSED);
+                match vouch_token(executor, &did, note, false, vault, address, rx, reply).await {
+                    EmailCheck::Token(token) => {
+                        sent_token = true;
+                        flow.vouched_by(token.as_str())
+                    }
                     EmailCheck::NotAsked => break finished,
                     EmailCheck::Ended | EmailCheck::Discard => return,
                 }
@@ -7985,6 +7975,8 @@ mod tests {
             "runtime.info",
             json!({ "universe": { "name": "development", "identityServices": "https://dev.coasys.id" } }),
         );
+        // A store that requires a vouching token: only then does a create ask for the email.
+        executor.rpc().vouch_required.set(true);
         executor
     }
 
@@ -8045,8 +8037,10 @@ mod tests {
         assert!(query["return"].starts_with("http://127.0.0.1:"));
         assert!(query["return"].ends_with("/email"));
         let published = executor.rpc().called("identity.publish");
-        assert_eq!(published.len(), 1);
-        assert_eq!(published[0]["vouchToken"], json!("tok-1"));
+        // The first send has no token (the store answers `vouch-required`), the second has it.
+        assert_eq!(published.len(), 2);
+        assert!(published[0].get("vouchToken").is_none());
+        assert_eq!(published[1]["vouchToken"], json!("tok-1"));
     }
 
     /// The store refuses the token (expired): the check starts again for the same DID, with a new
@@ -8104,7 +8098,7 @@ mod tests {
             .iter()
             .map(|p| p["vouchToken"].clone())
             .collect();
-        assert_eq!(tokens, vec![json!("old"), json!("new")]);
+        assert_eq!(tokens, vec![json!(null), json!("old"), json!("new")]);
     }
 
     /// `error=cancelled` from the page ends the step with nothing made, and closes the listener.
@@ -8126,7 +8120,13 @@ mod tests {
             matches!(&screens[1], Screen::Failed { message } if message.contains("cancelled")),
             "{screens:?}"
         );
-        assert!(executor.rpc().called("identity.publish").is_empty());
+        // Only the first send, with no token, went out; nothing was published.
+        assert!(executor
+            .rpc()
+            .called("identity.publish")
+            .iter()
+            .all(|p| p.get("vouchToken").is_none()));
+        assert!(executor.rpc().events.borrow().is_empty());
         let (_, port) = crate::email_page::tests::parts(&crate::email_page::tests::opens()[0]);
         assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
@@ -8158,7 +8158,13 @@ mod tests {
         assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .is_err());
-        assert!(executor.rpc().called("identity.publish").is_empty());
+        // Only the first send, with no token, went out; nothing was published.
+        assert!(executor
+            .rpc()
+            .called("identity.publish")
+            .iter()
+            .all(|p| p.get("vouchToken").is_none()));
+        assert!(executor.rpc().events.borrow().is_empty());
     }
 
     /// A page not answered in time says so and offers the check again, with a new listener.
@@ -8195,7 +8201,28 @@ mod tests {
         assert_eq!(opens.len(), 2);
         assert_ne!(opens[0], opens[1]);
         let published = executor.rpc().called("identity.publish");
-        assert_eq!(published[0]["vouchToken"], json!("tok-2"));
+        assert_eq!(published.last().unwrap()["vouchToken"], json!("tok-2"));
+    }
+
+    /// A universe whose store does not require a token asks for no email, even with identity
+    /// services: the browser is not opened and event #0 goes out with no token.
+    #[tokio::test]
+    async fn a_create_with_identity_services_asks_for_no_email_when_the_store_needs_none() {
+        let executor = executor_with_email_page();
+        executor.rpc().vouch_required.set(false);
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            vec![confirm_words(&window, first).await]
+        })
+        .await;
+        assert!(
+            matches!(&screens[0], Screen::IdentityReady { .. }),
+            "{screens:?}"
+        );
+        assert!(crate::email_page::tests::opens().is_empty());
+        let published = executor.rpc().called("identity.publish");
+        assert_eq!(published.len(), 1);
+        assert!(published[0].get("vouchToken").is_none());
     }
 
     /// A universe with no identity services asks for no email, and publishes with no token.

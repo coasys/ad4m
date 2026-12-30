@@ -1,8 +1,8 @@
 # Admission
 
-The identity store admits a new log (event #0) in one of two ways. With a **vouch token**, it redeems the token at the identity services and keeps the signed **vouch note** beside the log. With a **proof of work**, it checks the nonce against the SCID. A store with `VOUCH_REQUIRED` admits only by token.
+The identity store admits a new log (event #0) in one of two ways. With a **proof of work**, it checks the nonce against the SCID: a new identity asks for no email check and no captcha, and the client solves the proof. With a **vouch token**, it redeems the token at the identity services and keeps the signed **vouch note** beside the log. A store with `VOUCH_REQUIRED` admits only by token.
 
-**Why:** One identity per email address limits fake identities, and the store never sees the address: the identity services check it and sign a note. The store keeps the note, so any reader can check it under the service key. A proof of work needs no service, so a store without identity services can still admit a log.
+**Why:** The proof of work is the brake on new logs and needs no service, so a store without identity services can still admit a log. A store that wants one identity per email address requires a token: the store never sees the address, the identity services check it and sign a note. The store keeps the note, so any reader can check it under the service key.
 
 **Parent:** [Person identity](README.md)
 
@@ -10,7 +10,7 @@ The identity store admits a new log (event #0) in one of two ways. With a **vouc
 
 The **identity services** are an external Worker. Its page `/email?did=…&state=…&return=…` takes the address, a captcha and the mailed code, and sends a one-use token for that DID (valid 30 minutes) to `return`, a loopback address of the custody service. `GET /api/vouch/key` answers the key that signs notes. One address vouches one identity.
 
-1. The custody service opens the services' email page in the system browser for the new DID and takes the token on its loopback ([Master key](master-key/README.md)); during a new create, a token the store refuses starts the check again for the same DID. For an identity kept unpublished, a later create runs one check, which offers to discard it; if the store refuses that token too, the step ends unfinished and the next create resumes it (the same confirmation as for one the store refused for good). `CreateFlow::vouched_by` keeps the token. `finish` sends it with event #0 as `identity.publish`'s `vouchToken`; the executor puts it in `AppendRequest.vouch`. The executor never sends `AppendRequest.pow`.
+1. A create sends event #0 with no token, and the executor solves the proof (`GET /v1/pow` for the bits, on a blocking thread) and puts it in `AppendRequest.pow`; a store that asks for more than `pow::MAX_SOLVE_BITS` is refused. Only a store that answers `vouch-required` sends the person to the email check: the custody service opens the services' email page in the system browser for the DID and takes the token on its loopback ([Master key](master-key/README.md)), and a token the store refuses starts the check again for the same DID. For an identity kept unpublished, a later create that meets `vouch-required` runs one check, which offers to discard it; if the store refuses that token too, the step ends unfinished and the next create resumes it (the same confirmation as for one the store refused for good). `CreateFlow::vouched_by` keeps the token. `finish` sends it with event #0 as `identity.publish`'s `vouchToken`; the executor puts it in `AppendRequest.vouch` and sends no proof. The identity site solves the same proof in the browser (`powSolveRange` of `@coasys/identity-wasm`).
 2. `Store::append` runs every check of the append first (`Admission::VouchCheck`, nothing committed). A refused append spends no token.
 3. `Store::redeem` posts `{token, did}` to `{IDENTITY_SERVICES}/api/vouch/redeem` with `Authorization: Bearer {VOUCH_CREDENTIAL}`. The note must verify (`note_vouches`) under `VOUCH_KEYS`, or else under the key fetched from `/api/vouch/key`. If a fetched key fails, the store fetches it once more before it refuses the note.
 4. `append_admitted` commits the log and the note together (`Admission::Vouched`, `admitted_by = 'vouch'`). The `notes` table holds at most one note per log.
@@ -22,7 +22,8 @@ The **identity services** are an external Worker. Its page `/email?did=…&state
 | No `IDENTITY_SERVICES`, service down, `5xx`, `401`, or a note that does not verify | `503 {error:"vouch-unavailable"}` |
 | No token and `VOUCH_REQUIRED` | `403 vouch-required` |
 | No token, no `VOUCH_REQUIRED`, a `pow` that fails `POW_BITS` | `403 pow` |
-| No token, no `VOUCH_REQUIRED`, no `pow` | admitted |
+| No token, no `VOUCH_REQUIRED`, no `pow` | `403 pow-required` |
+| No token, no `VOUCH_REQUIRED`, a `pow` that meets `POW_BITS` | admitted |
 | Token and `pow` together | `400 vouch-and-pow` |
 | Token or `pow` on an event that is not #0 | `400 malformed` |
 | Event #0 that the store holds, sent again with a token or `pow` | `409` with the stored head; the token is not redeemed again |

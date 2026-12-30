@@ -731,7 +731,7 @@ async fn a_signed_request_of_one_identity_is_refused_on_another_identitys_route(
 }
 
 #[tokio::test]
-async fn a_new_log_with_no_note_passes_without_a_proof_and_a_sent_proof_must_meet_the_bits() {
+async fn a_new_log_with_no_note_needs_a_proof_and_the_proof_must_meet_the_bits() {
     let t = TestStore::new();
     let alice = Person::new("alice");
     let path = format!("/v1/logs/{}/events", alice.scid());
@@ -794,7 +794,15 @@ async fn a_new_log_with_no_note_passes_without_a_proof_and_a_sent_proof_must_mee
         )
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    // No proof at all: 200 (the store has no brake yet).
+    // No proof and no token: 403 pow-required, nothing committed.
+    let bare = json!({ "events": [bob.json(0)] });
+    let reply = t
+        .post(&format!("/v1/logs/{}/events", bob.scid()), &bare)
+        .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert_eq!(reply.body["error"], "pow-required");
+    assert_eq!(t.count("logs"), 1);
+    // `publish` solves the proof itself.
     t.publish(&bob).await;
     let page = t.get(&format!("/v1/logs/{}", bob.scid())).await.body;
     assert_eq!(page["vouched"], false);
@@ -866,7 +874,8 @@ async fn an_event_that_names_a_member_twice_is_400_duplicate_member_and_appends_
     let other = serde_json::to_string(&Person::new("bob").json(0)["next"]).unwrap();
     let doubled = text.replacen("\"next\":", &format!("\"next\":{other},\"next\":"), 1);
     assert_ne!(doubled, text);
-    let body = format!(r#"{{"events":[{doubled}]}}"#);
+    let pow = t.proof(&alice.scid());
+    let body = format!(r#"{{"events":[{doubled}],"pow":{pow}}}"#);
     let path = format!("/v1/logs/{}/events", alice.scid());
     let reply = t.send("POST", &path, Some(body.into_bytes()), None).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
@@ -877,7 +886,7 @@ async fn an_event_that_names_a_member_twice_is_400_duplicate_member_and_appends_
     );
     assert_eq!(t.count("chain_entries"), 0);
     // The same event once: stored.
-    let body = format!(r#"{{"events":[{text}]}}"#);
+    let body = format!(r#"{{"events":[{text}],"pow":{pow}}}"#);
     let reply = t.send("POST", &path, Some(body.into_bytes()), None).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
 }
@@ -1380,7 +1389,9 @@ async fn logs_and_heads_are_readable_from_any_origin_and_writes_only_from_the_co
         ..Settings::default()
     });
     let alice = Person::new("alice");
-    let incept = serde_json::to_vec(&json!({ "events": [alice.json(0)] })).unwrap();
+    let incept =
+        serde_json::to_vec(&json!({ "events": [alice.json(0)], "pow": t.proof(&alice.scid()) }))
+            .unwrap();
 
     // A write from another origin carries no CORS grant; the store still answers it.
     let write = t
@@ -1470,7 +1481,9 @@ async fn a_star_in_cors_origins_lets_any_origin_write() {
         )
         .await;
     assert_eq!(header(&preflight, "access-control-allow-origin"), Some("*"));
-    let incept = serde_json::to_vec(&json!({ "events": [alice.json(0)] })).unwrap();
+    let incept =
+        serde_json::to_vec(&json!({ "events": [alice.json(0)], "pow": t.proof(&alice.scid()) }))
+            .unwrap();
     let write = t
         .send_with(
             "POST",

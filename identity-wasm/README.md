@@ -239,7 +239,7 @@ still checks: it shows the log up to `info.time`, and cannot show that the log g
 
 See `pkg/identity.d.ts`: `newMaster`, `masterWords`, `masterEntropyFromWords`, `createLog`,
 `currentMaster`, `openNodeOffer`, `signStoreRequest` (the `X-Coasys-Request` header value for the store, signed by the
-master at the log's head), `checkClaim`, `signAdd`, `openBotOffer`, `checkBotClaim`, `signBotAdd`, `signWebLogin`, `DeviceLink`, `deviceStringKind`, `signRevoke`, the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `listDevices`, `WordsRotation`, `settleRotation`, `sendMaster`, `keyLogFile`, `verifyKeyLogFile`, `KelChain` / `KelHandle` (replay
+master at the log's head), `checkClaim`, `signAdd`, `openBotOffer`, `checkBotClaim`, `signBotAdd`, `signWebLogin`, `DeviceLink`, `deviceStringKind`, `signRevoke`, `powSolveRange(scid, bits, start, tries)` (the proof of work a new log with no vouching token carries in `AppendRequest.pow`: the base58 nonce of the first of `tries` nonces from `start` that meets `bits`, else `undefined`; call it in rounds, `bits` from `GET /v1/pow`), the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `listDevices`, `WordsRotation`, `settleRotation`, `sendMaster`, `keyLogFile`, `verifyKeyLogFile`, `KelChain` / `KelHandle` (replay
 and read a log), `ed25519Multikey`. A failure throws `{ code, reason, detail }`. A signing step
 throws `NotMaster` unless `master` is the log's current master key at its head.
 

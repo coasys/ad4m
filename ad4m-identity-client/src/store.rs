@@ -98,6 +98,7 @@ use ad4m_identity_core::link::{
     decode_secret, make_claim, match_code, CodeChain, DeviceString, OfferString, Scanned, ShownBy,
     CONFIRM_GRACE_S, OFFER_TTL_S,
 };
+use ad4m_identity_core::pow;
 use ad4m_identity_core::record::{
     envelope_signing_bytes, HolderFact, SealedRecord, VaultId, RECORD_KEY_LEN,
 };
@@ -171,6 +172,29 @@ const REQUEST_BOX_TTL_S: u64 = ad4m_identity_core::requests::REQUEST_POST_TTL_S;
 /// `503`'s reason when `enc` cannot open right now — the executor's `Unopened::NoKey`
 /// answer.
 const ENC_UNAVAILABLE: &str = "the wallet is locked, so the inbox does not open";
+
+/// The nonces one round of [`ViaStore::proof_of_work`] tries before it yields.
+const POW_ROUND_TRIES: u64 = 1 << 15;
+
+/// A future that is pending once and wakes itself: the caller's executor runs its other tasks
+/// before it polls again.
+struct YieldNow(bool);
+
+impl std::future::Future for YieldNow {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0 {
+            return std::task::Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }
+}
 
 fn error(code: u16, message: impl Into<String>) -> RpcError {
     RpcError {
@@ -1157,6 +1181,37 @@ impl ViaStore {
         serde_json::to_value(&event).map_err(|e| internal(e.to_string()))
     }
 
+    /// A proof of work for the new log `scid` at the bits `GET /v1/pow` publishes. It solves in
+    /// rounds of [`POW_ROUND_TRIES`] and gives the thread back to the caller's executor between
+    /// them, so no round holds it for long. A store that asks for more than
+    /// [`pow::MAX_SOLVE_BITS`] is refused (`502`): the solver would not end.
+    async fn proof_of_work(&self, scid: &str) -> Result<ad4m_ldk::identity::Pow, RpcError> {
+        let (status, body) = self.send("GET", "/v1/pow", None, Auth::None).await?;
+        if status != 200 {
+            return Err(refused(status, &body));
+        }
+        let params: ad4m_ldk::identity::PowParams = serde_json::from_slice(&body)
+            .map_err(|e| bad_reply(format!("the store served {e}")))?;
+        if params.bits > pow::MAX_SOLVE_BITS {
+            return Err(bad_reply(format!(
+                "the store asks for a proof of {} bits, more than the {} this device solves",
+                params.bits,
+                pow::MAX_SOLVE_BITS
+            )));
+        }
+        let mut start = 0u128;
+        loop {
+            if let Some(found) = pow::solve_range(scid, params.bits, start, POW_ROUND_TRIES) {
+                return Ok(ad4m_ldk::identity::Pow {
+                    nonce: found.nonce,
+                    bits: found.bits,
+                });
+            }
+            start = start.wrapping_add(u128::from(POW_ROUND_TRIES));
+            YieldNow(false).await;
+        }
+    }
+
     /// `identity.publish`: `POST /v1/logs/{scid}/events`; a `409` answers the head when the
     /// store's log already holds the events (same hashes), else the conflict — the executor's
     /// `appended_elsewhere`.
@@ -1174,14 +1229,22 @@ impl ViaStore {
         if events.iter().any(|e| e.scid != scid) {
             return Err(bad_request("the events name two logs"));
         }
+        let vouch = params["vouchToken"].as_str().map(str::to_string);
+        // A new log with no vouching token carries a proof of work (event #0 only; the store
+        // ignores a proof for a log it holds).
+        let pow = if vouch.is_none() && events.iter().any(|e| e.seq == 0) {
+            Some(self.proof_of_work(&scid).await?)
+        } else {
+            None
+        };
         let append = ad4m_ldk::identity::AppendRequest {
             events: params["events"]
                 .clone()
                 .as_array()
                 .cloned()
                 .unwrap_or_default(),
-            vouch: params["vouchToken"].as_str().map(str::to_string),
-            pow: None,
+            vouch,
+            pow,
         };
         let (status, body) = self
             .send(

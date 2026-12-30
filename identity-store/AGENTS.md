@@ -21,7 +21,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `src/lib.rs` | `Store` (database, head key, clock, settings, the change signal for waits), `Settings`, `Clock`, `Fault` |
 | `src/db.rs` | the schema (the module's `chain_*` tables, type `coasys:kel`, and `logs`, `heads`, `keys`, `agents`, `nonces`, `feed`, `offers`, `claims`, `fork_signers`, `inbox`, `records`, `requests`, `buckets`, `notes`), log replay, the key index (key rows with each master marked, the next-key commitment in `logs.next`) and its lookups |
 | `src/held.rs` | `HeldLogs`: the folds of recently used logs at their stored heads, bounded, least recently used out; `Store::held_chain`; `fold_bytes_of` (a fold's whole heap and its live part, for the bound and the per-log budget); `state_before` (a log's state before a seq, rebuilt from a later state) |
-| `src/log.rs` | `POST …/events` with the admission checks (below), log pages, heads, the key index; `admit_new_log` (the proof-of-work and `vouch-required` gate, and the brake's place) |
+| `src/log.rs` | `POST …/events` with the admission checks (below), log pages, heads, the key index; `admit_new_log` (the proof-of-work, `pow-required` and `vouch-required` gate, and the brake's place) |
 | `src/vouch.rs` | vouching notes: the redeem at the identity services' vouching service, the service key (`VOUCH_KEYS`, or fetched from `GET /api/vouch/key` and kept), the `notes` table, `POST /notes/{scid}`, `vouched` on pages |
 | `src/offers.rs` | the offer routes, the claim route, the device's state poll, the store's side of the claim check (`check_spend`, `spend`, `supersede`) |
 | `src/request.rs` | signed requests (`X-Coasys-Request`): checks, nonce replay guard (`take_nonce`, shared with pre-join reads), `SignedTx` (the transaction that keeps a spent nonce when its route refuses), `percent_decode` |
@@ -54,7 +54,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 
 | Route | Answers |
 |---|---|
-| `POST /logs/{scid}/events` `AppendRequest` | `200 {head}` · `400 {error}` (`malformed`, `too-many-events`, `log-full`, `log-too-large`, `vouch-and-pow`, a `ChainError` or `FoldError` name; an event that does not parse names its `FormatError`, e.g. `DuplicateMember`) · `403 pow` · `403 vouch` (the token is spent, expired or its address vouched another identity) · `403 vouch-required` (`VOUCH_REQUIRED` and a new log without a token) · `403 claim` · `404` a first event that is not #0 · `409 {head}` · `409 forked {head, fork}` · `409 key-taken` · `413` · `503 vouch-unavailable` (no `IDENTITY_SERVICES`, the service failed or its note did not verify) |
+| `POST /logs/{scid}/events` `AppendRequest` | `200 {head}` · `400 {error}` (`malformed`, `too-many-events`, `log-full`, `log-too-large`, `vouch-and-pow`, a `ChainError` or `FoldError` name; an event that does not parse names its `FormatError`, e.g. `DuplicateMember`) · `403 pow` · `403 pow-required` (a new log with no token and no proof) · `403 vouch` (the token is spent, expired or its address vouched another identity) · `403 vouch-required` (`VOUCH_REQUIRED` and a new log without a token) · `403 claim` · `404` a first event that is not #0 · `409 {head}` · `409 forked {head, fork}` · `409 key-taken` · `413` · `503 vouch-unavailable` (no `IDENTITY_SERVICES`, the service failed or its note did not verify) |
 | `GET /logs/{scid}?from=` (public host profile) | `200 LogPage` (≤ 256 events; the page with the head carries the log's `note` and `vouched`, true when the note verifies under a key the store trusts) · `404` |
 | `GET /heads/{scid}` (public host profile) | `200 SignedHead` · `404` |
 | `GET /keys/{multikey}?wait=0..8` | `200 KeyIndexEntry` · `404` (at once, or at the timeout) · `400` wait > 8 |
@@ -109,7 +109,7 @@ tests name them by these names.
    request; a conflict answers `409` with the stored signed head.
 2. **The new-log admission.** A log's first event is #0 (`404` otherwise) and names the route's
    SCID; `log::admit_new_log` decides whether a new log may start (proof of work, vouching
-   note; see "No brake yet" below).
+   note; see "Without a token" below).
 3. **The replay check.** Every event replays with the identity core (`KelPolicy`) on the stored
    state, so the store can withhold an event but never forge one.
 4. **The one-key check.** It looks across every log: a signing key (masters included) that sits
@@ -208,7 +208,8 @@ tests name them by these names.
   vouch-unavailable` and commits nothing. `POST /notes/{scid}` attaches a note to a log the
   store holds (at most one per log).
 - **Without a token** a `#0` is admitted with `admitted_by = 'brake'` when `VOUCH_REQUIRED` is
-  off: a `pow` that is sent must meet `POW_BITS` (`403 pow` otherwise). With `VOUCH_REQUIRED`
+  off and it carries a `pow` that meets `POW_BITS` (`403 pow` below it, `403 pow-required`
+  with none). With `VOUCH_REQUIRED`
   on it is `403 vouch-required`, a proof of work included. No address or global buckets, no
   `/metrics`, no pairing routes. The brake (per-address buckets, a store-wide ceiling) belongs
   in `log::admit_new_log`, which runs once event #0 has replayed and before the rest of the
@@ -523,7 +524,7 @@ tests name them by these names.
 | `IDENTITY_STORE_DB` | `identity-store.sqlite` | the SQLite file |
 | `IDENTITY_STORE_KEY` | `store-key` | the head key file (32-byte secret, base58btc); `serve` makes one when missing |
 | `IDENTITY_STORE_LISTEN` | `0.0.0.0:8080` | port 0 picks a free port |
-| `POW_BITS` | `22` | what `GET /v1/pow` publishes and a sent proof must meet |
+| `POW_BITS` | `22` | what `GET /v1/pow` publishes and the proof of a new log with no vouching token must meet |
 | `IDENTITY_SERVICES` | none | base URL of the identity services (no path, e.g. `https://coasys.id`); the vouching service is `{IDENTITY_SERVICES}/api/vouch` |
 | `VOUCH_CREDENTIAL_FILE` / `VOUCH_CREDENTIAL` | none | the store's bearer credential at the vouching service (the file wins); never logged |
 | `VOUCH_KEYS` | none | comma-separated multikeys a note must verify under; without it the store fetches the service key from `GET /api/vouch/key`, keeps it, and refetches once when a note does not verify |

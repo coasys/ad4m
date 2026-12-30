@@ -12,7 +12,7 @@ use std::time::Duration;
 use ad4m_ldk::identity::{
     AgentRecord, AppendRequest, Claim, ClaimReceipt, DeviceRequest, ForbiddenReason,
     IdentityErrorCode, InboxAddress, InboxAuth, InboxMessage, InboxStored, InboxWrite,
-    KeyIndexEntry, LogPage, OfferListing, OfferOpened, OfferProgress, PostedRequest,
+    KeyIndexEntry, LogPage, OfferListing, OfferOpened, OfferProgress, PostedRequest, PowParams,
     RateLimitScope, RecordStored, RequestPosted, SealedRecord, SignedHead, SignedOffer,
     SignedRequest, StoredRecord,
 };
@@ -103,6 +103,8 @@ pub trait IdentityBackend: Send + Sync {
         wait_s: u8,
     ) -> Result<Option<KeyIndexEntry>, IdentityError>;
     async fn append(&self, did: &str, req: &AppendRequest) -> Result<SignedHead, IdentityError>;
+    /// The proof-of-work cost the store asks of a new log with no vouching token (`GET /v1/pow`).
+    async fn pow_params(&self) -> Result<PowParams, IdentityError>;
     /// Writes an agent record (`PUT /v1/agents/{did}`); a `did:scid` record comes with a
     /// signed request of that identity.
     async fn put_agent(
@@ -377,6 +379,11 @@ impl IdentityBackend for AgentLanguageBackend {
             CallKind::Ordered,
         )
         .await
+    }
+
+    async fn pow_params(&self) -> Result<PowParams, IdentityError> {
+        self.call(Capability::IdentityPowParams, &[], CallKind::Concurrent)
+            .await
     }
 
     async fn put_agent(

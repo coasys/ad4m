@@ -239,17 +239,26 @@ impl TestStore {
             .await
     }
 
-    /// `POST /v1/logs/{scid}/events` with `events`.
+    /// The `pow` member of an append of event #0 of `scid`: a proof at the store's bits.
+    pub fn proof(&self, scid: &str) -> Value {
+        let bits = self.store.settings.pow_bits;
+        let proof = ad4m_identity_core::pow::solve(scid, bits);
+        json!({ "nonce": proof.nonce, "bits": bits })
+    }
+
+    /// `POST /v1/logs/{scid}/events` with `events`. An append that starts with event #0 carries
+    /// a proof of work at the store's bits (a log the store holds ignores it).
     pub async fn append(&self, scid: &str, events: &[&Event]) -> Reply {
-        let events: Vec<Value> = events
-            .iter()
-            .map(|e| serde_json::to_value(e).unwrap())
-            .collect();
-        self.post(
-            &format!("/v1/logs/{scid}/events"),
-            &json!({ "events": events }),
-        )
-        .await
+        let mut body = json!({
+            "events": events
+                .iter()
+                .map(|e| serde_json::to_value(e).unwrap())
+                .collect::<Vec<Value>>(),
+        });
+        if events.first().is_some_and(|e| e.seq == 0) {
+            body["pow"] = self.proof(scid);
+        }
+        self.post(&format!("/v1/logs/{scid}/events"), &body).await
     }
 
     /// Appends the person's #0 and checks the `200`.

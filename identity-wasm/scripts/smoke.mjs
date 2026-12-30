@@ -94,6 +94,12 @@ assert.equal(JSON.parse(write.body).recoveryKey, recoveryKey);
 assert.equal(write.path, `/v1/private/${scid}`);
 assert.equal(record.marks().head.seq, 0);
 assert.equal(identity.hostUrl("http://host.example"), undefined);
+// The proof of work of a new log with no vouching token: a nonce that meets the bits, counted
+// from `start`; no hit in a range is undefined; a start that is no safe integer throws.
+const nonce = identity.powSolveRange(scid, 8, 0, 1 << 20);
+assert.equal(typeof nonce, "string");
+assert.equal(identity.powSolveRange(scid, 8, 0, 0), undefined);
+assert.throws(() => identity.powSolveRange(scid, 8, -1, 16), (e) => e.code === "malformed");
 const own = identity.OwnKeyLink.open(held, created.events, deviceKey, enc.multikey(), 1_800_000_000);
 assert.equal(own.signedOffer().offer.offerId, own.offerId);
 assert.ok(own.claimBytes().length > 0);

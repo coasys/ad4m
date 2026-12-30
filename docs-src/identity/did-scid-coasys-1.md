@@ -761,7 +761,8 @@ Coasys identity store adds these checks:
   (the master current there; for a `rotate`, the key the stored next-key commitment names).
   Someone without a master key of the log cannot make the store replay it.
 - **A vouching note for a new log**, below, or a proof of work when the host does not require
-  a note.
+  a note. A new log that carries neither is `403 pow-required`: a client needs no email check
+  and no captcha to create an identity, only the proof.
 
 ### Vouching notes
 
@@ -780,7 +781,8 @@ answers a note that does not verify, is `503 vouch-unavailable`. A host trusts t
 key from its configuration, or fetches it from the service (`GET /key`).
 
 A host may require a note for every new log: without a `vouch`, a new log is `403
-vouch-required`, a proof of work included. `POST /notes/{scid} {token}`, signed by a device key
+vouch-required`, a proof of work included. A host that does not require one admits a log with a
+proof of work (next section); with neither it answers `403 pow-required`. `POST /notes/{scid} {token}`, signed by a device key
 without the bot or the sign-in mark valid at the head or by the current master, attaches a note to a log the
 host holds (`201` and the note; `409 already-vouched` when the log has one, checked before the
 token is redeemed). A log page that holds the head carries `note` and `vouched` (true when the
@@ -793,7 +795,9 @@ A 16-byte `nonce` such that `sha256("coasys:pow" ‖ scid ‖ nonce)` has at lea
 zero bits, with `scid` as its UTF-8 text. On the wire: `{ "nonce": base58btc(16 bytes), "bits" }`;
 the store checks against its own `bits` (or `previousBits` for 10 minutes after a change),
 never the proof's. The proof binds to the SCID, which covers master #0, the commitment and every
-listed key, so one proof admits one log.
+listed key, so one proof admits one log. A client takes `bits` from the host (`GET /v1/pow`) and
+tries nonces in rounds; a proof below the host's bits is `403 pow`. A new log with no `vouch` and
+no `pow` is `403 pow-required`.
 
 # Part C — Wallet profile (informative)
 

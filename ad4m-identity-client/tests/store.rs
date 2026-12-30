@@ -329,6 +329,58 @@ async fn a_create_sends_its_vouching_token_with_event_zero() {
     );
 }
 
+// A create with no vouching token solves the proof of work of `GET /v1/pow` and sends it with
+// event #0: the store admits no new log without one (`pow-required`).
+#[tokio::test]
+async fn a_create_with_no_token_carries_a_proof_of_work() {
+    let (router, _dir) = store();
+    let phone = phone(&router, 1, None);
+    let did = create(&phone, &MemoryVault::new(), 60).await;
+    let page = RouterHttp {
+        router: router.clone(),
+    }
+    .send(HttpRequest {
+        method: "GET".into(),
+        url: format!("{STORE_URL}/v1/logs/{}", did.rsplit(':').next().unwrap()),
+        headers: Vec::new(),
+        body: Vec::new(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(page.status, 200);
+}
+
+// A store that asks for more bits than a device solves is refused before any append.
+#[tokio::test]
+async fn a_store_that_asks_for_too_many_bits_gets_no_proof_and_no_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(
+        Db::open(dir.path().join("store.sqlite")).unwrap(),
+        StoreKey::from_secret(STORE_SECRET),
+        system_clock(),
+        Settings {
+            pow_bits: ad4m_identity_core::pow::MAX_SOLVE_BITS + 1,
+            ..Settings::default()
+        },
+    );
+    let router = router(store);
+    let phone = phone(&router, 1, None);
+    let refused = confirmed(60)
+        .finish(
+            &phone,
+            &MemoryVault::new(),
+            this_phone(),
+            &SystemClock,
+            &OsRandom,
+        )
+        .await
+        .expect_err("a proof this costly is not solved");
+    assert!(
+        matches!(&refused, ClientError::Rpc(e) if e.code == 502 && e.message.contains("bits")),
+        "{refused:?}"
+    );
+}
+
 // The DID is known from the confirmed words and the executor's keys, before anything is
 // published: the one the vouching service binds its token to is the one `finish` makes.
 #[tokio::test]
