@@ -21,7 +21,6 @@
 
 use serde_json::Value;
 
-use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
 use crate::perspectives::sparql_store::{timestamp_literal, LOCAL_LINKS_GRAPH};
 use crate::perspectives::subject_classes_of::membership_triples;
 use std::collections::BTreeMap;
@@ -163,8 +162,8 @@ pub(super) fn build_timestamp_probe(shape: &ModelShape) -> String {
     )
 }
 
-/// The predicates whose links make a record an instance of `shape`: those of the type index rule
-/// ([`membership_triples`]), else those [`unindexed_member`] reads. A write that rests on an
+/// The predicates whose links make a record an instance of `shape`: those of its membership
+/// rule ([`membership_triples`]), else those [`ruleless_member`] reads. A write that rests on an
 /// instance being absent reads these.
 pub(crate) fn existence_predicates(shape: &ModelShape) -> Vec<String> {
     let triples = membership_triples(shape);
@@ -188,7 +187,7 @@ pub(crate) fn existence_predicates(shape: &ModelShape) -> Vec<String> {
     }
 }
 
-/// The declared, valid predicates: what [`unindexed_member`] reads last.
+/// The declared, valid predicates: what [`ruleless_member`] reads last.
 fn structural_predicates(shape: &ModelShape) -> Vec<&str> {
     shape
         .properties
@@ -835,10 +834,10 @@ pub(super) fn build_query_patterns(
         }
     }
 
-    // The scan of an unindexed class is a last resort, and a parent scope has already narrowed
+    // The scan of a class with no membership rule is a last resort, and a parent scope has already narrowed
     // `?source` to one node's children, so there it costs more than it excludes.
     let scoped_by_parent = !conformance_patterns.is_empty();
-    conformance_patterns.push(class_member(shape, "?source", !scoped_by_parent, resolver));
+    conformance_patterns.push(class_member(shape, "?source", !scoped_by_parent));
 
     // WHERE clause filters that can be pushed to SPARQL.
     let where_patterns = query
@@ -889,110 +888,70 @@ fn walked_pairs(pairs: &[(String, String)], path: &str) -> String {
     }
 }
 
-/// The pattern that says "`subject` is an instance of this class": one triple on the type
-/// index (`sparql_store::type_index`), `GRAPH <graph> { subject a <Class> }`.
-///
-/// The index holds the structural answer (the class's flags and required predicates, from admitted
-/// links), so no per-link check and no join over the shape is needed here. The graph is the one
-/// of the dataset the read runs on: a `linkStatus: shared` read runs on the shared store alone
+/// The pattern that says "`subject` is an instance of this class": the class's flags and
+/// required predicates as triple patterns over the links of the dataset the read runs on
+/// ([`membership_triples`]). A `linkStatus: shared` read runs on the shared store alone
 /// (`SparqlStore::shared_only`), so its classes rest on `Shared` evidence; any other read runs on
-/// the caller's view, with the classes of the caller's `Local` links too. A link that is not
-/// admitted is never evidence.
+/// the caller's view, with the `Local` links of the caller too. A link that is not admitted is
+/// never evidence.
 ///
-/// The index has no rule for a class with no flag and no required property, so such a class keeps
-/// a query-time test ([`unindexed_member`]); a class that also declares no predicate restricts
-/// nothing. A class IRI that is not an IRI matches nothing.
-/// `Container` is classless: no pattern.
-pub(super) fn class_member(
-    shape: &ModelShape,
-    subject: &str,
-    allow_scan: bool,
-    resolver: Option<&dyn ShapeResolver>,
-) -> String {
-    member_pattern(
-        shape,
-        subject,
-        allow_scan,
-        resolver.is_none_or(|r| r.has_type_rule(&shape.target_class)),
-    )
-}
-
-pub(super) fn member_pattern(
-    shape: &ModelShape,
-    subject: &str,
-    allow_scan: bool,
-    indexed: bool,
-) -> String {
+/// A class with no flag and no required property keeps a test of [`ruleless_member`]; a class
+/// that also declares no predicate restricts nothing. `Container` is classless: no pattern.
+pub(super) fn class_member(shape: &ModelShape, subject: &str, allow_scan: bool) -> String {
     // Container reads any node that holds children: it has no class, so no triple.
     if shape.target_class == super::builtin_classes::CONTAINER_URI {
         return String::new();
     }
     if membership_triples(shape).is_empty() {
-        return unindexed_member(shape, subject, allow_scan).unwrap_or_default();
+        return ruleless_member(shape, subject, allow_scan).unwrap_or_default();
     }
-    if !indexed {
-        log::debug!(
-            "No usable membership rule for {}; testing links directly",
-            shape.target_class
-        );
-        let Some(triples) = crate::perspectives::subject_classes_of::required_triples(shape) else {
+    let Some(triples) = crate::perspectives::subject_classes_of::required_triples(shape) else {
+        return " FILTER(false)".into();
+    };
+    // The variable names the class too: one subject can be tested against two classes in one
+    // query (a holder and the class read), and their flags must not share a variable.
+    let var = format!(
+        "{}_{}",
+        shape.target_class.replace(|c: char| !c.is_alphanumeric(), "_"),
+        subject.replace(|c: char| !c.is_alphanumeric(), "_")
+    );
+    let mut body = String::new();
+    for (i, (p, v)) in triples.iter().enumerate() {
+        if !emittable_iri(p) {
             return " FILTER(false)".into();
-        };
-        let var = subject.replace(|c: char| !c.is_alphanumeric(), "_");
-        let mut body = String::new();
-        for (i, (p, v)) in triples.iter().enumerate() {
-            if !emittable_iri(p) {
-                return " FILTER(false)".into();
-            }
-            let pred = format!("<{p}>");
-            let obj = format!("?_member_{var}_{i}");
+        }
+        let pred = format!("<{p}>");
+        let obj = format!("?_member_{var}_{i}");
 
-            body.push_str(&format!(" {subject} {pred} {obj} ."));
-            if let Some(value) = v {
-                let term = crate::perspectives::sparql_store::target_to_storage_term(value);
-                if let oxigraph::model::Term::NamedNode(n) = &term {
-                    if !emittable_iri(n.as_str()) {
-                        return " FILTER(false)".into();
-                    }
+        body.push_str(&format!(" {subject} {pred} {obj} ."));
+        if let Some(value) = v {
+            let term = crate::perspectives::sparql_store::target_to_storage_term(value);
+            match &term {
+                // A node whose text is no IRI cannot be written as `<...>`: compare its text.
+                oxigraph::model::Term::NamedNode(n) if !emittable_iri(n.as_str()) => {
+                    body.push_str(&format!(
+                        " FILTER(isIRI({obj}) && STR({obj}) = \"{}\") ",
+                        escape_sparql_string(n.as_str())
+                    ));
                 }
-                body.push_str(&format!(" FILTER(sameTerm({obj}, {term})) "));
+                _ => body.push_str(&format!(" FILTER(sameTerm({obj}, {term})) ")),
             }
         }
-        return body;
     }
-    let graph = ALL_GRAPH;
-    match validate_iri(&shape.target_class) {
-        Ok(class) if emittable_iri(class) => {
-            format!("    GRAPH <{graph}> {{ {subject} a <{class}> }}")
-        }
-        // A class name that is not an absolute IRI is a term of the store all the same (the
-        // index writes it unchecked), so it is matched by its text.
-        Ok(class) => {
-            let var = format!(
-                "?_cls_{}",
-                subject.replace(|c: char| !c.is_alphanumeric(), "_")
-            );
-            format!(
-                "    GRAPH <{graph}> {{ {subject} a {var} }} FILTER(STR({var}) = \"{}\")",
-                escape_sparql_string(class)
-            )
-        }
-        Err(_) => "    FILTER(false)".to_string(),
-    }
+    body
 }
 
-/// The membership test of a class the type index has no rule for (no flag, no required
-/// property): a link of the read's dataset gives `subject` the first initial value the class
+/// The membership test of a class with no flag and no required property: a link of the read's dataset gives `subject` the first initial value the class
 /// declares, else (with `allow_scan`) holds any predicate it declares. `None` when neither
 /// applies, so the read is not restricted.
-fn unindexed_member(shape: &ModelShape, subject: &str, allow_scan: bool) -> Option<String> {
+fn ruleless_member(shape: &ModelShape, subject: &str, allow_scan: bool) -> Option<String> {
     let var = subject.replace(|c: char| !c.is_alphanumeric(), "_");
     let initial = shape
         .properties
         .iter()
         .filter(|p| validate_iri(&p.predicate).is_ok())
         .find(|p| p.initial_value.is_some());
-    // A flag with an initial value is a rule of the index, so this one is no flag.
+    // A flag with an initial value is a membership rule, so this one is no flag.
     if let Some(prop) = initial {
         let predicate = format!("<{}>", prop.predicate);
         let object = format!("?_cls_init_{var}");
@@ -2476,12 +2435,7 @@ fn compile_relation_quantifier(
     // `comments` empty — the filter and the row disagreeing about the same
     // link.
     if let Some(ref target_shape) = target_shape {
-        body.push(class_member(
-            target_shape.as_ref(),
-            &target_var,
-            false,
-            resolver,
-        ));
+        body.push(class_member(target_shape.as_ref(), &target_var, false));
     }
 
     if !inner.is_empty() {
@@ -2761,7 +2715,7 @@ mod relation_quantifier_tests {
         let sparql = compiled.patterns.join("\n");
         let conformance = sparql
             .lines()
-            .find(|l| l.contains("= \"Comment\""))
+            .find(|l| l.contains("sameTerm("))
             .unwrap_or_else(|| panic!("the target class must be asserted: {sparql}"));
         // On the *linked* record, never the Post.
         assert!(

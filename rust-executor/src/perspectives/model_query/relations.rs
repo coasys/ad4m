@@ -378,10 +378,13 @@ async fn hydrate_polymorphic(
     // `reject_pagination_on_polymorphic`. Nothing to check here.
     // By class IRI: two classes may share a name, and each target hydrates
     // through the class it conforms to.
-    let graph = crate::perspectives::sparql_store::type_index::ALL_GRAPH;
-    let classes = crate::perspectives::subject_classes_of::indexed_class_iris_of(
-        store, graph, resolver, target_ids,
-    );
+    let classes = crate::perspectives::subject_classes_of::subject_class_iris_of_with_pending(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        store,
+        resolver,
+        target_ids,
+        &[],
+    )?;
 
     // Group by class, keeping the ids of each group in the order they arrived so
     // a group's own results stay stable.
@@ -391,8 +394,8 @@ async fn hydrate_polymorphic(
     // whichever the caller asked for, falling back to the most specific.
     // The rest are not lost: they ride back on the instance below.
     //
-    // The index graph is the one the group query's membership reads, so a target is classed
-    // by the evidence its class's query uses. A target that query still does not return (its
+    // The group query's membership reads the same links, so a target is classed by the
+    // evidence its class's query uses. A target that query still does not return (its
     // property links are withheld) is retried as its next candidate until a query returns it
     // or none is left.
     let preferred = sub_query.prefer_classes.as_deref().unwrap_or(&[]);

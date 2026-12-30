@@ -1,13 +1,9 @@
 //! A perspective after an executor restart: its store is on disk, and
-//! `initialize_from_db` opens it. Scope builds can briefly retain the first store.
-//!
-//! The type index is read without a model query: a test-build one would give a
-//! store with no type rules its own and hide a missing install.
+//! `initialize_from_db` opens it.
 
 use super::*;
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::interpretation_test_support::{ensure_db_init, TASK_SDNA};
-use crate::perspectives::sparql_store::type_index::{types_of, ALL_GRAPH};
 use crate::perspectives::{get_app_data_path, set_app_data_path, APP_DATA_PATH};
 use serde_json::json;
 
@@ -87,11 +83,13 @@ fn signed(source: &str, predicate: &str, target: &str) -> LinkExpression {
     expression
 }
 
-/// Which of `bases` `ad4m://derived/all` holds as a Task.
+/// Which of `bases` the classifier reports as a Task.
 fn tasks_among<'a>(p: &PerspectiveInstance, bases: &[&'a str]) -> Vec<&'a str> {
+    let uris: Vec<String> = bases.iter().map(|b| b.to_string()).collect();
+    let classes = p.subject_classes_of(&uris).unwrap();
     bases
         .iter()
-        .filter(|b| types_of(&p.sparql_store, ALL_GRAPH, b).contains(&"ns://Task".to_string()))
+        .filter(|b| classes.get(**b).is_some_and(|c| c.contains(&"Task".to_string())))
         .copied()
         .collect()
 }
@@ -110,10 +108,10 @@ fn values_of(p: &PerspectiveInstance, query: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Writes after a restart change the type index, though no shape changes: a
-/// new instance is in it and a removed one is not.
+/// Writes after a restart change the classification, though no shape changes: a
+/// new instance is a Task and a removed one is not.
 #[tokio::test(flavor = "multi_thread")]
-async fn writes_after_a_restart_change_the_type_index() {
+async fn writes_after_a_restart_change_membership() {
     let persisted = Persisted::new();
     let bases = ["ad4m://t1", "ad4m://t2", "ad4m://t3"];
     let first = persisted.with_tasks(&bases[..2]).await;
@@ -134,7 +132,6 @@ async fn writes_after_a_restart_change_the_type_index() {
     p.remove_link(flag, None).await.unwrap();
 
     assert_eq!(tasks_among(&p, &bases), bases[1..]);
-    // A read that asks the rules which classes of the index are concrete ones.
     let classes = p.subject_classes_of(&[bases[1].to_string()]).unwrap();
     assert_eq!(
         classes.get(bases[1]),
@@ -145,7 +142,7 @@ async fn writes_after_a_restart_change_the_type_index() {
 }
 
 /// A `proofValid` triple a link states about another link's reifier admits
-/// nothing: the type index leaves that link out, before and after a restart. The
+/// nothing: the classifier leaves that link out, before and after a restart. The
 /// startup sweep removes the triple.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forged_verdict_admits_nothing_and_the_startup_sweep_removes_it() {
@@ -181,7 +178,6 @@ async fn a_forged_verdict_admits_nothing_and_the_startup_sweep_removes_it() {
         2,
         "its own and the forged one"
     );
-    first.refresh_type_index();
     assert_eq!(tasks_among(&first, &bases), bases[..1]);
     drop(first);
 
@@ -192,35 +188,6 @@ async fn a_forged_verdict_admits_nothing_and_the_startup_sweep_removes_it() {
         "the sweep removed the forged one"
     );
     assert_eq!(tasks_among(&p, &bases), bases[..1]);
-    crate::perspectives::remove_perspective(&p.uuid).await;
-}
-
-#[tokio::test]
-async fn failed_shape_refresh_reads_new_membership() {
-    let persisted = Persisted::new();
-    let mut p = persisted.with_tasks(&["ad4m://old"]).await;
-    for (pred, obj) in [
-        ("ns://type", "ns://replacement"),
-        ("ns://title", "literal:string:t"),
-    ] {
-        p.sparql_store
-            .add_link(&signed("ad4m://new", pred, obj))
-            .unwrap();
-    }
-    super::FAIL_REFRESH.with(|v| v.set(true));
-    let result = p
-        .register_shape_json(
-            &TASK_SDNA.replace("ns://task", "ns://replacement"),
-            &AgentContext::main_agent(),
-        )
-        .await;
-    super::FAIL_REFRESH.with(|v| v.set(false));
-    result.unwrap();
-    assert!(p.sparql_store.types_dirty());
-    let rows: serde_json::Value =
-        serde_json::from_str(&p.model_query("ns://Task", "{}").await.unwrap()).unwrap();
-    assert_eq!(rows["instances"].as_array().unwrap().len(), 1, "{rows}");
-    assert_eq!(rows["instances"][0]["id"], "ad4m://new");
     crate::perspectives::remove_perspective(&p.uuid).await;
 }
 

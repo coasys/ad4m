@@ -1256,9 +1256,9 @@ Use `linkStatus: "shared"` when the result is shown to another user: no Local li
 
 `linkStatus` does not widen what is read: unless the read includes unverified links, a link whose signature did not verify is [not read](#unverified-links) under any status.
 
-Class membership comes from the executor's type index, which keeps two answers: one from Shared links only, and one for each agent that has Local flag or required-property links, from those and the Shared links. `"shared"` reads the first, `"local"` the second, and a read with no status both. A link whose signature did not verify gives no membership, except in a read that includes unverified links, which uses separate membership that counts all evidence.
+Class membership is tested over the links the read covers: the flags and required properties of the class. `"shared"` reads the Shared links only, `"local"` the agent's Local links together with the Shared ones, and a read with no status both. A link whose signature did not verify gives no membership, except in a read that includes unverified links, which counts all evidence.
 
-A link makes an instance a member when it is a flag or a required property of the class. A class with no flag value and no required property is not in the index. A query for it tests the links when it runs, and `linkStatus` applies to that test.
+A link makes an instance a member when it is a flag or a required property of the class. A class with no flag value and no required property has a weaker test, over the links the read covers, and `linkStatus` applies to that test.
 
 | Flag link | `linkStatus` unset | `"local"` | `"shared"` |
 | --- | --- | --- | --- |

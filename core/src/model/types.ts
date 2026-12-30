@@ -447,7 +447,7 @@ export type Query = {
    * Scope: this restricts the links that hydrate an instance and the links
    * that select it by value (`where`, `count`/`totalCount`, `$` projections,
    * `parent` scopes and the order behind `limit`/`offset`). Class membership
-   * is read from the executor's type index, not from links of the read: under
+   * is read from the links by the same status rule: under
    * `'shared'` an instance must be a member through Shared links only; under
    * `'local'` and with no status it is a member through Shared or Local links.
    */

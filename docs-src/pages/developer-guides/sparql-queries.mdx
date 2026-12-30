@@ -27,12 +27,8 @@ Match the triple to read the data. Match the reifier to read who wrote it and wh
 | Graph | Holds |
 |---|---|
 | default graph | each link whose signature is valid, with its reifier |
-| `GRAPH <ad4m://derived/all>` | the type index: `?base a <ClassIri>` |
-| `GRAPH <ad4m://derived/current>` | the current value of each single-valued property |
 
-A query sees the shared links and the caller's own `Local` links, and no other agent's `Local` links, in every graph. The default graph and the derived graphs hold only the links whose signature is valid, so a query needs no `proofValid` pattern to leave out a forged link.
-
-During a rebuild — after a bulk import, or while a shape change rewrites the classes it names — the derived graphs can hold a partial set of rows. Model queries and `perspective.subjectClassesOf()` detect the rebuild's mark between planning and reading and run again, so they never answer a partial set; a `querySparql()` read on the derived graphs can cross one.
+A query sees the shared links and the caller's own `Local` links, and no other agent's `Local` links. The default graph holds only the links whose signature is valid, so a query needs no `proofValid` pattern to leave out a forged link. The store holds links and nothing derived from them: a class or a current value is a pattern over links.
 
 ### Querying with `perspective.querySparql()`
 
@@ -84,18 +80,24 @@ const followersOfAlice = await perspective.querySparql(`
 
 ## One Value for Each Property
 
-A class declares a property single-valued, but two replicas can each write a value. The default graph then holds both. A current-value graph holds the one that is current: the link with the latest timestamp, and with equal timestamps the greater target.
+A class declares a property single-valued, but two replicas can each write a value. The default graph then holds both. The current one is the link with the latest timestamp, and with equal timestamps the greater target. A model query returns that value; a SPARQL query picks it with the reifier's timestamp:
 
 ```typescript
-const posts = await perspective.querySparql(`
+const titles = await perspective.querySparql(`
   SELECT ?post ?title WHERE {
-    GRAPH <ad4m://derived/all> { ?post a <app://models/Post> }
-    GRAPH <ad4m://derived/current> { ?post <app://title> ?title }
+    ?post <app://title> ?title .
+    ?link rdf:reifies <<( ?post <app://title> ?title )>> ;
+          ad4m:timestamp ?timestamp .
+    FILTER NOT EXISTS {
+      ?later rdf:reifies <<( ?post <app://title> ?other )>> ;
+             ad4m:timestamp ?laterTimestamp .
+      FILTER(?laterTimestamp > ?timestamp)
+    }
   }
 `);
 ```
 
-Collections have no current value: read them from the default graph. The current value of a property declared `local: true` comes from your own `Local` links only.
+Collections have no current value: read all their links.
 
 ## Accessing Metadata
 
@@ -168,13 +170,13 @@ const feedPosts = await perspective.querySparql(`
 
 ### Child Items with Types
 
-The type of an item is in the type index, for each subject class that the perspective holds:
+The classes of an item come from `perspective.subjectClassesOf()`, which tests the class's flags and required properties over the item's links. A SPARQL query matches the same links itself:
 
 ```typescript
-const childTypes = await perspective.querySparql(`
-  SELECT ?child ?type WHERE {
+const children = await perspective.querySparql(`
+  SELECT ?child ?flag WHERE {
     <parent://123> <ad4m://has_child> ?child .
-    GRAPH <ad4m://derived/all> { ?child a ?type }
+    ?child <app://flag> ?flag .
   }
 `);
 ```

@@ -6217,14 +6217,11 @@ async fn test_subject_classes_of_returns_every_class_most_specific_first() {
     );
 }
 
-/// The type index gives the same answer as the structural rule for the two cases pinned above:
-/// a flag without its required text is no instance, and an ImagePost is also a Post.
+/// The structural rule over the links: a flag without its required text is no instance, and an
+/// ImagePost is also a Post.
 #[tokio::test]
-async fn test_type_index_agrees_with_the_structural_rule() {
-    use crate::perspectives::sparql_store::type_index::{types_of, TypeRules, ALL_GRAPH};
-    use crate::perspectives::subject_classes_of::{
-        class_rules, subject_class_iris_of_with_pending,
-    };
+async fn test_the_structural_rule_needs_the_flag_and_the_required_text() {
+    use crate::perspectives::subject_classes_of::subject_class_iris_of_with_pending;
 
     let store = SparqlStore::new(None).unwrap();
     let resolver = StaticShapeResolver::new();
@@ -6261,50 +6258,43 @@ async fn test_type_index_agrees_with_the_structural_rule() {
         )
         .unwrap(),
     );
-    let classes: Vec<String> = ["TextBlock", "Post", "ImagePost"]
-        .iter()
-        .map(|c| format!("ns://models/{c}"))
-        .collect();
-    for class in &classes {
+    for class in ["TextBlock", "Post", "ImagePost"] {
         store
             .add_link(&make_link(
-                class,
+                &format!("ns://models/{class}"),
                 "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
                 "ad4m://SubjectClass",
                 "1",
             ))
             .unwrap();
     }
-    store
-        .set_type_rules(TypeRules {
-            classes: class_rules(&resolver, classes),
-            ..TypeRules::default()
-        })
-        .unwrap();
+    let classes_of = |store: &SparqlStore| {
+        subject_class_iris_of_with_pending(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            store,
+            &resolver,
+            &["ns://a".to_string()],
+            &[],
+        )
+        .unwrap()
+        .remove("ns://a")
+        .unwrap_or_default()
+    };
 
-    // The flag alone: no class, in the index as in the structural read.
+    // The flag alone: no class.
     store
         .add_link(&make_link("ns://a", "ns://flag", "ns://text_block", "2"))
         .unwrap();
-    assert!(types_of(&store, ALL_GRAPH, "ns://a").is_empty());
+    assert!(classes_of(&store).is_empty());
 
-    // The required text and the node kind: every class it conforms to, in both reads.
+    // The required text and the node kind: every class it conforms to.
     store
         .add_link(&make_link("ns://a", "ns://kind", "ns://node", "2"))
         .unwrap();
     store
         .add_link(&make_link("ns://a", "ns://text", "literal:string:hi", "2"))
         .unwrap();
-    let mut structural = subject_class_iris_of_with_pending(
-        &crate::perspectives::sparql_store::EvalStop::none(),
-        &store,
-        &resolver,
-        &["ns://a".to_string()],
-        &[],
-    )
-    .unwrap()
-    .remove("ns://a")
-    .unwrap();
+    let mut structural = classes_of(&store);
     structural.sort();
     assert_eq!(
         structural,
@@ -6314,7 +6304,6 @@ async fn test_type_index_agrees_with_the_structural_rule() {
             "ns://models/TextBlock"
         ]
     );
-    assert_eq!(types_of(&store, ALL_GRAPH, "ns://a"), structural);
 }
 
 /// A disjunction filters in SPARQL, and keeps its ordering and limit.
@@ -10508,12 +10497,9 @@ async fn a_stopped_getter_fails_the_call_instead_of_dropping_the_property() {
 }
 
 #[test]
-fn literal_flags_agree_and_failed_shape_refresh_uses_new_structure() {
+fn a_literal_flag_classifies_by_its_stored_term() {
     use super::test_helpers::{flag, shape};
-    use crate::perspectives::{
-        sparql_store::{type_index::TypeRules, EvalStop},
-        subject_classes_of::*,
-    };
+    use crate::perspectives::{sparql_store::EvalStop, subject_classes_of::*};
     let store = SparqlStore::new(None).unwrap();
     let class = "ns://models/Item";
     store
@@ -10556,47 +10542,12 @@ fn literal_flags_agree_and_failed_shape_refresh_uses_new_structure() {
             subject_classes_of_with_pending(&EvalStop::none(), &store, &resolver, &uris, &[])
                 .unwrap();
         assert_eq!(expected.get(&uris[i]), Some(&vec!["Item".to_string()]));
-        let stale = store.invalidate_types();
-        let generation = store.invalidate_types();
-        assert!(store
-            .publish_types(generation, Err(anyhow::anyhow!("shape read failed")))
-            .is_err());
-        store
-            .publish_types(stale, Ok(TypeRules::default()))
-            .unwrap();
-        assert!(store.types_dirty());
-        assert_eq!(
-            indexed_subject_classes_of(&store, &resolver, &uris),
-            expected
-        );
-        store
-            .publish_types(
-                generation,
-                Ok(TypeRules {
-                    classes: class_rules(&resolver, [class.to_string()]),
-                    ..Default::default()
-                }),
-            )
-            .unwrap();
-        assert!(!store.types_dirty());
-        assert_eq!(
-            indexed_subject_classes_of(&store, &resolver, &uris),
-            expected
-        );
+        assert_eq!(expected.get(&uris[1 - i]), None);
     }
 }
 
 #[test]
-fn missing_rule_checks_flag_structurally() {
-    struct Missing;
-    impl super::types::ShapeResolver for Missing {
-        fn has_type_rule(&self, _: &str) -> bool {
-            false
-        }
-        fn get_shape(&self, _: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error> {
-            unreachable!()
-        }
-    }
+fn a_flag_class_member_pattern_matches_the_stored_term() {
     let store = SparqlStore::new(None).unwrap();
     store
         .add_link(&make_link("ns://a", "ns://flag", "literal:number:42", "1"))
@@ -10609,7 +10560,7 @@ fn missing_rule_checks_flag_structurally() {
             "literal:number:42",
         )],
     );
-    let pattern = super::sparql_builder::class_member(&shape, "?s", true, Some(&Missing));
+    let pattern = super::sparql_builder::class_member(&shape, "?s", true);
     let rows = store
         .query(
             &crate::perspectives::sparql_store::EvalStop::none(),

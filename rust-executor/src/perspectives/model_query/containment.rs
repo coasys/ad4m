@@ -134,7 +134,7 @@ fn holder_check(edge: &ContainmentEdge, holder: &str) -> String {
     let Some(h) = &edge.holder else {
         return String::new();
     };
-    format!(" {}", class_member(&h.shape, holder, false, None).trim())
+    format!(" {}", class_member(&h.shape, holder, false).trim())
 }
 
 /// "`holder` contains `child`" over every edge of `edges`: one `UNION` branch
@@ -616,14 +616,6 @@ mod tests {
                 }),
             },
         ];
-        // The holder test reads the type index: give the bare store the Block rule.
-        let holders: Vec<&ModelShape> = edges
-            .iter()
-            .filter_map(|e| e.holder.as_ref().map(|h| h.shape.as_ref()))
-            .collect();
-        let resolver = super::super::test_helpers::StaticShapeResolver::new();
-        super::super::test_helpers::ensure_type_rules(&store, &holders, &resolver);
-
         for status in [None, Some(LinkStatus::Shared)] {
             let store = store.for_query(status.as_ref());
             let mut rows = vec![
