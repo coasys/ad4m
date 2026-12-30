@@ -87,6 +87,8 @@ class FakePeerConnection {
         return { type: "offer", sdp: "local-offer" }
     }
     async createAnswer() { return { type: "answer", sdp: "local-answer" } }
+    configurations: RTCConfiguration[] = []
+    setConfiguration(configuration: RTCConfiguration) { this.configurations.push(configuration) }
     async setLocalDescription(d: RTCSessionDescriptionInit) { this.localDescription = d }
     async setRemoteDescription(d: RTCSessionDescriptionInit) { this.remoteDescriptions.push(d) }
     close() {
@@ -434,6 +436,36 @@ test("a rebuilt connection gets ICE servers fetched for it", async () => {
         { iceServers: turn(1) },
         { iceServers: turn(2) },
     ])
+    await manager.leave()
+})
+
+test("an ICE restart gives its connection the executor's current ICE servers", async () => {
+    const api = fakeApi()
+    api.sfuGetConfig.mockResolvedValueOnce(callConfig(turn(1))).mockResolvedValueOnce(callConfig(turn(2)))
+    const manager = new SfuManager(api, ROOM, ME, URL)
+    await manager.join(fakeStream())
+    expect(currentPc().configurations).toEqual([])
+
+    api.emitNetworkChange()
+    await flush()
+
+    expect(api.sfuCallRestartIce).toHaveBeenCalledWith(URL, ROOM, MINE)
+    expect(currentPc().configurations).toEqual([{ iceServers: turn(2) }])
+    await manager.leave()
+})
+
+test("an ICE restart still goes out when the ICE server read fails", async () => {
+    const api = fakeApi()
+    const manager = new SfuManager(api, ROOM, ME, URL)
+    await manager.join(fakeStream())
+    api.sfuGetConfig.mockRejectedValue(new RpcError(408, "no reply"))
+
+    api.emitNetworkChange()
+    await flush()
+
+    expect(api.sfuCallRestartIce).toHaveBeenCalledTimes(1)
+    // The connection keeps the servers the call has.
+    expect(currentPc().configurations.at(-1)).toEqual(currentPc().configuration)
     await manager.leave()
 })
 

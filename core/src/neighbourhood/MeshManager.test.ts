@@ -460,9 +460,18 @@ class FakePeerConnection {
         this.candidates.push(candidate)
     }
 
+    /** Every `setConfiguration` and `restartIce` of this connection, in order. */
+    iceCalls: string[] = []
+    configurations: RTCConfiguration[] = []
+    setConfiguration(configuration: RTCConfiguration) {
+        this.configurations.push(configuration)
+        this.iceCalls.push("setConfiguration")
+    }
+
     /** How many ICE restarts this connection was asked for — the cheapest rung of the ladder. */
     restartIceCalls = 0
     restartIce() {
+        this.iceCalls.push("restartIce")
         this.restartIceCalls += 1
         // A real restart re-gathers and renegotiates.
         this.queueNegotiation()
@@ -586,6 +595,7 @@ interface MeshOptions extends ChannelOptions {
     /** What `join` is handed. An empty stream unless a test says otherwise. */
     localStream?: MediaStream
     onNetworkChange?: (callback: () => void) => () => void
+    fetchIceServers?: () => Promise<RTCIceServer[]>
 }
 
 /** Every mesh a test made, so each is left afterwards and no timer or listener outlives its test. */
@@ -608,6 +618,7 @@ async function makeMesh(bus: InMemoryBus, selfId: string, callId: string, option
         callId,
         selfId,
         iceServers: options.iceServers,
+        fetchIceServers: options.fetchIceServers,
         now: options.now,
         onNetworkChange: options.onNetworkChange,
         // No timer: every test drives `tick()` itself, so a sweep never fires
@@ -4050,5 +4061,135 @@ describe("createTelepresenceChannel", () => {
         for (const send of [...sends]) send.resolve(true)
         await settle()
         expect(rungs).toEqual(["resend"])
+    })
+})
+
+describe("ICE servers in a call longer than the TURN login", () => {
+    const login = (issue: number): RTCIceServer[] => [
+        { urls: ["turn:relay.example.com:3478"], username: `${issue}:did:alice`, credential: `secret-${issue}` },
+    ]
+    let bus: InMemoryBus
+    beforeEach(() => { bus = new InMemoryBus() })
+
+    /** A source that answers the next list of `answers` on each read, and the last one after. */
+    function source(...answers: (RTCIceServer[] | Error)[]) {
+        let reads = 0
+        const fetchIceServers = jest.fn(async () => {
+            const answer = answers[Math.min(reads++, answers.length - 1)]
+            if (answer instanceof Error) throw answer
+            return answer
+        })
+        return fetchIceServers
+    }
+
+    it("gives a peer that joins later the list the source answers then", async () => {
+        const fetchIceServers = source(login(1), login(2))
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, { iceServers: login(0), fetchIceServers })
+
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        await settle()
+        alice.mesh.setRoster(["did:alice", "did:bob", "did:carol"])
+        await settle()
+
+        expect(alice.connections).toHaveLength(2)
+        // Each connection ends with the list read for it, before it negotiated.
+        expect(alice.connections[0].configurations.at(-1)?.iceServers).toEqual(login(1))
+        expect(alice.connections[1].configurations.at(-1)?.iceServers).toEqual(login(2))
+        // The second is built with the list the first read left.
+        expect(alice.configs[1].iceServers).toEqual(login(1))
+    })
+
+    it("does not negotiate a new connection before it holds the fresh list", async () => {
+        let answer!: (servers: RTCIceServer[]) => void
+        const fetchIceServers = jest.fn(() => new Promise<RTCIceServer[]>((resolve) => { answer = resolve }))
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, { iceServers: login(0), fetchIceServers })
+
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        await settle()
+        expect(kinds(alice.sent)).not.toContain("description")
+
+        answer(login(2))
+        await settle()
+        expect(alice.connections[0].configurations.at(-1)?.iceServers).toEqual(login(2))
+        expect(kinds(alice.sent)).toContain("description")
+    })
+
+    it("applies the fresh list before the ICE restart of the repair rung", async () => {
+        const clock = makeClock()
+        const fetchIceServers = source(login(1), login(2))
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, { now: clock.now, iceServers: login(0), fetchIceServers })
+        const bob = await makeMesh(bus, "did:bob", CALL_ID, { now: clock.now })
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        bob.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+        alice.live().setConnectionState("connected")
+        alice.live().setConnectionState("failed")
+        alice.live().iceCalls.length = 0
+
+        clock.advance(RECOVERY_INTERVAL_MS + 1)
+        alice.mesh.tick()
+        await settle()
+
+        expect(alice.live().iceCalls).toEqual(["setConfiguration", "restartIce"])
+        expect(alice.live().configurations.at(-1)?.iceServers).toEqual(login(2))
+        expect(alice.recoveries.map((r) => r.rung)).toEqual(["ice-restart"])
+    })
+
+    it("applies the fresh list before the ICE restart of a network change", async () => {
+        const listeners = new Set<() => void>()
+        const onNetworkChange = (cb: () => void) => {
+            listeners.add(cb)
+            return () => { listeners.delete(cb) }
+        }
+        const fetchIceServers = source(login(1), login(2))
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, { onNetworkChange, iceServers: login(0), fetchIceServers })
+        const bob = await makeMesh(bus, "did:bob", CALL_ID)
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        bob.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+        alice.live().iceCalls.length = 0
+
+        for (const cb of listeners) cb()
+        await settle()
+
+        expect(alice.live().iceCalls).toEqual(["setConfiguration", "restartIce"])
+        expect(alice.live().configurations.at(-1)?.iceServers).toEqual(login(2))
+    })
+
+    it("keeps the last list when the read fails, and says so once", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {})
+        try {
+            const fetchIceServers = source(login(1), new Error("socket down"))
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { iceServers: login(0), fetchIceServers })
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            await settle()
+            alice.mesh.setRoster(["did:alice", "did:bob", "did:carol"])
+            await settle()
+            alice.mesh.setRoster(["did:alice", "did:bob", "did:carol", "did:dave"])
+            await settle()
+
+            expect(alice.connections).toHaveLength(3)
+            for (const pc of alice.connections) expect(pc.configurations.at(-1)?.iceServers).toEqual(login(1))
+            expect(alice.errors).toEqual([])
+            expect(warn).toHaveBeenCalledTimes(1)
+        } finally {
+            warn.mockRestore()
+        }
+    })
+
+    it("falls back to the default servers when the source answers none", async () => {
+        const fetchIceServers = source([])
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, { iceServers: login(0), fetchIceServers })
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        await settle()
+        expect(alice.connections[0].configurations.at(-1)?.iceServers).toEqual(DEFAULT_ICE_SERVERS)
+    })
+
+    it("keeps one list for the whole call without a source", async () => {
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, { iceServers: login(0) })
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        await settle()
+        expect(alice.configs[0].iceServers).toEqual(login(0))
+        expect(alice.connections[0].configurations).toEqual([])
     })
 })

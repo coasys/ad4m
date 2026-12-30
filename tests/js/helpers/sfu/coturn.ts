@@ -12,9 +12,12 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { createSocket } from "node:dgram";
 import { connect } from "node:net";
 import { pollUntil } from "../../utils/utils.js";
+import { REPO_ROOT } from "../identity.js";
 import { deregisterPorts, getFreePorts, registerPorts } from "../ports.js";
 
 const IMAGE = "coturn/coturn:4.19.2";
@@ -50,6 +53,23 @@ const accepts = (host: string, port: number) =>
     socket.once("connect", () => { socket.destroy(); resolve(true); });
     socket.once("error", () => resolve(false));
   });
+
+/**
+ * The login of the TURN REST API for `member`, ending at unix second `expiry`, minted by
+ * `turnCredential` of `@coasys/identity-wasm` (`ad4m_identity_core::turn::turn_credential`), the
+ * code the relay-login Worker mints with. A test that needs a login with a short life mints it here.
+ * Builds the package when `pkg/` is missing, as `stack.mjs` does.
+ */
+export async function mintLogin(secret: string, member: string, expiry: number): Promise<{ username: string; credential: string }> {
+  const pkg = path.join(REPO_ROOT, "identity-wasm", "pkg");
+  const wasm = path.join(pkg, "identity_bg.wasm");
+  if (!existsSync(wasm)) {
+    execFileSync("pnpm", ["--filter", "@coasys/identity-wasm", "build"], { cwd: REPO_ROOT, stdio: "inherit" });
+  }
+  const identity = await import(path.join(pkg, "identity.js"));
+  identity.initSync({ module: readFileSync(wasm) });
+  return identity.turnCredential(secret, member, expiry);
+}
 
 /** Start coturn with `secret` as its `static-auth-secret`. Fails when Docker cannot run it. */
 export async function startCoturn(secret: string): Promise<Coturn> {

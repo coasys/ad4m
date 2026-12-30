@@ -1,10 +1,13 @@
 import { expect } from "chai";
 import { createHmac } from "node:crypto";
-import { startCoturn, type Coturn } from "../helpers/sfu/coturn.js";
+import { mintLogin, startCoturn, type Coturn } from "../helpers/sfu/coturn.js";
 import { all, Call } from "../helpers/sfu/e2e/call.js";
 import { CAMERA, wrtc } from "../helpers/sfu/e2e/media.js";
 import { startWorld, type World } from "../helpers/sfu/e2e/world.js";
 import { sfuScenario } from "../helpers/sfu/harness.js";
+import { TurnClient } from "../helpers/sfu/turnClient.js";
+import { pollUntil } from "../utils/utils.js";
+import { createSocket } from "node:dgram";
 import { f3OneWayNat, w5TurnFallback } from "../helpers/sfu/scenarios/index.js";
 
 const SECRET = "ad4m-test-turn-secret";
@@ -154,5 +157,104 @@ describe("SFU: calls through a TURN relay with credentials from the relay-login 
 
     sfuScenario(w5TurnFallback, 120_000);
     sfuScenario(f3OneWayNat);
+  });
+});
+
+/**
+ * What the relay does with a login that ends while its allocation lives. A call that outlasts its
+ * login (12 hours) keeps its allocation, because coturn checks the login once, when the allocation
+ * is made, and answers each Refresh from the key it stored; every new allocation (a peer that joins
+ * late, an ICE restart on a new network, a rebuild) is made with the login the client holds then,
+ * which is why the SDK reads the executor's current ICE servers each time (`MeshManager`,
+ * `SfuManager`). Logins are minted here with a short life. The allocations are made and refreshed
+ * by a bare TURN client: a browser refreshes a coturn allocation 9 minutes after its first refresh,
+ * at a time a test cannot move.
+ */
+describe("TURN: a login that ends during a call", function () {
+  this.timeout(120_000);
+  const LOGIN_S = 8;
+  const MEMBER = "did:scid:coasys:1:test-member";
+  let coturn: Coturn;
+  let host: string;
+  let port: number;
+
+  before(async () => {
+    coturn = await startCoturn(SECRET);
+    const { hostname, port: listening } = new URL(coturn.url.replace(/^turn:/, "turn://"));
+    host = hostname;
+    port = Number(listening);
+  });
+
+  after(() => coturn?.stop());
+
+  const loginEndingIn = async (seconds: number) => {
+    const expiry = Math.floor(Date.now() / 1000) + seconds;
+    return { expiry, ...(await mintLogin(SECRET, MEMBER, expiry)) };
+  };
+  const endOf = (login: { expiry: number }) => login.expiry * 1000;
+  const untilEnd = (login: { expiry: number }) =>
+    pollUntil(() => Date.now() > endOf(login) + 1_000, { timeoutMs: 60_000, intervalMs: 100, label: "the login to end" });
+  /** The relay's log lines about `username`. */
+  const relayLines = (username: string) => coturn.log().split("\n").filter((text) => text.includes(username));
+
+  it("an allocation made before the login ended is refreshed, and relays both ways, after it ended", async () => {
+    const login = await loginEndingIn(LOGIN_S);
+    const client = await TurnClient.connect(host, port);
+    const peer = createSocket("udp4");
+    try {
+      const allocated = await client.allocate(login);
+      expect(allocated.ok, `the allocation with the live login: ${allocated.code}`).to.equal(true);
+      peer.bind(0, host);
+      await new Promise((resolve) => peer.once("listening", resolve));
+      const peerAddress = { ip: host, port: peer.address().port };
+      expect((await client.createPermission(peerAddress)).ok, "the permission before the end").to.equal(true);
+
+      await untilEnd(login);
+
+      // The login ended: the allocation still takes a refresh, a permission, and carries data both ways.
+      expect((await client.refresh(600)).ok, "a refresh after the login ended").to.equal(true);
+      expect((await client.createPermission(peerAddress)).ok, "a permission after the login ended").to.equal(true);
+      const fromPeer = new Promise<Buffer>((resolve) => peer.once("message", resolve));
+      client.send(peerAddress, Buffer.from("to the peer"));
+      expect((await fromPeer).toString(), "the peer receives what the client sent").to.equal("to the peer");
+      peer.send(Buffer.from("to the client"), client.relayed!.port, client.relayed!.ip);
+      await pollUntil(() => client.received.length > 0, { timeoutMs: 10_000, intervalMs: 50, label: "the relayed data" });
+      expect(client.received[0].data.toString(), "the client receives what the peer sent").to.equal("to the client");
+
+      await pollUntil(() => relayLines(login.username).some((line) => /REFRESH processed, success/.test(line)), {
+        timeoutMs: 10_000,
+        intervalMs: 100,
+        label: "the relay's account of the refresh",
+      });
+      expect(relayLines(login.username).filter((line) => /have expired/.test(line)), "refusals of the login").to.deep.equal([]);
+      expect(relayLines(login.username).filter((line) => /(REFRESH|ALLOCATE) processed, error/.test(line)), "refused requests").to.deep.equal([]);
+    } finally {
+      peer.close();
+      client.close();
+    }
+  });
+
+  it("a new allocation with the ended login is refused, one with a fresh login is made", async () => {
+    const ended = await loginEndingIn(2);
+    await untilEnd(ended);
+
+    expect(await relayCandidates([{ urls: [coturn.url], ...ended }]), "the ended login").to.deep.equal([]);
+    await pollUntil(() => relayLines(ended.username).some((line) => /have expired/.test(line)), {
+      timeoutMs: 30_000,
+      intervalMs: 100,
+      label: "the relay to say the login expired",
+    });
+    const bare = await TurnClient.connect(host, port);
+    try {
+      const refused = await bare.allocate(ended);
+      expect([refused.ok, refused.code], "a bare Allocate with the ended login").to.deep.equal([false, 401]);
+    } finally {
+      bare.close();
+    }
+
+    const fresh = await loginEndingIn(LOGIN_S);
+    const candidates = await relayCandidates([{ urls: [coturn.url], ...fresh }]);
+    expect(candidates, "the fresh login").not.to.be.empty;
+    for (const candidate of candidates) expect(candidate).to.contain(" typ relay ");
   });
 });

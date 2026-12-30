@@ -164,7 +164,17 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   `relayOnly` (`iceTransportPolicy: "relay"`) has media both ways through a
   `relay`/`tcp` candidate pair (`Snapshot.selectedLocals`). Then W5 and F3 of the wind tunnel run with the grant as
   `TURN_URL`, `TURN_USERNAME` and `TURN_CREDENTIAL`; they are in no other
-  suite. It fails without Docker or a LAN address. TLS is not covered:
+  suite. A second block pins coturn's treatment of a login that ends (logins
+  minted with `mintLogin`, which calls `turnCredential` of the built `identity-wasm` and builds it when missing, a few seconds long, a bare TURN client,
+  `turnClient.ts`): an allocation made before the end takes a Refresh and a
+  permission, and relays data both ways, after it; a new allocation with the
+  ended login is refused (`have expired`, 401), one with a fresh login is made.
+  The bare client sends the Refresh itself because libwebrtc refreshes a
+  coturn allocation 9 minutes after its first refresh. That a call with a peer
+  joining or an ICE restart after the end reads a fresh list is pinned by
+  the unit tests of `MeshManager`, `SfuManager` and `Session`: the Worker's
+  12 hour login cannot be shortened without test-only code. It fails without
+  Docker or a LAN address. TLS is not covered:
   libwebrtc refuses a self-signed certificate.
 - E17 switches one participant's network: `socketPorts(pid)` reads the
   participant process's TCP and UDP sockets from `/proc`, and the lease

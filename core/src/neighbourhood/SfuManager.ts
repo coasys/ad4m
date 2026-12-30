@@ -478,10 +478,10 @@ export class SfuManager {
     /**
      * Read the executor's ICE servers again. A TURN credential expires, and
      * the relay refuses a new allocation with an expired one, so each new
-     * connection (a join, a rebuild) reads them first. An ICE restart keeps
-     * the connection's servers: if it cannot allocate, ICE fails, which
-     * rebuilds the call, and the rebuild reads them. A read that fails or takes too
-     * long keeps the servers the call has: it never holds up a join.
+     * connection (a join, a rebuild) reads them first, and an ICE restart
+     * applies them to its connection before the executor is asked to restart.
+     * A read that fails or takes too long keeps the servers the call has: it
+     * never holds up a join.
      */
     private refreshIceServers(): Promise<void> {
         return this.timeBoxed(async () => {
@@ -596,6 +596,19 @@ export class SfuManager {
         if (this.restarting || this.reconnecting || this.state.peerConnection !== pc || !participantId) return
         console.info("SFU: restarting ICE")
         this.restarting = { pc }
+        // The restart can gather on a new network, which allocates on the relay
+        // again: with the login read now, not the one the call began with. The
+        // read goes out first, and the restart never waits for it. If its reply
+        // lands after ICE gathers, a refused allocation fails ICE, and the
+        // rebuild that follows reads the servers again.
+        void this.refreshIceServers().then(() => {
+            if (this.state.peerConnection !== pc) return
+            try {
+                pc.setConfiguration({ iceServers: this.iceServers })
+            } catch (err) {
+                console.warn("SFU: applying the ICE servers failed:", err)
+            }
+        })
         this.sendRestart(pc, participantId)
     }
 

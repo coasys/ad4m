@@ -90,8 +90,10 @@ export interface SessionCreateOptions {
      *  every member reaches the same SFU.
      *
      *  Its `iceServers` (the executor's `sfu_ice_servers`, as `sfuConfig()` reads them) are a
-     *  mesh call's ICE servers. An SFU call reads the executor's again for each new connection,
-     *  and uses these only while no read has answered. With none, public STUN. */
+     *  call's first ICE servers. A call reads the executor's again before each new connection
+     *  and each ICE restart (a login expires; a mesh peer joining late, or a restart after a
+     *  network change, needs a live one), and uses these only while no read has answered.
+     *  With none, public STUN. */
     sfuConfig?: SfuConfig
     /**
      * The device this session calls from: a join from the same device replaces this agent's
@@ -615,6 +617,11 @@ export function createSession(config: SessionImplConfig): Session {
                     callId: roomId,
                     selfId: selfPeer,
                     iceServers: sfuConfig?.iceServers,
+                    // A TURN login lasts hours; a call can outlast it. Each connection
+                    // made or restarted later reads the executor's current servers.
+                    fetchIceServers: sfuConfig
+                        ? async () => (await api.sfuGetConfig(neighbourhoodUrl)).iceServers ?? []
+                        : undefined,
                     onNetworkChange: (cb: () => void) => api.onNetworkChange(cb),
                 })
                 meshManager = mesh

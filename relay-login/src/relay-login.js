@@ -22,10 +22,11 @@ const CORS = {
 const MEMBRANE_HEADER = 'x-coasys-membrane';
 const LOGIN_PATH = '/v1/login';
 const NO_BODY = new Uint8Array(0);
-// How long a login lasts: 12 hours. MeshManager keeps the ICE list for the whole call, and coturn checks
-// the expiry when a connection first authenticates, so a login that ends with the pass (55 minutes at
-// most) leaves a person who joins a call later with no relay. The pass is the proof at the door, not the
-// length of the stay. A denied identity (the store's DENY_DIDS) keeps the relay for 12 hours at most,
+// How long a login lasts: 12 hours. coturn checks the expiry only when an allocation is made, so a call
+// keeps the allocations it has past the end of its login; each new connection and ICE restart of a call
+// reads the executor's current list. A login that ends with the pass (55 minutes at most) would leave a
+// person who sits through a long call with no relay for any new connection. The pass is the proof at the
+// door, not the length of the stay. A denied identity (the store's DENY_DIDS) keeps the relay for 12 hours at most,
 // less than the 24 hours of the `sfu_ice_servers` logins.
 const LOGIN_LIFETIME_S = 12 * 60 * 60;
 

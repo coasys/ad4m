@@ -281,6 +281,23 @@ describe("mesh path", () => {
         expect(MeshManager).toHaveBeenCalledWith(expect.objectContaining({ iceServers }))
     })
 
+    it("gives MeshManager a source that reads the executor's current ICE servers", async () => {
+        const fresh = [{ urls: ["turn:relay.example.com:3478"], username: "later", credential: "pass" }]
+        const api = fakeApi()
+        api.sfuGetConfig.mockResolvedValue({ mode: "mesh", fallback: "mesh", maxMeshParticipants: 6, sfuPeers: [], iceServers: fresh })
+        const session = createSession(baseConfig({
+            api,
+            topology: "mesh",
+            channel: fakeChannel(),
+            sfuConfig: { mode: "mesh", fallback: "mesh", maxMeshParticipants: 6, sfuPeers: [], iceServers: [] },
+        }))
+        await session.join(fakeMediaStream())
+
+        const options = (MeshManager as unknown as jest.Mock).mock.calls.at(-1)[0]
+        expect(await options.fetchIceServers()).toEqual(fresh)
+        expect(api.sfuGetConfig).toHaveBeenCalledWith("neighbourhood://test")
+    })
+
     it("calls mesh.join with the local stream", async () => {
         const session = createSession(baseConfig({
             topology: "mesh",
