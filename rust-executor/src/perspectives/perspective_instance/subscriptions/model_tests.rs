@@ -1,24 +1,20 @@
-//! #1237: which writes re-run a model subscription.
+//! Which writes re-run a live model query.
 //!
-//! Each test writes links the way an app does, then runs one subscription
-//! check the way `subscribed_queries_loop` does: wait for the writes'
-//! recorder to raise the trigger, take the recorded writes, check. The
-//! background loop is not running here. [`reruns::count`] says how many
-//! times a subscription's query has re-run.
+//! Each test writes links the way an app does, then runs the queries those
+//! writes woke, without the wait of the debounce. The background loop is not
+//! running here. [`reruns::count`] says how many times a subscription's query
+//! has run again.
 //!
 //! Classes share the flag predicate `ns://type` and differ in its value, as
 //! apps built on one base class do.
 
-use super::super::{ChangedPredicates, PerspectiveInstance};
-use super::{reruns, ModelTrigger, StoreLookups};
-use crate::agent::signatures::TestSigner;
+use super::reruns;
 use crate::agent::AgentContext;
 use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
 use crate::perspectives::model_query::test_helpers::wire;
-use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkStatus};
+use crate::perspectives::perspective_instance::PerspectiveInstance;
+use crate::types::{DecoratedLinkExpression, Link, LinkStatus};
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 const FLAG: &str = "ns://type";
@@ -30,7 +26,7 @@ const FLAG: &str = "ns://type";
 /// conformance getter the SDK's `buildConformanceFilter` writes for it
 /// (target flag only: these test classes have no required property), so
 /// hydration lists only targets that carry the target's flag.
-fn sdna(name: &str, props: &[(&str, &str)], relations: &[(&str, &str, &str)]) -> String {
+pub(super) fn sdna(name: &str, props: &[(&str, &str)], relations: &[(&str, &str, &str)]) -> String {
     let flag_value = format!("ns://{}", name.to_lowercase());
     let mut properties = vec![json!({
         "path": FLAG, "name": "type", "has_value": flag_value, "min_count": 1, "max_count": 1
@@ -129,51 +125,35 @@ async fn record(p: &mut PerspectiveInstance, id: &str, class: &str, props: &[(&s
     }
 }
 
-/// Take the writes recorded since the last call, as the loop does after its
-/// batch window.
-async fn take_writes(p: &PerspectiveInstance) -> ChangedPredicates {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !p.trigger_subscription_check.load(Ordering::Acquire) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no write was recorded"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    // Every write's recorder runs on its own task; let the rest land.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    p.trigger_subscription_check.store(false, Ordering::Release);
-    std::mem::replace(
-        &mut *p.changed_predicates.lock().await,
-        ChangedPredicates::NoneRecorded,
-    )
-}
-
-/// One subscription check over the writes since the last one.
+/// Run the queries the writes since the last call woke.
 async fn check(p: &PerspectiveInstance) {
-    let writes = take_writes(p).await;
-    p.check_subscribed_queries(writes).await;
+    p.check_subscribed_queries().await;
 }
 
 async fn subscribe(p: &PerspectiveInstance, class: &str, query: Value) -> (String, Value) {
-    let (id, _revision, result) = p
+    let id = uuid::Uuid::new_v4().to_string();
+    let subscribed = p
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),
             class.into(),
             wire(query.to_string()),
-            uuid::Uuid::new_v4().to_string(),
+            id.clone(),
             "c".into(),
             None,
             None,
         )
         .await
         .expect("model subscribe");
-    (id, serde_json::from_str(&result).expect("result JSON"))
+    (id, subscribed.result.expect("first result"))
 }
 
 async fn last_result(p: &PerspectiveInstance, id: &str) -> Value {
-    let queries = p.subscribed_queries.lock().await;
-    serde_json::from_str(&queries.get(id).expect("subscribed").last_result).expect("result JSON")
+    p.subscription_state(id, "c", None)
+        .await
+        .expect("resync")
+        .expect("subscribed")
+        .result
+        .expect("result")
 }
 
 fn ids(result: &Value) -> Vec<String> {
@@ -266,12 +246,9 @@ async fn a_relation_declared_polymorphic_does_not_need_its_target_class() {
     assert_eq!(first["instances"][0]["pins"][0]["id"], "ns://c1", "{first}");
 }
 
-/// The subscription is registered before its first result exists, so its
-/// trigger starts without result nodes; storing the first result must point
-/// the trigger at them. An edit to a record the first result includes (a
-/// predicate matched only near a result node) then reaches the subscriber
-/// as update revision 1. Red when `open_subscription` keeps the empty
-/// trigger: the edit re-runs nothing and no update arrives.
+/// The subscription is registered before its first result exists, reading
+/// everything; the first run then says what it reads. An edit to a record the
+/// first result includes reaches the subscriber as update revision 1.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_edit_to_a_record_in_the_first_result_sends_update_revision_1() {
     use crate::events::Topic;
@@ -466,6 +443,122 @@ async fn deleting_a_record_outside_the_page_reruns() {
 
     assert_eq!(reruns::count(&id), 1);
     assert_eq!(last_result(&p, &id).await["totalCount"], json!(1));
+}
+
+/// SDNA of `Memo`, a class with no flag: its instances are the nodes with both the required
+/// properties `ns://memo` and `ns://tag`.
+fn memo_sdna() -> String {
+    let required = |predicate: &str, name: &str| {
+        json!({
+            "path": predicate, "name": name, "datatype": "xsd:string",
+            "min_count": 1, "max_count": 1, "writable": true,
+            "setter": [{"action": "setSingleTarget", "source": "this", "predicate": predicate, "target": "value"}]
+        })
+    };
+    json!({
+        "target_class": "ns://Memo",
+        "constructor_actions": [],
+        "properties": [required("ns://memo", "memo"), required("ns://tag", "tag")],
+    })
+    .to_string()
+}
+
+async fn memos() -> PerspectiveInstance {
+    let (p, _, _) = setup_perspective_no_llm(&[("Memo", &memo_sdna())]).await;
+    p
+}
+
+/// A node of a class with no flag becomes an instance when its last required property lands:
+/// its membership test now holds, and that write re-runs the subscription. A write of one of the
+/// properties alone, on a node that lacks the other, may wake the query (it reads both
+/// properties), but the node is no member: the result stays at its revision and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_member_of_a_flagless_class_enters() {
+    let mut p = memos().await;
+    let (id, first) = subscribe(&p, "Memo", json!({})).await;
+    assert!(ids(&first).is_empty(), "{first}");
+
+    add(&mut p, "ns://m1", "ns://memo", "literal:string:a").await;
+    check(&p).await;
+    assert_eq!(
+        p.held_result(&id).expect("subscribed").0,
+        0,
+        "m1 lacks `tag`: no member, no update"
+    );
+
+    add(&mut p, "ns://m1", "ns://tag", "literal:string:b").await;
+    check(&p).await;
+    assert_eq!(
+        reruns::count(&id),
+        2,
+        "both writes read by the query ran it"
+    );
+    assert_eq!(
+        p.held_result(&id).expect("subscribed").0,
+        1,
+        "m1 became a member"
+    );
+    assert_eq!(ids(&last_result(&p, &id).await), vec!["ns://m1"]);
+}
+
+/// A member of a flagless class outside the page leaves when one of its required properties
+/// goes: the count changes, and no flag says the node was a member.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flagless_member_outside_the_page_leaving_reruns() {
+    let mut p = memos().await;
+    let mut tags = Vec::new();
+    for id in ["ns://m1", "ns://m2"] {
+        add(&mut p, id, "ns://memo", "literal:string:a").await;
+        tags.push(add(&mut p, id, "ns://tag", "literal:string:b").await);
+    }
+    check(&p).await;
+
+    let (id, first) = subscribe(&p, "Memo", json!({ "limit": 1, "count": true })).await;
+    assert_eq!(first["totalCount"], json!(2), "{first}");
+    let shown = ids(&first);
+    assert_eq!(shown.len(), 1, "{first}");
+    let hidden = tags
+        .into_iter()
+        .find(|t| t.data.source != shown[0])
+        .expect("the hidden member's link");
+
+    p.remove_link(hidden.into(), None)
+        .await
+        .expect("remove_link");
+    check(&p).await;
+
+    assert_eq!(reruns::count(&id), 1);
+    assert_eq!(last_result(&p, &id).await["totalCount"], json!(1));
+}
+
+/// A node with a required property alone may wake a flagless class's subscription, but it is no
+/// member and changes nothing sent; a write of a predicate the class does not read wakes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_is_no_member_does_not_rerun_a_flagless_class() {
+    let mut p = memos().await;
+    add(&mut p, "ns://m1", "ns://memo", "literal:string:a").await;
+    add(&mut p, "ns://m1", "ns://tag", "literal:string:b").await;
+    check(&p).await;
+    let (id, _) = subscribe(&p, "Memo", json!({})).await;
+
+    add(&mut p, "ns://z1", "ns://tag", "literal:string:b").await;
+    check(&p).await;
+    let ran = reruns::count(&id);
+
+    add(&mut p, "ns://z2", "ns://unrelated", "literal:string:b").await;
+    check(&p).await;
+
+    assert_eq!(
+        reruns::count(&id),
+        ran,
+        "`unrelated` is read by no Memo rule"
+    );
+    assert_eq!(
+        p.held_result(&id).expect("subscribed").0,
+        0,
+        "neither node is a Memo: no update"
+    );
+    assert_eq!(ids(&last_result(&p, &id).await), vec!["ns://m1"]);
 }
 
 /// An edit to a record in the last result re-runs.
@@ -806,31 +899,16 @@ async fn a_write_making_a_quantifier_hold_reruns() {
     assert_eq!(ids(&last_result(&p, &id).await), vec!["ns://p1"]);
 }
 
-/// A Comment create, with more Comments in the store than `via` reads around
-/// one node. Post's typed relation makes `ns://comment` a `via` relation, and
-/// the flag link's target, `ns://comment`, is linked to every Comment. Red if
-/// `via` read every link of a node: past `MAX_NEIGHBOURS` it re-runs, so every
-/// create of a class sharing the flag predicate would re-run every
-/// subscription on a class with a typed relation.
+/// A Comment create, with other Comments in the store. Post reads the Comment
+/// flag through its typed relation, only on the targets of its posts.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_create_does_not_read_around_its_flag_value() {
+async fn a_create_of_an_unlinked_related_record_reruns_nothing() {
     let mut p = blog().await;
     record(&mut p, "ns://p1", "Post", &[]).await;
-    check(&p).await;
-    let signer = TestSigner::generate();
-    let at = "2024-01-15T10:00:00.000Z".parse().expect("timestamp");
-    for i in 0..=super::MAX_NEIGHBOURS {
-        let link = Link {
-            source: format!("ns://old{i}"),
-            predicate: Some(FLAG.into()),
-            target: "ns://comment".into(),
-        };
-        // Straight into the store: 2 000 `add_link`s would each wake the
-        // recorder.
-        let mut link = LinkExpression::from(signer.sign_at(link, at));
-        link.status = Some(LinkStatus::Shared);
-        p.sparql_store.add_link(&link).expect("add link");
+    for i in 0..20 {
+        record(&mut p, &format!("ns://old{i}"), "Comment", &[]).await;
     }
+    check(&p).await;
     let (id, _) = subscribe(&p, "Post", json!({})).await;
 
     record(&mut p, "ns://c9", "Comment", &[]).await;
@@ -839,110 +917,57 @@ async fn a_create_does_not_read_around_its_flag_value() {
     assert_eq!(reruns::count(&id), 0, "c9 is not a Post, nor linked to one");
 }
 
-/// A write whose target is stored as an RDF literal reads nothing around
-/// the literal: no record carries a flag on it, and no relation reaches it.
+/// A getter with a variable predicate reads any link of its record, so a write
+/// on a predicate no class names re-runs it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_literal_target_is_not_read_around() {
-    let mut p = blog().await;
-    let trigger = p.build_model_trigger(
-        ["Post"],
-        &wire(r#"{"include":{"comments":true}}"#),
-        r#"{"instances":[{"id":"ns://p1"}]}"#,
-    );
-
-    add(&mut p, "ns://x9", "ns://status", "literal:string:done").await;
-    let ChangedPredicates::Specific(writes) = take_writes(&p).await else {
-        panic!("expected recorded links");
-    };
-    let mut lookups = StoreLookups::new(&p.sparql_store);
-    assert!(!trigger.matches(&writes, &mut lookups), "x9 is not a Post");
-
-    let read: Vec<&String> = lookups
-        .flags
-        .keys()
-        .map(|(node, _)| node)
-        .chain(lookups.neighbours.keys().map(|(node, _)| node))
-        .collect();
-    assert!(read.iter().any(|n| *n == "ns://x9"), "{read:?}");
-    assert!(!read.iter().any(|n| n.starts_with("literal:")), "{read:?}");
-}
-
-/// Getters the rules cannot place on a node fall back to predicates: a
-/// relation getter that is not the generated conformance form re-runs on every
-/// predicate it names, and a getter with a variable predicate names none, so
-/// it re-runs on every write.
-#[tokio::test(flavor = "multi_thread")]
-async fn getters_the_rules_cannot_place_fall_back() {
-    let mut tally: Value =
-        serde_json::from_str(&sdna("Tally", &[], &[("linked", "ns://link", "Note")])).unwrap();
-    tally["properties"][1]["getter"] =
-        json!("SELECT ?target WHERE { <Base> <ns://link> ?mid . ?mid <ns://hop> ?target . }");
-    let mut open = tally.clone();
+async fn a_getter_with_a_variable_predicate_reruns_on_any_link_of_its_record() {
+    let mut open: Value = serde_json::from_str(&sdna("Open", &[], &[])).unwrap();
     open["properties"].as_array_mut().unwrap().push(json!({
         "path": "ns://count", "name": "count", "datatype": "xsd:integer",
         "min_count": 0, "max_count": 1,
         "getter": "SELECT ?value WHERE { <Base> ?anything ?value . }"
     }));
-    open["target_class"] = json!("ns://Open");
-    let note = sdna("Note", &[("body", "ns://body")], &[]);
-    let (p, _, _) = setup_perspective_no_llm(&[
-        ("Tally", &tally.to_string()),
-        ("Open", &open.to_string()),
-        ("Note", &note),
-    ])
-    .await;
-    let empty = r#"{"instances":[]}"#;
+    let (mut p, _, _) = setup_perspective_no_llm(&[("Open", &open.to_string())]).await;
+    record(&mut p, "ns://o1", "Open", &[]).await;
+    check(&p).await;
+    let (id, _) = subscribe(&p, "Open", json!({})).await;
 
-    let custom = p.build_model_trigger(["Tally"], &Default::default(), empty);
-    assert!(!custom.rules.every_write);
-    assert!(custom.rules.any.contains("ns://hop"), "{:?}", custom.rules);
+    add(&mut p, "ns://o1", "ns://unrelated", "literal:string:x").await;
+    check(&p).await;
 
-    let open = p.build_model_trigger(["Open"], &Default::default(), empty);
-    assert!(open.rules.every_write, "{:?}", open.rules);
-}
-
-/// A batch too large to keep its links falls back to predicate matching.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_batch_without_its_links_falls_back_to_predicates() {
-    let p = blog().await;
-    let (id, _) = subscribe(&p, "Post", json!({})).await;
-
-    let only = |p: &str| ChangedPredicates::Specific(HashSet::from([p.to_string()]).into());
-    p.check_subscribed_queries(only("ns://unrelated")).await;
-    assert_eq!(reruns::count(&id), 0);
-    p.check_subscribed_queries(only("ns://title")).await;
     assert_eq!(reruns::count(&id), 1);
 }
 
-/// A trigger over several classes (the shape #1238's union subscription
-/// hands over): a create of either class matches, a create of a third class
-/// does not. Built directly; `union_model_subscription_*` in
-/// `perspective_instance_subscription_tests.rs` cover the subscribe path.
+/// A union subscription: a create of either class re-runs it, a create of a
+/// third class does not.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_trigger_over_two_classes_matches_a_create_of_either() {
+async fn a_union_reruns_on_a_create_of_either_class_alone() {
     let mut p = blog().await;
-    let empty = r#"{"instances":[]}"#;
-    let posts_and_notes = p.build_model_trigger(["Post", "Note"], &Default::default(), empty);
-    let posts = p.build_model_trigger(["Post"], &Default::default(), empty);
+    let id = "union".to_string();
+    p.model_subscribe_and_query(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        crate::perspectives::model_query::QueryClasses::union(vec![
+            "Post".to_string(),
+            "Note".to_string(),
+        ]),
+        Default::default(),
+        id.clone(),
+        "c".into(),
+        None,
+        None,
+    )
+    .await
+    .expect("subscribe");
 
-    record(&mut p, "ns://n1", "Note", &[("ns://body", "b")]).await;
-    let note = take_writes(&p).await;
-    record(&mut p, "ns://p1", "Post", &[]).await;
-    let post = take_writes(&p).await;
     record(&mut p, "ns://c1", "Comment", &[("ns://text", "t")]).await;
-    let comment = take_writes(&p).await;
-
-    let matches = |trigger: &ModelTrigger, writes: &ChangedPredicates| match writes {
-        ChangedPredicates::Specific(writes) => {
-            trigger.matches(writes, &mut StoreLookups::new(&p.sparql_store))
-        }
-        _ => panic!("expected recorded links"),
-    };
-
-    assert!(matches(&posts_and_notes, &note), "a Note joins the union");
-    assert!(matches(&posts_and_notes, &post), "a Post joins the union");
-    assert!(!matches(&posts_and_notes, &comment), "a Comment is neither");
-    assert!(!matches(&posts, &note), "a Note is not a Post");
+    check(&p).await;
+    assert_eq!(reruns::count(&id), 0, "a Comment is neither");
+    record(&mut p, "ns://n1", "Note", &[("ns://body", "b")]).await;
+    check(&p).await;
+    assert_eq!(reruns::count(&id), 1, "a Note joins the union");
+    record(&mut p, "ns://p1", "Post", &[]).await;
+    check(&p).await;
+    assert_eq!(reruns::count(&id), 2, "a Post joins the union");
 }
 
 // ── Measured: one app's shape ───────────────────────────────────────────
@@ -1021,10 +1046,52 @@ async fn forty_classes_rerun_counts() {
     let own = measure("edit a C7-only property", before, counts(&subs));
 
     for (label, n) in &table {
-        println!("#1237 rerun count | {label:<26} | {n:>2} / 40");
+        println!("rerun count | {label:<26} | {n:>2} / 40");
     }
     assert_eq!(create, 1, "only C5");
     assert_eq!(reaction, 2, "C3 (its record) and Reaction (a new record)");
     assert_eq!(title, 1, "only C2");
     assert_eq!(own, 1, "only C7");
+}
+
+/// A `linkStatus: local` read tests membership over the shared links and the viewer's `Local`
+/// ones (`GRAPH <ad4m://graph/view>`), and the read set names those links: a `Shared` flag of
+/// another class runs nothing, the viewer's `Local` flag of the class runs the query and adds
+/// the member.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_read_wakes_for_the_flag_links_of_its_membership_test() {
+    let mut p = blog().await;
+    let main = crate::agent::did_for_context(&AgentContext::main_agent()).unwrap();
+    let mut viewer = p.viewed_as(Some(&main));
+    let (id, first) = subscribe(&viewer, "Post", json!({"linkStatus": "local"})).await;
+    assert!(ids(&first).is_empty(), "{first}");
+
+    record(&mut p, "ns://c1", "Comment", &[]).await;
+    check(&p).await;
+    assert_eq!(
+        reruns::count(&id),
+        0,
+        "a Comment's flag is read by no Post rule"
+    );
+
+    viewer
+        .add_link(
+            Link {
+                source: "ns://p1".into(),
+                predicate: Some(FLAG.into()),
+                target: "ns://post".into(),
+            },
+            LinkStatus::Local,
+            None,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .expect("the Local flag");
+    check(&p).await;
+    assert_eq!(
+        reruns::count(&id),
+        1,
+        "the viewer's Local flag of a Post runs the query"
+    );
+    assert_eq!(ids(&last_result(&viewer, &id).await), vec!["ns://p1"]);
 }

@@ -2,7 +2,7 @@ import { canonical, type Unsubscribe } from "../mirror/Entry";
 import type { PerspectiveClient } from "./PerspectiveClient";
 import type { SparqlRow } from "./SparqlBindings";
 
-/** Reply to `perspective.subscribe`. */
+/** An opened live query: the reply to `perspective.subscribe`, with its result whole. */
 export interface Subscribed {
     subscriptionId: string
     result: any
@@ -12,8 +12,10 @@ export interface Subscribed {
 /**
  * A `query-subscription-update` event: the change from the previous revision.
  * Model results carry `ids` (the new order), `upsert` (new or changed
- * instances) and, when the query set `count: true`, `totalCount`; query results carry `added` / `removed` rows;
- * a result that could not be diffed comes whole as `result`.
+ * instances) and, when the query set `count: true`, `totalCount`; query results carry `added` / `removed` rows,
+ * or the added and removed triples of a result graph; a result that could not be diffed comes whole as `result`.
+ * The update of a dataset copy also carries `removedSubjects`: its result is a set, so drop every triple of
+ * those subjects and every `removed` one, then hold each `added` one once.
  */
 export interface QueryUpdate {
     subscriptionId: string
@@ -24,6 +26,7 @@ export interface QueryUpdate {
     added?: any[]
     removed?: any[]
     result?: any
+    removedSubjects?: any[]
 }
 
 /** The executor dropped updates, maybe for any live query on this socket:
@@ -55,7 +58,8 @@ export function reopenDelay(failures: number, random: () => number = Math.random
     return ceiling / 2 + random() * ceiling / 2
 }
 
-/** Apply one update to the last result. Query rows are a multiset: added rows are appended.
+/** Apply one update to the last result. Query rows are a multiset (and the triples of a result
+ *  graph a set): added ones are appended.
  *  Throws when the update names an instance that neither the last result nor
  *  the update holds: the last result was wrong, and the caller must resync. */
 export function applyUpdate(result: any, update: QueryUpdate): any {
@@ -68,6 +72,13 @@ export function applyUpdate(result: any, update: QueryUpdate): any {
             return byId.get(id)
         })
         return { ...result, instances, totalCount: update.totalCount }
+    }
+    if (update.removedSubjects) {
+        const subjects = new Set(update.removedSubjects.map(term => JSON.stringify(term)))
+        const gone = new Set([...update.removed!, ...update.added!].map(triple => JSON.stringify(triple)))
+        const kept = (result as any[]).filter(triple =>
+            !subjects.has(JSON.stringify(triple.subject)) && !gone.has(JSON.stringify(triple)))
+        return [...kept, ...update.added!]
     }
     const toRemove = new Map<string, number>()
     for (const row of update.removed!) {

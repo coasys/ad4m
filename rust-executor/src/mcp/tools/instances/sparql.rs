@@ -20,7 +20,7 @@ pub struct SparqlQueryParams {
 
 impl Ad4mMcpHandler {
     #[tool(
-        description = "Run one read-only SPARQL 1.2 query on the links of a perspective that you may read. For questions instance_query cannot express: joins across classes, paths, aggregates. A link is the triple <source> <predicate> <target> in the default graph. SELECT returns a JSON array of rows, each binding a term {type: uri|literal|bnode|triple, value, datatype?, 'xml:lang'?}; ASK returns true or false; CONSTRUCT and DESCRIBE return {subject, predicate, object} rows of N-Triples terms. The prefixes describe_perspective lists are declared already. Updates (INSERT, DELETE, ...) are refused: write with the instance_* tools or add_link."
+        description = "Run one read-only SPARQL 1.2 query on the links of a perspective that you may read. For questions instance_query cannot express: joins across classes, paths, aggregates. A link is the triple <source> <predicate> <target> in the default graph. SELECT returns a JSON array of rows, each binding a term {type: uri|literal|bnode|triple, value, datatype?, 'xml:lang'?}; ASK returns true or false; CONSTRUCT and DESCRIBE return a JSON array of {subject, predicate, object}, each such a term. The prefixes describe_perspective lists are declared already. Updates (INSERT, DELETE, ...) are refused: write with the instance_* tools or add_link."
     )]
     pub async fn sparql_query(&self, params: Parameters<SparqlQueryParams>) -> String {
         let p = params.0;

@@ -2,6 +2,6 @@
 import type { SparqlTerm } from "./SparqlTerm";
 
 /**
- * The value of a triple term.
+ * The value of a triple term, and one triple of a result graph.
  */
 export type SparqlTriple = { subject: SparqlTerm, predicate: SparqlTerm, object: SparqlTerm, };

@@ -15,6 +15,7 @@ before you work there.
 | `ad4m-literal/` | `Literal`, the `literal:` URL codec; pure Rust, builds for wasm32; `ad4m-client` re-exports it |
 | `web-executor-link-test/` | a cdylib that proves the web executor links; `scripts/web-executor/check.sh` builds it. Empty on native |
 | `web-executor/` | the web executor: `ad4m-executor` for wasm32 behind `boot`, `dispatch`, `on_event`; build `scripts/web-executor/build.sh`, smoke `node tests/web-executor/smoke.mjs`. Empty on native |
+| `sparql-reads/` | The quad patterns a SPARQL query reads, and an index that finds the queries a write affects (no ADAM terms) |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
 | `ad4m-custody/`, `ad4m-phone-custody/`, `ad4m-identity-steps/` | their own `AGENTS.md` (the master key's custody: the desktop service and sidecar, the phone's uniffi library, the identity steps both share; none may link the executor) |
 | `scripts/local-universe/` | `pnpm local up`: every service of the `local` universe on loopback (identity store, identity services and site, mail catcher, hosting index, link server, gateway; spaces of the seed's server link language sync through the link server); `scripts/local-universe/README.md` |

@@ -81,8 +81,8 @@ function producedFlow(): SHACLFlow {
 
 const PRODUCED_FLOW_URI = "sub-produced://SubProducedDeliveryFlow";
 
-/** Long enough for a write's subscription check (250 ms batch window plus
- *  the 200 ms check interval) to have run before the next step. */
+/** Long enough for the run that a write wakes (100 ms debounce) to have
+ *  finished before the next step. */
 const settle = () => new Promise((r) => setTimeout(r, 1000));
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -485,9 +485,9 @@ describe("Ad4mModel — Subscriptions (SPARQL)", function () {
     live.dispose();
   });
 
-  // ── 9. the other trigger rules (#1237) ────────────────────────────────────
+  // ── 9. the other ways a write wakes a subscription (#1237) ─────────────────
   //
-  // One test per way a write reaches a subscription in `subscription_triggers.rs`
+  // One test per way a write reaches a subscription through its read set
   // that section 8 does not exercise. Each sets up, settles, subscribes,
   // settles again, then makes the one write under test, so the write is checked
   // in a batch of its own and nothing else can re-run the query.

@@ -6,6 +6,7 @@ members = [
     "ad4m-identity-core",
     "ad4m-identity-client",
     "identity-store",
+    "sparql-reads",
     "ad4m-identity-steps",
     "ad4m-custody",
     "ad4m-phone-custody",
@@ -44,8 +45,9 @@ exclude = [
 # links one oxigraph, spargebra and spareval.
 [workspace.dependencies]
 oxigraph = { git = "https://github.com/coasys/oxigraph.git", rev = "ed782a529135988775047a4284e8711763cd310f", default-features = false }
-spargebra = { git = "https://github.com/coasys/oxigraph.git", rev = "ed782a529135988775047a4284e8711763cd310f" }
+spargebra = { git = "https://github.com/coasys/oxigraph.git", rev = "ed782a529135988775047a4284e8711763cd310f", features = ["sparql-12", "sep-0006"] }
 spareval = { git = "https://github.com/coasys/oxigraph.git", rev = "ed782a529135988775047a4284e8711763cd310f" }
+oxrdf = { git = "https://github.com/coasys/oxigraph.git", rev = "ed782a529135988775047a4284e8711763cd310f", features = ["rdf-12"] }
 
 # Deny rustc warnings in workspace members only. Dependencies stay
 # cap-linted by cargo. Do not move this to RUSTFLAGS: that also fails

@@ -6,13 +6,14 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
 use super::super::containment::HAS_CHILD;
 use super::{raw, small_world, World};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::scope_index::test_support::{flag_link, IN_CHANNEL, MESSAGE, T0, TYPE};
-use crate::perspectives::sparql_store::ordered::ANSWERED;
+use crate::perspectives::sparql_store::ordered::{ANSWERED, INDEX_OFF};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 
 const REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
@@ -81,6 +82,45 @@ fn raw_queries(rng: &mut StdRng, world: &World) -> Vec<(String, bool)> {
         (count(format!("{flag} {parent}")), true),
         // A union of parents is no counter of one scope.
         (count(format!("?m <{TYPE}> <{MESSAGE}> . {union}")), false),
+        // A parent that a one-row `VALUES` binds is as good as the IRI.
+        (
+            page(format!(
+                "VALUES ?ch {{ <{ch}> }} {} ?ch <{IN_CHANNEL}> ?m .",
+                probe()
+            )),
+            true,
+        ),
+        (
+            count(format!(
+                "VALUES ?ch {{ <{ch}> }} ?m <{TYPE}> <{MESSAGE}> . ?ch <{IN_CHANNEL}> ?m ."
+            )),
+            true,
+        ),
+        // Two rows are two parents, and a `VALUES` of the member is a selection of members.
+        (
+            page(format!(
+                "VALUES ?ch {{ <{ch}> <{other}> }} {} ?ch <{IN_CHANNEL}> ?m .",
+                probe()
+            )),
+            false,
+        ),
+        (
+            count(format!(
+                "VALUES ?ch {{ <{ch}> <{other}> }} ?m <{TYPE}> <{MESSAGE}> . \
+                 ?ch <{IN_CHANNEL}> ?m ."
+            )),
+            false,
+        ),
+        (
+            page(format!("VALUES ?m {{ <{other}> }} {}", probe())),
+            false,
+        ),
+        (
+            count(format!(
+                "VALUES ?m {{ <{other}> }} ?m <{TYPE}> <{MESSAGE}> ."
+            )),
+            false,
+        ),
         // The order is not the time of the flag link.
         (
             format!(
@@ -180,4 +220,50 @@ fn a_raw_page_of_a_class_with_no_ready_index_goes_to_sparql() {
     let rows: Vec<Value> = serde_json::from_str(&rows).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["m"], "si://m/3");
+}
+
+/// The triples of a `CONSTRUCT` on `store`, and whether the index answered it.
+fn graph(store: &SparqlStore, sparql: &str, index_off: bool) -> (BTreeSet<String>, bool) {
+    INDEX_OFF.store(index_off, Ordering::SeqCst);
+    let before = answered();
+    let triples = store
+        .query_graph(&EvalStop::none(), sparql)
+        .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+    INDEX_OFF.store(false, Ordering::SeqCst);
+    (triples, answered() > before)
+}
+
+/// A `CONSTRUCT` with a page sub-select, as a live query of a page of a channel writes it: the
+/// channel bound by a `VALUES` in the sub-select and around it, or the page alone as the whole
+/// `WHERE`. The index answers it with the triples of the plain path.
+#[test]
+fn a_construct_with_a_page_sub_select_equals_the_plain_path() {
+    for (seed, members) in [(21u64, 240usize), (22, 360)] {
+        let world = World::random(seed, members, None);
+        let mut found = 0;
+        for ch in &world.channels {
+            for limit in [1, 7, 20, 500] {
+                let channel = format!("VALUES ?ch {{ <{ch}> }}");
+                let sub_select = format!(
+                    "SELECT ?m (MIN(?t) AS ?first) WHERE {{ {channel} {} ?ch <{IN_CHANNEL}> ?m . }} \
+                     GROUP BY ?m ORDER BY DESC(?first) ASC(?m) LIMIT {limit}",
+                    probe()
+                );
+                let joined = format!(
+                    "CONSTRUCT {{ ?m <si://at> ?first ; <si://body> ?body ; <si://in> ?ch }} \
+                     WHERE {{ {channel} {{ {sub_select} }} ?m <si://body> ?body }}"
+                );
+                let alone = format!("CONSTRUCT {{ ?m <si://at> ?first }} WHERE {{ {sub_select} }}");
+                for sparql in [joined, alone] {
+                    let (slow, off_answered) = graph(&world.indexed, &sparql, true);
+                    let (fast, used) = graph(&world.indexed, &sparql, false);
+                    assert!(!off_answered);
+                    assert!(used, "the index must answer {sparql}");
+                    assert_eq!(fast, slow, "world {seed}: {sparql}");
+                    found += slow.len();
+                }
+            }
+        }
+        assert!(found > 0, "the queries of world {seed} found nothing");
+    }
 }

@@ -199,19 +199,24 @@ async fn a_subscribe_with_a_malformed_id_gets_400_and_registers_nothing() {
 }
 
 #[tokio::test]
-async fn a_subscribe_with_a_taken_id_gets_409_and_registers_nothing() {
+async fn another_connection_gets_409_for_a_taken_id_and_its_owner_replaces_the_query() {
     let p = registered_perspective(&[("Todo", TODO_SDNA)]).await;
     let [(method, params), _] = opens(&p.0, "taken");
     call(method, params, admin_conn_ctx("c")).await.unwrap();
-    for connection in ["c", "other"] {
-        for (method, params) in opens(&p.0, "taken") {
-            let err = call(method, params, admin_conn_ctx(connection))
-                .await
-                .expect_err("the id is taken");
-            assert_eq!(err.code, 409, "{method} on {connection}: {}", err.message);
-        }
+    for (method, params) in opens(&p.0, "taken") {
+        let err = call(method, params, admin_conn_ctx("other"))
+            .await
+            .expect_err("the id is another connection's");
+        assert_eq!(err.code, 409, "{method}: {}", err.message);
     }
-    // The first subscription is the only one, still the first connection's.
+    // The owner opens another query under the id. The new result reaches it as
+    // an update, so the reply carries none.
+    for (method, params) in opens(&p.0, "taken") {
+        let reply = call(method, params, admin_conn_ctx("c")).await.unwrap();
+        assert_eq!(reply["subscriptionId"], json!("taken"));
+        assert!(reply.get("result").is_none(), "{reply}");
+    }
+    // There is one subscription, still the first connection's.
     let dispose = |connection: &'static str| {
         call(
             "perspective.disposeQuery",

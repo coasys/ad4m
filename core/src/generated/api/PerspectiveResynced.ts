@@ -2,6 +2,7 @@
 
 /**
  * Reply to `perspective.resyncSubscription`: the subscription's current
- * revision and the result it describes.
+ * revision and the result it describes, or one part of it (see `next` of
+ * [`PerspectiveSubscribed`]).
  */
-export type PerspectiveResynced = { revision: number, result: any, };
+export type PerspectiveResynced = { revision: number, result: any, next?: number, };

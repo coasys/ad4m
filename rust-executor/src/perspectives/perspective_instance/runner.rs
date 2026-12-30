@@ -49,8 +49,9 @@ pub(super) struct RunKey {
     shapes: u64,
 }
 
-/// A settled run's answer; the error is its message.
-type Reply = Result<Arc<str>, Arc<str>>;
+/// A settled run's answer: the rows and the SPARQL queries that made them, or
+/// the error message.
+type Reply = Result<(Arc<str>, Arc<[String]>), Arc<str>>;
 
 /// Who a run waits for on [`RECHECK_SLOTS`]: an interactive call
 /// (`perspective.modelQuery` and the executor's internal reads) takes a
@@ -121,6 +122,21 @@ impl PerspectiveInstance {
         shape_wait: Duration,
         lane: RunLane,
     ) -> Result<String, AnyError> {
+        self.run_model_query_reading(stop, classes, query, shape_wait, lane)
+            .await
+            .map(|(rows, _)| rows)
+    }
+
+    /// [`Self::run_model_query`], with the SPARQL queries the run made: what a
+    /// live query reads.
+    pub(super) async fn run_model_query_reading(
+        &self,
+        stop: &EvalStop,
+        classes: &QueryClasses,
+        query: &ModelQueryInput,
+        shape_wait: Duration,
+        lane: RunLane,
+    ) -> Result<(String, Arc<[String]>), AnyError> {
         if let Some(err) = stop.stopped_err("query") {
             return Err(err);
         }
@@ -131,7 +147,7 @@ impl PerspectiveInstance {
             err = stopped(stop) => return Err(err),
         };
         reply
-            .map(|rows| rows.to_string())
+            .map(|(rows, queries)| (rows.to_string(), queries))
             .map_err(|msg| anyhow!(msg.to_string()))
     }
 
@@ -249,7 +265,9 @@ impl PerspectiveInstance {
         if cancel.is_cancelled() {
             return Err(CANCELLED.into());
         }
-        let perspective = self.clone();
+        let mut perspective = self.clone();
+        let (store, record) = perspective.sparql_store.recording();
+        perspective.sparql_store = Arc::new(store);
         let run = async move {
             #[cfg(test)]
             super::subscriptions::evaluations::note(&perspective.uuid);
@@ -259,7 +277,7 @@ impl PerspectiveInstance {
             perspective
                 .model_query_classes_within(&gate.stop(), &classes, &query, shape_wait)
                 .await
-                .map(Arc::<str>::from)
+                .map(|rows| (Arc::<str>::from(rows), Arc::from(record.queries())))
                 .map_err(|e| Arc::<str>::from(e.to_string()))
         };
         // Native runs the query on the blocking pool (one re-check slot). wasm32 has
@@ -767,8 +785,7 @@ mod tests {
         for n in 1..=2 {
             write_todo(&p, n);
             let before = evaluations::count(&p.uuid);
-            p.check_subscribed_queries(super::super::ChangedPredicates::CheckAll)
-                .await;
+            p.check_all_subscribed_queries().await;
             assert_eq!(evaluations::count(&p.uuid) - before, 1, "write {n}");
         }
     }

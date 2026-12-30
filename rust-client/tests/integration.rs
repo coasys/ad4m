@@ -11,6 +11,7 @@ mod common;
 
 use ad4m_client::flow::{FlowApi, FlowInstance, FlowState, FlowTransition, ShaclFlow};
 use ad4m_client::model::{CreateOptions, Model, ModelQuery};
+use ad4m_client::perspective_proxy::PerspectiveProxy;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -527,4 +528,152 @@ async fn model_batch_subscription_reconnect_and_flow() {
 
     client.ws().close().await;
     drop(executor);
+}
+
+/// The next result of a live query that `want` accepts, under one deadline.
+async fn next_where(
+    sub: &mut ad4m_client::query_subscription::QuerySubscription,
+    what: &str,
+    want: impl Fn(&Value) -> bool,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let result = sub.next().await.expect("subscription ended");
+            if want(&result) {
+                return result;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for subscription result: {what}"))
+}
+
+/// A second agent signs a link, it is committed to the perspective of the first,
+/// and it reaches the live `CONSTRUCT` and `SELECT` of the first. A new query on
+/// the subscription changes what it holds, and a result larger than one part
+/// arrives whole.
+#[tokio::test]
+async fn a_second_agents_write_reaches_a_live_construct() {
+    let (Some(mine), Some(theirs)) = (start_executor(), start_executor()) else {
+        return; // require_binary() printed the skip
+    };
+    let me = connect(&mine.url, "").await;
+    let other = connect(&theirs.url, "").await;
+    for client in [&me, &other] {
+        client
+            .agent
+            .generate("passphrase".to_string())
+            .await
+            .unwrap();
+    }
+    let uuid = me.perspectives.add("live".into()).await.unwrap().uuid;
+    let their_uuid = other.perspectives.add("live".into()).await.unwrap().uuid;
+    let perspective = PerspectiveProxy::new(me.ws().clone(), uuid.clone());
+
+    let titles = |subject: &str| {
+        format!(
+            "CONSTRUCT {{ <{subject}> <test://title> ?t }} WHERE {{ <{subject}> <test://title> ?t }}"
+        )
+    };
+    let mut graph = perspective.subscribe(&titles("test://note")).await.unwrap();
+    let mut rows = perspective
+        .subscribe("SELECT ?t WHERE { <test://note> <test://title> ?t }")
+        .await
+        .unwrap();
+    assert_eq!(
+        next_where(&mut graph, "first graph", |_| true).await,
+        json!([])
+    );
+    assert_eq!(
+        next_where(&mut rows, "first rows", |_| true).await,
+        json!([])
+    );
+
+    let signed: Value = other
+        .ws()
+        .call(
+            "perspective.addLink",
+            json!({
+                "uuid": their_uuid,
+                "link": { "source": "test://note", "predicate": "test://title", "target": "test://hello" },
+            }),
+        )
+        .await
+        .unwrap();
+    let author = signed["author"].as_str().unwrap().to_string();
+    assert_ne!(Some(author), me.agent.status().await.unwrap().did);
+    let committed = me
+        .ws()
+        .call::<Value>(
+            "perspective.addLinkExpression",
+            json!({
+                "uuid": uuid,
+                "link": {
+                    "author": signed["author"],
+                    "timestamp": signed["timestamp"],
+                    "data": signed["data"],
+                    "proof": {
+                        "key": signed["proof"]["key"],
+                        "signature": signed["proof"]["signature"],
+                    },
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed["verdict"]["kind"], json!("valid"), "{committed}");
+
+    let iri = |value: &str| json!({ "type": "uri", "value": value });
+    let hello = json!({
+        "subject": iri("test://note"),
+        "predicate": iri("test://title"),
+        "object": iri("test://hello"),
+    });
+    let count = |result: &Value| result.as_array().map_or(0, Vec::len);
+    let got = next_where(&mut graph, "the second agent's triple", |g| count(g) > 0).await;
+    assert_eq!(got, json!([hello]));
+    next_where(&mut rows, "the second agent's row", |r| count(r) == 1).await;
+
+    // A new query on the same subscription: only the difference is sent.
+    perspective
+        .add_link(
+            "test://other".into(),
+            "test://bye".into(),
+            Some("test://title".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let id = graph.id().await;
+    graph.replace(&titles("test://other")).await.unwrap();
+    assert_eq!(graph.id().await, id);
+    let got = next_where(&mut graph, "the replaced query", |g| {
+        count(g) == 1 && g[0]["subject"] == iri("test://other")
+    })
+    .await;
+    assert_eq!(got[0]["object"], iri("test://bye"));
+
+    // More triples than one part holds.
+    let additions: Vec<Value> = (0..5_100)
+        .map(|i| json!({ "source": format!("test://n{i}"), "predicate": "test://many", "target": "test://x" }))
+        .collect();
+    me.ws()
+        .call::<Value>(
+            "perspective.addLinks",
+            json!({ "uuid": uuid, "links": additions }),
+        )
+        .await
+        .unwrap();
+    let mut many = perspective
+        .subscribe("CONSTRUCT { ?s <test://many> ?o } WHERE { ?s <test://many> ?o }")
+        .await
+        .unwrap();
+    let all = next_where(&mut many, "every part", |_| true).await;
+    let all = all.as_array().unwrap();
+    let distinct: std::collections::HashSet<String> = all.iter().map(Value::to_string).collect();
+    assert_eq!((all.len(), distinct.len()), (5_100, 5_100));
+
+    graph.dispose().await;
+    rows.dispose().await;
+    many.dispose().await;
 }

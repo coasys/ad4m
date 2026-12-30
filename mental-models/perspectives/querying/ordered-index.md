@@ -8,10 +8,12 @@ The **ordered index** answers a SPARQL query that asks for a page of a class's m
 
 <details><summary>How it works</summary>
 
-1. `SparqlStore::query` offers every `SELECT` without a `FROM` clause to `ordered::answer` before it evaluates it. A query that is not one of the shapes below runs as written. A compiled model query holds its page as a sub-select beside the branches that read its fields; `answer` finds it there (`sites_of`), and finds the counts too.
+1. `SparqlStore` offers every `SELECT` and `CONSTRUCT` without a `FROM` clause to `ordered::answer` before it evaluates it, so a live `CONSTRUCT` with a page sub-select is served too. A query that is not one of the shapes below runs as written. A compiled model query holds its page as a sub-select beside the branches that read its fields; `answer` finds it there (`sites_of`), and finds the counts too.
 2. **Shapes** are recognised in the algebra of the parsed query, not in its text:
    - a page of members by the time of their earliest flag link: `?r rdf:reifies <<( ?m <flag> <value> )>>`, `?r ad4m:timestamp ?t`, `GROUP BY ?m`, `ORDER BY` the `MIN` of `?t`, `LIMIT`, `OFFSET`. It reads the class, or the class under one parent (`<parent> <relation> ?m`, or a `UNION` of parents);
    - `COUNT(DISTINCT ?m)` of the members of a class (`?m <flag> <value>`, or `?m <flag> ?x` with a `sameTerm` filter), alone or under one parent.
+
+   A parent is an IRI, or a variable that a one-row `VALUES` binds to one in the same group.
 3. **Membership** is the flag rule of the class as the scope index holds it (`ClassRule`): `<flag> <value>` must be the flag of a class whose rule is `Ready`. Other patterns of the query only filter the rows.
 4. **Exactness.** The index gives a window: the first `offset + limit` entries and every entry of the boundary millisecond. The window is bound into the query with `VALUES`. The query itself (its `ORDER BY`, any further pattern or filter) then runs over the window, so ties at one millisecond and a `where` filter give the rows plain SPARQL gives. When the filters leave fewer rows than the page, the window grows (four times each round, up to `MAX_SCAN` past the page). Past that, the query runs as written. A count is the scope's counter, put in place of the aggregate.
 5. **Members the index does not list.** The index lists the members that admitted shared links make. The caller's private links and, with `includeUnverified`, the unadmitted links can add a member or make its time earlier. `Reader::open` collects the nodes such links name (`unindexed_ends`). The query places them by itself over those nodes alone, `PLACE_CHUNK` (8) nodes per read. Each scope read then skips their entries, which do not count toward the window, and the placed members join the window. A count adds the placed members the scope does not list. More than `MAX_UNINDEXED_NODES` (20,000) such nodes send the query to plain SPARQL.
@@ -28,7 +30,8 @@ The **ordered index** answers a SPARQL query that asks for a page of a class's m
 
 <details><summary>Where in the code</summary>
 
-- [sparql_store/ordered.rs](../../../rust-executor/src/perspectives/sparql_store/ordered.rs): `answer`, the shape recognisers `Page::of` and `Count::of`, the placing of the unindexed nodes, `VALUES` injection.
+- [sparql_store/ordered.rs](../../../rust-executor/src/perspectives/sparql_store/ordered.rs): `answer`, the shape recognisers `Page::of` and `Count::of`, the placing of the unindexed nodes.
+- [sparql_store/ordered_rewrite.rs](../../../rust-executor/src/perspectives/sparql_store/ordered_rewrite.rs): `VALUES` injection and the count put in place of the aggregate.
 - [sparql_store/candidates.rs](../../../rust-executor/src/perspectives/sparql_store/candidates.rs): `flag_rule`, `Guard`, `Reader` (the unindexed nodes, windows, counts).
 - [scope_index/](../../../rust-executor/src/perspectives/scope_index): the lists, `ClassRule` and `ScopeReader`.
 - Tests: [model_query/ordered_index_tests.rs](../../../rust-executor/src/perspectives/model_query/ordered_index_tests.rs) (random equality with plain SPARQL, guards, benches), [ordered_index_tests/private.rs](../../../rust-executor/src/perspectives/model_query/ordered_index_tests/private.rs) (private and unadmitted links), [ordered_index_tests/raw.rs](../../../rust-executor/src/perspectives/model_query/ordered_index_tests/raw.rs) (raw SPARQL), [model_query/ordered_compiled_tests.rs](../../../rust-executor/src/perspectives/model_query/ordered_compiled_tests.rs) (the sub-selects of compiled queries).

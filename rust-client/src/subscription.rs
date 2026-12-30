@@ -7,10 +7,12 @@
 //! executor ends a socket's subscriptions when it closes — `resyncSubscription`
 //! cannot work across sockets, so a re-open mints a fresh subscription id).
 //! A re-open that fails retries with [`reopen_delay`] backoff until it
-//! succeeds or the query is disposed.
+//! succeeds or the query is disposed. A large result comes in parts, which are
+//! read with `resyncSubscription` before the result is taken.
 
 use anyhow::{anyhow, Result};
 use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -21,8 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::ws_rpc::WsRpcClient;
 
-/// Reply to `perspective.subscribe`: the
-/// first result, as JSON, at its revision.
+/// A subscribed query: its first result, whole, at its revision.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Subscribed {
@@ -31,10 +32,133 @@ pub struct Subscribed {
     pub revision: u64,
 }
 
+/// The reply of `perspective.subscribe`. A new id gets `result`, in parts when
+/// `next` is set; the id of a live subscription replaces its query and gets
+/// neither, the difference arrives as an update.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SubscribeReply {
+    pub subscription_id: String,
+    pub revision: u64,
+    pub result: Option<Value>,
+    pub next: Option<u64>,
+}
+
+/// The reply of `perspective.resyncSubscription`: a result, or one part of it.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResyncReply {
+    revision: u64,
+    result: Value,
+    next: Option<u64>,
+}
+
+/// Append to `result` the parts that follow it, from `next` on.
+async fn read_parts(
+    ws: &WsRpcClient,
+    uuid: &str,
+    subscription_id: &str,
+    mut result: Value,
+    mut next: Option<u64>,
+) -> Result<Value> {
+    while let Some(offset) = next {
+        let part: ResyncReply = ws
+            .call(
+                "perspective.resyncSubscription",
+                serde_json::json!({
+                    "uuid": uuid,
+                    "subscriptionId": subscription_id,
+                    "offset": offset,
+                }),
+            )
+            .await?;
+        match (result.as_array_mut(), part.result) {
+            (Some(items), Value::Array(more)) => items.extend(more),
+            _ => return Err(anyhow!("a result in parts is not a list")),
+        }
+        next = part.next;
+    }
+    Ok(result)
+}
+
+/// The query of a live subscription, as the parameter of `perspective.subscribe`
+/// that carries it: `("sparql", text)` or `("model", query)`. A replacement
+/// changes it, so a re-open asks for the new one.
+pub(crate) type SharedQuery = Arc<std::sync::Mutex<(&'static str, Value)>>;
+
+fn subscribe_params(uuid: &str, subscription_id: &str, query: &SharedQuery) -> Value {
+    let (key, value) = query.lock().unwrap().clone();
+    let mut params = Map::new();
+    params.insert("uuid".into(), Value::from(uuid));
+    params.insert("subscriptionId".into(), Value::from(subscription_id));
+    params.insert(key.into(), value);
+    Value::Object(params)
+}
+
+/// The [`OpenFn`] of `query`: `perspective.subscribe` under a fresh id, and the
+/// parts of its result.
+pub(crate) fn open_query(ws: Arc<WsRpcClient>, uuid: String, query: SharedQuery) -> OpenFn {
+    Arc::new(move || {
+        let ws = ws.clone();
+        let uuid = uuid.clone();
+        let query = query.clone();
+        Box::pin(async move {
+            let subscription_id = mint_subscription_id();
+            let params = subscribe_params(&uuid, &subscription_id, &query);
+            // The call runs detached: `perspective.subscribe` opens a
+            // server-side resource, so a caller that cancels `subscribe`/`start`
+            // while the call is on the wire must not strand it — the detached
+            // half owns the minted id and releases the subscription when its
+            // reply has no taker (R4).
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let opened = async {
+                    let reply: SubscribeReply = ws.call("perspective.subscribe", params).await?;
+                    let first = reply
+                        .result
+                        .ok_or_else(|| anyhow!("perspective.subscribe sent no result"))?;
+                    let result =
+                        read_parts(&ws, &uuid, &reply.subscription_id, first, reply.next).await?;
+                    Ok::<_, anyhow::Error>(Subscribed {
+                        subscription_id: reply.subscription_id,
+                        result,
+                        revision: reply.revision,
+                    })
+                }
+                .await;
+                match opened {
+                    Ok(subscribed) => {
+                        let sent = done_tx.send(Ok(subscribed));
+                        #[cfg(test)]
+                        ws.test_park("open:reply-queued").await;
+                        if sent.is_err() {
+                            // Open cancelled mid-call — nobody will hold the
+                            // subscription we just made.
+                            let _ = dispose_query(&ws, &uuid, &subscription_id).await;
+                        }
+                    }
+                    Err(e) => {
+                        // A failed subscribe leaves no live query nobody holds —
+                        // dispose the minted id (TS `#released`).
+                        let _ = dispose_query(&ws, &uuid, &subscription_id).await;
+                        let _ = done_tx.send(Err(e));
+                    }
+                }
+            });
+            done_rx
+                .await
+                .map_err(|_| anyhow!("perspective.subscribe lost its caller"))?
+        })
+    })
+}
+
 /// A `query-subscription-update` event: the change from the previous
 /// revision. Model results carry `ids` (the new order), `upsert` (new or
-/// changed instances) and `totalCount`; query results carry `added` /
-/// `removed` rows; a result that could not be diffed comes whole as `result`.
+/// changed instances) and `totalCount`; row and graph results carry `added` /
+/// `removed` rows or triples; a result that could not be diffed comes whole as
+/// `result`. The update of a dataset copy also carries `removedSubjects`: its
+/// result is a set, so drop every triple of those subjects and every `removed`
+/// one, then hold each `added` one once.
 /// `{ lagged: true }` means the executor dropped updates — every live query
 /// on the socket must resync.
 #[derive(Debug, Clone, Default)]
@@ -47,6 +171,7 @@ pub struct QueryUpdate {
     pub added: Option<Vec<Value>>,
     pub removed: Option<Vec<Value>>,
     pub result: Option<Value>,
+    pub removed_subjects: Option<Vec<Value>>,
     pub lagged: bool,
 }
 
@@ -77,6 +202,10 @@ impl QueryUpdate {
             added: event.get("added").and_then(Value::as_array).cloned(),
             removed: event.get("removed").and_then(Value::as_array).cloned(),
             result: event.get("result").cloned(),
+            removed_subjects: event
+                .get("removedSubjects")
+                .and_then(Value::as_array)
+                .cloned(),
             lagged: false,
         })
     }
@@ -147,17 +276,43 @@ pub fn apply_update(result: &Value, update: &QueryUpdate) -> Result<Value> {
         }
         return Ok(out);
     }
-    // Row result — a multiset of JSON rows.
+    // Rows are a multiset of JSON values, the triples of a graph a set of them.
     let rows = result
         .as_array()
         .ok_or_else(|| anyhow!("Live query row delta on a non-array result"))?;
-    let mut to_remove: Vec<Value> = update.removed.clone().unwrap_or_default();
+    if let Some(subjects) = &update.removed_subjects {
+        let subjects: HashSet<String> = subjects.iter().map(Value::to_string).collect();
+        let added = update.added.clone().unwrap_or_default();
+        let gone: HashSet<String> = update
+            .removed
+            .iter()
+            .flatten()
+            .chain(&added)
+            .map(Value::to_string)
+            .collect();
+        let mut kept: Vec<Value> = rows
+            .iter()
+            .filter(|t| !subjects.contains(&t["subject"].to_string()))
+            .filter(|t| !gone.contains(&t.to_string()))
+            .cloned()
+            .collect();
+        kept.extend(added);
+        return Ok(Value::Array(kept));
+    }
+    let mut to_remove: HashMap<String, usize> = HashMap::new();
+    for removed in update.removed.iter().flatten() {
+        *to_remove.entry(removed.to_string()).or_default() += 1;
+    }
     let mut kept: Vec<Value> = Vec::with_capacity(rows.len());
-    'outer: for row in rows {
-        for (i, r) in to_remove.iter().enumerate() {
-            if r == row {
-                to_remove.remove(i);
-                continue 'outer;
+    for row in rows {
+        if !to_remove.is_empty() {
+            let key = row.to_string();
+            if let Some(left) = to_remove.get_mut(&key) {
+                *left -= 1;
+                if *left == 0 {
+                    to_remove.remove(&key);
+                }
+                continue;
             }
         }
         kept.push(row.clone());
@@ -650,18 +805,21 @@ impl Inner {
     /// resync replaces the subscription (the subscription may be gone — e.g.
     /// after reconnect).
     async fn resync_perform(self: &Arc<Self>, generation: u64, id: String) {
-        let resynced: Result<Value> = self
-            .ws
-            .call(
-                "perspective.resyncSubscription",
-                serde_json::json!({ "uuid": self.uuid, "subscriptionId": id }),
-            )
-            .await;
+        let resynced: Result<(u64, Value)> = async {
+            let reply: ResyncReply = self
+                .ws
+                .call(
+                    "perspective.resyncSubscription",
+                    serde_json::json!({ "uuid": self.uuid, "subscriptionId": id }),
+                )
+                .await?;
+            let result = read_parts(&self.ws, &self.uuid, &id, reply.result, reply.next).await?;
+            Ok((reply.revision, result))
+        }
+        .await;
 
         match resynced {
-            Ok(v) => {
-                let revision = v.get("revision").and_then(Value::as_u64).unwrap_or(0);
-                let result = v.get("result").cloned().unwrap_or(Value::Null);
+            Ok((revision, result)) => {
                 let state = self.state.lock().await;
                 if !state.disposed && state.generation == generation {
                     self.replace_locked(state, revision, result).await;
@@ -748,6 +906,42 @@ impl Inner {
     }
 }
 
+/// Replace the query of the live query `live` with `next`, both `shared` with its
+/// [`OpenFn`]. The subscription keeps its id and the difference arrives as an
+/// update; while no subscription is settled (an open or resync is outstanding)
+/// a new one is opened instead. A replacement the executor refuses leaves the
+/// old query.
+pub(crate) async fn replace_query(
+    live: &LiveQuery,
+    shared: &SharedQuery,
+    next: (&'static str, Value),
+) -> Result<()> {
+    let previous = std::mem::replace(&mut *shared.lock().unwrap(), next);
+    let inner = &live.inner;
+    let settled = {
+        let state = inner.state.lock().await;
+        if state.disposed {
+            return Err(anyhow!("the live query is disposed"));
+        }
+        state.id.clone().filter(|_| state.buffer.is_none())
+    };
+    let replaced = match settled {
+        Some(id) => {
+            let params = subscribe_params(&inner.uuid, &id, shared);
+            inner
+                .ws
+                .call::<SubscribeReply>("perspective.subscribe", params)
+                .await
+                .map(|_| ())
+        }
+        None => inner.start().await.map(|_| ()),
+    };
+    if replaced.is_err() {
+        *shared.lock().unwrap() = previous;
+    }
+    replaced
+}
+
 /// `perspective.disposeQuery` — ends a subscription on the executor.
 pub(crate) async fn dispose_query(
     ws: &Arc<WsRpcClient>,
@@ -804,6 +998,29 @@ mod tests {
             ..Default::default()
         };
         assert!(apply_update(&old, &update).is_err());
+    }
+
+    #[test]
+    fn apply_update_takes_a_dataset_copy_as_a_set() {
+        let iri = |value: &str| json!({ "type": "uri", "value": value });
+        let triple = |s: &str, o: &str| json!({ "subject": iri(s), "predicate": iri("p"), "object": iri(o) });
+        let held = json!([
+            triple("link:1", "old"),
+            triple("a", "x"),
+            triple("b", "y"),
+            triple("c", "z")
+        ]);
+        let update = QueryUpdate {
+            removed_subjects: Some(vec![iri("link:1")]),
+            removed: Some(vec![triple("b", "y")]),
+            // `a x` is held already: another link asserts it again.
+            added: Some(vec![triple("a", "x"), triple("link:1", "new")]),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_update(&held, &update).unwrap(),
+            json!([triple("c", "z"), triple("a", "x"), triple("link:1", "new")])
+        );
     }
 
     #[test]

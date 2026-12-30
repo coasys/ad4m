@@ -2,9 +2,16 @@
 
 /**
  * The change from revision `revision - 1` to `revision` (see
- * `perspective_instance::subscriptions::result_delta`): model results
- * carry `ids`, `upsert` and `totalCount`; query results carry `added` and
- * `removed` rows; a result that could not be diffed comes whole as
- * `result`.
+ * `perspective_instance::subscriptions::delta`): model results carry `ids`,
+ * `upsert` and `totalCount`; row results carry `added` and `removed` rows,
+ * and result graphs `added` and `removed` triples; a result that could not
+ * be diffed comes whole as `result`. A dataset copy also carries
+ * `removedSubjects`.
  */
-export type QuerySubscriptionUpdate = { perspectiveUuid: string, uuid: string, subscriptionId: string, revision: number, ids?: Array<string>, upsert?: Array<any>, totalCount?: number, added?: Array<any>, removed?: Array<any>, result?: any, };
+export type QuerySubscriptionUpdate = { perspectiveUuid: string, uuid: string, subscriptionId: string, revision: number, ids?: Array<string>, upsert?: Array<any>, totalCount?: number, added?: Array<any>, removed?: Array<any>, result?: any, 
+/**
+ * Set on the update of a dataset copy, whose result is a set: drop every
+ * triple of these subjects and every triple of `removed`, then hold each
+ * triple of `added` once.
+ */
+removedSubjects?: Array<any>, };

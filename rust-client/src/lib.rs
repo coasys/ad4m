@@ -28,6 +28,7 @@ pub mod model;
 pub mod neighbourhoods;
 pub mod perspective_proxy;
 pub mod perspectives;
+pub mod query_subscription;
 pub mod runtime;
 pub mod subject_proxy;
 pub mod subscription;
