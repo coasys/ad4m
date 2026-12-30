@@ -42,8 +42,10 @@ pub(crate) struct EffectiveLink {
     /// The batch holds staged copies of it: they drop through `cancel_batch_addition`.
     pub staged: bool,
     /// Status of a staged copy folded onto a committed link. `link` stays the
-    /// committed spelling, because removal names that expression. Absent when
-    /// the entry is only committed, or only staged (`link.status` is that one).
+    /// committed spelling, because removal names that expression. A Shared
+    /// copy stays Shared when a later copy of the same expression is Local:
+    /// commit still publishes the Shared one. Absent when the entry is only
+    /// committed, or only staged (`link.status` is that one).
     pub staged_status: Option<LinkStatus>,
 }
 
@@ -158,7 +160,16 @@ impl PerspectiveInstance {
                     out[i].staged = true;
                     // The committed spelling stays in `link`. The staged status
                     // is what a later append judges, beside that spelling.
-                    out[i].staged_status = Some(expr.status.clone().unwrap_or_default());
+                    // Commit publishes every Shared addition, so a later Local
+                    // copy must not hide an earlier Shared one.
+                    let incoming = expr.status.clone().unwrap_or_default();
+                    let kept_shared = out[i]
+                        .staged_status
+                        .as_ref()
+                        .is_some_and(|status| status != &LinkStatus::Local);
+                    if !(kept_shared && incoming == LinkStatus::Local) {
+                        out[i].staged_status = Some(incoming);
+                    }
                 }
                 None => {
                     index.insert(link_identity(expr), out.len());

@@ -103,7 +103,8 @@ adapters):
   incremental; an `add` to an ordered relation writes its ordering entry. A Shared add
   chains only on members with a Shared counting link (`members_for_append`); a link staged
   in the same batch counts as one, including for the already-member check. A Shared restage
-  of a stored Local link is judged by that staged status, so the member stays on the chain.
+  of a stored Local link is judged by that staged status, and a later Local copy of the same
+  expression does not clear a Shared one, so the member stays on the chain.
   A target named
   by several links keeps the earliest timestamp of its counting Shared links. A `set` of `null`,
   `""` or `[]` on a required collection is `missingRequired`, as for a scalar. A single-valued
