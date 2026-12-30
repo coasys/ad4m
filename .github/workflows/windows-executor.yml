@@ -150,9 +150,14 @@ jobs:
           cl /nologo /O2 /W3 /Fo%RUNNER_TEMP%\link-log.obj /Fe%RUNNER_TEMP%\link-log.exe .github\workflows\windows-link-log.c
           if errorlevel 1 exit /b 1
           cargo rustc --release -p ad4m --bin ad4m-executor -- -C linker=%RUNNER_TEMP%\link-log.exe
-          if errorlevel 1 exit /b 1
+          if errorlevel 1 goto link_failed
           cargo rustc --release -p ad4m --bin ad4m -- -C linker=%RUNNER_TEMP%\link-log.exe
-          if errorlevel 1 exit /b 1
+          if errorlevel 1 goto link_failed
+          exit /b 0
+          :link_failed
+          echo LINK FAILED
+          powershell -NoProfile -Command "if (Test-Path $env:LINK_LOG) { Get-Content -Tail 120 -Path $env:LINK_LOG }"
+          exit /b 1
 
       - name: The executor answers
         run: |

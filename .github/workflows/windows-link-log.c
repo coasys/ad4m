@@ -5,11 +5,16 @@
  * This program is the -C linker for the final binaries: it forwards the
  * arguments to link.exe and appends both streams to the file in LINK_LOG.
  */
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
+
+/* wmain is not the default CRT entry. CommandLineToArgvW keeps the real
+ * arguments, including an @response file rustc passes to link.exe. */
+#pragma comment(lib, "shell32.lib")
 
 static void append(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *s) {
     size_t n = wcslen(s);
@@ -65,12 +70,14 @@ static void append_arg(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *a
     append(buf, len, cap, L"\"");
 }
 
-int wmain(int argc, wchar_t **argv) {
+int main(void) {
     const wchar_t *log_path = _wgetenv(L"LINK_LOG");
     wchar_t *cmd = NULL;
     size_t len = 0;
     size_t cap = 0;
+    int argc = 0;
     int i;
+    wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     SECURITY_ATTRIBUTES sa;
     HANDLE log;
     STARTUPINFOW si;
@@ -79,8 +86,13 @@ int wmain(int argc, wchar_t **argv) {
     DWORD wrote = 0;
     const char *mark = "\r\n===== link.exe =====\r\n";
 
+    if (!argv) {
+        fprintf(stderr, "link-log: CommandLineToArgvW failed\n");
+        return 2;
+    }
     if (!log_path || !log_path[0]) {
         fwprintf(stderr, L"link-log: LINK_LOG is not set\n");
+        LocalFree(argv);
         return 2;
     }
 
@@ -97,6 +109,7 @@ int wmain(int argc, wchar_t **argv) {
     if (log == INVALID_HANDLE_VALUE) {
         fwprintf(stderr, L"link-log: cannot open %ls (%lu)\n", log_path, GetLastError());
         free(cmd);
+        LocalFree(argv);
         return 2;
     }
     WriteFile(log, mark, (DWORD)strlen(mark), &wrote, NULL);
@@ -113,6 +126,7 @@ int wmain(int argc, wchar_t **argv) {
         fwprintf(stderr, L"link-log: CreateProcess link.exe failed (%lu)\n", GetLastError());
         CloseHandle(log);
         free(cmd);
+        LocalFree(argv);
         return 2;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -123,5 +137,6 @@ int wmain(int argc, wchar_t **argv) {
     CloseHandle(pi.hThread);
     CloseHandle(log);
     free(cmd);
+    LocalFree(argv);
     return (int)code;
 }
