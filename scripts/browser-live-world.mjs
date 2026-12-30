@@ -34,7 +34,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 
 import { isPortFree, portOwner } from './local-universe/processes.mjs'
-import { createContext, readState, startGateway, stopFromState } from './local-universe/stack.mjs'
+import { createContext, linkServerArgs, readState, startGateway, stopFromState } from './local-universe/stack.mjs'
 
 const dir = process.env.AD4M_WORLD
 if (!dir) throw new Error('AD4M_WORLD names the folder for the throwaway world')
@@ -127,7 +127,7 @@ await startGateway(ctx)
 
 const linkUrl = `http://127.0.0.1:${first + 4}`
 if (await fetch(`${linkUrl}/health`).then((r) => r.ok, () => false)) throw new Error(`something answers at ${linkUrl} already`)
-started(spawn(process.execPath, [links, '--host', '127.0.0.1', '--port', String(first + 4), '--data', path.join(dir, 'links')], { detached: true, cwd: dir, env: { ...process.env, AUTO_ADMIT: 'true' }, stdio: ['ignore', log('links'), log('links-errors')] }))
+started(spawn(process.execPath, linkServerArgs({ entry: links, port: first + 4, dir: path.join(dir, 'links') }), { detached: true, cwd: dir, stdio: ['ignore', log('links'), log('links-errors')] }))
 if (!(await poll(() => fetch(`${linkUrl}/health`).then((r) => r.ok, () => false), 20_000))) throw new Error(`the link server did not start, see ${dir}/links-errors.log`)
 
 const one = await executor('one', first)
