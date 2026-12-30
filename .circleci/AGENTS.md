@@ -114,11 +114,19 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   compiles rust-executor only as a cfg(test) harness, which these tests do
   not link, and that job is already the long one. `draft_gate`, so a PR
   whose base is not dev still runs them.
-- `we-live` (light pool, after `build`, `heavy_gate`) runs WE's live tests against this
-  checkout's executor (`pnpm verify:ad4m`, `scripts/build-we.sh verify`) from the WE commit of
-  `we.ref` (cloned by the script), with the restored `identity-store` and test holder as
-  `AD4M_TARGET_DIR` (the tests sign in as a tenant); WE runs the same tests in its own CI against its ad4m pin. Not a required check: the suite lists cases AD4M
-  is known to fail.
+- `browser-live` (light pool, after `build`, `heavy_gate`) runs `scripts/browser-live.sh`: does the
+  Coasys browser (coasys/coasys-browser at the commit of `browser.ref`, cloned by
+  `scripts/build-browser.sh`) still work with this checkout? It (1) builds the browser's web app
+  against this checkout's packages (`scripts/build-browser.sh web`, development universe),
+  (2) runs what the browser's own `checks.yml` runs: `tsc --noEmit`, `scripts/units.mjs`,
+  `cargo test`, and its two page checks (`check.mjs`, `check-harm.mjs`) on the served checks
+  build, and (3) starts this checkout's executor (`target/release/ad4m-executor`, restored by
+  `restore_binaries`) with the browser's `scripts/ad4m-world.mjs` and opens the page headless
+  against it (`scripts/browser-smoke.mjs`, through the `#ad4m=<url>&token=<token>` link of the
+  browser's `web/src/ad4m/door.ts`). It passes when the page settles, its connection to the
+  executor carries frames both ways, the executor sends no error and the page logs no console
+  error. The runner needs Chrome at `/usr/bin/chromium` (the browser's checks name that path;
+  `CHROME` overrides it for the smoke test) and Rust with `wasm32-unknown-unknown`.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.
@@ -152,14 +160,18 @@ release; push to `staging`: a published prerelease) calls
 
 - the headless executor and the CLI client for Linux x86_64 and macOS arm64, each started
   with `--version`;
-- the Coasys app: the WE commit that `we.ref` pins, built with WE's Coasys seed
-  (`seeds/coasys.seed.json`) against that same ad4m commit (`scripts/build-we.sh`; WE's own
-  ad4m pin is ignored): AppImage, signed and notarised dmg, signed APK, and
+- the Coasys app: the Coasys browser (coasys/coasys-browser) at the commit that `browser.ref`
+  pins, built against that same ad4m commit by `scripts/build-browser.sh <target>`, which runs
+  the browser's `scripts/release.sh`: AppImage, signed and notarised dmg, and
   the Coasys web app's deploy to Netlify (`--prod` to the site of the universe: `main`
   or `staging`). A push to `dev` deploys the web app too (`web.yml`). WE's own releases and deploys (its default seed, its Netlify site `coasys-we`,
   `@we/agent-tools`) stay in coasys/we and are not built here.
 
-The APK is built with the identity store (`identityStore`: URL and keys) of the
+There is no phone app: the Android job went with WE, and the browser has no phone build yet.
+The secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
+`ANDROID_KEY_PASSWORD` stay in GitHub, unused, and no job asks for them.
+
+Every build holds the identity store (`identityStore`: URL and keys) of the
 default universe's seed (`seeds/<universe>.json`; `seeds/default-universe.txt` names it; every
 seed is compiled into every executor, each with bootstrap languages of its own: the languages are
 built and published per universe by `.github/workflows/bootstrap-publish.yml` (a push to `dev`, and the first job of `release.yml`, which releases nothing when it has to bring in a new seed), in the GitHub
@@ -170,8 +182,10 @@ into `seeds/default-universe.txt`, and a production release (`release.yml` on `m
 and the production store into `seeds/production.json`
 from the repository variables `PRODUCTION_IDENTITY_STORE_URL` and
 `PRODUCTION_IDENTITY_STORE_KEYS`, and fails the job, naming them, when either is unset. The
-executor jobs run `scripts/universe-seed.cjs check` on the built binary. `build-we.sh` fails on an
-empty store, and when the built app does not hold it.
+executor jobs run `scripts/universe-seed.cjs check` on the built binary. `build-browser.sh` runs
+`scripts/check-browser-build.sh` on every build: it fails when the packaged executor does not hold
+the universe's sealed seed, when the web build names no identity site of the universe (or names
+that of another), and when the app has not the universe's application id and name.
 
 The docs site (`docs-src`, output `docs-src/out`, never committed) is built by the same
 workflow with `.github/actions/build-docs` and attached to the release as
@@ -191,8 +205,8 @@ to GitHub Pages without a release. A repository admin sets up once:
   the build and deploys it to its universe's site with `--prod`, using `NETLIFY_AUTH_TOKEN`.
   `build-apps.yml` calls `web.yml` for a release. A push to `dev` runs `web.yml` by itself and
   deploys the development universe to the dev site; dev runs have no concurrency group, so
-  none cancels or replaces another, and a run deploys only when its commit is still the head of `dev` (a re-run of an older push does not). Every build uses the WE commit that `we.ref` pins, not WE's `dev`
-  head, so a WE change shows on dev.coasys.app only after a re-pin. Each site carries its universe's custom domain (staging:
+  none cancels or replaces another, and a run deploys only when its commit is still the head of `dev` (a re-run of an older push does not). Every build uses the browser commit that `browser.ref` pins, not the browser's `main`
+  head, so a browser change shows on dev.coasys.app only after a re-pin. Each site carries its universe's custom domain (staging:
   staging.coasys.app, dev: dev.coasys.app) and a DNS-only `CNAME` record to it
   (`dev` to `coasys-app-dev.netlify.app`);
 - a Netlify site for staging, its id as the secret `NETLIFY_DOCS_STAGING_SITE_ID`
@@ -200,9 +214,9 @@ to GitHub Pages without a release. A repository admin sets up once:
   that site, and a DNS `CNAME` record for docs-staging.ad4m.dev to it.
 
 Every release file gets its `.sha256` line from `scripts/release-checksum.sh`. A job whose
-signing or deploy secret is not set fails and names it (`.github/actions/require-secrets`). `build-we.yml` runs the same builds
-unsigned, uploading nothing, on a PR that touches `we.ref` or how it is built. `bump-we.yml`
-keeps one PR moving the WE pin (`we.ref`) to WE `dev`'s head. The agent tools the executor
+signing or deploy secret is not set fails and names it (`.github/actions/require-secrets`). `build-browser.yml` runs the same builds
+unsigned, uploading nothing, on a PR that touches `browser.ref` or how it is built. `bump-browser.yml`
+keeps one PR moving the browser pin (`browser.ref`) to the head of coasys-browser's `main`. The agent tools the executor
 compiles in are WE's release (`agent-tools-v<version>` on coasys/we; `rust-executor/build.rs`
 downloads it). `services.yml` runs on a push to `staging` or `main`: it tests and pushes the `identity-store`
 and `link-server` images as `:<commit sha>`, then deploys their digests over SSH with a per-environment
@@ -250,6 +264,10 @@ processing. Before the JS model suites, the job runs `prepare-test-local`: those
 key tenants (`TenantFactory`), which read the agent language that step publishes
 (`scripts/centralized-agent-language-hash`). Without it the job reads a hash that an earlier
 job left on the runner, and the host answers `store-unreachable`.
+
+`coasys-spaces` and `feed-scale` test the frozen WE app, not the Coasys browser: their `we-ref`
+parameter holds a fixed WE commit that nothing moves (the release no longer reads WE). They are
+candidates to move to the browser.
 
 `coasys-spaces` runs WE's product suite (`pnpm --filter @we/app-web test:spaces`,
 WE `apps/we-web/tests/live/coasys-spaces/`): a Coasys space, a call, its

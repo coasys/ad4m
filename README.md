@@ -381,6 +381,7 @@ interrupted test run leaves behind.
 
 AD4M is part of a growing ecosystem:
 - **[Flux](https://github.com/coasys/flux)** — Decentralized social network built on AD4M
+- **[Coasys browser](https://github.com/coasys/coasys-browser)** — The Coasys app: browser and desktop client built on AD4M
 - **[We](https://github.com/coasys/we)** — Collaborative workspace application
 - **[OpenClaw](https://github.com/openclaw/openclaw)** — AI agent framework with AD4M integration
 - **[AD4M Launcher](https://github.com/coasys/ad4m-launcher)** — Desktop application for managing AD4M

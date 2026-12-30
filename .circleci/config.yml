@@ -10,11 +10,12 @@ parameters:
   run-nightly-llm:
     type: boolean
     default: false
-  # The WE branch, tag or full commit the nightly `coasys-spaces` job tests with this commit's
-  # executor and SDK.
+  # The WE branch, tag or full commit the nightlies `coasys-spaces` and `feed-scale` test with this
+  # commit's executor and SDK. A fixed commit: the releases build the Coasys browser (browser.ref),
+  # not WE, and these suites drive WE's UI, so they test the frozen WE app. Move it by hand.
   we-ref:
     type: string
-    default: dev
+    default: d56da5c65f6a42eec55ab13921fd8ab2dc411f81
   # The fingerprint (SHA256:... or MD5 aa:bb:...) of the write deploy key for
   # coasys/ad4m-wind-tunnel, added under Project Settings → SSH Keys → Additional SSH Keys
   # (hostname github.com). The nightly jobs push their performance history with it
@@ -1398,9 +1399,11 @@ jobs:
           command: cd ./tests/js && pnpm run test-perf-unit
       - fail_fast
 
-  # WE's live tests (`pnpm verify:ad4m`) from the WE commit of we.ref, with this commit's SDK and the
-  # executor `build` made. Not a required check: the suite lists cases AD4M is known to fail.
-  we-live:
+  # The Coasys browser (the commit of browser.ref) against this commit, in scripts/browser-live.sh:
+  # its web app built by scripts/build-browser.sh with this commit's SDK, the checks its own CI runs
+  # (typecheck, units, cargo test, check.mjs, check-harm.mjs), and a smoke test that opens the built
+  # page headless against the executor `build` made (scripts/browser-smoke.mjs).
+  browser-live:
     machine: true
     resource_class: coasys/marvin-light
     steps:
@@ -1410,20 +1413,19 @@ jobs:
       - setup_env
       - restore_binaries
       - run:
-          # The workdir persists across jobs: a we/ left by an earlier run may be at another
-          # commit. scripts/build-we.sh clones the commit of we.ref into the empty folder.
-          name: Clear the WE checkout
-          command: rm -rf we
+          # The workdir persists across jobs: a browser/ left by an earlier run may be at another
+          # commit. scripts/build-browser.sh clones the commit of browser.ref into the empty folder.
+          name: Clear the browser checkout
+          command: rm -rf browser
       - run:
-          name: WE live tests
-          command: scripts/build-we.sh verify
-          # vitest prints nothing while conformance.live.ts runs: 14 min on a quiet runner, over 20 on
-          # a busy one.
-          no_output_timeout: 40m
+          name: Browser live checks
+          command: scripts/browser-live.sh
+          no_output_timeout: 30m
       - run:
-          # The workdir persists across jobs; WE's node_modules would stay on the runner's disk.
-          name: Remove the WE checkout
-          command: rm -rf we
+          # The workdir persists across jobs; the browser's node_modules and target/ would stay on the
+          # runner's disk.
+          name: Remove the browser checkout
+          command: rm -rf browser
           when: always
       - fail_fast
 
@@ -2171,7 +2173,7 @@ jobs:
   # (WE apps/we-web/tests/live/coasys-spaces/, `test:spaces`). The suite lives in WE because
   # it drives WE's UI; this job runs it with this commit's executor and SDK, so the client
   # and the executor are one commit and a failure has one owner. WE comes from the `we-ref`
-  # parameter (default dev). Nightly only, in `nightly-llm-e2e`.
+  # parameter (a fixed commit: the frozen WE app). Nightly only, in `nightly-llm-e2e`.
   #
   # The shell steps are in scripts/coasys-spaces.sh, which also runs by hand (`all`):
   # - the executor published on this host for the commit (the `build` job's publish step),
@@ -2621,7 +2623,8 @@ jobs:
               deploy/dev/update.sh deploy/dev/test/update.test.sh \
               deploy/services/deploy.sh deploy/services/ssh-command.sh deploy/services/test/deploy.test.sh \
               deploy/services/test/ssh-command.test.sh deploy/services/http-ok.sh deploy/services/test/http-ok.test.sh \
-              scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh \
+              scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-browser.sh \
+              scripts/check-browser-build.sh scripts/browser-live.sh \
               scripts/find-packaged-executor.sh scripts/find-packaged-executor.test.sh
             # The image's AI endpoints from the environment (sourced by docker-entrypoint.sh).
             "$dir/shellcheck-v0.10.0/shellcheck" -x -s bash docker/ai-env.sh docker/ai-env.test.sh
@@ -2647,10 +2650,11 @@ jobs:
           name: release-checksum.sh test
           command: bash scripts/release-checksum.test.sh
       - run:
-          # What scripts/build-we.sh runs to point WE at this checkout's packages, to number a
-          # phone build and to give it its identity store. Node only, no network.
-          name: build-we.sh helper tests
-          command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs scripts/we-build-info.test.cjs
+          # scripts/build-browser.sh against a fixture browser: its argument and pin checks, the
+          # universe it gives the browser, and scripts/check-browser-build.sh on fixture builds of
+          # each target. No network, no browser build.
+          name: build-browser.sh tests
+          command: bash scripts/build-browser.test.sh
       - run:
           # The local universe launcher's pure parts: arguments, _headers, universes.json, the mail catcher and the site server. No network.
           # The runner has no pnpm here; the tests import only Node built-ins.
@@ -2666,7 +2670,7 @@ jobs:
           name: bootstrap-store-gateway test
           command: node --test bootstrap-store-gateway/src/index.test.mjs
       - run:
-          # The packaged executor build-we.sh checks is found in the Linux and the macOS layout.
+          # The packaged executor check-browser-build.sh checks is found in the Linux and the macOS layout.
           name: find-packaged-executor.sh test
           command: bash scripts/find-packaged-executor.test.sh
       - run:
@@ -2703,7 +2707,7 @@ workflows:
       - integration-tests-js:
           requires:
             - build
-      - we-live:
+      - browser-live:
           requires:
             - build
       # On a PR unless every changed file is on its skip list (the job's path gate).
