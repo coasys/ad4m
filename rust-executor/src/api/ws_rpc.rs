@@ -210,20 +210,22 @@ const RPC_ERROR_LINES_PER_MINUTE_ALL: u32 = if cfg!(test) { u32::MAX } else { 30
 /// The `rpc.error` lines of all connections in the current minute.
 static ALL_ERROR_LINES: std::sync::Mutex<ErrorLines> = std::sync::Mutex::new(ErrorLines::NEW);
 
-/// Whether a failed call at `now` writes its `rpc.error` line: `shown` (the log filter writes
-/// it), then the connection's budget `own`, then `all`, the budget of all connections with
-/// its limit. `Some(n)`: yes, and `n` lines of this connection were suppressed since the last
-/// one it wrote. A line the filter hides spends no budget and keeps that count.
+/// Whether a failed call at `now` writes its `rpc.error` line: `shown(n)` (the log filter
+/// writes the line that carries `n` suppressed lines), then the connection's budget `own`,
+/// then `all`, the budget of all connections with its limit. `Some(n)`: yes, and `n` lines of
+/// this connection were suppressed since the last one it wrote. A line the filter hides spends
+/// no budget and keeps that count.
 fn error_budget(
     own: &std::sync::Mutex<ErrorLines>,
     (all, all_limit): (&std::sync::Mutex<ErrorLines>, u32),
-    shown: bool,
+    shown: impl FnOnce(u64) -> bool,
     now: Instant,
 ) -> Option<u64> {
-    if !shown {
+    let mut own = own.lock().unwrap_or_else(|e| e.into_inner());
+    // Under the connection's lock, so the count the filter sees is the one the line carries.
+    if !shown(own.suppressed) {
         return None;
     }
-    let mut own = own.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
     if !own.has_room(now, RPC_ERROR_LINES_PER_MINUTE) || !all.has_room(now, all_limit) {
         own.suppressed += 1;
@@ -234,25 +236,31 @@ fn error_budget(
     Some(std::mem::take(&mut own.suppressed))
 }
 
-/// The fields of a failed call's `rpc.error` line at `now`, if it is written: `shown` (whether
-/// the log filter writes a line of that text; its `/regex` reads the message) first, then
-/// [`error_budget`], whose count of suppressed lines goes into the fields. A line the filter
-/// hides spends no budget.
+/// The fields of a failed call's `rpc.error` line at `now`, if it is written: [`error_budget`],
+/// with `shown` (whether the log filter writes a line of that text; its `/regex` reads the
+/// message) asked about the line as it will be written, `suppressed` included. A line the
+/// filter hides spends no budget.
 fn rpc_error_line(
-    mut fields: Vec<(&'static str, String)>,
+    fields: Vec<(&'static str, String)>,
     own: &std::sync::Mutex<ErrorLines>,
     all: (&std::sync::Mutex<ErrorLines>, u32),
     shown: impl FnOnce(&str) -> bool,
     now: Instant,
 ) -> Option<Vec<(&'static str, String)>> {
-    // Checked without `suppressed`: the budget sets it, and a filter that matches only on it
-    // is not a real case.
-    let shown = shown(&crate::call_diag::line("rpc.error", &fields));
-    let suppressed = error_budget(own, all, shown, now)?;
-    if suppressed > 0 {
-        fields.push(("suppressed", suppressed.to_string()));
-    }
-    Some(fields)
+    let with_count = |suppressed: u64| {
+        let mut fields = fields.clone();
+        if suppressed > 0 {
+            fields.push(("suppressed", suppressed.to_string()));
+        }
+        fields
+    };
+    let suppressed = error_budget(
+        own,
+        all,
+        |n| shown(&crate::call_diag::line("rpc.error", &with_count(n))),
+        now,
+    )?;
+    Some(with_count(suppressed))
 }
 
 /// `rpc.error` lines, of one connection or of all: when the current minute started, the lines
@@ -1208,7 +1216,7 @@ mod size_trigger_tests {
         shown: bool,
         now: Instant,
     ) -> Option<u64> {
-        error_budget(own, (all, limit), shown, now)
+        error_budget(own, (all, limit), |_| shown, now)
     }
 
     #[test]
@@ -1292,6 +1300,36 @@ mod size_trigger_tests {
         assert_eq!(
             rpc_error_line(fields("test.keep"), &own, (&all, 1), shown, now),
             None
+        );
+    }
+
+    /// `RUST_LOG=info/outcome=error:404$`: the filter sees the line as written. A line that
+    /// carries `suppressed=1` no longer ends in `error:404`, so the logger hides it, and it
+    /// spends no budget that another connection's line needs.
+    #[test]
+    fn the_message_filter_sees_the_suppressed_count() {
+        let filter = crate::log_filter::FilterState::for_test("info/outcome=error:404$");
+        let shown = |line: &str| {
+            filter.message_enabled(log::Level::Info, "rust_executor::api::ws_rpc", line)
+        };
+        let fields = || vec![("outcome", "error:404".to_string())];
+        let (one, two, all) = Default::default();
+        let start = Instant::now();
+        for _ in 0..RPC_ERROR_LINES_PER_MINUTE {
+            assert!(rpc_error_line(fields(), &one, (&all, u32::MAX), shown, start).is_some());
+        }
+        // Past the connection's minute: counted on `one`.
+        assert_eq!(
+            rpc_error_line(fields(), &one, (&all, u32::MAX), shown, start),
+            None
+        );
+        // The next minute, with room for one line over all connections: `one`'s line carries
+        // `suppressed=1` and is hidden, so `two`'s line still gets the room.
+        let next = start + Duration::from_secs(60);
+        assert_eq!(rpc_error_line(fields(), &one, (&all, 1), shown, next), None);
+        assert_eq!(
+            rpc_error_line(fields(), &two, (&all, 1), shown, next),
+            Some(fields())
         );
     }
 
