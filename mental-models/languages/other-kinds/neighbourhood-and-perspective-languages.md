@@ -18,7 +18,7 @@ The publish and join steps are on [Publishing and joining](../../perspectives/ne
 
 The address hashes the signed data, not the signature or time, and the signer sorts its keys, so it does not depend on the key order the caller sent. Two agents who publish the same `Neighbourhood` get the same address; the store refuses the existing key, so the second `expressionCreate` throws.
 
-The local variant (`local/neighbourhood-language.js`) keeps the same shape in the `ad4m:host` key-value store or a shared directory.
+The local universe's seed uses this language too, built for the loopback gateway. The plain-JS variant (`local/neighbourhood-language.js`, integration tests) keeps the same shape in the `ad4m:host` key-value store or a shared directory.
 
 </details>
 

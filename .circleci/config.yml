@@ -1796,12 +1796,15 @@ jobs:
           # module that the link server and the e2e's room check need.
           name: Install link-server dependencies
           command: pnpm --filter @coasys/link-server install
+      # The gateway Worker checks the membrane with `@coasys/identity-wasm`. The shared workdir can hold
+      # an older `pkg/` from another branch, which the e2e would not rebuild.
+      - build_identity_wasm
       - run:
-          name: Local universe end to end (identity with the email check, the local captcha, spaces syncing through the link server, down)
+          name: Local universe end to end (identity with the email check, the local captcha, spaces syncing through the link server and the gateway, down)
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
-            pnpm run local:e2e --captcha off,local --api-only --no-hosting-index --no-gateway --identity-services "$PWD/.ci/identity-services" 2>&1 | tee "$TEST_ARTIFACTS/local-universe.log"
+            pnpm run local:e2e --captcha off,local --api-only --no-hosting-index --identity-services "$PWD/.ci/identity-services" 2>&1 | tee "$TEST_ARTIFACTS/local-universe.log"
           no_output_timeout: 20m
       - store_artifacts:
           when: always
@@ -2779,6 +2782,8 @@ workflows:
       - integration-tests-local-universe:
           requires:
             - build
+          # The seed names the gateway at 127.0.0.1:8787, so two runs on one host would clash on that port.
+          serial-group: << pipeline.project.slug >>/local-universe
       - integration-tests-host-tenants:
           requires:
             - build

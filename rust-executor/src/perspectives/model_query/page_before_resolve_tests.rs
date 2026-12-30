@@ -14,7 +14,7 @@ use crate::languages::language_runtime::LanguageOperation;
 use crate::languages::language_runtime_handle::LanguageRuntimeHandle;
 use crate::languages::LanguageController;
 use crate::perspectives::sparql_store::SparqlStore;
-use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
+use crate::types::LinkExpression;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -106,21 +106,7 @@ pub(super) fn file_type(i: usize) -> &'static str {
 }
 
 pub(super) fn link(source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpression {
-    LinkExpression {
-        author: "did:key:test".to_string(),
-        timestamp: ts.to_string(),
-        data: Link {
-            source: source.to_string(),
-            predicate: Some(predicate.to_string()),
-            target: target.to_string(),
-        },
-        proof: ExpressionProof {
-            key: "key".to_string(),
-            signature: "sig".to_string(),
-            anchor: None,
-        },
-        status: Some(LinkStatus::Shared),
-    }
+    super::test_helpers::signed_link(source, predicate, target, ts)
 }
 
 /// Instance `i`'s links' timestamp: one second apart, in `i` order.
@@ -221,8 +207,6 @@ pub(super) async fn run(
     query: Value,
 ) -> (Vec<Value>, usize, Duration) {
     let mut query: ModelQueryInput = serde_json::from_value(query).unwrap();
-    // Fixture proofs do not verify.
-    query.include_unverified = Some(true);
     // The tests assert the total, which a query gets only when it asks for one.
     query.count = Some(true);
     let started = Instant::now();
@@ -312,11 +296,10 @@ async fn a_reverse_property_keeps_its_source_id() {
     for property in shape.properties.iter_mut().filter(|p| p.name == "heldBy") {
         property.resolve_language = Some(files.address.clone());
     }
-    let mut query: ModelQueryInput = serde_json::from_value(
+    let query: ModelQueryInput = serde_json::from_value(
         json!({ "where": { "kind": "post", "timestamp": { "gt": 0 } }, "limit": 10 }),
     )
     .unwrap();
-    query.include_unverified = Some(true);
     let rows = execute_model_query(&store, &shape, &query, &resolver)
         .await
         .unwrap()

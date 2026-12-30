@@ -175,8 +175,8 @@ async fn every_author_value_form_is_per_link() {
         (json!([ADMIN, MALLORY]), true),
         (json!({ "not": ADMIN }), true),
         (json!({ "not": [MALLORY, LEAD] }), false),
-        (json!({ "contains": "mallory" }), true),
-        (json!({ "contains": "admin" }), false),
+        (json!({ "contains": &MALLORY[20..30] }), true),
+        (json!({ "contains": &ADMIN[20..30] }), false),
     ] {
         let got = ids_on_every_plan(&store, matches(author.clone())).await;
         assert_eq!(!got.is_empty(), expected, "author: {author}");

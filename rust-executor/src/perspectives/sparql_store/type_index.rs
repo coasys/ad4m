@@ -5,16 +5,26 @@
 //! are allowed. This module only keeps the answer in the store, so a reader asks one triple
 //! `?s rdf:type <Class>` and not a join over the shape.
 //!
-//! **Never written by apps.** The triples live in two named graphs. No link read, no export, no
-//! gossip and no link query reads a named graph, so a derived triple is never signed or sent.
-//! The executor writes them, in the same transaction as the link that changed them (a rebuild
-//! from the committed links excepted, see below).
+//! **Never written by apps.** The triples live in named graphs: [`ALL_GRAPH`] (the admitted
+//! view) and the wide one. No link read, no export, no gossip and no link query reads a named
+//! graph, so a derived triple is never signed or sent. The executor writes them, in the same
+//! transaction as the link that changed them (a rebuild from the committed links excepted, see
+//! below).
 //!
-//! **Evidence.** Only links that count (valid proof) give evidence. The two graphs differ by
-//! status:
-//! - [`SHARED_GRAPH`]: evidence from `Shared` links only. A read that must not see `Local` data
-//!   uses it.
-//! - [`ALL_GRAPH`]: evidence from `Shared` and `Local` links.
+//! **Evidence.** Only links that count (valid proof) give evidence. Each store has the graph for
+//! the links it holds:
+//! - The shared store holds `Shared` links only, so its graph is the classes of the shared
+//!   evidence. Every reader sees it.
+//! - A private store holds the `Local` links of one agent. For a subject it holds a flag or
+//!   required-property link of, its graph is worked out from its links *and the shared ones*
+//!   (`peer` below): a class whose properties are some `Shared` and some `Local` still classifies. Only that agent's reads
+//!   include the private store, so the facts that rest on a `Local` link stay with its author.
+//!   A write of the shared store works the subjects it touched out again in every private store.
+//!
+//! **Two views.** The admitted view ([`ALL_GRAPH`], `current::ALL_GRAPH`) counts the admitted
+//! links. The wide view (`ad4m://internal/types` and `ad4m://internal/current`) counts the links
+//! that are not admitted too, for a reader that asks for them. One `derive` works out both
+//! views of a subject from one read of its evidence, for either kind of store.
 //!
 //! **Abstract classes** stay structural, with aliases. The caller resolves each abstract class
 //! to the concrete classes that conform (`model_query::abstract_classes::resolve`). A subject
@@ -27,31 +37,33 @@
 //! **When it changes.**
 //! - A link is added or removed, or judged again: [`refresh`] recomputes the subjects of the
 //!   links, in the same transaction. A link whose predicate no rule names costs nothing.
-//! - A shape is added or changed: the perspective gives the store new [`TypeRules`], and the
-//!   store rebuilds only the classes the change names ([`rules_diff`], [`rebuild_classes`]):
-//!   the changed classes' `rdf:type` rows, the abstracts that read them, and the current
-//!   values of the single-valued properties they declare. While it runs, only those classes
-//!   are `types_dirty`, so a reader of another class keeps the index path and a reader of a
+//! - A shape is added or changed: the perspective gives each store (the shared store and every
+//!   private store) the new [`TypeRules`], and the store rebuilds only the classes the change
+//!   names ([`rules_diff`], [`rebuild_classes`]): the changed classes' `rdf:type` rows, the
+//!   abstracts that read them, and the current values of the single-valued properties they
+//!   declare, in the admitted and the wide view. While it runs, only those classes are
+//!   `types_dirty`, so a reader of another class keeps the index path and a reader of a
 //!   changed one tests its links. Its chunks write straight into the derived graphs — one
 //!   transaction per chunk of subjects — so a raw read of them can cross a partial set of
-//!   the changed classes' rows, the same window the import rebuild gives.
+//!   the changed classes' rows, the same window the import rebuild gives. A private store
+//!   works out every subject it holds again, the rows of the changed classes and no others.
 //!   [`rebuild`] — every subject again, in one transaction — stays
 //!   for the callers that write inside their own transaction.
 //! - A bulk import: the store is `types_dirty` from before the load commits until the rebuild
 //!   that follows it succeeds, so readers use structural membership. That rebuild is
 //!   [`rebuild_committed`]: it reads the committed links and writes the derived quads in one
-//!   small transaction per chunk of subjects. In one transaction, the write batch would slow
-//!   every read of the rebuild and its commit, both growing faster than the number of
-//!   subjects.
+//!   small transaction per chunk of subjects, each chunk derived on one thread per core. In
+//!   one transaction, the write batch would slow every read of the rebuild and its commit,
+//!   both growing faster than the number of subjects. A private store rebuilds this way
+//!   after its own import.
 //! - The executor starts: the store holds no rules, so the perspective gives them when it
 //!   opens a stored store (`initialize_from_db`), after the start-up sweep and migrations,
 //!   which do not refresh the index themselves.
 
-use super::super::scope_index::writer::QuadReader;
 use super::current::{self, SingleProperty};
 use super::{
-    annotation_values, status_str, target_to_storage_term, ONT_PROOF_VALID, ONT_STATUS,
-    ONT_TIMESTAMP, RDF_REIFIES,
+    annotation_values, status_str, target_to_storage_term, QuadSource, ONT_STATUS, ONT_TIMESTAMP,
+    RDF_REIFIES,
 };
 use crate::types::LinkStatus;
 use anyhow::Error;
@@ -59,9 +71,7 @@ use oxigraph::model::*;
 use oxigraph::store::{Store, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// Membership evidence from `Shared` links only.
-pub const SHARED_GRAPH: &str = "ad4m://derived/shared";
-/// Membership evidence from `Shared` and `Local` links.
+/// The classes of the subjects of a store.
 pub const ALL_GRAPH: &str = "ad4m://derived/all";
 pub const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 pub const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
@@ -86,9 +96,9 @@ pub struct TypeRules {
     /// `(abstract class, concrete classes that conform to it)`.
     pub abstracts: Vec<(String, Vec<String>)>,
     /// Set only on a bare fixture store (`model_query::test_helpers::ensure_type_rules`), whose
-    /// links carry placeholder proofs: whether an unverified link is evidence there.
+    /// rules grow with each class it is queried for.
     #[cfg(test)]
-    pub fixture: Option<bool>,
+    pub fixture: bool,
 }
 
 impl TypeRules {
@@ -178,82 +188,112 @@ fn rule_matches(rule: &ClassRule, facts: &HashMap<String, Vec<Term>>) -> bool {
 pub(super) struct Evidence {
     pub(super) target: Term,
     pub(super) timestamp: String,
-    pub(super) shared: bool,
+    /// The link is `Local`: it sits in a private store.
     pub(super) local: bool,
+    /// The link is admitted. The wide view counts the links that are not admitted too.
+    pub(super) admitted: bool,
 }
 
-/// The counting reifiers of `subject` and `predicate`, as `reader` holds them.
-fn evidence<R: QuadReader + ?Sized>(
+pub(super) const WIDE_TYPES: &str = "ad4m://internal/types";
+pub(super) const WIDE_CURRENT: &str = "ad4m://internal/current";
+/// The graphs of the classes and of the current values of a view: the admitted one (what a
+/// reader sees by default) or the wide one (every counting link, admitted or not).
+fn outputs(wide: bool) -> (&'static str, &'static str) {
+    if wide {
+        (WIDE_TYPES, WIDE_CURRENT)
+    } else {
+        (ALL_GRAPH, current::ALL_GRAPH)
+    }
+}
+
+/// The counting reifiers of `subject` and `predicate` in `reader`, and in `peer` when the store
+/// is a private store reading the shared links of the subject too. Both link graphs are read,
+/// and each piece of evidence says whether it is admitted, so one read serves both views.
+fn evidence<R: QuadSource + ?Sized>(
     reader: &R,
-    #[allow(unused_variables)] rules: &TypeRules,
+    peer: Option<&Store>,
     subject: &NamedNode,
     predicate: &str,
 ) -> Result<Vec<Evidence>, Error> {
-    let p = NamedNode::new_unchecked(predicate);
     let mut out = Vec::new();
-    for quad in reader.quads(Some(subject.as_ref().into()), Some(p.as_ref()), None) {
-        let target = quad?.object;
-        let triple = Triple::new(subject.clone(), p.clone(), target.clone());
-        for reifier in reader.quads(
-            None,
-            Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
-            Some(Term::Triple(Box::new(triple)).as_ref()),
-        ) {
-            let NamedOrBlankNode::NamedNode(reifier) = reifier?.subject else {
-                continue;
-            };
-            let verified = annotation_values(reader, &reifier, ONT_PROOF_VALID)?
-                .iter()
-                .any(|v| v == "true");
-            #[cfg(test)]
-            let verified = verified || rules.fixture == Some(true);
-            if !verified {
-                continue;
-            }
-            let status = annotation_values(reader, &reifier, ONT_STATUS)?;
-            let has = |wanted: LinkStatus| status.iter().any(|v| v == status_str(&wanted));
-            out.push(Evidence {
-                target: target.clone(),
-                timestamp: annotation_values(reader, &reifier, ONT_TIMESTAMP)?
-                    .into_iter()
-                    .max()
-                    .unwrap_or_default(),
-                shared: has(LinkStatus::Shared),
-                local: has(LinkStatus::Local),
-            });
-        }
+    evidence_in(reader, subject, predicate, &mut out)?;
+    if let Some(peer) = peer {
+        evidence_in(peer, subject, predicate, &mut out)?;
     }
     Ok(out)
+}
+
+fn evidence_in<Q: QuadSource + ?Sized>(
+    src: &Q,
+    subject: &NamedNode,
+    predicate: &str,
+    out: &mut Vec<Evidence>,
+) -> Result<(), Error> {
+    let p = NamedNode::new_unchecked(predicate);
+    // The admitted graph comes first.
+    for (index, g) in super::link_graphs().into_iter().enumerate() {
+        for quad in src.find(
+            Some(subject.as_ref().into()),
+            Some(p.as_ref()),
+            None,
+            Some(g),
+        ) {
+            let target = quad?.object;
+            let triple = Triple::new(subject.clone(), p.clone(), target.clone());
+            for reifier in src.find(
+                None,
+                Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
+                Some(Term::Triple(Box::new(triple)).as_ref()),
+                Some(g),
+            ) {
+                let NamedOrBlankNode::NamedNode(reifier) = reifier?.subject else {
+                    continue;
+                };
+                let status = annotation_values(src, &reifier, ONT_STATUS)?;
+                out.push(Evidence {
+                    target: target.clone(),
+                    timestamp: annotation_values(src, &reifier, ONT_TIMESTAMP)?
+                        .into_iter()
+                        .max()
+                        .unwrap_or_default(),
+                    local: status.iter().any(|v| v == status_str(&LinkStatus::Local)),
+                    admitted: index == 0,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The counting evidence of one subject, by predicate.
 type EvidenceOf = HashMap<String, Vec<Evidence>>;
 
 /// The counting evidence of `subject` on the predicates the rules read.
-fn evidence_of<R: QuadReader + ?Sized>(
+fn evidence_of<R: QuadSource + ?Sized>(
     reader: &R,
+    peer: Option<&Store>,
     rules: &TypeRules,
     subject: &NamedNode,
 ) -> Result<EvidenceOf, Error> {
     let mut out = EvidenceOf::new();
     for predicate in rules.predicates() {
-        let found = evidence(reader, rules, subject, predicate)?;
-        if !found.is_empty() {
-            out.insert(predicate.to_string(), found);
-        }
+        out.insert(
+            predicate.to_string(),
+            evidence(reader, peer, subject, predicate)?,
+        );
     }
     Ok(out)
 }
 
-/// The counting facts of a subject on the predicates the rules read: for each predicate its
-/// targets, from all counting links (`all`) or from the counting `Shared` ones.
-fn facts(evidence: &EvidenceOf, shared_only: bool) -> HashMap<String, Vec<Term>> {
+/// The facts of a subject on the predicates the rules read: for each predicate the targets of
+/// its counting links, the admitted ones or (`wide`) all.
+fn facts(evidence: &EvidenceOf, wide: bool) -> HashMap<String, Vec<Term>> {
     evidence
         .iter()
         .map(|(predicate, links)| {
             let targets = links
                 .iter()
-                .filter(|link| link.shared || !shared_only)
+                .filter(|link| wide || link.admitted)
                 .map(|link| link.target.clone())
                 .collect();
             (predicate.clone(), targets)
@@ -265,61 +305,104 @@ fn graph(name: &str) -> GraphNameRef<'_> {
     GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(name))
 }
 
-/// The quads `subject` derives to in the four derived graphs, from what `reader` holds. It
-/// reads the links only: the derived graphs are not an input.
-fn derive<R: QuadReader + ?Sized>(
+/// What a private store holds of `subject` in a view: whether it holds a link with a predicate
+/// the rules read, and whether such a link is a flag or a required property of a class.
+fn held_by<R: QuadSource + ?Sized>(
     reader: &R,
+    rules: &TypeRules,
+    subject: &NamedNode,
+    wide: bool,
+) -> Result<(bool, bool), Error> {
+    let membership = rules.predicates();
+    let mut read = false;
+    for g in super::link_graphs()
+        .into_iter()
+        .take(if wide { 2 } else { 1 })
+    {
+        for quad in reader.find(Some(subject.as_ref().into()), None, None, Some(g)) {
+            let predicate = quad?.predicate;
+            if membership.contains(predicate.as_str()) {
+                return Ok((true, true));
+            }
+            read |= rules.reads(predicate.as_str());
+        }
+    }
+    Ok((read, false))
+}
+
+/// The quads `subject` derives to in the four derived graphs, from what `reader` holds (and
+/// `peer`, the shared store, when `reader` is a private store). It reads the links only: the
+/// derived graphs are not an input. A private store keeps current values only for a subject it
+/// holds a link of with a predicate the rules read, and classes only when such a link is a flag
+/// or a required property: a `linkStatus: local` read selects a subject through such a link
+/// alone.
+fn derive<R: QuadSource + ?Sized>(
+    reader: &R,
+    peer: Option<&Store>,
     rules: &TypeRules,
     subject: &NamedNode,
     out: &mut Vec<Quad>,
 ) -> Result<(), Error> {
-    let mut held = evidence_of(reader, rules, subject)?;
-    for (types_graph, values_graph, shared_only) in [
-        (ALL_GRAPH, current::ALL_GRAPH, false),
-        (SHARED_GRAPH, current::SHARED_GRAPH, true),
-    ] {
-        let types = rules.classify(&facts(&held, shared_only));
-        for class in &types {
-            out.push(Quad::new(
-                subject.clone(),
-                NamedNode::new_unchecked(RDF_TYPE),
-                NamedNode::new_unchecked(class),
-                NamedNode::new_unchecked(types_graph),
-            ));
+    // The views that hold something of the subject, and whether each keeps its classes.
+    let mut views = Vec::with_capacity(2);
+    for wide in [false, true] {
+        let (read, keeps_classes) = match peer {
+            None => (true, true),
+            Some(_) => held_by(reader, rules, subject, wide)?,
+        };
+        if read {
+            views.push((wide, keeps_classes));
+        }
+    }
+    if views.is_empty() {
+        return Ok(());
+    }
+    let mut held = evidence_of(reader, peer, rules, subject)?;
+    for (wide, keeps_classes) in views {
+        let (members, values) = outputs(wide);
+        let types = rules.classify(&facts(&held, wide));
+        if keeps_classes {
+            for class in &types {
+                out.push(Quad::new(
+                    subject.clone(),
+                    NamedNode::new_unchecked(RDF_TYPE),
+                    NamedNode::new_unchecked(class),
+                    NamedNode::new_unchecked(members),
+                ));
+            }
         }
         for property in rules.singles(&types) {
             // A single-valued property no rule requires is not in `held` yet.
             if !held.contains_key(&property.predicate) {
-                let found = evidence(reader, rules, subject, &property.predicate)?;
+                let found = evidence(reader, peer, subject, &property.predicate)?;
                 held.insert(property.predicate.clone(), found);
             }
-            out.extend(current::value(
-                values_graph,
-                shared_only,
-                subject,
-                &property,
-                &held[&property.predicate],
-            ));
+            let links = held[&property.predicate]
+                .iter()
+                .filter(|link| wide || link.admitted);
+            out.extend(current::value(values, subject, &property, links));
         }
     }
     Ok(())
 }
 
 /// Compute the classes and the current values of `subject` again and write them in the
-/// derived graphs, reading its own transaction.
+/// derived graphs, reading its own transaction (and `peer`, the shared store, for a private
+/// store).
 fn refresh_one(
     tx: &mut Transaction<'_>,
+    peer: Option<&Store>,
     rules: &TypeRules,
     subject: &NamedNode,
 ) -> Result<(), Error> {
     let mut derived = Vec::new();
-    derive(&*tx, rules, subject, &mut derived)?;
+    derive(&*tx, peer, rules, subject, &mut derived)?;
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
     for (name, predicate) in [
-        (SHARED_GRAPH, Some(rdf_type)),
         (ALL_GRAPH, Some(rdf_type)),
-        (current::SHARED_GRAPH, None),
+        (WIDE_TYPES, Some(rdf_type)),
         (current::ALL_GRAPH, None),
+        (WIDE_CURRENT, None),
     ] {
         let stale: Vec<Quad> = tx
             .quads_for_pattern(
@@ -340,9 +423,11 @@ fn refresh_one(
 }
 
 /// Recompute the classes of the sources of the changed links. Call it before the commit of the
-/// transaction that wrote or removed them. `changed` gives `(source, predicate)`.
+/// transaction that wrote or removed them. `changed` gives `(source, predicate)`. `peer` is the
+/// shared store when `tx` is a transaction of a private store.
 pub fn refresh<'a>(
     tx: &mut Transaction<'_>,
+    peer: Option<&Store>,
     rules: &TypeRules,
     changed: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<(), Error> {
@@ -354,18 +439,13 @@ pub fn refresh<'a>(
     // `new_unchecked` as the store writes links: a legacy-spelled id (`literal://string:x`)
     // does not parse as an IRI and is a subject all the same.
     for source in subjects {
-        refresh_one(tx, rules, &NamedNode::new_unchecked(source))?;
+        refresh_one(tx, peer, rules, &NamedNode::new_unchecked(source))?;
     }
     Ok(())
 }
 
-/// The four derived graphs.
-pub const DERIVED_GRAPHS: [&str; 4] = [
-    SHARED_GRAPH,
-    ALL_GRAPH,
-    current::SHARED_GRAPH,
-    current::ALL_GRAPH,
-];
+/// The four derived graphs: admitted and wide, types and current values.
+pub const DERIVED_GRAPHS: [&str; 4] = [ALL_GRAPH, WIDE_TYPES, current::ALL_GRAPH, WIDE_CURRENT];
 
 /// How many subjects a rebuild derives before it hands their quads on.
 const REBUILD_CHUNK: usize = 16384;
@@ -437,8 +517,8 @@ fn selector(rule: &ClassRule) -> Option<(NamedNode, Option<Term>)> {
     }
 }
 
-/// The subjects carrying `rule`'s selector: its candidate members.
-fn candidates_of<R: QuadReader + ?Sized>(
+/// The subjects carrying `rule`'s selector, in either link graph: its candidate members.
+fn candidates_of<R: QuadSource + ?Sized>(
     reader: &R,
     rule: &ClassRule,
 ) -> Result<Vec<NamedNode>, Error> {
@@ -446,60 +526,72 @@ fn candidates_of<R: QuadReader + ?Sized>(
         return Ok(Vec::new());
     };
     let mut subjects = Vec::new();
-    for quad in reader.quads(
-        None,
-        Some(predicate.as_ref()),
-        target.as_ref().map(|t| t.as_ref()),
-    ) {
-        if let NamedOrBlankNode::NamedNode(s) = quad?.subject {
-            subjects.push(s);
+    for g in super::link_graphs() {
+        for quad in reader.find(
+            None,
+            Some(predicate.as_ref()),
+            target.as_ref().map(|t| t.as_ref()),
+            Some(g),
+        ) {
+            if let NamedOrBlankNode::NamedNode(s) = quad?.subject {
+                subjects.push(s);
+            }
         }
     }
     Ok(subjects)
 }
 
-/// The subjects a rebuild computes: those that carry a class's selector. A subject of a class
-/// carries every predicate of the class, so one selector per class finds all candidates.
-fn candidates<R: QuadReader + ?Sized>(
+/// The subjects a rebuild computes, from both link graphs (the wide view reads both, and the
+/// admitted view is a part of it). A subject of a class carries every predicate of the class,
+/// so on the shared store one predicate per class finds all candidates. A private store has
+/// links of a subject that carries only some of them, so it looks at every predicate a rule
+/// reads, single-valued properties included.
+fn candidates<R: QuadSource + ?Sized>(
     reader: &R,
+    private: bool,
     rules: &TypeRules,
 ) -> Result<Vec<NamedNode>, Error> {
-    // Classes often share their selector: scan each one once.
-    let mut subjects: BTreeSet<NamedNode> = BTreeSet::new();
-    let mut scanned: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-    for rule in &rules.classes {
-        let Some((predicate, target)) = selector(rule) else {
-            continue;
-        };
-        let key = (
-            predicate.as_str().to_string(),
-            target.as_ref().map(|t| t.to_string()),
+    // Classes often share their first predicate: scan each one once.
+    let mut predicates: BTreeSet<&str> = BTreeSet::new();
+    if private {
+        predicates.extend(rules.predicates());
+        predicates.extend(
+            rules
+                .classes
+                .iter()
+                .flat_map(|rule| rule.single.iter().map(|s| s.predicate.as_str())),
         );
-        if !scanned.insert(key) {
-            continue;
-        }
-        for quad in reader.quads(
-            None,
-            Some(predicate.as_ref()),
-            target.as_ref().map(|t| t.as_ref()),
-        ) {
-            if let NamedOrBlankNode::NamedNode(s) = quad?.subject {
-                subjects.insert(s);
+    } else {
+        predicates.extend(rules.classes.iter().filter_map(|rule| {
+            rule.flags
+                .first()
+                .map(|(p, _)| p.as_str())
+                .or_else(|| rule.required.first().map(String::as_str))
+        }));
+    }
+    let mut subjects: BTreeSet<NamedNode> = BTreeSet::new();
+    for p in predicates.into_iter().map(NamedNode::new_unchecked) {
+        for g in super::link_graphs() {
+            for quad in reader.find(None, Some(p.as_ref()), None, Some(g)) {
+                if let NamedOrBlankNode::NamedNode(s) = quad?.subject {
+                    subjects.insert(s);
+                }
             }
         }
     }
     Ok(subjects.into_iter().collect())
 }
 
-/// The quads of `subjects`, and how many of them are `rdf:type` triples of the all graph.
-fn derive_chunk<R: QuadReader + ?Sized>(
+/// The quads of `subjects`, and how many of them are `rdf:type` triples of the admitted graph.
+fn derive_chunk<R: QuadSource + ?Sized>(
     reader: &R,
+    peer: Option<&Store>,
     rules: &TypeRules,
     subjects: &[NamedNode],
 ) -> Result<(Vec<Quad>, usize), Error> {
     let mut quads = Vec::new();
     for subject in subjects {
-        derive(reader, rules, subject, &mut quads)?;
+        derive(reader, peer, rules, subject, &mut quads)?;
     }
     let held = quads
         .iter()
@@ -511,7 +603,8 @@ fn derive_chunk<R: QuadReader + ?Sized>(
     Ok((quads, held))
 }
 
-/// The `rdfs:subClassOf` statements of the abstract classes, in both type graphs.
+/// The `rdfs:subClassOf` statements of the abstract classes, in both type graphs. The shared
+/// store writes them alone: an overlay gives them to every caller.
 fn abstract_quads(rules: &TypeRules) -> Vec<Quad> {
     let mut out = Vec::new();
     for (abstract_class, concrete) in &rules.abstracts {
@@ -522,7 +615,7 @@ fn abstract_quads(rules: &TypeRules) -> Vec<Quad> {
             let Ok(c) = NamedNode::new(class) else {
                 continue;
             };
-            for name in [SHARED_GRAPH, ALL_GRAPH] {
+            for name in [ALL_GRAPH, WIDE_TYPES] {
                 out.push(Quad::new(
                     c.clone(),
                     NamedNode::new_unchecked(RDFS_SUBCLASS_OF),
@@ -537,9 +630,13 @@ fn abstract_quads(rules: &TypeRules) -> Vec<Quad> {
 
 /// Throw the derived graphs away and compute every subject again with `rules`, reading and
 /// writing `tx`, so readers see the old graphs until it commits. The `rdfs:subClassOf`
-/// statements of the abstract classes are written in both graphs. Returns how many `rdf:type`
-/// triples the shared-or-local graph holds.
-pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Error> {
+/// statements of the abstract classes are written by the shared store only (`peer` is `None`).
+/// Returns how many `rdf:type` triples the admitted graph holds.
+pub fn rebuild(
+    tx: &mut Transaction<'_>,
+    peer: Option<&Store>,
+    rules: &TypeRules,
+) -> Result<usize, Error> {
     for name in DERIVED_GRAPHS {
         let old: Vec<Quad> = tx
             .quads_for_pattern(None, None, None, Some(graph(name)))
@@ -549,15 +646,17 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
         }
     }
     let mut held = 0;
-    for chunk in candidates(&*tx, rules)?.chunks(REBUILD_CHUNK) {
-        let (quads, count) = derive_chunk(&*tx, rules, chunk)?;
+    for chunk in candidates(&*tx, peer.is_some(), rules)?.chunks(REBUILD_CHUNK) {
+        let (quads, count) = derive_chunk(&*tx, peer, rules, chunk)?;
         held += count;
         for quad in &quads {
             tx.insert(quad);
         }
     }
-    for quad in &abstract_quads(rules) {
-        tx.insert(quad);
+    if peer.is_none() {
+        for quad in &abstract_quads(rules) {
+            tx.insert(quad);
+        }
     }
     Ok(held)
 }
@@ -565,10 +664,16 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
 /// [`rebuild`] for links the store already committed, the case after a bulk import. The links
 /// are read from the store, so no read merges with a write batch. The derived quads go in one
 /// small transaction per chunk of subjects, so no transaction and no commit grows with the
-/// number of subjects. The graphs are cleared first, so **readers see no full index until the
-/// last chunk commits**: the caller holds the writer lock and has the store `types_dirty`
-/// (after a bulk import), which sends readers to the structural membership meanwhile.
-pub fn rebuild_committed(store: &Store, rules: &TypeRules) -> Result<usize, Error> {
+/// number of subjects. Each chunk is derived on one thread per core. The graphs are cleared
+/// first, so **readers see no full index until the last chunk commits**: the caller holds the
+/// writer lock and has the store `types_dirty` (after a bulk import), which sends readers to
+/// the structural membership meanwhile.
+/// `store` is the shared store, or a private store with the shared store as `peer`.
+pub fn rebuild_committed(
+    store: &Store,
+    peer: Option<&Store>,
+    rules: &TypeRules,
+) -> Result<usize, Error> {
     for name in DERIVED_GRAPHS {
         store.clear_graph(graph(name))?;
     }
@@ -583,41 +688,65 @@ pub fn rebuild_committed(store: &Store, rules: &TypeRules) -> Result<usize, Erro
         return Err(Error::msg("type index: injected committed rebuild failure"));
     }
     let mut held = 0;
-    for chunk in candidates(store, rules)?.chunks(REBUILD_CHUNK) {
-        // The reads of a subject do not depend on another's: every core derives a share, on
-        // threads of this call's own (not a shared pool that other work can hold).
-        #[cfg(not(target_arch = "wasm32"))]
-        let parts: Vec<_> = {
-            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-            std::thread::scope(|scope| {
-                let shares: Vec<_> = chunk
-                    .chunks(chunk.len().div_ceil(cores))
-                    .map(|share| scope.spawn(|| derive_chunk(store, rules, share)))
-                    .collect();
-                shares
-                    .into_iter()
-                    .map(|share| share.join().expect("type index: a derive thread panicked"))
-                    .collect()
-            })
-        };
-        #[cfg(target_arch = "wasm32")]
-        let parts = vec![derive_chunk(store, rules, chunk)];
+    let cands = candidates(store, peer.is_some(), rules)?;
+    for chunk in cands.chunks(REBUILD_CHUNK) {
+        let (quads, count) = derive_parallel(store, peer, rules, chunk)?;
+        held += count;
+        // One transaction for the chunk: its size is bounded by the chunk, not by the store.
         let mut tx = store.start_transaction()?;
-        for part in parts {
-            let (quads, count) = part?;
-            held += count;
-            for quad in &quads {
-                tx.insert(quad);
-            }
+        for quad in &quads {
+            tx.insert(quad);
         }
         tx.commit()?;
     }
-    let mut tx = store.start_transaction()?;
-    for quad in &abstract_quads(rules) {
-        tx.insert(quad);
+    if peer.is_none() {
+        let mut tx = store.start_transaction()?;
+        for quad in &abstract_quads(rules) {
+            tx.insert(quad);
+        }
+        tx.commit()?;
     }
-    tx.commit()?;
     Ok(held)
+}
+
+/// [`derive_chunk`] for `subjects`, split into one share for each core. The reads of a subject
+/// do not depend on another's.
+fn derive_parallel(
+    store: &Store,
+    peer: Option<&Store>,
+    rules: &TypeRules,
+    subjects: &[NamedNode],
+) -> Result<(Vec<Quad>, usize), Error> {
+    // The wasm32 build has no threads.
+    #[cfg(target_arch = "wasm32")]
+    let parts = vec![derive_chunk(store, peer, rules, subjects)];
+    #[cfg(not(target_arch = "wasm32"))]
+    let parts: Vec<Result<(Vec<Quad>, usize), Error>> = {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let share = subjects.len().div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = subjects
+                .chunks(share)
+                .map(|part| scope.spawn(move || derive_chunk(store, peer, rules, part)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("type index rebuild: a worker panicked"))
+                    })
+                })
+                .collect()
+        })
+    };
+    let mut quads = Vec::new();
+    let mut held = 0;
+    for part in parts {
+        let (mut part_quads, count) = part?;
+        held += count;
+        quads.append(&mut part_quads);
+    }
+    Ok((quads, held))
 }
 
 /// The classes and abstracts whose index rows a rule change can move: the names `old` and
@@ -701,6 +830,7 @@ struct Partial<'a> {
 /// reads (its `?s rdf:type <abstract>` row may join or leave).
 fn partial_candidates(
     store: &Store,
+    peer: Option<&Store>,
     old: &TypeRules,
     rules: &TypeRules,
     diff: &RulesDiff,
@@ -711,7 +841,7 @@ fn partial_candidates(
         class: &str,
         subjects: &mut BTreeSet<NamedNode>,
     ) -> Result<(), Error> {
-        for name in [SHARED_GRAPH, ALL_GRAPH] {
+        for name in [ALL_GRAPH, WIDE_TYPES] {
             for quad in store.quads_for_pattern(
                 None,
                 Some(NamedNodeRef::new_unchecked(RDF_TYPE)),
@@ -726,6 +856,14 @@ fn partial_candidates(
         Ok(())
     }
     let mut subjects: BTreeSet<NamedNode> = BTreeSet::new();
+    if peer.is_some() {
+        // A private store holds few subjects, and what it derives for a subject depends on
+        // the shared links too: it works every subject it holds a link of again, under the
+        // old rules (rows the new rules drop) and the new ones (rows they add).
+        subjects.extend(candidates(store, true, old)?);
+        subjects.extend(candidates(store, true, rules)?);
+        return Ok(subjects.into_iter().collect());
+    }
     for class in &diff.classes {
         if let Some(rule) = rules.rule(class) {
             for s in candidates_of(store, rule)? {
@@ -760,15 +898,13 @@ fn derive_partial(
 ) -> Result<(), Error> {
     let mut held: EvidenceOf = EvidenceOf::new();
     for predicate in &ctx.predicates {
-        let found = evidence(store, ctx.rules, subject, predicate)?;
+        let found = evidence(store, None, subject, predicate)?;
         if !found.is_empty() {
             held.insert(predicate.clone(), found);
         }
     }
-    for (types_graph, values_graph, shared_only) in [
-        (ALL_GRAPH, current::ALL_GRAPH, false),
-        (SHARED_GRAPH, current::SHARED_GRAPH, true),
-    ] {
+    for wide in [false, true] {
+        let (types_graph, values_graph) = outputs(wide);
         // The stored types name the subject's classes as the index last computed them:
         // classes the diff does not name are trusted as they are, the changed ones are
         // tested again under the new rules.
@@ -783,7 +919,7 @@ fn derive_partial(
                 stored.insert(t.into_string());
             }
         }
-        let facts = facts(&held, shared_only);
+        let facts = facts(&held, wide);
         let mut concrete: BTreeSet<String> = stored.intersection(&ctx.kept).cloned().collect();
         for class in ctx.changed {
             if ctx
@@ -855,18 +991,43 @@ fn derive_partial(
                 continue;
             };
             if !held.contains_key(predicate) {
-                let found = evidence(store, ctx.rules, subject, predicate)?;
+                let found = evidence(store, None, subject, predicate)?;
                 held.insert(predicate.clone(), found);
             }
             inserts.extend(current::value(
                 values_graph,
-                shared_only,
                 subject,
                 property,
-                &held[predicate],
+                held[predicate].iter().filter(|link| wide || link.admitted),
             ));
         }
     }
+    Ok(())
+}
+
+/// The rows a private store has to change for `subject`: what [`derive`] gives against what the
+/// store holds of the subject in the four derived graphs. A private store holds few subjects,
+/// so it works the whole subject out again; its rows then equal those of a full rebuild.
+fn derive_replace(
+    store: &Store,
+    peer: &Store,
+    rules: &TypeRules,
+    subject: &NamedNode,
+    removes: &mut Vec<Quad>,
+    inserts: &mut Vec<Quad>,
+) -> Result<(), Error> {
+    let mut wanted = Vec::new();
+    derive(store, Some(peer), rules, subject, &mut wanted)?;
+    let mut stored: Vec<Quad> = Vec::new();
+    for name in DERIVED_GRAPHS {
+        for quad in
+            store.quads_for_pattern(Some(subject.as_ref().into()), None, None, Some(graph(name)))
+        {
+            stored.push(quad?);
+        }
+    }
+    removes.extend(stored.iter().filter(|q| !wanted.contains(q)).cloned());
+    inserts.extend(wanted.into_iter().filter(|q| !stored.contains(q)));
     Ok(())
 }
 
@@ -892,6 +1053,7 @@ fn derive_partial(
 /// before the index is trusted again.
 pub fn rebuild_classes(
     store: &Store,
+    peer: Option<&Store>,
     old: &TypeRules,
     rules: &TypeRules,
     diff: &RulesDiff,
@@ -926,7 +1088,7 @@ pub fn rebuild_classes(
         affected,
         predicates,
     };
-    let subjects = partial_candidates(store, old, rules, diff, &ctx.abstracts)?;
+    let subjects = partial_candidates(store, peer, old, rules, diff, &ctx.abstracts)?;
     #[cfg(test)]
     let chunk_size = REBUILD_CHUNK_OVERRIDE
         .with(|o| o.get())
@@ -947,7 +1109,14 @@ pub fn rebuild_classes(
                         scope.spawn(move || {
                             let (mut removes, mut inserts) = (Vec::new(), Vec::new());
                             for subject in share {
-                                derive_partial(store, ctx, subject, &mut removes, &mut inserts)?;
+                                derive_scoped(
+                                    store,
+                                    peer,
+                                    ctx,
+                                    subject,
+                                    &mut removes,
+                                    &mut inserts,
+                                )?;
                             }
                             Ok::<_, Error>((removes, inserts))
                         })
@@ -963,14 +1132,16 @@ pub fn rebuild_classes(
         let parts = vec![{
             let (mut removes, mut inserts) = (Vec::new(), Vec::new());
             for subject in chunk {
-                derive_partial(store, &ctx, subject, &mut removes, &mut inserts)?;
+                derive_scoped(store, peer, &ctx, subject, &mut removes, &mut inserts)?;
             }
             Ok::<_, Error>((removes, inserts))
         }];
         let mut tx = store.start_transaction()?;
         if first {
             first = false;
-            rewrite_abstract_rows(&mut tx, rules, diff)?;
+            if peer.is_none() {
+                rewrite_abstract_rows(&mut tx, rules, diff)?;
+            }
         }
         for part in parts {
             let (removes, inserts) = part?;
@@ -995,7 +1166,7 @@ pub fn rebuild_classes(
             None => Ok(()),
         })?;
     }
-    if first && !diff.abstracts.is_empty() {
+    if first && peer.is_none() && !diff.abstracts.is_empty() {
         // No subject to visit: the rewrite still runs, in a transaction of its own.
         let mut tx = store.start_transaction()?;
         rewrite_abstract_rows(&mut tx, rules, diff)?;
@@ -1006,6 +1177,22 @@ pub fn rebuild_classes(
         return Err(Error::msg("type index: injected scoped rebuild failure"));
     }
     Ok(held)
+}
+
+/// The rows `subject` loses and gains in a scoped rebuild: the shared store's partial work, or
+/// a private store's whole-subject work.
+fn derive_scoped(
+    store: &Store,
+    peer: Option<&Store>,
+    ctx: &Partial<'_>,
+    subject: &NamedNode,
+    removes: &mut Vec<Quad>,
+    inserts: &mut Vec<Quad>,
+) -> Result<(), Error> {
+    match peer {
+        None => derive_partial(store, ctx, subject, removes, inserts),
+        Some(peer) => derive_replace(store, peer, ctx.rules, subject, removes, inserts),
+    }
 }
 
 /// The `rdfs:subClassOf` rows of the abstracts the diff names, removed and written again
@@ -1021,7 +1208,7 @@ fn rewrite_abstract_rows(
         let Some(object) = NamedNode::new(abstract_class).ok() else {
             continue;
         };
-        for name in [SHARED_GRAPH, ALL_GRAPH] {
+        for name in [ALL_GRAPH, WIDE_TYPES] {
             let stale: Vec<Quad> = tx
                 .quads_for_pattern(
                     None,
@@ -1052,21 +1239,32 @@ fn rewrite_abstract_rows(
     Ok(())
 }
 
+/// The classes of `subject` in the derived graph `graph_name`, as the viewer of `store` reads
+/// them: the shared store's, and the viewer's private store's.
 pub(crate) fn types_of(store: &super::SparqlStore, graph_name: &str, subject: &str) -> Vec<String> {
-    let mut out: Vec<String> = store
-        .store
-        .quads_for_pattern(
-            Some(NamedNodeRef::new_unchecked(subject).into()),
-            Some(NamedNodeRef::new_unchecked(RDF_TYPE)),
-            None,
-            Some(graph(graph_name)),
-        )
+    let graph_name = if store.reads_unadmitted() && graph_name == ALL_GRAPH {
+        WIDE_TYPES
+    } else {
+        graph_name
+    };
+    let private = store.view_private();
+    let mut out: Vec<String> = std::iter::once(&store.store)
+        .chain(private.as_ref().map(|p| &p.store))
+        .flat_map(|s| {
+            s.quads_for_pattern(
+                Some(NamedNodeRef::new_unchecked(subject).into()),
+                Some(NamedNodeRef::new_unchecked(RDF_TYPE)),
+                None,
+                Some(graph(graph_name)),
+            )
+        })
         .filter_map(|q| match q.ok()?.object {
             Term::NamedNode(n) => Some(n.into_string()),
             _ => None,
         })
         .collect();
     out.sort();
+    out.dedup();
     out
 }
 
@@ -1258,17 +1456,16 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST]);
-        assert_eq!(types(&store, SHARED_GRAPH, s), vec![TEXT_CONTENT, POST]);
     }
 
-    /// A Local flag classifies in the all graph and not in the shared graph.
+    /// A Local flag classifies in the derived graph of its author's private store and not in
+    /// the shared store's; the class of the subject there still counts the shared properties.
     #[test]
-    fn local_evidence_stays_out_of_the_shared_graph() {
+    fn local_evidence_classifies_in_the_private_store_only() {
         let (store, signer) = store_with_rules();
         let s = "t://l";
-        store
-            .add_link(&link(&signer, s, FLAG, "t://text_block", LinkStatus::Local))
-            .unwrap();
+        let flag = link(&signer, s, FLAG, "t://text_block", LinkStatus::Local);
+        store.view_for(&flag.author).add_link(&flag).unwrap();
         store
             .add_link(&link(
                 &signer,
@@ -1278,8 +1475,15 @@ mod tests {
                 LinkStatus::Shared,
             ))
             .unwrap();
-        assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
-        assert_eq!(types(&store, SHARED_GRAPH, s), vec![TEXT_CONTENT, POST]);
+        assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST]);
+        let private = store
+            .private
+            .get(&flag.author)
+            .expect("the author's private store");
+        assert_eq!(
+            types(&private, ALL_GRAPH, s),
+            vec![TEXT_CONTENT, POST, TEXT_BLOCK]
+        );
     }
 
     /// A new shape (new rules) classifies the subjects that already exist; a changed shape
@@ -1322,8 +1526,9 @@ mod tests {
         out
     }
 
-    /// The rebuild after a bulk import reads the committed store and loads the derived quads in
-    /// bulk; it derives what the incremental refresh and the rebuild in a transaction derive.
+    /// The rebuild after a bulk import reads the committed store and writes the derived quads
+    /// one chunk per transaction; it derives what the incremental refresh and the rebuild in a
+    /// transaction derive.
     #[test]
     fn a_committed_rebuild_derives_what_the_other_paths_derive() {
         let (store, signer) = store_with_rules();
@@ -1352,11 +1557,137 @@ mod tests {
         let incremental = derived_quads(&store);
         assert!(incremental.len() > 40, "{}", incremental.len());
         let mut tx = store.store.start_transaction().unwrap();
-        let held_tx = rebuild(&mut tx, &rules()).unwrap();
+        let held_tx = rebuild(&mut tx, None, &rules()).unwrap();
         tx.commit().unwrap();
         assert_eq!(derived_quads(&store), incremental);
-        let held = rebuild_committed(&store.store, &rules()).unwrap();
+        let held = rebuild_committed(&store.store, None, &rules()).unwrap();
         assert_eq!(held, held_tx);
+        assert_eq!(derived_quads(&store), incremental);
+    }
+
+    const TITLE: &str = "t://title";
+
+    /// `rules()` with a single-valued `title` on `Post`.
+    fn rules_with_title() -> TypeRules {
+        let mut with = rules();
+        with.classes[1].single.push(current::SingleProperty {
+            predicate: TITLE.into(),
+            local: false,
+        });
+        with
+    }
+
+    fn quads_in(store: &Store, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = store
+            .quads_for_pattern(None, None, None, Some(graph(name)))
+            .map(|q| q.unwrap().to_string())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// A private store derives from its own links and the shared ones. The committed rebuild
+    /// derives what the incremental refresh and the transaction rebuild derive: the shared
+    /// links count as evidence, and a subject whose only own link is no flag or required
+    /// predicate gets no class there.
+    #[test]
+    fn a_committed_rebuild_of_a_private_store_counts_the_peer_evidence() {
+        let store = SparqlStore::new(None).unwrap();
+        store.set_type_rules(rules_with_title()).unwrap();
+        let signer = TestSigner::generate();
+        let owner = link(&signer, "t://x", FLAG, "t://y", LinkStatus::Local).author;
+        for i in 0..12 {
+            let s = format!("t://p{i}");
+            // The shared store holds the text; the owner's flag or title is Local.
+            store
+                .add_link(&link(
+                    &signer,
+                    &s,
+                    HAS_TEXT,
+                    "literal:string:x",
+                    LinkStatus::Shared,
+                ))
+                .unwrap();
+            if i % 3 == 0 {
+                let flag = link(&signer, &s, FLAG, "t://text_block", LinkStatus::Local);
+                store.view_for(&owner).add_link(&flag).unwrap();
+            }
+            if i % 3 == 1 {
+                let title = link(&signer, &s, TITLE, "literal:string:mine", LinkStatus::Local);
+                store.view_for(&owner).add_link(&title).unwrap();
+            }
+            // i % 3 == 2: no own link; the private store derives nothing for it.
+        }
+        let private = store
+            .private
+            .get(&owner)
+            .expect("the owner's private store");
+        let incremental = derived_quads(&private);
+        assert!(
+            incremental.iter().any(|q| q.contains(TEXT_BLOCK)),
+            "the flag with the shared text classifies: {incremental:?}"
+        );
+        assert!(
+            incremental.iter().any(|q| q.contains("\"mine\"")),
+            "the own title is a current value: {incremental:?}"
+        );
+        assert!(
+            !incremental.iter().any(|q| q.contains("t://p2>")),
+            "a subject without an own link of a class gets nothing: {incremental:?}"
+        );
+        let peer: &Store = &store.store;
+        let mut tx = private.store.start_transaction().unwrap();
+        let held_tx = rebuild(&mut tx, Some(peer), &rules_with_title()).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(derived_quads(&private), incremental);
+        let held = rebuild_committed(&private.store, Some(peer), &rules_with_title()).unwrap();
+        assert_eq!(held, held_tx);
+        assert_eq!(derived_quads(&private), incremental);
+    }
+
+    /// An unadmitted link counts in the wide graphs only. Both rebuilds write the same
+    /// admitted and wide graphs as the incremental refresh.
+    #[test]
+    fn a_rebuild_counts_unadmitted_evidence_in_the_wide_graphs_only() {
+        let store = SparqlStore::new(None).unwrap();
+        store.set_type_rules(rules_with_title()).unwrap();
+        let signer = TestSigner::generate();
+        let s = "t://w";
+        let real = link(&signer, s, FLAG, "t://other", LinkStatus::Shared);
+        store.add_link(&forged(&real, "t://text_block")).unwrap();
+        store
+            .add_link(&link(
+                &signer,
+                s,
+                HAS_TEXT,
+                "literal:string:x",
+                LinkStatus::Shared,
+            ))
+            .unwrap();
+        let real_title = link(&signer, s, TITLE, "literal:string:a", LinkStatus::Shared);
+        store
+            .add_link(&forged(&real_title, "literal:string:forged"))
+            .unwrap();
+        let incremental = derived_quads(&store);
+        let wide = quads_in(&store.store, WIDE_TYPES);
+        assert!(wide.iter().any(|q| q.contains(TEXT_BLOCK)), "{wide:?}");
+        assert!(
+            !quads_in(&store.store, ALL_GRAPH)
+                .iter()
+                .any(|q| q.contains(TEXT_BLOCK)),
+            "the admitted graph does not count a forged flag"
+        );
+        let wide_current = quads_in(&store.store, WIDE_CURRENT);
+        assert!(
+            wide_current.iter().any(|q| q.contains("forged")),
+            "{wide_current:?}"
+        );
+        assert!(quads_in(&store.store, current::ALL_GRAPH).is_empty());
+        let mut tx = store.store.start_transaction().unwrap();
+        rebuild(&mut tx, None, &rules_with_title()).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(derived_quads(&store), incremental);
+        rebuild_committed(&store.store, None, &rules_with_title()).unwrap();
         assert_eq!(derived_quads(&store), incremental);
     }
 
@@ -1519,69 +1850,84 @@ mod tests {
         );
     }
 
-    /// A scoped rebuild writes its current-value rows straight into the derived
-    /// graphs, and the shared graph's evidence rule is shared-only: a `local: true`
-    /// property's value is never written into `ad4m://derived/current-shared`.
+    /// A shape write rebuilds only the classes it changes, in the shared store and in each
+    /// private store. Both stores then hold the rows a full rebuild gives: the admitted and the
+    /// wide view, the classes, the abstract rows and the current values.
     #[test]
-    fn a_scoped_rebuild_keeps_a_local_value_out_of_current_shared() {
-        const NOTE: &str = "t://note";
-        const CARD: &str = "t://Card";
-        let signer = TestSigner::generate();
+    fn a_scoped_rebuild_matches_a_full_rebuild_in_every_store() {
         let store = SparqlStore::new(None).unwrap();
-        let card = |required: &[&str]| ClassRule {
-            class: CARD.into(),
-            flags: vec![(FLAG.into(), "t://card".into())],
-            required: required.iter().map(|r| r.to_string()).collect(),
-            single: vec![SingleProperty {
-                predicate: NOTE.into(),
-                local: true,
-            }],
-        };
-        store
-            .set_type_rules(TypeRules {
-                classes: vec![card(&[HAS_TEXT])],
-                ..TypeRules::default()
-            })
-            .unwrap();
-        // s is a Card on shared evidence — flag, text and image are Shared —
-        // while its note is a Local link.
-        for (p, o, status) in [
-            (FLAG, "t://card", LinkStatus::Shared),
-            (HAS_TEXT, "literal:string:x", LinkStatus::Shared),
-            (HAS_IMAGE, "t://i.png", LinkStatus::Shared),
-            (NOTE, "literal:string:secret", LinkStatus::Local),
-        ] {
+        store.set_type_rules(rules()).unwrap();
+        let signer = TestSigner::generate();
+        let owner = link(&signer, "t://x", FLAG, "t://y", LinkStatus::Local).author;
+        for i in 0..12 {
+            let s = format!("t://p{i}");
             store
-                .add_link(&link(&signer, "t://s", p, o, status))
+                .add_link(&link(
+                    &signer,
+                    &s,
+                    HAS_TEXT,
+                    "literal:string:x",
+                    LinkStatus::Shared,
+                ))
                 .unwrap();
+            if i % 2 == 0 {
+                store
+                    .add_link(&link(
+                        &signer,
+                        &s,
+                        HAS_IMAGE,
+                        "t://i.png",
+                        LinkStatus::Shared,
+                    ))
+                    .unwrap();
+            }
+            if i % 3 == 0 {
+                let flag = link(&signer, &s, FLAG, "t://text_block", LinkStatus::Local);
+                store.view_for(&owner).add_link(&flag).unwrap();
+            }
+            if i % 3 != 2 {
+                let title = link(&signer, &s, TITLE, "literal:string:mine", LinkStatus::Local);
+                store.view_for(&owner).add_link(&title).unwrap();
+            }
+            if i % 4 == 0 {
+                store
+                    .add_link(&link(
+                        &signer,
+                        &s,
+                        TITLE,
+                        "literal:string:pub",
+                        LinkStatus::Shared,
+                    ))
+                    .unwrap();
+            }
         }
-        let held = |name: &str| -> usize {
-            store
-                .store
-                .quads_for_pattern(
-                    Some(NamedNodeRef::new_unchecked("t://s").into()),
-                    Some(NamedNodeRef::new_unchecked(NOTE)),
-                    None,
-                    Some(graph(name)),
-                )
-                .count()
-        };
-        assert_eq!(held(current::SHARED_GRAPH), 0);
-        assert_eq!(held(current::ALL_GRAPH), 1);
+        // The change: TextBlock gets a single-valued title, `ImagePost` goes, and the abstract
+        // class reads TextBlock too.
+        let mut changed = rules();
+        changed.classes[0].single.push(current::SingleProperty {
+            predicate: TITLE.into(),
+            local: false,
+        });
+        changed.classes.remove(2);
+        changed.abstracts[0].1.push(TEXT_BLOCK.into());
+        store.set_type_rules(changed.clone()).unwrap();
 
-        // The shape change rebuilds Card: its current-value rows are derived
-        // again and written straight in.
-        store
-            .set_type_rules(TypeRules {
-                classes: vec![card(&[HAS_TEXT, HAS_IMAGE])],
-                ..TypeRules::default()
-            })
-            .unwrap();
-        assert_eq!(
-            held(current::SHARED_GRAPH),
-            0,
-            "the local-only value stayed out of the shared graph"
+        let private = store
+            .private
+            .get(&owner)
+            .expect("the owner's private store");
+        let scoped = (derived_quads(&store), derived_quads(&private));
+        assert!(
+            scoped.1.iter().any(|q| q.contains("\"mine\"")),
+            "the private store holds the own title as TextBlock's current value: {:?}",
+            scoped.1
         );
-        assert_eq!(held(current::ALL_GRAPH), 1);
+        assert!(!scoped.0.iter().any(|q| q.contains(IMAGE_POST)));
+        assert!(!scoped.1.iter().any(|q| q.contains(IMAGE_POST)));
+
+        rebuild_committed(&store.store, None, &changed).unwrap();
+        rebuild_committed(&private.store, Some(&store.store), &changed).unwrap();
+        assert_eq!(scoped.0, derived_quads(&store), "the shared store");
+        assert_eq!(scoped.1, derived_quads(&private), "the private store");
     }
 }
