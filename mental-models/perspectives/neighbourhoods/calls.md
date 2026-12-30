@@ -16,6 +16,8 @@ A **call** is an audio and video connection among members of a neighbourhood, op
    | `auto` with an `sfuConfig` | decided by the config's mode |
    | `auto` without one | SFU only when the executor's SFU is public and `sfu.servesAllMembers` says every member is hosted on this executor; else mesh |
 
+   `auto` asks about every member because it chooses once, when the call starts. An app that names the topology itself and moves a running call asks about the people in the call: `sfu.servesAgents(uuid, dids)` is true when each is a member on this executor, so `sfu.callJoin` admits them.
+
    The neighbourhood's **call policy** (`SfuConfig`, stored as a link) is a second setting. It names the mode (`mesh`, `designated`, `gateway`, `cascaded`) and the mesh size limit, and so which SFUs serve the neighbourhood. An SFU join with `acceptRedirect` may then move to the least-loaded SFU of a cascade ([SFU](../../agents/executor/services/sfu.md)).
 
    The **ICE servers** (STUN and TURN) of a call are the executor's; the neighbourhood never sets them. Mesh takes them from the `sfuConfig` the app passes to the session. The SFU path reads `sfu.getConfig` itself before each new connection and keeps what it has when that read fails; the passed config serves until a read answers. `sfu.getConfig` returns the executor's setting `sfu_ice_servers`, or without it the relay the seed's relay-login service grants the member, beside the call policy ([SFU](../../agents/executor/services/sfu.md)). With none to use, the SDK uses public STUN.
