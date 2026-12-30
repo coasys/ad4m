@@ -36,7 +36,8 @@
 #
 # Environment (all optional):
 #   AD4M_SHA                    the ad4m commit (CIRCLE_SHA1, else HEAD)
-#   WE_REPO, WE_REF             WE's repository and the branch, tag or full commit (dev)
+#   WE_REPO, WE_REF             WE's repository and the branch, tag or full commit (dev; the nightly
+#                               job passes the fixed commit of its `we-ref` parameter)
 #   COASYS_SPACES_WORK          work dir: WE clone, packed SDK, executor, WE's pnpm
 #                               (~/.cache/ad4m-ci/coasys-spaces). Outside the ad4m checkout, so
 #                               WE's modules never resolve from ad4m's node_modules; not /tmp,

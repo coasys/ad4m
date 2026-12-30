@@ -2,7 +2,7 @@
 # Prints the ad4m-executor that electron-builder packaged under the build folder $1 (its
 # dist-electron): Linux puts extraResources in <dir>/resources, macOS in
 # <name>.app/Contents/Resources. Fails when there is none.
-# Used by scripts/build-we.sh; tested by scripts/find-packaged-executor.test.sh.
+# Used by scripts/check-browser-build.sh; tested by scripts/find-packaged-executor.test.sh.
 
 set -euo pipefail
 

@@ -10,11 +10,12 @@ parameters:
   run-nightly-llm:
     type: boolean
     default: false
-  # The WE branch, tag or full commit the nightly `coasys-spaces` job tests with this commit's
-  # executor and SDK.
+  # The WE branch, tag or full commit the nightlies `coasys-spaces` and `feed-scale` test with this
+  # commit's executor and SDK. A fixed commit: the releases build the Coasys browser (browser.ref),
+  # not WE, and these suites drive WE's UI, so they test the frozen WE app. Move it by hand.
   we-ref:
     type: string
-    default: dev
+    default: d56da5c65f6a42eec55ab13921fd8ab2dc411f81
   # The fingerprint (SHA256:... or MD5 aa:bb:...) of the write deploy key for
   # coasys/ad4m-wind-tunnel, added under Project Settings → SSH Keys → Additional SSH Keys
   # (hostname github.com). The nightly jobs push their performance history with it
@@ -559,6 +560,26 @@ commands:
             mkdir -p test-artifacts
             echo "export TEST_ARTIFACTS=\"$PWD/test-artifacts\"" >> "$BASH_ENV"
 
+  checkout_identity_services:
+    description: "Check out coasys/identity-services at the commit of .circleci/identity-services.ref into .ci/identity-services, installed (the local universe's Worker and the wrangler that runs its gateway)"
+    steps:
+      - run:
+          # In this job's own folder: `..` is shared by every job slot of the runner.
+          # The commit is pinned in .circleci/identity-services.ref, so a bad push to identity-services `dev` cannot
+          # stop every ad4m workflow (`fail_fast`). To move it: write a newer `dev` commit that passes the
+          # integration-tests-local-universe and browser-live jobs there.
+          name: Check out coasys/identity-services at the pinned commit
+          command: |
+            IDENTITY_SERVICES_SHA="$(tr -d '[:space:]' < .circleci/identity-services.ref)"
+            [[ "$IDENTITY_SERVICES_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo ".circleci/identity-services.ref must hold one 40-character sha"; exit 1; }
+            rm -rf .ci/identity-services
+            mkdir -p .ci/identity-services
+            cd .ci/identity-services
+            git init --quiet
+            git fetch --depth 1 https://github.com/coasys/identity-services.git "$IDENTITY_SERVICES_SHA"
+            git checkout --force FETCH_HEAD
+            pnpm install --frozen-lockfile --ignore-workspace
+
   # Performance history of the nightly jobs (scripts/perf/, see the header of
   # scripts/perf/perf.mjs). perf_setup goes right before a job's test steps,
   # perf_finish after them. A job that halts or fails before perf_setup has no
@@ -797,6 +818,17 @@ commands:
               cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked --root target/wasm-tools
             fi
             pnpm --filter @coasys/identity-wasm run build
+
+  build_custody:
+    description: "Build target/release/ad4m-custody, the custody service the local universe's executors make their identities with"
+    steps:
+      - run:
+          # ad4m-custody links ad4m-client, which takes `ad4m-client/vendored`: no system OpenSSL here.
+          name: Build ad4m-custody
+          command: |
+            bash .circleci/scripts/with-release-root.sh \
+              cargo build --release -p ad4m-custody --bin ad4m-custody --features ad4m-client/vendored
+          no_output_timeout: 30m
 
 jobs:
   build:
@@ -1417,32 +1449,55 @@ jobs:
           command: cd ./tests/js && pnpm run test-perf-unit
       - fail_fast
 
-  # WE's live tests (`pnpm verify:ad4m`) from the WE commit of we.ref, with this commit's SDK and the
-  # executor `build` made. Not a required check: the suite lists cases AD4M is known to fail.
-  we-live:
+  # The Coasys browser (the commit of browser.ref) against this commit, in scripts/browser-live.sh:
+  # its web app built by scripts/build-browser.sh with this commit's SDK, a typecheck of the page against
+  # that SDK (the browser's own CI runs its other checks), and a live test that opens the built
+  # page headless against the first of two executors `build` made (scripts/browser-smoke.mjs). The world
+  # is scripts/browser-live-world.mjs: the local universe of the identity-services checkout without the
+  # hosting index, as in integration-tests-local-universe, and each executor with an identity made through
+  # ad4m-custody (built here), since the link server and the gateway take only a vouched identity.
+  # The page connects, writes, shows the write after a reload, and the second executor gets it.
+  browser-live:
     machine: true
     resource_class: coasys/marvin-light
+    environment:
+      # Playwright's Chromium: the debian13 builds and browsers path of integration-tests-sfu-browsers.
+      PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: debian13-x64
+      PLAYWRIGHT_BROWSERS_PATH: /home/marvin/.cache/ms-playwright-debian13
     steps:
       - fix_workdir
       - checkout
       - heavy_gate
       - setup_env
       - restore_binaries
+      - test_artifacts_dir
+      - checkout_identity_services
+      - build_custody
+      # The gateway Worker and the link server check the membrane with `@coasys/identity-wasm`. The
+      # shared workdir can hold an older `pkg/` from another branch, which the universe would not rebuild.
+      - build_identity_wasm
       - run:
-          # The workdir persists across jobs: a we/ left by an earlier run may be at another
-          # commit. scripts/build-we.sh clones the commit of we.ref into the empty folder.
-          name: Clear the WE checkout
-          command: rm -rf we
+          # The runner persists across jobs: a checkout left by an earlier run may be at another
+          # commit. scripts/build-browser.sh clones the commit of browser.ref into the empty folder.
+          name: Clear the browser checkout
+          command: rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/coasys-browser"
       - run:
-          name: WE live tests
-          command: scripts/build-we.sh verify
-          # vitest prints nothing while conformance.live.ts runs: 14 min on a quiet runner, over 20 on
-          # a busy one.
-          no_output_timeout: 40m
+          # Usually a no-op: integration-tests-sfu-browsers installs the same libraries nightly.
+          name: Install Chromium's system libraries
+          command: ./tests/js/scripts/install-browser-deps.sh
       - run:
-          # The workdir persists across jobs; WE's node_modules would stay on the runner's disk.
-          name: Remove the WE checkout
-          command: rm -rf we
+          name: Browser live checks
+          command: AD4M_LOCAL_IDENTITY_SERVICES="$PWD/.ci/identity-services" scripts/browser-live.sh
+          no_output_timeout: 30m
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
+      - run:
+          # The runner persists across jobs; the browser's node_modules and target/ would stay on its
+          # disk.
+          name: Remove the browser checkout
+          command: rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/coasys-browser"
           when: always
       - fail_fast
 
@@ -1771,28 +1826,8 @@ jobs:
     steps:
       - setup_integration_test_environment:
           local: true
-      - run:
-          # In this job's own folder: `..` is shared by every job slot of the runner.
-          # The commit is pinned in .circleci/identity-services.ref, so a bad push to identity-services `dev` cannot
-          # stop every ad4m workflow (`fail_fast`). To move it: write a newer `dev` commit that passes this job there.
-          name: Check out coasys/identity-services at the pinned commit
-          command: |
-            IDENTITY_SERVICES_SHA="$(tr -d '[:space:]' < .circleci/identity-services.ref)"
-            [[ "$IDENTITY_SERVICES_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo ".circleci/identity-services.ref must hold one 40-character sha"; exit 1; }
-            rm -rf .ci/identity-services
-            mkdir -p .ci/identity-services
-            cd .ci/identity-services
-            git init --quiet
-            git fetch --depth 1 https://github.com/coasys/identity-services.git "$IDENTITY_SERVICES_SHA"
-            git checkout --force FETCH_HEAD
-            pnpm install --frozen-lockfile --ignore-workspace
-      - run:
-          # ad4m-custody links ad4m-client, which takes `ad4m-client/vendored`: no system OpenSSL here.
-          name: Build ad4m-custody
-          command: |
-            bash .circleci/scripts/with-release-root.sh \
-              cargo build --release -p ad4m-custody --bin ad4m-custody --features ad4m-client/vendored
-          no_output_timeout: 30m
+      - checkout_identity_services
+      - build_custody
       - run:
           # link-server/dist comes from build's stash; this installs the native better-sqlite3
           # module that the link server and the e2e's room check need.
@@ -2233,7 +2268,7 @@ jobs:
   # (WE apps/we-web/tests/live/coasys-spaces/, `test:spaces`). The suite lives in WE because
   # it drives WE's UI; this job runs it with this commit's executor and SDK, so the client
   # and the executor are one commit and a failure has one owner. WE comes from the `we-ref`
-  # parameter (default dev). Nightly only, in `nightly-llm-e2e`.
+  # parameter (a fixed commit: the frozen WE app). Nightly only, in `nightly-llm-e2e`.
   #
   # The shell steps are in scripts/coasys-spaces.sh, which also runs by hand (`all`):
   # - the executor published on this host for the commit (the `build` job's publish step),
@@ -2683,7 +2718,8 @@ jobs:
               deploy/dev/update.sh deploy/dev/test/update.test.sh \
               deploy/services/deploy.sh deploy/services/ssh-command.sh deploy/services/test/deploy.test.sh \
               deploy/services/test/ssh-command.test.sh deploy/services/http-ok.sh deploy/services/test/http-ok.test.sh \
-              scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh \
+              scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-browser.sh \
+              scripts/check-browser-build.sh scripts/browser-live.sh \
               scripts/find-packaged-executor.sh scripts/find-packaged-executor.test.sh
             # The image's AI endpoints from the environment (sourced by docker-entrypoint.sh).
             "$dir/shellcheck-v0.10.0/shellcheck" -x -s bash docker/ai-env.sh docker/ai-env.test.sh
@@ -2709,10 +2745,11 @@ jobs:
           name: release-checksum.sh test
           command: bash scripts/release-checksum.test.sh
       - run:
-          # What scripts/build-we.sh runs to point WE at this checkout's packages, to number a
-          # phone build and to give it its identity store. Node only, no network.
-          name: build-we.sh helper tests
-          command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs scripts/we-build-info.test.cjs
+          # scripts/build-browser.sh against a fixture browser: its argument and pin checks, the
+          # universe it gives the browser, and scripts/check-browser-build.sh on fixture builds of
+          # each target. No network, no browser build.
+          name: build-browser.sh tests
+          command: bash scripts/build-browser.test.sh
       - run:
           # The local universe launcher's pure parts: arguments, _headers, universes.json, the mail catcher and the site server. No network.
           # The runner has no pnpm here; the tests import only Node built-ins.
@@ -2731,7 +2768,7 @@ jobs:
           name: relay-login test
           command: node --test relay-login/src/relay-login.test.mjs
       - run:
-          # The packaged executor build-we.sh checks is found in the Linux and the macOS layout.
+          # The packaged executor check-browser-build.sh checks is found in the Linux and the macOS layout.
           name: find-packaged-executor.sh test
           command: bash scripts/find-packaged-executor.test.sh
       - run:
@@ -2768,9 +2805,13 @@ workflows:
       - integration-tests-js:
           requires:
             - build
-      - we-live:
+      - browser-live:
           requires:
             - build
+          # One at a time, and not beside integration-tests-local-universe: the job clears and removes
+          # the shared ~/.cache/coasys-browser, its page takes the fixed port 4177, and its universe's
+          # gateway takes the seed's 127.0.0.1:8787, as that job's does.
+          serial-group: << pipeline.project.slug >>/local-universe
       # On a PR unless every changed file is on its skip list (the job's path gate).
       - integration-tests-sfu-e2e:
           requires:
@@ -2784,7 +2825,8 @@ workflows:
       - integration-tests-local-universe:
           requires:
             - build
-          # The seed names the gateway at 127.0.0.1:8787, so two runs on one host would clash on that port.
+          # The seed names the gateway at 127.0.0.1:8787, so two runs on one host would clash on that
+          # port; browser-live's gateway takes it too, so that job is in this group.
           serial-group: << pipeline.project.slug >>/local-universe
       - integration-tests-host-tenants:
           requires:

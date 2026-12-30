@@ -16,7 +16,7 @@ const events = {
   push: { pull_request: null },
   dispatch: {},
 }
-for (const job of ['executor-linux', 'electron-linux', 'android']) {
+for (const job of ['executor-linux', 'electron-linux']) {
   test(`${job}: release/fork/opt-out stay hosted; only opted-in trusted work uses Marvin`, () => {
     const pattern = new RegExp(`\\n  ${job}:[\\s\\S]*?\\n    runs-on: \\$\\{\\{ (.*?) \\}\\}`)
     const expression = source.match(pattern)?.[1]
@@ -118,7 +118,7 @@ test('web.yml: the build job holds no secret; the deploy job runs no repository 
   assert.doesNotMatch(buildJob, /secrets\./)
   assert.doesNotMatch(buildJob, /NETLIFY/)
   assert.match(buildJob, /actions\/upload-artifact@v4/)
-  assert.match(buildJob, /path: we\/apps\/we-web\/dist/)
+  assert.match(buildJob, /path: target\/browser\/web/)
   assert.match(buildJob, /retention-days: 1/)
   assert.match(buildJob, /if-no-files-found: error/)
   // "Re-run all jobs" uploads the same name again in the same run.
