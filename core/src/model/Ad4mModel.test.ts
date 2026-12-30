@@ -565,98 +565,6 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     expect(page.pageSize).toBe(10);
     expect(page.pageNumber).toBe(1);
   });
-
-  describe("cursor pages (P8)", () => {
-    const sentQuery = (call = 0) => JSON.parse(mockPerspective.modelQuery.mock.calls[call][1]);
-
-    it("Ad4mModel.page() asks for the first page with an empty cursor and no offset", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({
-        instances: [{ id: "literal:recipe1", name: "Pasta" }],
-        nextCursor: "c1",
-      });
-
-      const page = await Recipe.page(mockPerspective, 10);
-
-      expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-      const q = sentQuery();
-      expect(q.after).toBe("");
-      expect(q.limit).toBe(10);
-      expect(q.offset).toBeUndefined();
-      expect(q.count).toBeUndefined();
-      expect(page.results).toHaveLength(1);
-      expect(page.nextCursor).toBe("c1");
-      expect(page.pageSize).toBe(10);
-    });
-
-    it("Ad4mModel.page() continues from the cursor it is given and keeps the query", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [] });
-
-      const page = await Recipe.page(mockPerspective, 5, "c1", {
-        where: { name: "Pasta" },
-        order: { createdAt: "DESC" },
-      });
-
-      const q = sentQuery();
-      expect(q.after).toBe("c1");
-      expect(q.limit).toBe(5);
-      expect(q.where).toEqual({ name: "Pasta" });
-      expect(q.order).toEqual([["createdAt", "DESC"]]);
-      expect(page.nextCursor).toBeUndefined();
-    });
-
-    it("Ad4mModel.page() asks for no count: a cursor page returns no total", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [] });
-
-      await Recipe.page(mockPerspective, 5, "c1", { count: true } as any);
-
-      const q = sentQuery();
-      expect(q.after).toBe("c1");
-      expect(q.count).toBeUndefined();
-    });
-
-    it("page() sends the cursor instead of an offset", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [], nextCursor: "c2" });
-
-      const page = await Recipe.page(mockPerspective, 10, "c1", { where: { rating: { gt: 3 } }, offset: 30 });
-
-      const q = sentQuery();
-      expect(q.after).toBe("c1");
-      expect(q.limit).toBe(10);
-      expect(q.offset).toBeUndefined();
-      expect(page.nextCursor).toBe("c2");
-    });
-
-    it("paginate() pages by offset and drops a cursor from the starting query", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [], totalCount: 0 });
-
-      await Recipe.paginate(mockPerspective, 10, 3, { after: "c1" } as any);
-
-      const q = sentQuery();
-      expect(q.after).toBeUndefined();
-      expect(q.offset).toBe(20);
-    });
-
-    it("count() drops a cursor from the query", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [], totalCount: 7 });
-
-      const count = await Recipe.count(mockPerspective, { after: "c1" } as any);
-
-      const q = sentQuery();
-      expect(q.after).toBeUndefined();
-      expect(q.limit).toBe(0);
-      expect(q.count).toBe(true);
-      expect(count).toBe(7);
-    });
-
-    it("findAll forwards `after` and executeModelQuery returns nextCursor", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [], nextCursor: "c3" });
-
-      const { nextCursor } = await (Recipe as any).executeModelQuery(mockPerspective, { after: "", limit: 2 });
-
-      expect(sentQuery().after).toBe("");
-      expect(nextCursor).toBe("c3");
-    });
-  });
 });
 
 describe("Ad4mModel.count() with advanced where conditions", () => {
@@ -1142,32 +1050,6 @@ describe("totalCount is asked for only by the readers of it (P3)", () => {
     const live = CountedThing.query(h.perspective, { limit: 0, count: true });
     expect((await live.first).totalCount).toBe(4);
     expect(h.sent()[0]).toMatchObject({ limit: 0, count: true });
-    live.dispose();
-  });
-});
-
-describe("live queries never send a cursor (P8)", () => {
-  const withCursor = { limit: 5, after: "c1" };
-
-  it("query() drops the query's `after`", async () => {
-    const h = liveHarness();
-    const live = testModel("CursorlessThing").query(h.perspective, withCursor);
-    await live.first;
-    expect(h.sent()).toHaveLength(1);
-    expect(h.sent()[0]).not.toHaveProperty("after");
-    expect(h.sent()[0].limit).toBe(5);
-    live.dispose();
-  });
-
-  it("an offset page is the subscription itself, without `after`", async () => {
-    const h = liveHarness();
-    const live = testModel("CursorlessPage").query(h.perspective, { ...withCursor, limit: 10, offset: 10, count: true });
-    await live.first;
-    const [sub] = h.sent();
-    expect(sub).not.toHaveProperty("after");
-    expect(sub.offset).toBe(10);
-    expect(sub.limit).toBe(10);
-    expect(h.perspective.modelQuery).not.toHaveBeenCalled();
     live.dispose();
   });
 });

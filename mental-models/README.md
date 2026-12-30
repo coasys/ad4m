@@ -146,6 +146,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
       - [SPARQL queries](perspectives/querying/sparql.md)
       - [Model queries](perspectives/querying/model-queries.md)
       - [Live queries](perspectives/querying/live-queries.md)
+      - [Ordered index](perspectives/querying/ordered-index.md)
       - [Current values](perspectives/querying/current-values.md)
     - [Social DNA](perspectives/social-dna/README.md)
       - [Subject classes](perspectives/social-dna/subject-classes.md)

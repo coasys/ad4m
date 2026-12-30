@@ -30,7 +30,7 @@ use super::{
     SEQ_KEY,
 };
 use crate::perspectives::model_query::types::ModelShape;
-use crate::perspectives::model_query::utils::emittable_iri;
+use crate::perspectives::model_query::utils::{emittable_iri, validate_iri};
 use crate::perspectives::sparql_store::facts::timestamp_text;
 use crate::perspectives::sparql_store::{is_link_metadata, ONT_TIMESTAMP, RDF_REIFIES};
 
@@ -90,6 +90,27 @@ impl ClassRule {
             parent: parent.to_string(),
             relation: relation.to_string(),
         }
+    }
+
+    /// Whether the id query of a model query of `shape` orders by this rule's
+    /// flag triple: its timestamp probe (the first flag property whose value
+    /// and predicate are IRIs, as `sparql_builder::build_timestamp_probe`
+    /// picks it) is this flag. Only then can the store answer its pages from
+    /// the index (`sparql_store::ordered`), so a shape that fails this is not
+    /// indexed.
+    pub fn orders(&self, shape: &ModelShape) -> bool {
+        shape
+            .properties
+            .iter()
+            .find(|p| {
+                p.is_flag
+                    && p.initial_value.as_deref().is_some_and(emittable_iri)
+                    && validate_iri(&p.predicate).is_ok()
+            })
+            .is_some_and(|p| {
+                p.predicate == self.flag_predicate
+                    && p.initial_value.as_deref() == Some(self.flag_value.as_str())
+            })
     }
 }
 

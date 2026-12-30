@@ -1,24 +1,23 @@
-//! The id phase from the scope index for a reader whose private store holds
-//! members of the class, or links out of the parent, and for a read that
-//! includes the unadmitted links: the page and the total equal those of the
-//! SPARQL id phase over the reader's dataset (the shared store and the
-//! reader's private store, with or without their unadmitted links), and the
-//! index gives the page.
+//! The index's page for a reader whose private store holds members of the class, or links out
+//! of the parent, and for a read that includes the unadmitted links: the page and the total
+//! equal those of plain SPARQL over the reader's dataset (the shared store and the reader's
+//! private store, with or without their unadmitted links), and the index gives the page.
 
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use serde_json::json;
+use std::sync::atomic::Ordering;
 
-use super::containment::HAS_CHILD;
-use super::index_path::{index_page, MAX_UNINDEXED_NODES};
-use super::index_path_tests::{
-    ids, median, newest_first, pages_served, query, random_query, time_query, World, CHANNEL,
-};
+use super::super::containment::HAS_CHILD;
+use super::super::types::{ModelQueryInput, ModelQueryResult};
+use super::{ids, pages_served, query, random_query, time_query, time_sparql, World, CHANNEL};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::scope_index::test_support::{
     channel_link, flag_link, forged, signed, IN_CHANNEL, MESSAGE, T0, TYPE,
 };
+use crate::perspectives::sparql_store::candidates::{flag_rule, Reader, MAX_UNINDEXED_NODES};
+use crate::perspectives::sparql_store::ordered::INDEX_OFF;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::{LinkExpression, LinkStatus};
 
@@ -44,17 +43,36 @@ fn add_local(world: &World, viewer: &str, links: &[LinkExpression]) {
     }
 }
 
-/// A channel of shared messages, `Message` indexed, and private links of
-/// [`READER`] and [`OTHER`] that change the channel's pages:
+/// `q` on `store`, and whether the index gave its page.
+async fn run_counted(
+    world: &World,
+    store: &SparqlStore,
+    q: &ModelQueryInput,
+) -> (ModelQueryResult, bool) {
+    let before = pages_served();
+    let result = world.run(store, q).await;
+    (result, pages_served() > before)
+}
+
+/// `q` on `store` on the plain path.
+async fn run_plain(world: &World, store: &SparqlStore, q: &ModelQueryInput) -> ModelQueryResult {
+    INDEX_OFF.store(true, Ordering::SeqCst);
+    let result = world.run(store, q).await;
+    INDEX_OFF.store(false, Ordering::SeqCst);
+    result
+}
+
+/// A channel of shared messages, `Message` indexed, and private links of [`READER`] and
+/// [`OTHER`] that change the channel's pages:
 ///
-/// - private messages (flag and both parent edges `Local`) newer than every
-///   shared one, older than every shared one, and in a millisecond a shared
-///   message has (so the IRI breaks the tie);
+/// - private messages (flag and both parent edges `Local`) newer than every shared one, older
+///   than every shared one, and in a millisecond a shared message has (so the IRI breaks the
+///   tie);
 /// - a private message with no parent edge (a member of the class only);
-/// - a private flag on a shared member, earlier than its shared flag (it
-///   moves the member) and on another, later (it does not);
-/// - private parent edges to a shared member outside the channel, to a
-///   shared member already in it, and to a node that is not a message;
+/// - a private flag on a shared member, earlier than its shared flag (it moves the member) and
+///   on another, later (it does not);
+/// - private parent edges to a shared member outside the channel, to a shared member already in
+///   it, and to a node that is not a message;
 /// - [`OTHER`]'s private messages, newest of all.
 fn mount_world() -> World {
     let world = World::empty();
@@ -128,9 +146,9 @@ fn parents(world: &World) -> Vec<(serde_json::Value, bool)> {
     ]
 }
 
-/// Every window, order and parent form, read as [`READER`], as [`OTHER`] and
-/// with no viewer: the index gives each page, and it equals the SPARQL
-/// path's page over that reader's dataset, total included.
+/// Every window, order and parent form, read as [`READER`], as [`OTHER`] and with no viewer:
+/// the index gives each page, and it equals the plain path's page over that reader's dataset,
+/// total included.
 #[tokio::test]
 async fn private_members_are_placed_on_the_index_page() {
     let world = mount_world();
@@ -159,8 +177,8 @@ async fn private_members_are_placed_on_the_index_page() {
     }
 }
 
-/// The pages above are the reader's own: its private members are on them,
-/// in their places, and another agent's are not.
+/// The pages above are the reader's own: its private members are on them, in their places, and
+/// another agent's are not.
 #[tokio::test]
 async fn the_page_holds_the_readers_private_members_only() {
     let world = mount_world();
@@ -168,10 +186,9 @@ async fn the_page_holds_the_readers_private_members_only() {
     let page = |viewer: &'static str, q: serde_json::Value| {
         let world = &world;
         async move {
-            let store = world.indexed.view_for(viewer);
-            let before = pages_served();
-            let result = world.run(&store, &query(q)).await;
-            assert_eq!(pages_served(), before + 1, "the index gave the page");
+            let (result, used) =
+                run_counted(world, &world.indexed.view_for(viewer), &query(q)).await;
+            assert!(used, "the index gave the page");
             result
         }
     };
@@ -245,9 +262,9 @@ async fn the_page_holds_the_readers_private_members_only() {
     );
 }
 
-/// A private flag whose time is not a whole millisecond and is the member's
-/// earliest goes to SPARQL, which orders by the instant. The same time on a
-/// member whose earlier shared flag is its time does not.
+/// A private flag whose time is not a whole millisecond and is the member's earliest goes to
+/// SPARQL, which orders by the instant. The same time on a member whose earlier shared flag is
+/// its time does not.
 #[tokio::test]
 async fn a_noncanonical_private_time_goes_to_sparql_when_it_is_the_earliest() {
     let world = mount_world();
@@ -278,10 +295,9 @@ async fn a_noncanonical_private_time_goes_to_sparql_when_it_is_the_earliest() {
     );
 }
 
-/// Random private links of `viewer` over a random world: new messages, flags
-/// on shared members at random times, parent edges to shared members, a
-/// `Channel` flag that makes channel 3 a holder for this reader, and forged
-/// flags and parent edges (unadmitted in the private store).
+/// Random private links of `viewer` over a random world: new messages, flags on shared members
+/// at random times, parent edges to shared members, a `Channel` flag that makes channel 3 a
+/// holder for this reader, and forged flags and parent edges (unadmitted in the private store).
 async fn add_random_private(world: &World, rng: &mut StdRng, viewer: &str, n: usize) {
     let author = TestSigner::generate();
     let shared = ids(&world.run(&world.plain, &query(json!({}))).await);
@@ -315,14 +331,13 @@ async fn add_random_private(world: &World, rng: &mut StdRng, viewer: &str, n: us
     add_local(world, viewer, &links);
 }
 
-/// The random queries of `index_path_tests` over random worlds, read by a
-/// reader with random private links, by another reader with its own and with
-/// no viewer, each with and without the unadmitted links (the world's forged
-/// shared links and the forged private links): the index path answers the
-/// queries it answers with no private links, and gives what the SPARQL path
-/// gives over each reader's dataset.
+/// The random queries of `ordered_index_tests` over random worlds, read by a reader with random
+/// private links, by another reader with its own and with no viewer, each with and without the
+/// unadmitted links (the world's forged shared links and the forged private links): the index
+/// gives the pages it gives with no private links, and they equal the plain path's over each
+/// reader's dataset.
 #[tokio::test]
-async fn the_index_path_equals_the_sparql_path_for_readers_with_private_links() {
+async fn the_index_equals_the_sparql_path_for_readers_with_private_links() {
     for (seed, members) in [(11u64, 200usize), (12, 90)] {
         let world = World::random(seed, members, None);
         let mut rng = StdRng::seed_from_u64(seed * 7);
@@ -338,38 +353,36 @@ async fn the_index_path_equals_the_sparql_path_for_readers_with_private_links() 
                     let used_index = world
                         .compare_reading(viewer, unadmitted, &input, &what)
                         .await;
-                    assert_eq!(used_index, eligible, "{what}: the index path ran");
+                    assert_eq!(used_index, eligible, "{what}: the index gave the page");
                 }
             }
         }
     }
 }
 
-/// 100,000 messages under one channel in a RocksDB store, every
-/// `BENCH_LOCAL_EVERY`th (default 10) a `Local` message of the reader (its
-/// flag, channel edge and body). The newest 20 under the channel (or of the
-/// class with `BENCH_QUERY=class`) as that reader, on the SPARQL path and then
-/// on the index path, and the SPARQL read that places the unindexed nodes.
+/// 100,000 messages under one channel in a RocksDB store, every `BENCH_LOCAL_EVERY`th (default
+/// 10) a `Local` message of the reader (its flag, channel edge and body). The newest 20 under
+/// the channel (or of the class with `BENCH_QUERY=class`) as that reader, on the plain path and
+/// then from the index, and the id query alone.
 ///
-/// `cargo test --release --lib index_path_private_tests::bench -- --ignored --nocapture --test-threads=1`
+/// `cargo test --release --lib ordered_index_tests::private::bench -- --ignored --nocapture --test-threads=1`
 #[tokio::test]
 #[ignore]
 async fn bench_newest_20_of_100k_with_local_messages() {
     bench_local_messages(false).await;
 }
 
-/// [`bench_newest_20_of_100k_with_local_messages`] with mounted records: each
-/// `Local` link has a proof that does not verify, so it is unadmitted in the
-/// reader's private store, and the reads include the unadmitted links
-/// (`includeUnverified`).
+/// [`bench_newest_20_of_100k_with_local_messages`] with mounted records: each `Local` link has a
+/// proof that does not verify, so it is unadmitted in the reader's private store, and the reads
+/// include the unadmitted links (`includeUnverified`).
 #[tokio::test]
 #[ignore]
 async fn bench_newest_20_of_100k_with_mounted_messages() {
     bench_local_messages(true).await;
 }
 
-/// The body of the two benches above: `mounted` makes every `Local` link
-/// unadmitted and reads with the unadmitted links.
+/// The body of the two benches above: `mounted` makes every `Local` link unadmitted and reads
+/// with the unadmitted links.
 async fn bench_local_messages(mounted: bool) {
     const MEMBERS: u64 = 100_000;
     let every: u64 = std::env::var("BENCH_LOCAL_EVERY")
@@ -436,53 +449,34 @@ async fn bench_local_messages(mounted: bool) {
         world.indexed.view_for(READER)
     };
     let (slow, slow_result) = time_query(&world, &store, &q).await;
+    let id_sparql = world.id_sparql(&store, &q).await;
+    let slow_ids = time_sparql(&store, &id_sparql);
     world.index();
     let before = pages_served();
     let (fast, fast_result) = time_query(&world, &store, &q).await;
-    assert_eq!(pages_served() - before, 9, "every run took the index path");
+    assert_eq!(pages_served() - before, 9, "the index gave every page");
     assert_eq!(fast_result.instances, slow_result.instances);
     assert_eq!(fast_result.total_count, slow_result.total_count);
     assert_eq!(fast_result.total_count, Some(MEMBERS as usize));
-    let (mut id_phase, mut placing) = (Vec::new(), Vec::new());
-    for _ in 0..7 {
-        let ran = store.queries_run().len();
-        let start = std::time::Instant::now();
-        let page = index_page(
-            &EvalStop::none(),
-            &store,
-            &world.shape,
-            &q,
-            &newest_first(0, 20),
-        )
-        .unwrap();
-        id_phase.push(start.elapsed());
-        assert!(page.is_some());
-        let placements: Vec<String> = store.queries_run()[ran..]
-            .iter()
-            .filter(|q| q.contains("VALUES ?source") && q.contains("MIN(?_first_ts_v)"))
-            .cloned()
-            .collect();
-        assert!(!placements.is_empty(), "the unindexed nodes were placed");
-        let start = std::time::Instant::now();
-        for placement in &placements {
-            store.query(&EvalStop::none(), placement).unwrap();
-        }
-        placing.push(start.elapsed());
-    }
+    let before = pages_served();
+    let fast_ids = time_sparql(&store, &id_sparql);
+    assert_eq!(pages_served() - before, 9, "the index gave every id page");
     eprintln!(
-        "{} {} nodes; whole query (medians of 7): SPARQL path {slow:?}, index path {fast:?}; \
-         index id phase {:?}, of which placing them {:?}",
+        "{} {} nodes; medians of 7: whole query: plain {slow:?}, index {fast:?}; \
+         id query: plain {slow_ids:?}, index {fast_ids:?}",
         MEMBERS.div_ceil(every),
         if mounted { "mounted" } else { "private" },
-        median(id_phase),
-        median(placing)
     );
 }
 
-/// More private nodes than [`MAX_UNINDEXED_NODES`] go to SPARQL; as many as
-/// that does not.
-#[test]
-fn more_private_nodes_than_the_bound_go_to_sparql() {
+/// The newest 3 of the class with the total.
+fn newest_three() -> ModelQueryInput {
+    query(json!({"limit": 3, "count": true, "order": {"timestamp": "DESC"}}))
+}
+
+/// More private nodes than [`MAX_UNINDEXED_NODES`] go to SPARQL; as many as that does not.
+#[tokio::test]
+async fn more_private_nodes_than_the_bound_go_to_sparql() {
     let world = World::empty();
     let author = TestSigner::generate();
     for i in 0..5 {
@@ -492,38 +486,82 @@ fn more_private_nodes_than_the_bound_go_to_sparql() {
     let flags: Vec<LinkExpression> = (0..MAX_UNINDEXED_NODES as u64)
         .map(|i| local(flag_link(&author, &format!("si://m/p{i}"), T0 + 10 + i)))
         .collect();
-    world
-        .indexed
-        .view_for(READER)
-        .apply_diff(&[], &flags, true)
-        .unwrap();
-    let page = || {
-        index_page(
-            &EvalStop::none(),
-            &world.indexed.view_for(READER),
-            &world.shape,
-            &query(json!({})),
-            &newest_first(0, 3),
-        )
-        .unwrap()
-    };
-    let at_bound = page().expect("the index answers at the bound");
+    let reader = world.indexed.view_for(READER);
+    reader.apply_diff(&[], &flags, true).unwrap();
+    let q = newest_three();
+    let (at_bound, used) = run_counted(&world, &reader, &q).await;
+    assert!(used, "the index answers at the bound");
     assert_eq!(
-        at_bound.ids,
+        ids(&at_bound),
         (MAX_UNINDEXED_NODES as u64 - 3..MAX_UNINDEXED_NODES as u64)
             .rev()
             .map(|i| format!("si://m/p{i}"))
             .collect::<Vec<_>>()
     );
-    assert_eq!(at_bound.total, Some(5 + MAX_UNINDEXED_NODES));
+    assert_eq!(at_bound.total_count, Some(5 + MAX_UNINDEXED_NODES));
     let past = local(flag_link(&author, "si://m/past", T0));
-    world.indexed.view_for(READER).add_link(&past).unwrap();
-    assert_eq!(page(), None);
+    reader.add_link(&past).unwrap();
+    let (past_bound, used) = run_counted(&world, &reader, &q).await;
+    assert!(!used, "past the bound");
+    let plain = run_plain(&world, &reader, &q).await;
+    assert_eq!(past_bound.instances, plain.instances);
+    assert_eq!(past_bound.total_count, Some(6 + MAX_UNINDEXED_NODES));
 }
 
-/// The flag and both parent edges of message `id` at `ms`, each with a proof
-/// that does not verify: a store keeps them unadmitted. As `Local` links of
-/// a reader they are a mounted record.
+/// A page's candidates are the page's members, not one more for each unindexed node: a scope
+/// read skips the unindexed nodes' entries instead of reading past them by their number. 100
+/// private members older than the 200 shared ones leave the newest 5 of the class with 5
+/// candidates, and the page is the plain path's.
+#[tokio::test]
+async fn unindexed_nodes_add_no_candidates_to_a_page() {
+    let world = World::empty();
+    let author = TestSigner::generate();
+    for i in 0..200 {
+        world.add(&flag_link(
+            &author,
+            &format!("si://m/{i:03}"),
+            T0 + 1000 + i,
+        ));
+    }
+    world.index();
+    let flags: Vec<LinkExpression> = (0..100)
+        .map(|i| flag_link(&author, &format!("si://m/p{i:03}"), T0 + i))
+        .collect();
+    add_local(&world, READER, &flags);
+    let store = world.indexed.view_for(READER);
+    let rule = flag_rule(&store, TYPE, MESSAGE)
+        .unwrap()
+        .expect("Message is indexed");
+    let reader = Reader::open(&store, &rule, vec![rule.class_scope()])
+        .unwrap()
+        .expect("100 unindexed nodes are within the bound");
+    assert_eq!(reader.unindexed().len(), 100);
+    let window = reader
+        .window(&EvalStop::none(), true, 5, &[])
+        .unwrap()
+        .expect("no millisecond holds a tie past the window");
+    assert!(!window.complete, "the window ends inside the scope");
+    let mut names = window.names;
+    names.sort();
+    assert_eq!(
+        names,
+        (195..200)
+            .map(|i| format!("si://m/{i:03}"))
+            .collect::<Vec<_>>(),
+        "the newest 5 shared members, and no other candidate"
+    );
+    let q = query(json!({"limit": 5, "count": true, "order": {"timestamp": "DESC"}}));
+    let (page, used) = run_counted(&world, &store, &q).await;
+    assert!(used, "the index gave the page");
+    let plain = run_plain(&world, &world.plain.view_for(READER), &q).await;
+    assert_eq!(page.instances, plain.instances);
+    assert_eq!(page.total_count, Some(300));
+    assert_eq!(page.total_count, plain.total_count);
+}
+
+/// The flag and both parent edges of message `id` at `ms`, each with a proof that does not
+/// verify: a store keeps them unadmitted. As `Local` links of a reader they are a mounted
+/// record.
 fn unadmitted_message(author: &TestSigner, ch: &str, id: &str, ms: u64) -> Vec<LinkExpression> {
     vec![
         forged(author, id, TYPE, MESSAGE, ms),
@@ -532,18 +570,16 @@ fn unadmitted_message(author: &TestSigner, ch: &str, id: &str, ms: u64) -> Vec<L
     ]
 }
 
-/// [`mount_world`] and links with proofs that do not verify, which change the
-/// pages of a read that includes the unadmitted links:
+/// [`mount_world`] and links with proofs that do not verify, which change the pages of a read
+/// that includes the unadmitted links:
 ///
-/// - in the shared store: a message (`si://m/u-shared`), a flag on `s20`
-///   earlier than its admitted flag, a parent edge to `out1` (a message
-///   outside the channel), and a `Channel` flag on channel 1, which holds
-///   `s00` to `s04` through `IN_CHANNEL` by admitted links;
-/// - in [`READER`]'s private store, as `Local` links: mounted records
-///   (`mount0` to `mount3`), two newer than every message but
-///   [`OTHER`]'s, one in a millisecond shared messages have; a flag on `s25`
-///   earlier than its admitted flag; and a parent edge to `out2`, another
-///   message outside the channel;
+/// - in the shared store: a message (`si://m/u-shared`), a flag on `s20` earlier than its
+///   admitted flag, a parent edge to `out1` (a message outside the channel), and a `Channel`
+///   flag on channel 1, which holds `s00` to `s04` through `IN_CHANNEL` by admitted links;
+/// - in [`READER`]'s private store, as `Local` links: mounted records (`mount0` to `mount3`),
+///   two newer than every message but [`OTHER`]'s, one in a millisecond shared messages have; a
+///   flag on `s25` earlier than its admitted flag; and a parent edge to `out2`, another message
+///   outside the channel;
 /// - in [`OTHER`]'s private store: mounted records, newest of all.
 fn unadmitted_world() -> World {
     let world = mount_world();
@@ -590,11 +626,10 @@ fn unadmitted_world() -> World {
     world
 }
 
-/// Every window, order and parent form (channel 1's too, whose holder check
-/// passes only on an unadmitted flag), read as [`READER`], as [`OTHER`] and
-/// with no viewer, with and without the unadmitted links: the index gives
-/// each page, and it equals the SPARQL path's page over that dataset, total
-/// included.
+/// Every window, order and parent form (channel 1's too, whose holder check passes only on an
+/// unadmitted flag), read as [`READER`], as [`OTHER`] and with no viewer, with and without the
+/// unadmitted links: the index gives each page, and it equals the plain path's page over that
+/// dataset, total included.
 #[tokio::test]
 async fn unadmitted_members_are_placed_on_the_index_page() {
     let world = unadmitted_world();
@@ -632,12 +667,11 @@ async fn unadmitted_members_are_placed_on_the_index_page() {
     }
 }
 
-/// A mounted record (a `Local` link whose proof does not verify) stays out of
-/// the reader's page and count, and comes into both when the read includes
-/// the unadmitted links. With them: an unadmitted flag moves a member
-/// earlier, an unadmitted edge from the parent adds a member, an unadmitted
-/// holder flag adds the edge's scope, and another agent's unadmitted links
-/// stay out. The index gives every page.
+/// A mounted record (a `Local` link whose proof does not verify) stays out of the reader's page
+/// and count, and comes into both when the read includes the unadmitted links. With them: an
+/// unadmitted flag moves a member earlier, an unadmitted edge from the parent adds a member, an
+/// unadmitted holder flag adds the edge's scope, and another agent's unadmitted links stay out.
+/// The index gives every page.
 #[tokio::test]
 async fn mounted_records_come_in_with_the_unadmitted_links() {
     let world = unadmitted_world();
@@ -657,9 +691,8 @@ async fn mounted_records_come_in_with_the_unadmitted_links() {
             if contained {
                 input.containment = Some(edges);
             }
-            let before = pages_served();
-            let result = world.run(&store, &input).await;
-            assert_eq!(pages_served(), before + 1, "the index gave the page");
+            let (result, used) = run_counted(world, &store, &input).await;
+            assert!(used, "the index gave the page");
             result
         }
     };
@@ -749,11 +782,11 @@ async fn mounted_records_come_in_with_the_unadmitted_links() {
     );
 }
 
-/// The bound counts the nodes of unadmitted shared links together with the
-/// reader's private nodes, in a read that includes the unadmitted links. A
-/// read of the admitted links alone does not count the unadmitted ones.
-#[test]
-fn the_bound_counts_shared_unadmitted_and_private_nodes() {
+/// The bound counts the nodes of unadmitted shared links together with the reader's private
+/// nodes, in a read that includes the unadmitted links. A read of the admitted links alone does
+/// not count the unadmitted ones.
+#[tokio::test]
+async fn the_bound_counts_shared_unadmitted_and_private_nodes() {
     let world = World::empty();
     let author = TestSigner::generate();
     for i in 0..5 {
@@ -770,26 +803,21 @@ fn the_bound_counts_shared_unadmitted_and_private_nodes() {
         .collect();
     let reader = world.indexed.view_for(READER);
     reader.apply_diff(&[], &private, true).unwrap();
-    let page = |store: &SparqlStore| {
-        index_page(
-            &EvalStop::none(),
-            store,
-            &world.shape,
-            &query(json!({})),
-            &newest_first(0, 3),
-        )
-        .unwrap()
-    };
-    let at_bound = page(&reader.with_unadmitted()).expect("the index answers at the bound");
-    assert_eq!(at_bound.total, Some(5 + MAX_UNINDEXED_NODES));
+    let q = newest_three();
+    let (at_bound, used) = run_counted(&world, &reader.with_unadmitted(), &q).await;
+    assert!(used, "the index answers at the bound");
+    assert_eq!(at_bound.total_count, Some(5 + MAX_UNINDEXED_NODES));
     world
         .indexed
         .add_link(&forged(&author, "si://m/past", TYPE, MESSAGE, T0))
         .unwrap();
-    assert_eq!(page(&reader.with_unadmitted()), None, "past the bound");
-    let admitted = page(&reader).expect("the admitted read counts the private nodes alone");
+    let (past, used) = run_counted(&world, &reader.with_unadmitted(), &q).await;
+    assert!(!used, "past the bound");
+    assert_eq!(past.total_count, Some(6 + MAX_UNINDEXED_NODES));
+    let (admitted, used) = run_counted(&world, &reader, &q).await;
+    assert!(used, "the admitted read counts the private nodes alone");
     assert_eq!(
-        admitted.total,
+        admitted.total_count,
         Some(5 + MAX_UNINDEXED_NODES - half as usize)
     );
 }

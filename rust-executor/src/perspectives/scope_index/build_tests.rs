@@ -548,12 +548,34 @@ fn builds_wait_in_a_queue() {
     assert_eq!(store.scope_reader().count(&note.class_scope()).unwrap(), 20);
 }
 
-/// A shape whose queries always go to SPARQL (its conformance is more than
-/// the flag) gets no rule, no build and no upkeep on writes.
+/// A shape whose id query orders by another triple than its rule's flag (here its first flag
+/// has a `literal:` value: the rule skips it, the time probe takes it) gets no rule, no build
+/// and no upkeep on writes. A shape that requires more than its flag gets its rule: its other
+/// patterns filter the index's candidates.
 #[test]
 fn a_shape_the_index_never_serves_is_not_registered() {
     let store = SparqlStore::new(None).unwrap();
     let shape = parse_shape_from_json(
+        &format!(
+            r#"{{"className":"Message","properties":{{
+                "kind":{{"predicate":"si://kind","required":true,"flag":true,"initial":"literal:string:m"}},
+                "type":{{"predicate":"{TYPE}","required":true,"flag":true,"initial":"{MESSAGE}"}}
+            }},"relations":{{}}}}"#
+        ),
+        "Message",
+    )
+    .unwrap();
+    assert!(
+        ClassRule::from_shape(&shape).is_some(),
+        "the shape has a rule"
+    );
+    let rule = store.scope_index_ensure(&shape).unwrap();
+    assert_eq!(
+        rule, None,
+        "a class whose queries always go to SPARQL should not get an index"
+    );
+    assert_eq!(store.scope_index_rule("Message"), None);
+    let stricter = parse_shape_from_json(
         &format!(
             r#"{{"className":"Message","properties":{{
                 "type":{{"predicate":"{TYPE}","required":true,"flag":true,"initial":"{MESSAGE}"}},
@@ -563,17 +585,8 @@ fn a_shape_the_index_never_serves_is_not_registered() {
         "Message",
     )
     .unwrap();
-    let rule = store.scope_index_ensure(&shape).unwrap();
-    assert_eq!(
-        rule, None,
-        "a class whose queries always go to SPARQL should not get an index"
-    );
-    assert_eq!(store.scope_index_rule("Message"), None);
     assert!(
-        store
-            .scope_index_ensure(&message_shape())
-            .unwrap()
-            .is_some(),
+        store.scope_index_ensure(&stricter).unwrap().is_some(),
         "a shape the index serves is registered"
     );
 }

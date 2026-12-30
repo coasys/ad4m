@@ -1,38 +1,69 @@
-//! The id phase from the scope index gives what the SPARQL id phase gives.
+//! The store answers the id query of a model query from the scope index, and gives what plain
+//! SPARQL gives.
 //!
-//! Each world is written twice: into a store whose `Message` class is indexed
-//! and ready, and into a store that has no index for it. Every query runs on
-//! both, and the two results (instances and total) must be equal. A counter of
-//! the pages the index gave says which path answered, so each test also checks
-//! that the fast path ran exactly when its conditions hold.
+//! Each world is written twice: into a store whose `Message` class is indexed and ready, and into
+//! a store that has no index for it. Every query runs on both, and the two results (instances and
+//! total) must be equal. The counter of the pages the index gave (`ordered::PAGES`) says which
+//! path answered, so each test also checks that the index answered exactly when its conditions
+//! hold. The counters and hooks are process-wide: the crate's tests run one at a time.
 
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::containment::{ContainmentEdge, ContainmentEdges, Holder, HAS_CHILD};
-use super::index_path::{index_page, AFTER_READS, BEFORE_READS, PAGES_SERVED};
 use super::query::execute_model_query;
 use super::shape::parse_shape_from_json;
 use super::test_helpers::StaticShapeResolver;
-use super::types::{
-    ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, SortKey, SparqlPagination,
-};
+use super::types::{ModelQueryInput, ModelQueryResult, ModelShape};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::scope_index::test_support::{
     channel_link, flag_link, forged, message_shape, signed, IN_CHANNEL, MESSAGE, T0, TYPE,
 };
 use crate::perspectives::scope_index::Readiness;
+use crate::perspectives::sparql_store::candidates::{CANCEL_SCAN, MAX_SCAN};
+use crate::perspectives::sparql_store::ordered::{
+    Hook, AFTER_READS, BEFORE_READS, INDEX_OFF, INDEX_READS, PAGES,
+};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::LinkExpression;
 
+mod private;
+mod raw;
+
 /// The flag value of class `Channel`.
 pub(super) const CHANNEL: &str = "si://Channel";
-/// The pages the index gave on this thread so far.
+
+/// The pages of members the index gave so far.
 pub(super) fn pages_served() -> usize {
-    PAGES_SERVED.with(|n| n.get())
+    PAGES.load(Ordering::SeqCst)
+}
+
+/// The reads of the index that started so far.
+fn index_reads() -> usize {
+    INDEX_READS.load(Ordering::SeqCst)
+}
+
+/// The rows of `sparql` on `store` and whether the index gave a page of them. With `index_off`
+/// the store answers on the plain path.
+pub(super) fn raw(store: &SparqlStore, sparql: &str, index_off: bool) -> (String, bool) {
+    INDEX_OFF.store(index_off, Ordering::SeqCst);
+    let before = pages_served();
+    let rows = store.query(&EvalStop::none(), sparql);
+    INDEX_OFF.store(false, Ordering::SeqCst);
+    let rows = rows.unwrap_or_else(|e| panic!("{sparql}: {e}"));
+    (rows, pages_served() > before)
+}
+
+/// The `source` of each row.
+pub(super) fn sources(rows: &str) -> Vec<String> {
+    let rows: Vec<Value> = serde_json::from_str(rows).unwrap();
+    rows.iter()
+        .map(|row| row["source"].as_str().unwrap_or_default().to_string())
+        .collect()
 }
 
 fn channel_shape() -> ModelShape {
@@ -51,8 +82,8 @@ fn channel_shape() -> ModelShape {
     .unwrap()
 }
 
-/// Two stores with the same links: `indexed` reads `Message` from the scope
-/// index, `plain` only from SPARQL.
+/// Two stores with the same links: `indexed` has the scope index of `Message`, `plain` has
+/// none.
 pub(super) struct World {
     pub(super) indexed: SparqlStore,
     pub(super) plain: SparqlStore,
@@ -106,8 +137,7 @@ impl World {
         self.plain.remove_link(link).unwrap();
     }
 
-    /// Index `Message` in `indexed`, build it to the end, and check it is
-    /// ready.
+    /// Index `Message` in `indexed`, build it to the end, and check it is ready.
     pub(super) fn index(&self) {
         let (rule, _) = self
             .indexed
@@ -118,11 +148,10 @@ impl World {
         assert_eq!(self.indexed.scope_index_readiness(&rule), Readiness::Ready);
     }
 
-    /// A random world from `seed`: `members` messages, many in the same
-    /// millisecond, with IRIs in no relation to their times; flags by two
-    /// authors and forged flags; channel links and `has_child` links, some
-    /// forged; and removals. Half the links come before the index is built,
-    /// half after.
+    /// A random world from `seed`: `members` messages, many in the same millisecond, with IRIs
+    /// in no relation to their times; flags by two authors and forged flags; channel links and
+    /// `has_child` links, some forged; and removals. Half the links come before the index is
+    /// built, half after.
     pub(super) fn random(seed: u64, members: usize, path: Option<&str>) -> Self {
         let world = World::with_stores(
             SparqlStore::new(path).unwrap(),
@@ -132,8 +161,8 @@ impl World {
         let signers = [TestSigner::generate(), TestSigner::generate()];
         let mut adds: Vec<LinkExpression> = Vec::new();
         let mut removes: Vec<LinkExpression> = Vec::new();
-        // Channels 0 and 1 are instances of Channel; channel 2 only by a
-        // forged flag; channel 3 not at all.
+        // Channels 0 and 1 are instances of Channel; channel 2 only by a forged flag; channel 3
+        // not at all.
         for ch in &world.channels[..2] {
             adds.push(signed(&signers[0], ch, TYPE, CHANNEL, T0));
         }
@@ -209,14 +238,26 @@ impl World {
             .unwrap_or_else(|e| panic!("{query:?} failed: {e}"))
     }
 
-    /// Run `query` on both stores, check they agree, and return whether the
-    /// indexed store gave the page from the index.
+    /// The id query that `query` runs on `store`: the last query with the time probe.
+    pub(super) async fn id_sparql(&self, store: &SparqlStore, query: &ModelQueryInput) -> String {
+        let before = store.queries_run().len();
+        self.run(store, query).await;
+        store.queries_run()[before..]
+            .iter()
+            .rev()
+            .find(|q| q.contains("MIN(?_first_ts_v)"))
+            .expect("the model query ran its id query")
+            .clone()
+    }
+
+    /// Run `query` on both stores, check they agree, and return whether the index gave the
+    /// page of the indexed store.
     async fn compare(&self, query: &ModelQueryInput, what: &str) -> bool {
         self.compare_as(None, query, what).await
     }
 
-    /// [`Self::compare`] on both stores read as `viewer` (the shared store
-    /// and the viewer's private store), or with no viewer.
+    /// [`Self::compare`] on both stores read as `viewer` (the shared store and the viewer's
+    /// private store), or with no viewer.
     pub(super) async fn compare_as(
         &self,
         viewer: Option<&str>,
@@ -226,9 +267,8 @@ impl World {
         self.compare_reading(viewer, false, query, what).await
     }
 
-    /// [`Self::compare_as`], and with `unadmitted` the read includes the links
-    /// that are not admitted, as `includeUnverified` makes it
-    /// ([`SparqlStore::with_unadmitted`]).
+    /// [`Self::compare_as`], and with `unadmitted` the read includes the links that are not
+    /// admitted, as `includeUnverified` makes it ([`SparqlStore::with_unadmitted`]).
     pub(super) async fn compare_reading(
         &self,
         viewer: Option<&str>,
@@ -254,7 +294,7 @@ impl World {
         assert_eq!(
             ids(&fast),
             ids(&slow),
-            "{what}: the ids differ (index path: {used_index})"
+            "{what}: the ids differ (index: {used_index})"
         );
         assert_eq!(
             fast.instances, slow.instances,
@@ -262,7 +302,7 @@ impl World {
         );
         assert_eq!(
             fast.total_count, slow.total_count,
-            "{what}: the totals differ (index path: {used_index})"
+            "{what}: the totals differ (index: {used_index})"
         );
         used_index
     }
@@ -280,7 +320,7 @@ pub(super) fn query(value: Value) -> ModelQueryInput {
     serde_json::from_value(value).unwrap()
 }
 
-/// A random query and whether the index path must answer it.
+/// A random query, and whether the index must give its page.
 pub(super) fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput, bool, Value) {
     let mut eligible = true;
     let mut q = json!({});
@@ -314,6 +354,7 @@ pub(super) fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput,
     }
     let ch = world.channels.choose(rng).unwrap().clone();
     let mut contained = false;
+    let mut filtered = false;
     match rng.gen_range(0..20) {
         0..=4 => {}
         5..=9 => q["parent"] = json!({"id": ch, "predicate": IN_CHANNEL}),
@@ -322,23 +363,20 @@ pub(super) fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput,
             q["parent"] = json!({ "id": ch });
             contained = true;
         }
-        18 => {
-            q["parent"] = json!({"model": "Channel", "id": ch});
-            eligible = false;
-        }
+        // Any predicate from the parent: the class scope gives the window, the query filters it.
+        18 => q["parent"] = json!({"model": "Channel", "id": ch}),
         _ => {
             // A parent with no instance under it.
             q["parent"] = json!({"id": "si://ch/none", "predicate": IN_CHANNEL});
         }
     }
     match rng.gen_range(0..25) {
-        0 => {
-            q["linkStatus"] = json!("shared");
-            eligible = false;
-        }
+        // The shared store alone: the links the index lists, with no private node to place.
+        0 => q["linkStatus"] = json!("shared"),
+        // A pattern of the query filters the candidates.
         1..=3 => {
             q["where"] = json!({"body": "literal:string:3"});
-            eligible = false;
+            filtered = true;
         }
         _ => {}
     }
@@ -349,15 +387,18 @@ pub(super) fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput,
     if contained && rng.gen_bool(0.5) {
         input.containment = Some(world.edges.clone());
         q["containment"] = json!("has_child + Channel");
+        // A walk with a filter pages after hydration: the store gets no page to answer.
+        if filtered {
+            eligible = false;
+        }
     }
     (input, eligible, q)
 }
 
-/// About 1,000 random queries over three random worlds: the index path and
-/// the SPARQL path give the same instances and totals, and the index path
-/// answers exactly the queries its conditions admit.
+/// About 1,000 random queries over three random worlds: the index and the plain path give the
+/// same instances and totals, and the index gives exactly the pages its conditions admit.
 #[tokio::test]
-async fn the_index_path_equals_the_sparql_path_on_random_queries() {
+async fn the_index_equals_the_sparql_path_on_random_queries() {
     let mut fast = 0;
     let mut total = 0;
     for (seed, members) in [(1u64, 240usize), (2, 120), (3, 360)] {
@@ -374,23 +415,20 @@ async fn the_index_path_equals_the_sparql_path_on_random_queries() {
             let (input, eligible, q) = random_query(&mut rng, &world);
             let what = format!("world {seed}, query {n}: {q}");
             let used_index = world.compare(&input, &what).await;
-            assert_eq!(
-                used_index, eligible,
-                "{what}: the index path ran: {used_index}"
-            );
+            assert_eq!(used_index, eligible, "{what}: the index gave the page");
             fast += used_index as usize;
             total += 1;
         }
     }
-    eprintln!("index path: {fast} of {total} random queries");
+    eprintln!("index: {fast} of {total} random queries");
     assert!(
         fast * 2 > total,
-        "most random queries should take the index path: {fast} of {total}"
+        "the index should give most pages: {fast} of {total}"
     );
 }
 
-/// Every window of a world where all members share one millisecond: then the
-/// order is by IRI alone, which the index reads past its window to get.
+/// Every window of a world where all members share one millisecond: then the order is by IRI
+/// alone, which the index reads past its window to get.
 #[tokio::test]
 async fn one_millisecond_orders_by_iri() {
     let world = World::empty();
@@ -418,30 +456,8 @@ async fn one_millisecond_orders_by_iri() {
     }
 }
 
-/// A cursor query goes to SPARQL: the index pages by offset only, so it would
-/// give the first page again and drop the cursor.
-#[tokio::test]
-async fn a_cursor_query_goes_to_sparql() {
-    let world = World::empty();
-    let s = TestSigner::generate();
-    for i in 0..5 {
-        world.add(&flag_link(&s, &format!("si://m/{i}"), T0 + i));
-    }
-    world.index();
-    assert!(
-        world
-            .compare(&query(json!({"limit": 2})), "no cursor")
-            .await
-    );
-    let first = query(json!({"limit": 2, "after": ""}));
-    assert!(!world.compare(&first, "first page").await);
-    let after = world.run(&world.plain, &first).await.next_cursor.unwrap();
-    let second = query(json!({"limit": 2, "after": after}));
-    assert!(!world.compare(&second, "second page").await);
-}
-
-/// A member whose flag time is not a whole millisecond makes the class go to
-/// SPARQL, which orders by the exact instant.
+/// A member whose flag time is not a whole millisecond makes the class go to SPARQL, which
+/// orders by the exact instant.
 #[tokio::test]
 async fn a_time_not_in_the_executor_form_goes_to_sparql() {
     let world = World::empty();
@@ -453,8 +469,8 @@ async fn a_time_not_in_the_executor_form_goes_to_sparql() {
     let q = query(json!({"limit": 3}));
     assert!(world.compare(&q, "whole milliseconds").await);
     let mut odd = flag_link(&s, "si://m/odd", T0 + 10);
-    // A time between two milliseconds: still signed (the signature covers the
-    // millisecond), but the index holds whole milliseconds.
+    // A time between two milliseconds: still signed (the signature covers the millisecond),
+    // but the index holds whole milliseconds.
     odd.timestamp = odd.timestamp.replace(".010Z", ".0105Z");
     assert!(odd.compute_proof_valid(), "the timestamp still verifies");
     world.add(&odd);
@@ -466,8 +482,8 @@ async fn a_time_not_in_the_executor_form_goes_to_sparql() {
     assert!(world.compare(&q, "whole milliseconds again").await);
 }
 
-/// The index is read only when it is ready and holds this shape's rule, and
-/// only for a shape whose conformance and order are the flag triple.
+/// The index is read only when it is ready and holds a rule of this flag. A shape that requires
+/// more than its flag gets the page too: its patterns filter the candidates.
 #[tokio::test]
 async fn only_a_ready_index_of_this_flag_is_read() {
     let world = World::empty();
@@ -492,8 +508,7 @@ async fn only_a_ready_index_of_this_flag_is_read() {
     world.indexed.scope_index_build_now(&rule).unwrap();
     assert!(world.compare(&q, "ready").await);
 
-    // A shape with another required property: its conformance is not the
-    // flag alone.
+    // A shape with another required property.
     let stricter = Arc::new(
         parse_shape_from_json(
             &format!(
@@ -506,12 +521,32 @@ async fn only_a_ready_index_of_this_flag_is_read() {
         )
         .unwrap(),
     );
+    let strict = |store: SparqlStore| {
+        let (stricter, q, resolver) = (stricter.clone(), &q, &world.resolver);
+        async move {
+            execute_model_query(&store, &stricter, q, resolver)
+                .await
+                .unwrap()
+        }
+    };
     let before = pages_served();
-    let strict = execute_model_query(&world.indexed, &stricter, &q, &world.resolver)
-        .await
-        .unwrap();
-    assert_eq!(pages_served(), before, "the stricter shape goes to SPARQL");
-    assert!(strict.instances.is_empty(), "no message has a body");
+    let none = strict(world.indexed.clone()).await;
+    assert_eq!(pages_served(), before + 1, "the index gives the page");
+    assert!(none.instances.is_empty(), "no message has a body");
+    for i in [1u64, 3] {
+        world.add(&signed(
+            &s,
+            &format!("si://m/{i}"),
+            "si://body",
+            "literal:string:b",
+            T0 + i,
+        ));
+    }
+    let fast = strict(world.indexed.clone()).await;
+    let slow = strict(world.plain.clone()).await;
+    // The default order is the oldest first.
+    assert_eq!(ids(&fast), ["si://m/1", "si://m/3"]);
+    assert_eq!(fast.instances, slow.instances);
 }
 
 pub(super) fn median(mut samples: Vec<std::time::Duration>) -> std::time::Duration {
@@ -539,22 +574,33 @@ pub(super) async fn time_query(
     (median(samples), last.unwrap())
 }
 
-/// 100,000 messages under one channel, beside 100,000 instances of another
-/// class, in a RocksDB store. The same query runs on the SPARQL path, then
-/// (after the first build of the index) on the index path: the whole query,
-/// and the id phase alone. `BENCH_QUERY` picks the query: `parent` (the
-/// newest 20 under the channel, the default), `class` (the newest 20 of the
-/// class) or `offset` (20 under the channel at offset 500).
+/// The median time of `sparql` on `store` over 7 runs after 2 warm-ups.
+pub(super) fn time_sparql(store: &SparqlStore, sparql: &str) -> std::time::Duration {
+    let mut samples = Vec::new();
+    for n in 0..9 {
+        let start = std::time::Instant::now();
+        store.query(&EvalStop::none(), sparql).unwrap();
+        if n >= 2 {
+            samples.push(start.elapsed());
+        }
+    }
+    median(samples)
+}
+
+/// 100,000 messages under one channel, beside 100,000 instances of another class, in a RocksDB
+/// store. The same query runs on the plain path, then (after the first build of the index) from
+/// the index: the whole query, and the id query alone. `BENCH_QUERY` picks the query: `parent`
+/// (the newest 20 under the channel, the default), `class` (the newest 20 of the class) or
+/// `offset` (20 under the channel at offset 500).
 ///
-/// `BENCH_QUERY=parent cargo test --release --lib index_path_tests::bench -- --ignored --nocapture --test-threads=1`
+/// `BENCH_QUERY=parent cargo test --release --lib ordered_index_tests::bench -- --ignored --nocapture --test-threads=1`
 #[tokio::test]
 #[ignore]
 async fn bench_newest_20_of_100k_under_one_parent() {
     const MEMBERS: u64 = 100_000;
     let dir = tempfile::tempdir().unwrap();
     let store = SparqlStore::new(Some(dir.path().join("store").to_str().unwrap())).unwrap();
-    // Only `indexed` holds the links: it is timed before and after its
-    // index is built.
+    // Only `indexed` holds the links: it is timed before and after its index is built.
     let world = World::with_stores(store, SparqlStore::new(None).unwrap());
     let s = TestSigner::generate();
     let ch = world.channels[0].clone();
@@ -591,21 +637,18 @@ async fn bench_newest_20_of_100k_under_one_parent() {
     world.indexed.apply_diff(&[], &batch, true).unwrap();
     eprintln!("wrote {} links in {:?}", MEMBERS * 5, start.elapsed());
 
-    let (name, q, offset) = match std::env::var("BENCH_QUERY").as_deref() {
+    let (name, q) = match std::env::var("BENCH_QUERY").as_deref() {
         Ok("class") => (
             "newest 20 of the class",
             json!({"limit": 20, "order": {"timestamp": "DESC"}}),
-            0,
         ),
         Ok("offset") => (
             "20 under the channel at offset 500",
             json!({"limit": 20, "offset": 500, "order": {"timestamp": "DESC"}, "parent": {"id": ch, "predicate": IN_CHANNEL}}),
-            500,
         ),
         _ => (
             "newest 20 under the channel",
             json!({"limit": 20, "order": {"timestamp": "DESC"}, "parent": {"id": ch, "predicate": IN_CHANNEL}}),
-            0,
         ),
     };
     let mut q = query(q);
@@ -613,23 +656,9 @@ async fn bench_newest_20_of_100k_under_one_parent() {
     q.count = Some(true);
     let store = &world.indexed;
 
-    let before = store.queries_run().len();
     let (slow, slow_result) = time_query(&world, store, &q).await;
-    let id_sparql = store.queries_run()[before..]
-        .iter()
-        .rev()
-        .find(|q| q.contains("MIN(?_first_ts_v)"))
-        .expect("the SPARQL path ran its id phase")
-        .clone();
-    let mut samples = Vec::new();
-    for n in 0..9 {
-        let start = std::time::Instant::now();
-        store.query(&EvalStop::none(), &id_sparql).unwrap();
-        if n >= 2 {
-            samples.push(start.elapsed());
-        }
-    }
-    let slow_ids = median(samples);
+    let id_sparql = world.id_sparql(store, &q).await;
+    let slow_ids = time_sparql(store, &id_sparql);
 
     let start = std::time::Instant::now();
     world.index();
@@ -637,40 +666,23 @@ async fn bench_newest_20_of_100k_under_one_parent() {
 
     let before = pages_served();
     let (fast, fast_result) = time_query(&world, store, &q).await;
-    assert_eq!(pages_served() - before, 9, "every run took the index path");
+    assert_eq!(pages_served() - before, 9, "the index gave every page");
     assert_eq!(fast_result.instances, slow_result.instances);
     assert_eq!(fast_result.total_count, slow_result.total_count);
     assert_eq!(fast_result.total_count, Some(MEMBERS as usize));
-    let pagination = SparqlPagination {
-        sort_key: SortKey::Timestamp,
-        direction: OrderDirection::DESC,
-        offset: Some(offset),
-        limit: Some(20),
-        keyset: None,
-    };
-    let mut samples = Vec::new();
-    for n in 0..9 {
-        let start = std::time::Instant::now();
-        let page = index_page(&EvalStop::none(), store, &world.shape, &q, &pagination)
-            .unwrap()
-            .expect("the index answers");
-        if n >= 2 {
-            samples.push(start.elapsed());
-        }
-        assert_eq!(page.ids.len(), 20);
-    }
-    let fast_ids = median(samples);
+    let before = pages_served();
+    let fast_ids = time_sparql(store, &id_sparql);
+    assert_eq!(pages_served() - before, 9, "the index gave every id page");
     let ratio = |a: std::time::Duration, b: std::time::Duration| a.as_secs_f64() / b.as_secs_f64();
     eprintln!(
-        "{name} (medians of 7 after 2 warm-ups):\n  whole query: SPARQL path {slow:?}, index path {fast:?} ({:.0}x)\n  id phase:    SPARQL {slow_ids:?}, index {fast_ids:?} ({:.0}x)",
+        "{name} (medians of 7 after 2 warm-ups):\n  whole query: plain {slow:?}, index {fast:?} ({:.0}x)\n  id query:    plain {slow_ids:?}, index {fast_ids:?} ({:.0}x)",
         ratio(slow, fast),
         ratio(slow_ids, fast_ids)
     );
 }
 
-/// A world of `n` messages, `Message` indexed and ready, and a pagination of
-/// the newest first.
-fn small_world(n: u64) -> World {
+/// A world of `n` messages, `Message` indexed and ready.
+pub(super) fn small_world(n: u64) -> World {
     let world = World::empty();
     let s = TestSigner::generate();
     for i in 0..n {
@@ -680,93 +692,99 @@ fn small_world(n: u64) -> World {
     world
 }
 
-pub(super) fn newest_first(offset: usize, limit: usize) -> SparqlPagination {
-    SparqlPagination {
-        sort_key: SortKey::Timestamp,
-        direction: OrderDirection::DESC,
-        offset: Some(offset),
-        limit: Some(limit),
-        keyset: None,
+/// The id query of the newest `limit` messages of [`small_world`] at `offset`.
+async fn newest_sparql(world: &World, offset: usize, limit: usize) -> String {
+    let q = query(json!({"offset": offset, "limit": limit, "order": {"timestamp": "DESC"}}));
+    world.id_sparql(&world.indexed, &q).await
+}
+
+/// The id query with its `LIMIT` replaced by `limit`.
+fn with_limit(sparql: &str, limit: &str) -> String {
+    let at = sparql.rfind("LIMIT ").expect("the id query has a LIMIT");
+    let end = sparql[at + 6..]
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or(sparql.len(), |n| at + 6 + n);
+    format!("{}LIMIT {limit}{}", &sparql[..at], &sparql[end..])
+}
+
+/// A limit up to [`MAX_SCAN`] reads what the scope holds; a larger one, up to the largest
+/// `usize`, goes to SPARQL with the same rows.
+#[tokio::test]
+async fn a_limit_past_the_scan_bound_goes_to_sparql() {
+    let world = small_world(5);
+    let sparql = newest_sparql(&world, 0, 2).await;
+    let newest: Vec<String> = (0..5).rev().map(|i| format!("si://m/{i}")).collect();
+    for (limit, served) in [
+        (MAX_SCAN.to_string(), true),
+        ((MAX_SCAN + 1).to_string(), false),
+        (usize::MAX.to_string(), false),
+    ] {
+        let sparql = with_limit(&sparql, &limit);
+        let (rows, used) = raw(&world.indexed, &sparql, false);
+        assert_eq!(used, served, "LIMIT {limit}");
+        assert_eq!(sources(&rows), newest, "LIMIT {limit}");
     }
 }
 
-/// A limit as large as `usize` allows neither overflows the window nor
-/// reserves memory for it: the index reads what the scope holds, and a
-/// window past `usize::MAX` goes to SPARQL.
-#[test]
-fn a_huge_limit_reads_what_the_scope_holds() {
-    let world = small_world(5);
-    let q = query(json!({}));
-    let page = index_page(
-        &EvalStop::none(),
-        &world.indexed,
-        &world.shape,
-        &q,
-        &newest_first(0, usize::MAX),
-    )
-    .unwrap()
-    .expect("the index answers");
-    assert_eq!(
-        page.ids,
-        (0..5)
-            .rev()
-            .map(|i| format!("si://m/{i}"))
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(page.total, Some(5));
-    let page = index_page(
-        &EvalStop::none(),
-        &world.indexed,
-        &world.shape,
-        &q,
-        &newest_first(2, usize::MAX),
-    )
-    .unwrap();
-    assert_eq!(page, None, "offset + limit does not fit: SPARQL answers");
+/// A query whose stop fires (cancelled, or past its deadline) while the index is read fails as
+/// on the plain path.
+#[tokio::test]
+async fn a_stopped_query_fails_on_the_index_read() {
+    let world = small_world(3);
+    let sparql = newest_sparql(&world, 0, 2).await;
+    let (reads, pages) = (index_reads(), pages_served());
+    let stop = EvalStop::none();
+    let fire = stop.clone();
+    *BEFORE_READS.lock().unwrap() = Some(Box::new(move |_: &SparqlStore| fire.cancel()));
+    let err = world
+        .indexed
+        .query(&stop, &sparql)
+        .expect_err("a stopped query fails");
+    assert!(err.to_string().contains("query cancelled"), "{err}");
+    assert_eq!(index_reads(), reads + 1, "the index was read");
+    assert_eq!(pages_served(), pages);
 }
 
-/// A query whose stop fired (cancelled, or past its deadline) fails on the
-/// index path as on the SPARQL path, also for a class scope that needs no
-/// SPARQL read.
-#[test]
-fn a_stopped_query_fails_on_the_index_path() {
-    let world = small_world(3);
-    let err = index_page(
-        &EvalStop::cancelled(),
-        &world.indexed,
-        &world.shape,
-        &query(json!({})),
-        &newest_first(0, 2),
-    )
-    .expect_err("a stopped query fails");
+/// A query cancelled while the index reads a long scope fails.
+#[tokio::test]
+async fn a_query_cancelled_during_a_scope_scan_fails() {
+    let world = small_world(512);
+    let sparql = newest_sparql(&world, 0, 512).await;
+    CANCEL_SCAN.store(true, Ordering::SeqCst);
+    let err = world
+        .indexed
+        .query(&EvalStop::none(), &sparql)
+        .expect_err("cancelled during the scan");
+    assert!(
+        !CANCEL_SCAN.load(Ordering::SeqCst),
+        "the scan ran past 128 entries"
+    );
     assert!(err.to_string().contains("query cancelled"), "{err}");
 }
 
-/// The index lists the members admitted links make. A read that includes the
-/// links that are not admitted gets the index page too, with the members an
-/// unadmitted flag makes placed on it.
-#[test]
-fn a_read_that_includes_unadmitted_links_gets_the_index_page() {
+/// The index lists the members admitted links make. A read that includes the links that are not
+/// admitted gets the index page too, with the members an unadmitted flag makes placed on it.
+#[tokio::test]
+async fn a_read_that_includes_unadmitted_links_gets_the_index_page() {
     let world = small_world(3);
     let s = TestSigner::generate();
     world.add(&forged(&s, "si://m/forged", TYPE, MESSAGE, T0 + 10));
-    let page = |store: &SparqlStore| {
-        index_page(
-            &EvalStop::none(),
-            store,
-            &world.shape,
-            &query(json!({})),
-            &newest_first(0, 2),
-        )
-        .unwrap()
-        .expect("the index answers")
+    let q = query(json!({"limit": 2, "count": true, "order": {"timestamp": "DESC"}}));
+    let page = |store: SparqlStore| {
+        let (world, q) = (&world, &q);
+        async move {
+            let before = pages_served();
+            let result = world.run(&store, q).await;
+            assert_eq!(pages_served(), before + 1, "the index gave the page");
+            result
+        }
     };
-    let admitted = page(&world.indexed);
-    assert_eq!(admitted.ids, ["si://m/2", "si://m/1"]);
-    assert_eq!(admitted.total, Some(3));
-    let all = page(&world.indexed.with_unadmitted());
-    assert_eq!(all.ids, ["si://m/forged", "si://m/2"]);
-    assert_eq!(all.total, Some(4));
+    let admitted = page(world.indexed.clone()).await;
+    assert_eq!(ids(&admitted), ["si://m/2", "si://m/1"]);
+    assert_eq!(admitted.total_count, Some(3));
+    let all = page(world.indexed.with_unadmitted()).await;
+    assert_eq!(ids(&all), ["si://m/forged", "si://m/2"]);
+    assert_eq!(all.total_count, Some(4));
 }
 
 /// The `Message` shape with another flag's initial value.
@@ -780,149 +798,139 @@ fn shape_with_flag(flag: &str) -> ModelShape {
     shape
 }
 
-/// A flag whose time is outside the executor's form, committed while the
-/// page's entries and count were read, is caught by the guard after them:
-/// the class goes to SPARQL, whose string order the page could not match.
-#[test]
-fn a_noncanonical_time_committed_during_the_reads_goes_to_sparql() {
-    let world = small_world(5);
+/// `odd`: a flag of a new message whose time is between two milliseconds, not in the
+/// executor's form.
+fn noncanonical_flag() -> LinkExpression {
     let s = TestSigner::generate();
     let mut odd = flag_link(&s, "si://m/odd", T0 + 10);
-    odd.timestamp = odd.timestamp.replace(".010Z", ".01Z");
+    odd.timestamp = odd.timestamp.replace(".010Z", ".0105Z");
     assert!(odd.compute_proof_valid(), "the timestamp still verifies");
-    AFTER_READS.with(|h| {
-        *h.borrow_mut() = Some(Box::new(move |store: &SparqlStore| {
-            store.add_link(&odd).unwrap();
-        }));
-    });
-    let page = index_page(
-        &EvalStop::none(),
-        &world.indexed,
-        &world.shape,
-        &query(json!({})),
-        &newest_first(0, 3),
-    )
-    .unwrap();
-    assert_eq!(page, None);
+    odd
 }
 
-/// A flag outside the executor's form that is written and removed again
-/// while the page's entries and count were read leaves the noncanonical
-/// count at zero, but the reads may hold it: any write during the reads
-/// sends the query to SPARQL.
-#[test]
-fn a_noncanonical_time_written_and_removed_during_the_reads_goes_to_sparql() {
+/// The id query of [`small_world`] run with `before` and `after` set as the hooks of its first
+/// read of the index: the rows, whether the index gave them, and the reads of the index.
+async fn changed_during_the_reads(
+    before: Option<Hook>,
+    after: Option<Hook>,
+) -> (World, String, String, bool, usize) {
     let world = small_world(5);
-    let s = TestSigner::generate();
-    let mut odd = flag_link(&s, "si://m/odd", T0 + 10);
-    odd.timestamp = odd.timestamp.replace(".010Z", ".01Z");
-    assert!(odd.compute_proof_valid(), "the timestamp still verifies");
-    AFTER_READS.with(|h| {
-        *h.borrow_mut() = Some(Box::new(move |store: &SparqlStore| {
+    let sparql = newest_sparql(&world, 0, 3).await;
+    *BEFORE_READS.lock().unwrap() = before;
+    *AFTER_READS.lock().unwrap() = after;
+    let reads = index_reads();
+    let (rows, used) = raw(&world.indexed, &sparql, false);
+    let reads = index_reads() - reads;
+    (world, sparql, rows, used, reads)
+}
+
+/// A flag whose time is outside the executor's form, committed while the page was read, is
+/// caught by the guard after the read: the index is read again, sees the time, and the query
+/// goes to SPARQL, whose order the page could not match.
+#[tokio::test]
+async fn a_noncanonical_time_committed_during_the_reads_goes_to_sparql() {
+    let odd = noncanonical_flag();
+    let (world, sparql, rows, used, reads) = changed_during_the_reads(
+        None,
+        Some(Box::new(move |store: &SparqlStore| {
+            store.add_link(&odd).unwrap();
+        })),
+    )
+    .await;
+    assert!(!used);
+    assert_eq!(reads, 2, "the write made the index read again");
+    assert_eq!(rows, raw(&world.indexed, &sparql, true).0);
+    assert_eq!(sources(&rows)[0], "si://m/odd");
+}
+
+/// A flag outside the executor's form that is written and removed again while the page was
+/// read leaves the noncanonical count at zero, but the read may hold it: any write during the
+/// read makes the index read again, and the second read gives the page.
+#[tokio::test]
+async fn a_noncanonical_time_written_and_removed_during_the_reads_reads_again() {
+    let odd = noncanonical_flag();
+    let (world, sparql, rows, used, reads) = changed_during_the_reads(
+        None,
+        Some(Box::new(move |store: &SparqlStore| {
             store.add_link(&odd).unwrap();
             store.remove_link(&odd).unwrap();
             assert_eq!(
                 store.scope_reader().noncanonical("si://Message").unwrap(),
                 0
             );
-        }));
-    });
-    let page = index_page(
-        &EvalStop::none(),
-        &world.indexed,
-        &world.shape,
-        &query(json!({})),
-        &newest_first(0, 3),
+        })),
     )
-    .unwrap();
-    assert_eq!(page, None);
+    .await;
+    assert!(used, "the second read gave the page");
+    assert_eq!(reads, 2);
+    assert_eq!(rows, raw(&world.indexed, &sparql, true).0);
 }
 
-/// Another rule of the class installed while the page's entries and count
-/// were read is caught by the guard after them: what was read can hold the
-/// other rule's members, so the query goes to SPARQL.
-#[test]
-fn a_new_rule_during_the_reads_goes_to_sparql() {
-    let world = small_world(5);
-    AFTER_READS.with(|h| {
-        *h.borrow_mut() = Some(Box::new(|store: &SparqlStore| {
+/// Another rule of the class installed while the page was read is caught by the guard after
+/// it: what was read can hold the other rule's members, so the query goes to SPARQL at once.
+#[tokio::test]
+async fn a_new_rule_during_the_reads_goes_to_sparql() {
+    let (world, sparql, rows, used, reads) = changed_during_the_reads(
+        None,
+        Some(Box::new(|store: &SparqlStore| {
             store
                 .scope_index_register(&shape_with_flag("si://Other"))
                 .unwrap();
-        }));
-    });
-    let page = index_page(
-        &EvalStop::none(),
-        &world.indexed,
-        &world.shape,
-        &query(json!({})),
-        &newest_first(0, 3),
+        })),
     )
-    .unwrap();
-    assert_eq!(page, None);
+    .await;
+    assert!(!used);
+    assert_eq!(reads, 1, "a rule change is not read again");
+    assert_eq!(rows, raw(&world.indexed, &sparql, true).0);
 }
 
-/// The class's rule replaced and then installed and built again while the
-/// page's entries and count were read: the rule is the same and ready at the
-/// end, but the reads may hold the other rule's entries, so the query goes to
-/// SPARQL.
-#[test]
-fn a_rule_replaced_and_restored_during_the_reads_goes_to_sparql() {
-    let world = small_world(5);
-    let shape = (*world.shape).clone();
-    AFTER_READS.with(|h| {
-        *h.borrow_mut() = Some(Box::new(move |store: &SparqlStore| {
+/// The class's rule replaced and then installed and built again while the page was read: the
+/// rule is the same and ready at the end, but the read may hold the other rule's entries, so
+/// the query goes to SPARQL.
+#[tokio::test]
+async fn a_rule_replaced_and_restored_during_the_reads_goes_to_sparql() {
+    let shape = message_shape();
+    let (world, sparql, rows, used, reads) = changed_during_the_reads(
+        None,
+        Some(Box::new(move |store: &SparqlStore| {
             for shape in [shape_with_flag("si://Other"), shape] {
                 let (rule, _) = store.scope_index_register(&shape).unwrap().unwrap();
                 store.scope_index_build_now(&rule).unwrap();
                 assert_eq!(store.scope_index_readiness(&rule), Readiness::Ready);
             }
-        }));
-    });
-    let page = index_page(
-        &EvalStop::none(),
-        &world.indexed,
-        &world.shape,
-        &query(json!({})),
-        &newest_first(0, 3),
+        })),
     )
-    .unwrap();
-    assert_eq!(page, None);
+    .await;
+    assert!(!used);
+    assert_eq!(reads, 1);
+    assert_eq!(rows, raw(&world.indexed, &sparql, true).0);
 }
 
-/// A clear that raised the write generation but had not emptied the index
-/// when the page read it, and that ended before the last check: the reads
-/// hold entries of links the store no longer has, so the query goes to
-/// SPARQL.
-#[test]
-fn a_clear_that_ends_during_the_reads_goes_to_sparql() {
-    let world = small_world(5);
-    BEFORE_READS.with(|h| {
-        *h.borrow_mut() = Some(Box::new(|store: &SparqlStore| {
+/// A clear that raised the write generation but had not emptied the index when the page read
+/// it, and that ended before the guard's check: the read holds entries of links the store no
+/// longer has, so the index is read again. The clear leaves every class ready and empty, and the
+/// second read gives the empty page.
+#[tokio::test]
+async fn a_clear_that_ends_during_the_reads_reads_again() {
+    let (world, sparql, rows, used, reads) = changed_during_the_reads(
+        Some(Box::new(|store: &SparqlStore| {
             store.begin_clear_for_test().unwrap();
-        }));
-    });
-    AFTER_READS.with(|h| {
-        *h.borrow_mut() = Some(Box::new(|store: &SparqlStore| {
+        })),
+        Some(Box::new(|store: &SparqlStore| {
             store.finish_clear().unwrap();
-        }));
-    });
-    let page = index_page(
-        &EvalStop::none(),
-        &world.indexed,
-        &world.shape,
-        &query(json!({})),
-        &newest_first(0, 3),
+        })),
     )
-    .unwrap();
-    assert_eq!(page, None);
+    .await;
+    assert!(used, "the second read gave the page");
+    assert_eq!(reads, 2);
+    assert_eq!(sources(&rows), Vec::<String>::new(), "the store is empty");
+    assert_eq!(rows, raw(&world.indexed, &sparql, true).0);
 }
 
-/// The hydration read of a page must not join `VALUES ?source` with
-/// `VALUES ?predicate`: Oxigraph then scans every triple of the store, so the
-/// read of 50 instances grew with the perspective (about 0.8 s at 800 000
-/// links, 10 s at 8 million). The predicates are a `FILTER` after the pattern
-/// then, which the planner answers by one lookup per `?source`.
+/// The hydration read of a page must not join `VALUES ?source` with `VALUES ?predicate`:
+/// Oxigraph then scans every triple of the store, so the read of 50 instances grew with the
+/// perspective (about 0.8 s at 800 000 links, 10 s at 8 million). The predicates are a `FILTER`
+/// after the pattern then, which the planner answers by one lookup per `?source`.
 #[tokio::test]
 async fn the_hydration_of_a_page_does_not_join_two_values_blocks() {
     let world = World::random(7, 60, None);
@@ -948,23 +956,9 @@ async fn the_hydration_of_a_page_does_not_join_two_values_blocks() {
     }
 }
 
-#[test]
-fn cancel_during_single_scope_scan() {
-    let world = small_world(512);
-    super::index_path::CANCEL_SCAN.with(|c| c.set(true));
-    let err = index_page(
-        &EvalStop::none(),
-        &world.indexed,
-        &world.shape,
-        &query(json!({"limit":512})),
-        &newest_first(0, 512),
-    )
-    .expect_err("cancel during scan");
-    assert!(err.to_string().contains("query cancelled"));
-}
-
+/// A flag at a leap second has no millisecond in the index's form: the class goes to SPARQL.
 #[tokio::test]
-async fn leap_second_uses_sparql_order() {
+async fn a_leap_second_goes_to_sparql() {
     let world = World::empty();
     let s = TestSigner::generate();
     let mut leap = flag_link(&s, "si://leap", 1483228800900);
@@ -984,8 +978,7 @@ async fn leap_second_uses_sparql_order() {
 
 /// A message whose flag and body are Shared and whose only parent edge is a `Local` link in the
 /// reader's private store: the reader's page and total include it (as plain SPARQL over the
-/// reader's dataset does), another reader's page does not, and a reader with no private store
-/// still gets the index.
+/// reader's dataset does), another reader's page does not, and both get the page from the index.
 #[tokio::test]
 async fn a_local_parent_edge_of_a_shared_member_is_in_the_readers_page() {
     let world = World::empty();
@@ -1010,33 +1003,36 @@ async fn a_local_parent_edge_of_a_shared_member_is_in_the_readers_page() {
         let edge_predicate = if n == 2 { HAS_CHILD } else { IN_CHANNEL };
         let mut edge = signed(&author, &ch, edge_predicate, hidden, T0 + 10);
         edge.status = Some(crate::types::LinkStatus::Local);
-        let reader = reader.clone();
         world.indexed.view_for(&reader).add_link(&edge).unwrap();
         world.plain.view_for(&reader).add_link(&edge).unwrap();
-        let q = query(json!({"limit": 20, "order": {"timestamp": "DESC"}, "parent": parent}));
-        let run = |store: SparqlStore| {
-            let (world, q) = (&world, &q);
-            async move { world.run(&store, q).await }
-        };
-        let fast = run(world.indexed.view_for(&reader)).await;
-        let slow = run(world.plain.view_for(&reader)).await;
-        assert!(
-            ids(&slow).contains(&hidden.to_string()),
-            "parent {parent}: SPARQL includes the private edge's member"
+        let q = query(
+            json!({"limit": 20, "count": true, "order": {"timestamp": "DESC"}, "parent": parent}),
         );
-        assert_eq!(ids(&fast), ids(&slow), "parent {parent}: ids");
-        assert_eq!(fast.total_count, slow.total_count, "parent {parent}: total");
-        // Another reader lacks the Local edge.
-        let page = run(world.indexed.view_for("did:key:other")).await;
-        let plain = run(world.plain.view_for("did:key:other")).await;
         assert!(
-            !ids(&page).contains(&hidden.to_string()),
+            world
+                .compare_as(Some(&reader), &q, &format!("reader, parent {parent}"))
+                .await
+        );
+        let mine = world.run(&world.indexed.view_for(&reader), &q).await;
+        assert!(
+            ids(&mine).contains(&hidden.to_string()),
+            "parent {parent}: the reader's page holds the private edge's member"
+        );
+        assert!(
+            world
+                .compare_as(
+                    Some("did:key:other"),
+                    &q,
+                    &format!("other, parent {parent}")
+                )
+                .await
+        );
+        let other = world
+            .run(&world.indexed.view_for("did:key:other"), &q)
+            .await;
+        assert!(
+            !ids(&other).contains(&hidden.to_string()),
             "parent {parent}: another reader sees no private edge"
-        );
-        assert_eq!(ids(&page), ids(&plain), "parent {parent}: other ids");
-        assert_eq!(
-            page.total_count, plain.total_count,
-            "parent {parent}: other total"
         );
         // Drop the edge again for the next parent form.
         world.indexed.view_for(&reader).remove_link(&edge).unwrap();

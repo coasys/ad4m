@@ -1,6 +1,8 @@
 use super::write_log::{AddedLink, WriteDelta, WriteLog};
 
+pub(crate) mod candidates;
 pub(crate) mod facts;
+pub(crate) mod ordered;
 mod overlay;
 pub mod private;
 use crate::identity::resolver::ImportSigners;
@@ -3231,17 +3233,15 @@ impl SparqlStore {
     }
 
     /// Index the class of `shape` when it has a flag (see
-    /// [`ClassRule::from_shape`]) and the index can answer its queries (see
-    /// [`index_serves`](super::model_query::index_path::index_serves)): a
-    /// shape whose queries always go to SPARQL gets no index to build and keep.
+    /// [`ClassRule::from_shape`]) and its id query orders by that flag (see
+    /// [`ClassRule::orders`]): a shape whose queries always go to SPARQL gets
+    /// no index to build and keep.
     /// A class seen for the first time, or with another flag than before, gets
     /// a build in the background; until it ends, queries of the class use the
     /// SPARQL path. A class that is not ready and has no build waiting or
     /// running (its build failed) gets a new one. Returns the rule.
     pub fn scope_index_ensure(&self, shape: &ModelShape) -> Result<Option<ClassRule>, Error> {
-        if !ClassRule::from_shape(shape)
-            .is_some_and(|rule| super::model_query::index_path::index_serves(shape, &rule))
-        {
+        if !ClassRule::from_shape(shape).is_some_and(|rule| rule.orders(shape)) {
             return Ok(None);
         }
         let Some((rule, _)) = self.scope_index_register(shape)? else {
@@ -3736,7 +3736,7 @@ impl SparqlStore {
     ///
     /// The scope index lists the members that admitted shared links make: these are the nodes
     /// whose membership or flag time the other links of the read can change (see
-    /// `model_query::index_path`).
+    /// [`candidates`]).
     pub(crate) fn unindexed_ends(
         &self,
         subject: Option<&str>,
@@ -5166,10 +5166,31 @@ impl SparqlStore {
         #[cfg(test)]
         let _eval_count = eval_count::one();
 
+        // A page or a count the scope index answers runs as a query on its candidates.
+        if let Some(json) = ordered::answer(self, stop, query_string, |query| {
+            let prepared = self.sparql_evaluator(stop).for_query(query);
+            self.run_prepared(stop, prepared, query_string, hydrate_target_vars)
+        })? {
+            return Ok(json);
+        }
         let prepared = self
             .sparql_evaluator(stop)
             .parse_query(query_string)
             .map_err(|e| anyhow!("Failed to parse SPARQL query: {}", e))?;
+        Ok(self
+            .run_prepared(stop, prepared, query_string, hydrate_target_vars)?
+            .json)
+    }
+
+    /// Evaluate `prepared` on the dataset of this handle and render its results as JSON rows.
+    /// `query_string` is the text the caller sent, for the error and the test log.
+    fn run_prepared(
+        &self,
+        stop: &EvalStop,
+        prepared: oxigraph::sparql::PreparedSparqlQuery,
+        query_string: &str,
+        hydrate_target_vars: bool,
+    ) -> Result<ordered::Rendered, Error> {
         let results = self.execute_on_view(prepared).map_err(|e| {
             let truncated = &query_string[..query_string.len().min(500)];
             stop.stopped_err("query")
@@ -5228,9 +5249,15 @@ impl SparqlStore {
                     .lock()
                     .map_err(|_| anyhow!("SPARQL store query log lock poisoned"))?
                     .push((query_string.to_string(), rows.len()));
-                Ok(serde_json::to_string(&rows)?)
+                Ok(ordered::Rendered {
+                    rows: rows.len(),
+                    json: serde_json::to_string(&rows)?,
+                })
             }
-            QueryResults::Boolean(b) => Ok(serde_json::to_string(&b)?),
+            QueryResults::Boolean(b) => Ok(ordered::Rendered {
+                json: serde_json::to_string(&b)?,
+                rows: 0,
+            }),
             QueryResults::Graph(triples) => {
                 let mut rows: Vec<serde_json::Map<String, Value>> = Vec::new();
                 for triple_result in triples {
@@ -5250,7 +5277,10 @@ impl SparqlStore {
                     );
                     rows.push(row);
                 }
-                Ok(serde_json::to_string(&rows)?)
+                Ok(ordered::Rendered {
+                    rows: rows.len(),
+                    json: serde_json::to_string(&rows)?,
+                })
             }
         }
     }
