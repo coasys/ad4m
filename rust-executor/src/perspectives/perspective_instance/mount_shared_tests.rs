@@ -981,3 +981,52 @@ async fn dropping_activation_leaves_the_mount_inactive() {
     );
     crate::perspectives::unregister_mount(&lang, &p.uuid);
 }
+
+/// A reconcile repeats the same mount state every pass: the first pass
+/// says it at `info`, the repeats at `debug`.
+#[tokio::test]
+async fn a_reconcile_repeats_a_mounts_state_at_debug() {
+    use super::mount_entry::SharedMount;
+    use super::mount_gates::gates;
+    use crate::agent::signatures::TestSigner;
+    let lang = load_mount_test_language().await;
+    let (mut p, _, _) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    // The entry names a version the language does not report and a class
+    // whose shapes never arrive: activation fails the same way every pass.
+    let link = SharedMount::mount(
+        "things",
+        &lang,
+        Some("0".into()),
+        vec!["mounttest://NoSuchClass".into()],
+    )
+    .to_link()
+    .unwrap();
+    p.add_link_expression(
+        LinkExpression::from(TestSigner::generate().sign(link)),
+        LinkStatus::Shared,
+        None,
+    )
+    .await
+    .unwrap();
+
+    gates::recorded_messages();
+    p.reconcile_mounts().await;
+    p.reconcile_mounts().await;
+    let messages = gates::recorded_messages();
+    let levels = |needle: &str| {
+        messages
+            .iter()
+            .filter(|(_, m)| m.contains(needle))
+            .map(|(level, _)| *level)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        levels("reports shapes version"),
+        vec![log::Level::Info, log::Level::Debug]
+    );
+    assert_eq!(
+        levels("is not active"),
+        vec![log::Level::Info, log::Level::Debug]
+    );
+}

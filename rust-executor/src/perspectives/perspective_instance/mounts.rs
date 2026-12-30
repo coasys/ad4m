@@ -36,7 +36,7 @@ use super::mount_entry::{
     languages_in_force, mounts_in_force, EntryLink, PurposeInForce, MOUNT_ENTRY_PREDICATE,
     MOUNT_ENTRY_SOURCE,
 };
-use super::mount_gates::{pause, MountPoint};
+use super::mount_gates::{mount_message, pause, MountPoint};
 use super::mount_lifecycle::{MountPhase, MountSlot};
 use super::mount_links::MountWritten;
 use super::PerspectiveInstance;

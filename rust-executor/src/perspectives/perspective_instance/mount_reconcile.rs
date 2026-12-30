@@ -73,7 +73,7 @@ impl PerspectiveInstance {
     /// it back. A failure moves the slot back to inactive with a note.
     #[cfg(not(target_arch = "wasm32"))]
     async fn activate(&mut self, lang_address: &str, entry: &EntryLink) {
-        let generation = {
+        let (generation, last_note) = {
             let _membership = self.mount_membership_lock().await;
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
             if slot.phase != MountPhase::Inactive
@@ -90,9 +90,12 @@ impl PerspectiveInstance {
                 Some((MountState::Refused { .. }, hash)) if *hash == entry.hash => return,
                 _ => {}
             }
+            // `enter` clears the note; keep the last recorded outcome of
+            // this entry to tell a repeated failure from a first one.
+            let last_note = slot.note.clone();
             let generation = self.mount_lifecycles.enter(&mut slot, MountPhase::Mounting);
             slot.entry_revision = Some(entry.hash.clone());
-            generation
+            (generation, last_note)
         };
         register_mount(lang_address, &self.uuid);
         // A dropped reconcile leaves the slot `Mounting` unless this runs.
@@ -105,11 +108,23 @@ impl PerspectiveInstance {
         let outcome = self.activate_as(lang_address, entry, generation).await;
         abandoned.perspective = None;
         if let Err(state) = outcome {
-            log::info!(
-                "perspective {}: mount of {lang_address} is not active: {state:?}",
-                self.uuid
-            );
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
+            // A reconcile retries a waiting mount on every pass: `info` for
+            // a state the note does not record yet, `debug` for the repeats.
+            mount_message(
+                if last_note
+                    .as_ref()
+                    .is_some_and(|(s, hash)| s == &state && hash == &entry.hash)
+                {
+                    log::Level::Debug
+                } else {
+                    log::Level::Info
+                },
+                format_args!(
+                    "perspective {}: mount of {lang_address} is not active: {state:?}",
+                    self.uuid
+                ),
+            );
             if slot.generation == generation && slot.phase == MountPhase::Mounting {
                 self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
                 slot.note = Some((state, entry.hash.clone()));
@@ -166,15 +181,33 @@ impl PerspectiveInstance {
             .await
             .map_err(|e| waiting(format!("reading the language failed: {e}")))?;
         pause(lang_address, MountPoint::SnapshotFetched).await;
+        let mut slot = self.mount_lifecycles.lock(lang_address).await;
+        if slot.generation != generation {
+            // Unmounted meanwhile: that wins.
+            return Ok(());
+        }
         if entry.entry.shapes_version.as_deref() != Some(shapes.version.as_str()) {
-            log::info!(
-                "perspective {}: {lang_address} reports shapes version {}, the entry names {:?}; \
-                 keeping the neighbourhood's shapes",
-                self.uuid,
-                shapes.version,
-                entry.entry.shapes_version
+            // `note_observed_shapes` records the reported version below:
+            // `info` when it changes, `debug` for the repeats a reconcile
+            // logs every pass while it stays.
+            mount_message(
+                if slot.observed_shapes_version.as_deref() == Some(shapes.version.as_str()) {
+                    log::Level::Debug
+                } else {
+                    log::Level::Info
+                },
+                format_args!(
+                    "perspective {}: {lang_address} reports shapes version {}, the entry names {:?}; \
+                     keeping the neighbourhood's shapes",
+                    self.uuid,
+                    shapes.version,
+                    entry.entry.shapes_version
+                ),
             );
         }
+        // Recorded before the class check: a pass that fails below observed
+        // the version too, so its next pass demotes to `debug`.
+        slot.note_observed_shapes(seq, &shapes.version);
         for class in &entry.entry.classes {
             if self.get_shape(class).is_err() {
                 return Err(waiting(format!(
@@ -182,12 +215,6 @@ impl PerspectiveInstance {
                 )));
             }
         }
-        let mut slot = self.mount_lifecycles.lock(lang_address).await;
-        if slot.generation != generation {
-            // Unmounted meanwhile: that wins.
-            return Ok(());
-        }
-        slot.note_observed_shapes(seq, &shapes.version);
         if !self
             .mount_entry_is_current(entry)
             .await

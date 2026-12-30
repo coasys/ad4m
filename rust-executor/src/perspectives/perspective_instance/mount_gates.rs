@@ -50,6 +50,14 @@ pub(crate) async fn pause(lang: &str, point: MountPoint) {
     let _ = (lang, point);
 }
 
+/// `message` at `level`; a test records it through [`gates`], so it can
+/// assert what a reconcile said and at which level.
+pub(crate) fn mount_message(level: log::Level, message: std::fmt::Arguments<'_>) {
+    #[cfg(test)]
+    gates::record_message(level, &message.to_string());
+    log::log!(level, "{message}");
+}
+
 #[cfg(test)]
 pub(crate) mod gates {
     use super::MountPoint;
@@ -125,6 +133,23 @@ pub(crate) mod gates {
         };
         failures.remove(i);
         true
+    }
+
+    /// A reconcile's mount messages, kept for a test that asserts what was
+    /// said and at which level.
+    static MESSAGES: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+
+    /// Record a reconcile's mount message for a test.
+    pub(crate) fn record_message(level: log::Level, message: &str) {
+        MESSAGES
+            .lock()
+            .unwrap()
+            .push((level, message.to_string()));
+    }
+
+    /// The recorded mount messages (level, text), drained.
+    pub(crate) fn recorded_messages() -> Vec<(log::Level, String)> {
+        std::mem::take(&mut *MESSAGES.lock().unwrap())
     }
 
     /// Arm a gate: the next run of `lang`'s mount work to reach `point`
