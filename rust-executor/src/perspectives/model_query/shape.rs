@@ -126,6 +126,17 @@ fn class_of_shape(index: &[(String, String)], uri: &str) -> Option<String> {
         .cloned()
 }
 
+/// The name a property or relation of a reserved name reads as; `None` for every other name.
+///
+/// Registration refuses `id`, `baseExpression` and `__links`, but a shape can also arrive by
+/// sync. A value of one of them would replace the instance's own key, and readers tell whose
+/// record it is by its `id`. It is renamed, not dropped: its flag and `min_count` still say who
+/// is an instance. Every place that names a shape's property asks here: the loader, and an
+/// abstract class's view, whose aliases rename after it.
+pub(super) fn unreserved(name: &str) -> Option<String> {
+    (ALWAYS_KEPT.contains(&name) || name == "__links").then(|| format!("__reserved_{name}"))
+}
+
 /// Load a model shape from the SHACL links stored in the Oxigraph store.
 ///
 /// The SHACL links follow this pattern (set up by `parse_shacl_to_links`):
@@ -296,16 +307,12 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
                     .unwrap_or("unknown")
                     .to_string()
             });
-        // Registration refuses these names, but a shape can also arrive by sync. A getter
-        // or transform of one of them would replace the instance's own key after
-        // hydration, and readers tell whose record it is by its `id`. The property is
-        // renamed, not dropped: its flag and `min_count` still say who is an instance.
-        if ALWAYS_KEPT.contains(&name.as_str()) || name == "__links" {
+        if let Some(renamed) = unreserved(&name) {
             log::warn!(
                 "SHACL shape for class '{class_name}': property '{prop_uri}' takes a key every \
-                 instance carries; it reads as '__reserved_{name}'"
+                 instance carries; it reads as '{renamed}'"
             );
-            name = format!("__reserved_{name}");
+            name = renamed;
         }
 
         // Flags are detected structurally: sh:hasValue + sh:minCount >= 1

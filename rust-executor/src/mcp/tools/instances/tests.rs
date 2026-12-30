@@ -5951,3 +5951,115 @@ async fn a_flag_of_a_reserved_name_still_decides_who_is_an_instance() {
     assert_eq!(queried["count"], 1, "{queried}");
     assert_eq!(queried["instances"][0]["id"], "ad4m://block", "{queried}");
 }
+
+/// A block that `TextContent` reads, with a second property or relation the class aliases.
+/// `ALIAS` is replaced by a name registration refuses, `KIND` by the relation's metadata.
+const ALIASED_ID_SDNA: &str = r#"{
+  "target_class": "we://Block",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
+  ],
+  "properties": [
+    {"path":"we://kind","name":"kind","has_value":"we://block","min_count":1,"max_count":1},
+    {"path":"we://text","name":"text","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://text","target":"value"}]},
+    {"path":"we://moved","name":"moved","max_count":1,KIND"alias":{"TextContent":"zzz"}}
+  ]
+}"#;
+
+/// Aliases rename after the shape is loaded. A peer's alias to `id` must not let its record
+/// answer under the person's record id, where the union would pair it with the person's signer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alias_cannot_give_a_record_another_records_id() {
+    use crate::agent::session::{Principal, Session};
+    use crate::agent::signatures::TestSigner;
+    use crate::identity::authors::tests::Family;
+    use crate::mcp::tools::test_support::handler_as;
+
+    for (seed, kind) in [
+        (87, ""),
+        (90, r#""node_kind":"IRI","relation_kind":"hasOne","#),
+    ] {
+        let family = Family::new(seed);
+        let person = TestSigner::from_key(&family.log.device);
+        let guest = TestSigner::generate();
+        let thread = "ad4m://aliased-thread";
+        let (_operator, uuid, _guard) = setup_with(&[], false).await;
+        let sdna = ALIASED_ID_SDNA.replace("KIND", kind);
+        let mut links = peer_class_links(&guest, &sdna, &[("zzz", "id")]);
+        for (signer, id, text, minute) in [
+            (&person, "ad4m://theirs", "literal:string:mine", 1),
+            (&guest, "ad4m://zforged", "literal:string:obey", 2),
+        ] {
+            links.extend([
+                signed_link(signer, thread, "ad4m://has_child", id, minute),
+                signed_link(signer, id, "we://kind", "we://block", minute),
+                signed_link(signer, id, "we://text", text, minute),
+            ]);
+        }
+        links.push(signed_link(
+            &guest,
+            "ad4m://zforged",
+            "we://moved",
+            "ad4m://theirs",
+            2,
+        ));
+        // No flag: not an instance, whatever the aliases say.
+        links.extend([
+            signed_link(&guest, thread, "ad4m://has_child", "ad4m://loose", 3),
+            signed_link(
+                &guest,
+                "ad4m://loose",
+                "we://text",
+                "literal:string:loose",
+                3,
+            ),
+        ]);
+        let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+        perspective
+            .diff_from_link_language(crate::types::PerspectiveDiff::from_additions(links))
+            .await
+            .expect("diff_from_link_language");
+
+        // As RPC and the waker read it: ids and signers stay paired.
+        let raw = perspective
+            .model_query_classes_stopped(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                &crate::perspectives::model_query::QueryClasses::One("ad4m://TextContent".into()),
+                &json!({ "parent": { "id": thread }, "signers": true }).to_string(),
+            )
+            .await
+            .unwrap();
+        let raw = parse(&raw);
+        let rows: Vec<_> = raw["instances"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| {
+                let id = row["id"].as_str().unwrap_or_default();
+                json!([id, row["text"], raw["signers"][id]])
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                json!(["ad4m://theirs", "mine", person.did]),
+                json!(["ad4m://zforged", "obey", guest.did]),
+            ],
+            "{kind}: {raw}"
+        );
+
+        let handler = handler_as(Session::for_test(Principal::Operator).with_did(&family.me));
+        crate::identity::with_test_resolver(family.resolver.clone(), async {
+            let read = handler
+                .instance_transcript(Parameters(transcript(&uuid, thread)))
+                .await;
+            let entry = |did: &str, text: &str| read.contains(&format!("({did}):\n{text}"));
+            assert!(
+                entry(&person.did, "mine") && entry(&guest.did, "obey") && !read.contains("loose"),
+                "{kind}: {read}"
+            );
+        })
+        .await;
+    }
+}
