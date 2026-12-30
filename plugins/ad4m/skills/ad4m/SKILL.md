@@ -20,11 +20,12 @@ The AD4M executor exposes many MCP tools. But the OpenClaw AD4M plugin only brid
 **Your guaranteed default native surface (as of this writing):**
 
 - `get_documentation` — the executor's own docs (`overview` / `usage` / `flux` / `models` / `architecture`) as markdown, no auth needed — the cold-start entry point (see below)
-- `describe_perspective` — the schema of every registered class, as data
+- `describe_perspective` — the schema of every registered class, as data, and the IRI prefixes a SPARQL query may use
 - `instance_create` / `instance_query` / `instance_get` / `instance_update` / `instance_add_to_collection` / `instance_remove_from_collection` / `instance_remove` — read/write any subject class by name
 - `instance_transcript` — the newest N children under a parent that carry text (any class with a `text` property or one aliased to `text`, read through the built-in TextContent; no `class_name`) as a readable transcript (the way to read a channel, see Rule 6)
 - `add_child` / `get_children` — the containment tree, class-agnostic: a node's children are its `ad4m://has_child` targets plus those of its class's own `children` relation (the built-in Container) (`get_children` takes `parent`, not `id` — see `ad4m_get_documentation(topic="usage")`)
 - `add_link` / `query_links` — raw link access (rarely needed, see Rule 4)
+- `sparql_query` — one read-only SPARQL query, for what `instance_query` cannot ask (joins across classes, paths, aggregates)
 - `neighbourhood_join_from_url` / `neighbourhood_publish_from_perspective`
 - `add_perspective` / `list_perspectives`
 - `subscribe_to_mentions` / `unsubscribe_from_mentions` / `subscribe_to_children` / `unsubscribe_from_children` / `list_waker_subscriptions`

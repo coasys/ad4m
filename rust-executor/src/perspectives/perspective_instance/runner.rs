@@ -18,7 +18,7 @@ use super::subscriptions::blocking_check;
 use super::subscriptions::{RECHECK_SLOTS, SUB_RUN_SLOTS};
 use super::PerspectiveInstance;
 use crate::perspectives::flow_evaluator::RequiresQueryable;
-use crate::perspectives::model_query::QueryClasses;
+use crate::perspectives::model_query::{ModelQueryInput, QueryClasses};
 use crate::perspectives::sparql_store::{query_deadline, EvalGate, EvalStop};
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
@@ -34,9 +34,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct RunKey {
     widened: bool,
     classes: QueryClasses,
-    /// The query text as the caller sent it: key order can matter (a
-    /// multi-key `order` ranks by it), so no spelling is normalised. The SDK
-    /// sends one text for one call.
+    /// The query as JSON: equal queries serialize to equal text.
     query: String,
     /// The agent whose view the run reads: a result is its own agent's, so
     /// agents share a run only when they read the same links.
@@ -119,15 +117,15 @@ impl PerspectiveInstance {
         &self,
         stop: &EvalStop,
         classes: &QueryClasses,
-        query_json: &str,
+        query: &ModelQueryInput,
         shape_wait: Duration,
         lane: RunLane,
     ) -> Result<String, AnyError> {
         if let Some(err) = stop.stopped_err("query") {
             return Err(err);
         }
-        let key = self.run_key(classes, query_json, shape_wait);
-        let (reply, _waiter) = self.join_run(key, classes, query_json, lane);
+        let key = self.run_key(classes, query, shape_wait)?;
+        let (reply, _waiter) = self.join_run(key, classes, query, lane);
         let reply = tokio::select! {
             reply = reply => reply,
             err = stopped(stop) => return Err(err),
@@ -137,17 +135,22 @@ impl PerspectiveInstance {
             .map_err(|msg| anyhow!(msg.to_string()))
     }
 
-    fn run_key(&self, classes: &QueryClasses, query_json: &str, shape_wait: Duration) -> RunKey {
-        RunKey {
+    fn run_key(
+        &self,
+        classes: &QueryClasses,
+        query: &ModelQueryInput,
+        shape_wait: Duration,
+    ) -> Result<RunKey, AnyError> {
+        Ok(RunKey {
             widened: self.sparql_store.reads_unadmitted(),
             classes: classes.clone(),
-            query: query_json.to_string(),
+            query: serde_json::to_string(query)?,
             viewer: self.viewer().map(str::to_string),
             shape_wait,
             // Read before the run starts, as `write_generation` asks.
             writes: self.sparql_store.write_generation(),
             shapes: self.shapes_generation(),
-        }
+        })
     }
 
     /// The run `key` names: the one in flight, or a new one.
@@ -155,7 +158,7 @@ impl PerspectiveInstance {
         &self,
         key: RunKey,
         classes: &QueryClasses,
-        query_json: &str,
+        query: &ModelQueryInput,
         lane: RunLane,
     ) -> (Shared<BoxFuture<'static, Reply>>, Waiter<'_>) {
         let mut state = self.runs.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,13 +177,13 @@ impl PerspectiveInstance {
         let task = crate::rt::spawn({
             let perspective = self.clone();
             let classes = classes.clone();
-            let query_json = query_json.to_string();
+            let query = query.clone();
             let shape_wait = key.shape_wait;
             let cancel = cancel.clone();
             let key = key.clone();
             async move {
                 let reply = perspective
-                    .execute_run(classes, query_json, shape_wait, lane, cancel)
+                    .execute_run(classes, query, shape_wait, lane, cancel)
                     .await;
                 // Settled: later calls start their own run.
                 let mut state = perspective.runs.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -222,7 +225,7 @@ impl PerspectiveInstance {
     async fn execute_run(
         &self,
         classes: QueryClasses,
-        query_json: String,
+        query: ModelQueryInput,
         shape_wait: Duration,
         lane: RunLane,
         cancel: CancellationToken,
@@ -254,7 +257,7 @@ impl PerspectiveInstance {
             // with the run stops the evaluation.
             let gate = EvalGate::request(query_deadline(), Some(cancel));
             perspective
-                .model_query_classes_within(&gate.stop(), &classes, &query_json, shape_wait)
+                .model_query_classes_within(&gate.stop(), &classes, &query, shape_wait)
                 .await
                 .map(Arc::<str>::from)
                 .map_err(|e| Arc::<str>::from(e.to_string()))
@@ -300,10 +303,14 @@ pub(super) struct InRun<'a> {
 
 #[async_trait::async_trait]
 impl RequiresQueryable for InRun<'_> {
-    async fn model_query(&self, class_name: &str, query_json: &str) -> Result<String, AnyError> {
+    async fn model_query(
+        &self,
+        class_name: &str,
+        query: &ModelQueryInput,
+    ) -> Result<String, AnyError> {
         let classes = QueryClasses::One(class_name.to_string());
         self.perspective
-            .model_query_classes_within(self.stop, &classes, query_json, self.shape_wait)
+            .model_query_classes_within(self.stop, &classes, query, self.shape_wait)
             .await
     }
 }
@@ -325,6 +332,7 @@ mod tests {
     use super::*;
     use crate::agent::signatures::TestSigner;
     use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+    use crate::perspectives::model_query::OrderDirection;
     use crate::types::{Link, LinkExpression, LinkStatus, PerspectiveDiff};
     use std::time::Instant;
 
@@ -340,7 +348,9 @@ mod tests {
          "setter":[{"action":"setSingleTarget","source":"this","predicate":"test://rank","target":"value"}]}
       ]
     }"#;
-    const QUERY: &str = "{}";
+    fn unfiltered() -> ModelQueryInput {
+        ModelQueryInput::default()
+    }
 
     async fn perspective() -> PerspectiveInstance {
         setup_perspective_no_llm(&[("Todo", TODO_SDNA)]).await.0
@@ -402,7 +412,9 @@ mod tests {
         let p = perspective().await;
         write_todo(&p, 1);
         let before = evaluations::count(&p.uuid);
-        let replies = futures::future::join_all((0..8).map(|_| p.model_query("Todo", QUERY))).await;
+        let query = unfiltered();
+        let replies =
+            futures::future::join_all((0..8).map(|_| p.model_query("Todo", &query))).await;
         assert_eq!(evaluations::count(&p.uuid) - before, 1);
         let first = replies[0].as_ref().unwrap();
         assert!(first.contains("test://t1"), "{first}");
@@ -414,8 +426,12 @@ mod tests {
     async fn different_queries_and_classes_run_apart() {
         let p = perspective().await;
         let before = evaluations::count(&p.uuid);
-        let paged = r#"{"limit": 1}"#;
-        let (a, b) = tokio::join!(p.model_query("Todo", QUERY), p.model_query("Todo", paged));
+        let query = unfiltered();
+        let paged = ModelQueryInput {
+            limit: Some(1),
+            ..unfiltered()
+        };
+        let (a, b) = tokio::join!(p.model_query("Todo", &query), p.model_query("Todo", &paged));
         a.unwrap();
         b.unwrap();
         assert_eq!(evaluations::count(&p.uuid) - before, 2);
@@ -425,12 +441,17 @@ mod tests {
     async fn a_settled_run_removed_for_a_new_one_is_not_touched_by_the_old_waiter() {
         let p = perspective().await;
         let slots = hold_slots();
-        let key = p.run_key(&todos(), QUERY, Duration::ZERO);
-        assert!(key != p.with_unadmitted().run_key(&todos(), QUERY, Duration::ZERO));
-        let (_, old) = p.join_run(key.clone(), &todos(), QUERY, RunLane::Interactive);
+        let key = p.run_key(&todos(), &unfiltered(), Duration::ZERO).unwrap();
+        assert!(
+            key != p
+                .with_unadmitted()
+                .run_key(&todos(), &unfiltered(), Duration::ZERO)
+                .unwrap()
+        );
+        let (_, old) = p.join_run(key.clone(), &todos(), &unfiltered(), RunLane::Interactive);
         // The old run settled and left the map, then a new run took its key.
         p.runs.0.lock().unwrap().runs.remove(&key);
-        let (_, new) = p.join_run(key.clone(), &todos(), QUERY, RunLane::Interactive);
+        let (_, new) = p.join_run(key.clone(), &todos(), &unfiltered(), RunLane::Interactive);
         assert_ne!(old.id, new.id);
         drop(old);
         assert_eq!(in_flight(&p), 1, "the old waiter left the new run alone");
@@ -448,11 +469,11 @@ mod tests {
         let slots = hold_slots();
         let leaving = tokio::spawn({
             let p = p.clone();
-            async move { p.model_query("Todo", QUERY).await }
+            async move { p.model_query("Todo", &unfiltered()).await }
         });
         let staying = tokio::spawn({
             let p = p.clone();
-            async move { p.model_query("Todo", QUERY).await }
+            async move { p.model_query("Todo", &unfiltered()).await }
         });
         settle().await;
         assert_eq!(in_flight(&p), 1);
@@ -473,7 +494,7 @@ mod tests {
         let before = evaluations::count(&p.uuid);
         let only = tokio::spawn({
             let p = p.clone();
-            async move { p.model_query("Todo", QUERY).await }
+            async move { p.model_query("Todo", &unfiltered()).await }
         });
         settle().await;
         assert_eq!(in_flight(&p), 1);
@@ -485,7 +506,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(evaluations::count(&p.uuid), before, "the run started");
         // A later call starts its own run and is answered.
-        p.model_query("Todo", QUERY).await.unwrap();
+        p.model_query("Todo", &unfiltered()).await.unwrap();
         assert_eq!(evaluations::count(&p.uuid) - before, 1);
     }
 
@@ -502,7 +523,7 @@ mod tests {
             .model_query_classes_within(
                 &gate.stop(),
                 &"Missing".into(),
-                QUERY,
+                &unfiltered(),
                 Duration::from_secs(10),
             )
             .await
@@ -538,12 +559,19 @@ mod tests {
         let p = perspective().await;
         write_ranked(&p, 1, "a", "2");
         write_ranked(&p, 2, "b", "1");
-        let by_title = r#"{"order": {"title": "ASC", "rank": "ASC"}, "limit": 1}"#;
-        let by_rank = r#"{"order": {"rank": "ASC", "title": "ASC"}, "limit": 1}"#;
+        let ordered = |first: &str, second: &str| ModelQueryInput {
+            order: Some(vec![
+                (first.to_string(), OrderDirection::ASC),
+                (second.to_string(), OrderDirection::ASC),
+            ]),
+            limit: Some(1),
+            ..unfiltered()
+        };
+        let (by_title, by_rank) = (ordered("title", "rank"), ordered("rank", "title"));
         let before = evaluations::count(&p.uuid);
         let (a, b) = tokio::join!(
-            p.model_query("Todo", by_title),
-            p.model_query("Todo", by_rank)
+            p.model_query("Todo", &by_title),
+            p.model_query("Todo", &by_rank)
         );
         let (a, b) = (a.unwrap(), b.unwrap());
         assert!(a.contains("test://t1") && !a.contains("test://t2"), "{a}");
@@ -569,7 +597,7 @@ mod tests {
                 p.run_model_query(
                     &EvalStop::none(),
                     &todos(),
-                    QUERY,
+                    &unfiltered(),
                     Duration::ZERO,
                     RunLane::Subscription,
                 )
@@ -577,7 +605,7 @@ mod tests {
             }
         });
         settle().await;
-        let rows = p.model_query("Todo", QUERY).await.unwrap();
+        let rows = p.model_query("Todo", &unfiltered()).await.unwrap();
         assert!(rows.contains("test://t1"), "{rows}");
         assert!(
             !queued.is_finished(),
@@ -596,10 +624,11 @@ mod tests {
         let gate = EvalGate::request(Duration::from_millis(100), None);
         let stop = gate.stop();
         let classes = todos();
-        let stopping = p.model_query_classes_stopped(&stop, &classes, QUERY);
+        let query = unfiltered();
+        let stopping = p.model_query_classes_stopped(&stop, &classes, &query);
         let staying = tokio::spawn({
             let p = p.clone();
-            async move { p.model_query("Todo", QUERY).await }
+            async move { p.model_query("Todo", &unfiltered()).await }
         });
         let err = stopping.await.unwrap_err().to_string();
         assert!(err.contains("SPARQL deadline"), "{err}");
@@ -611,9 +640,9 @@ mod tests {
     async fn a_write_between_two_queries_runs_the_second_again() {
         let p = perspective().await;
         let before = evaluations::count(&p.uuid);
-        let first = p.model_query("Todo", QUERY).await.unwrap();
+        let first = p.model_query("Todo", &unfiltered()).await.unwrap();
         write_todo(&p, 1);
-        let second = p.model_query("Todo", QUERY).await.unwrap();
+        let second = p.model_query("Todo", &unfiltered()).await.unwrap();
         assert_eq!(evaluations::count(&p.uuid) - before, 2);
         assert!(!first.contains("test://t1") && second.contains("test://t1"));
     }
@@ -625,13 +654,13 @@ mod tests {
         let before = evaluations::count(&p.uuid);
         let older = tokio::spawn({
             let p = p.clone();
-            async move { p.model_query("Todo", QUERY).await }
+            async move { p.model_query("Todo", &unfiltered()).await }
         });
         settle().await;
         write_todo(&p, 1);
         let newer = tokio::spawn({
             let p = p.clone();
-            async move { p.model_query("Todo", QUERY).await }
+            async move { p.model_query("Todo", &unfiltered()).await }
         });
         settle().await;
         assert_eq!(in_flight(&p), 2);
@@ -650,7 +679,7 @@ mod tests {
         let slots = hold_slots();
         let call = |p: &PerspectiveInstance| {
             let p = p.clone();
-            tokio::spawn(async move { p.model_query("Todo", QUERY).await })
+            tokio::spawn(async move { p.model_query("Todo", &unfiltered()).await })
         };
         let first = call(&p);
         settle().await;
@@ -726,7 +755,7 @@ mod tests {
             p.model_subscribe_and_query(
                 &EvalStop::none(),
                 todos(),
-                QUERY.into(),
+                unfiltered(),
                 uuid::Uuid::new_v4().to_string(),
                 format!("c{n}"),
                 subscriber.map(String::from),
@@ -769,8 +798,13 @@ mod tests {
                 tokio::spawn(async move {
                     evaluations::note(&p.uuid);
                     let gate = EvalGate::request(query_deadline(), None);
-                    p.model_query_classes_within(&gate.stop(), &classes, QUERY, Duration::ZERO)
-                        .await
+                    p.model_query_classes_within(
+                        &gate.stop(),
+                        &classes,
+                        &unfiltered(),
+                        Duration::ZERO,
+                    )
+                    .await
                 })
             }))
             .await;
@@ -783,7 +817,7 @@ mod tests {
             let started = Instant::now();
             let replies = futures::future::join_all((0..calls).map(|_| {
                 let (p, classes) = (p.clone(), classes.clone());
-                tokio::spawn(async move { p.model_query_classes(&classes, QUERY).await })
+                tokio::spawn(async move { p.model_query_classes(&classes, &unfiltered()).await })
             }))
             .await;
             replies.into_iter().for_each(|r| {

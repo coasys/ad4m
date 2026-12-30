@@ -5,7 +5,9 @@
 use super::*;
 use crate::perspectives::model_query::page_before_resolve_tests::{file_type, FileLanguage};
 use crate::perspectives::model_query::shape::parse_shape_from_json;
-use crate::perspectives::model_query::test_helpers::{signed_link, StaticShapeResolver};
+use crate::perspectives::model_query::test_helpers::{
+    read_fixture, read_union_fixture, signed_link, StaticShapeResolver,
+};
 use crate::perspectives::sparql_store::SparqlStore;
 use crate::types::{LinkExpression, LinkStatus};
 
@@ -105,6 +107,16 @@ fn ids(result: &ModelQueryResult) -> Vec<&str> {
         .collect()
 }
 
+/// [`read_union_fixture`] over classes read as their own shapes.
+async fn union_of(
+    store: &SparqlStore,
+    classes: &[String],
+    input: &ModelQueryInput,
+    resolver: &StaticShapeResolver,
+) -> Result<ModelQueryResult, anyhow::Error> {
+    read_union_fixture(store, classes, input, resolver, &Default::default()).await
+}
+
 /// A page of the union is cut after sorting both classes together. With the
 /// ranks interleaved, a per-class page (or a page of one class followed by the
 /// other) returns different rows.
@@ -118,8 +130,8 @@ async fn union_pages_once_over_interleaved_sort_keys() {
     task(&store, "app://t5", Some(5), "done", "14");
     note(&store, "app://n6", Some(6), "15");
 
-    let q = query(serde_json::json!({"order": {"rank": "ASC"}, "limit": 3, "offset": 1}));
-    let result = execute_union_query(&store, &classes(&["Task", "Note"]), &q, &resolver)
+    let q = query(serde_json::json!({"order": [["rank", "ASC"]], "limit": 3, "offset": 1}));
+    let result = union_of(&store, &classes(&["Task", "Note"]), &q, &resolver)
         .await
         .unwrap();
 
@@ -130,9 +142,9 @@ async fn union_pages_once_over_interleaved_sort_keys() {
         "totalCount is the whole union"
     );
     let uncounted = query(serde_json::json!({
-        "order": {"rank": "ASC"}, "limit": 3, "offset": 1, "count": false
+        "order": [["rank", "ASC"]], "limit": 3, "offset": 1, "count": false
     }));
-    let without = execute_union_query(&store, &classes(&["Task", "Note"]), &uncounted, &resolver)
+    let without = union_of(&store, &classes(&["Task", "Note"]), &uncounted, &resolver)
         .await
         .unwrap();
     assert_eq!(
@@ -150,8 +162,8 @@ async fn union_pages_once_over_interleaved_sort_keys() {
     assert_eq!(result.instances[0]["body"], "text");
     assert_eq!(result.instances[1]["status"], "open");
 
-    let desc = query(serde_json::json!({"order": {"rank": "DESC"}, "limit": 2}));
-    let result = execute_union_query(&store, &classes(&["Task", "Note"]), &desc, &resolver)
+    let desc = query(serde_json::json!({"order": [["rank", "DESC"]], "limit": 2}));
+    let result = union_of(&store, &classes(&["Task", "Note"]), &desc, &resolver)
         .await
         .unwrap();
     assert_eq!(ids(&result), vec!["app://n6", "app://t5"]);
@@ -167,7 +179,7 @@ async fn union_where_on_a_property_one_class_declares_excludes_the_other() {
     note(&store, "app://n3", Some(3), "12");
 
     let q = query(serde_json::json!({"where": {"status": "open"}}));
-    let result = execute_union_query(&store, &classes(&["Task", "Note"]), &q, &resolver)
+    let result = union_of(&store, &classes(&["Task", "Note"]), &q, &resolver)
         .await
         .unwrap();
     assert_eq!(ids(&result), vec!["app://t1"]);
@@ -190,15 +202,15 @@ async fn union_order_on_a_missing_property_sorts_nulls_last_both_ways() {
         ("ASC", ["app://t1", "app://t2", "app://n0", "app://n9"]),
         ("DESC", ["app://t2", "app://t1", "app://n0", "app://n9"]),
     ] {
-        let q = query(serde_json::json!({"order": {"status": dir}}));
-        let result = execute_union_query(&store, &classes(&["Task", "Note"]), &q, &resolver)
+        let q = query(serde_json::json!({"order": [["status", dir]]}));
+        let result = union_of(&store, &classes(&["Task", "Note"]), &q, &resolver)
             .await
             .unwrap();
         // `status` ties for both tasks; the id breaks it.
         let got = ids(&result);
         assert_eq!(&got[2..], &expected[2..], "{dir}: Notes last, by id");
-        let q = query(serde_json::json!({"order": {"rank": dir}}));
-        let result = execute_union_query(&store, &classes(&["Task", "Note"]), &q, &resolver)
+        let q = query(serde_json::json!({"order": [["rank", dir]]}));
+        let result = union_of(&store, &classes(&["Task", "Note"]), &q, &resolver)
             .await
             .unwrap();
         assert_eq!(ids(&result), expected.to_vec(), "{dir} on rank");
@@ -225,7 +237,7 @@ async fn union_returns_a_record_of_two_classes_once_with_both_classes() {
     note(&store, "app://n2", Some(2), "11");
 
     let q = query(serde_json::json!({}));
-    let result = execute_union_query(&store, &classes(&["Task", "Note"]), &q, &resolver)
+    let result = union_of(&store, &classes(&["Task", "Note"]), &q, &resolver)
         .await
         .unwrap();
     assert_eq!(ids(&result), vec!["app://both", "app://n2"]);
@@ -242,7 +254,7 @@ async fn union_returns_a_record_of_two_classes_once_with_both_classes() {
     assert_eq!(all, vec!["app://models/Note", "app://models/Task"]);
 
     let q = query(serde_json::json!({"preferClasses": ["Task"]}));
-    let result = execute_union_query(&store, &classes(&["Task", "Note"]), &q, &resolver)
+    let result = union_of(&store, &classes(&["Task", "Note"]), &q, &resolver)
         .await
         .unwrap();
     assert_eq!(result.instances[0]["__subjectClass"], "Task");
@@ -258,13 +270,13 @@ async fn union_pages_by_timestamp_when_no_order_is_given() {
     note(&store, "app://n3", None, "30");
 
     let q = query(serde_json::json!({"limit": 2}));
-    let result = execute_union_query(&store, &classes(&["Task", "Note"]), &q, &resolver)
+    let result = union_of(&store, &classes(&["Task", "Note"]), &q, &resolver)
         .await
         .unwrap();
     assert_eq!(ids(&result), vec!["app://n1", "app://t2"]);
 
     let count = query(serde_json::json!({"limit": 0}));
-    let result = execute_union_query(&store, &classes(&["Task", "Note"]), &count, &resolver)
+    let result = union_of(&store, &classes(&["Task", "Note"]), &count, &resolver)
         .await
         .unwrap();
     assert!(result.instances.is_empty());
@@ -290,19 +302,17 @@ async fn union_pages_on_the_creation_time_its_rows_carry() {
     );
     task(&store, "app://t_mid", None, "open", "20");
 
-    let paged_single = execute_model_query_inner(
-        &EvalStop::none(),
+    let paged_single = read_fixture(
         &store,
         resolver.get_shape("Task").unwrap().as_ref(),
         &query(serde_json::json!({"limit": 2})),
         &resolver,
-        0,
     )
     .await
     .unwrap();
     assert_eq!(ids(&paged_single), vec!["app://t_mid", "app://t_late"]);
     for limit in [2, 1] {
-        let union = execute_union_query(
+        let union = union_of(
             &store,
             &classes(&["Task", "Note"]),
             &query(serde_json::json!({ "limit": limit })),
@@ -372,7 +382,7 @@ async fn union_creation_time_order_does_not_depend_on_a_second_key() {
         if !order.is_null() {
             q["order"] = order.clone();
         }
-        let result = execute_union_query(
+        let result = union_of(
             &store,
             &classes(&["Task", "Note"]),
             &query(q.clone()),
@@ -417,8 +427,8 @@ async fn union_orders_by_the_class_a_record_is_read_as() {
             ["app://n2", "app://t1", "app://t3"],
         ),
     ] {
-        let q = serde_json::json!({ "order": { key: dir }, "limit": 3 });
-        let result = execute_union_query(
+        let q = serde_json::json!({ "order": [[key, dir]], "limit": 3 });
+        let result = union_of(
             &store,
             &classes(&["Task", "Note"]),
             &query(q.clone()),
@@ -431,7 +441,7 @@ async fn union_orders_by_the_class_a_record_is_read_as() {
 
     // With a second key, which sends Task to its hydrated rows.
     let q = serde_json::json!({ "order": [["__subjectClass", "DESC"], ["status", "ASC"]] });
-    let result = execute_union_query(&store, &classes(&["Task", "Note"]), &query(q), &resolver)
+    let result = union_of(&store, &classes(&["Task", "Note"]), &query(q), &resolver)
         .await
         .unwrap();
     assert_eq!(ids(&result), vec!["app://t1", "app://t3", "app://n2"]);
@@ -443,14 +453,14 @@ async fn union_refuses_per_anchor_slicing_and_relation_order_keys() {
     let (store, resolver) = task_and_note();
     for q in [
         serde_json::json!({"parent": {"ids": ["app://p"], "predicate": "app://has", "limitPerAnchor": 2}}),
-        serde_json::json!({"order": {"owner.name": "ASC"}}),
+        serde_json::json!({"order": [["owner.name", "ASC"]]}),
     ] {
-        let err = execute_union_query(&store, &classes(&["Task", "Note"]), &query(q), &resolver)
+        let err = union_of(&store, &classes(&["Task", "Note"]), &query(q), &resolver)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("classNames"), "{err}");
     }
-    let err = execute_union_query(&store, &[], &query(serde_json::json!({})), &resolver)
+    let err = union_of(&store, &[], &query(serde_json::json!({})), &resolver)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("at least one class"), "{err}");
@@ -470,7 +480,7 @@ async fn union_where_keeps_a_two_class_record_that_passes_as_one_of_them() {
         serde_json::json!({"where": {"status": "open"}}),
         serde_json::json!({"where": {"status": "open"}, "preferClasses": ["Note"]}),
     ] {
-        let result = execute_union_query(&store, &classes(&["Task", "Note"]), &query(q), &resolver)
+        let result = union_of(&store, &classes(&["Task", "Note"]), &query(q), &resolver)
             .await
             .unwrap();
         assert_eq!(ids(&result), vec!["app://both"]);
@@ -489,7 +499,7 @@ async fn union_a_local_flag_does_not_hide_a_shared_record_from_a_shared_read() {
     l.status = Some(LinkStatus::Local);
     store.add_link(&l).unwrap();
     let q = query(serde_json::json!({"linkStatus": "shared"}));
-    let result = execute_union_query(&store, &classes(&["Task", "Note"]), &q, &resolver)
+    let result = union_of(&store, &classes(&["Task", "Note"]), &q, &resolver)
         .await
         .unwrap();
     assert_eq!(ids(&result), vec!["app://t1"]);
@@ -504,8 +514,8 @@ async fn union_breaks_order_ties_by_id_across_classes() {
     let (store, resolver) = task_and_note();
     task(&store, "app://t9", Some(1), "open", "10");
     note(&store, "app://n1", Some(1), "11");
-    let q = query(serde_json::json!({"order": {"rank": "ASC"}}));
-    let result = execute_union_query(&store, &classes(&["Task", "Note"]), &q, &resolver)
+    let q = query(serde_json::json!({"order": [["rank", "ASC"]]}));
+    let result = union_of(&store, &classes(&["Task", "Note"]), &q, &resolver)
         .await
         .unwrap();
     assert_eq!(ids(&result), vec!["app://n1", "app://t9"]);
@@ -519,7 +529,7 @@ async fn union_reads_a_class_named_twice_once() {
     task(&store, "app://t1", Some(1), "open", "10");
     note(&store, "app://n2", Some(2), "11");
     let q = query(serde_json::json!({}));
-    let result = execute_union_query(&store, &classes(&["Task", "Note", "Task"]), &q, &resolver)
+    let result = union_of(&store, &classes(&["Task", "Note", "Task"]), &q, &resolver)
         .await
         .unwrap();
     assert_eq!(ids(&result), vec!["app://t1", "app://n2"]);
@@ -627,18 +637,18 @@ async fn union_hydrates_only_the_page() {
             (3..8).collect(),
         ),
         (
-            serde_json::json!({"order": {"rank": "DESC"}, "limit": 4, "offset": 2}),
+            serde_json::json!({"order": [["rank", "DESC"]], "limit": 4, "offset": 2}),
             by_rank("DESC")[2..6].to_vec(),
         ),
         // Across the last ranked rows into the unranked ones.
         (
-            serde_json::json!({"order": {"rank": "ASC"}, "limit": 4, "offset": 46}),
+            serde_json::json!({"order": [["rank", "ASC"]], "limit": 4, "offset": 46}),
             by_rank("ASC")[46..50].to_vec(),
         ),
     ];
     for (q, expected) in cases {
         let before = files.gets();
-        let result = execute_union_query(&store, &union, &query(q.clone()), &resolver)
+        let result = union_of(&store, &union, &query(q.clone()), &resolver)
             .await
             .unwrap();
         let want: Vec<String> = expected.iter().map(|&i| item(i)).collect();
@@ -669,7 +679,7 @@ async fn union_hydrates_only_the_page() {
 
     // A count hydrates nothing.
     let before = files.gets();
-    let count = execute_union_query(
+    let count = union_of(
         &store,
         &union,
         &query(serde_json::json!({"limit": 0})),
@@ -708,7 +718,7 @@ async fn union_page_classifies_a_two_class_record_and_filters_after_hydration() 
         if let Some(p) = prefer {
             q["preferClasses"] = serde_json::json!([p]);
         }
-        let result = execute_union_query(&store, &union, &query(q.clone()), &resolver)
+        let result = union_of(&store, &union, &query(q.clone()), &resolver)
             .await
             .unwrap();
         assert_eq!(ids(&result), vec![item(3), item(4), item(5)], "{q}");
@@ -731,10 +741,10 @@ async fn union_page_classifies_a_two_class_record_and_filters_after_hydration() 
     // `timestamp` is matched after hydration.
     let q = serde_json::json!({
         "where": {"timestamp": {"gt": 1_700_000_000_010u64}},
-        "order": {"rank": "ASC"},
+        "order": [["rank", "ASC"]],
         "limit": 3,
     });
-    let result = execute_union_query(&store, &union, &query(q), &resolver)
+    let result = union_of(&store, &union, &query(q), &resolver)
         .await
         .unwrap();
     let mut expected: Vec<usize> = (11..n).filter(|&i| rank_of(i).is_some()).collect();
@@ -761,10 +771,10 @@ async fn union_orders_by_updated_at_from_the_hydrated_rows() {
         "50",
     );
 
-    let result = execute_union_query(
+    let result = union_of(
         &store,
         &classes(&["Task", "Note"]),
-        &query(serde_json::json!({ "order": { "updatedAt": "DESC" }, "limit": 2 })),
+        &query(serde_json::json!({ "order": [["updatedAt", "DESC"]], "limit": 2 })),
         &resolver,
     )
     .await

@@ -77,10 +77,13 @@ pub fn all_subject_class_names(stop: &EvalStop, store: &SparqlStore) -> Result<V
 /// sorted. Two classes may share a name (`a://Task`, `b://Task`); each is its
 /// own class here.
 ///
-/// Every triple is read from the default graph, inside the `MINUS` too (the
-/// abstract index's rule): a marker that does not count makes no class
-/// abstract, and a shape link that does not count marries the class to no
-/// marked shape — neither one hides it from this list.
+/// The classes are the admitted shared schema's ([`SparqlStore::admitted_shared`]),
+/// which the shapes load from too: a caller's `Local` or unadmitted links never
+/// add, drop or mark a class, whatever handle the caller reads with. Every
+/// triple is read from that default graph, inside the `MINUS` too (the abstract
+/// index's rule): a marker that does not count makes no class abstract, and a
+/// shape link that does not count marries the class to no marked shape —
+/// neither one hides it from this list.
 pub fn concrete_subject_classes(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -96,7 +99,7 @@ pub fn concrete_subject_classes(
         }}
     "#
     );
-    let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &query)?)?;
+    let rows: Vec<Value> = serde_json::from_str(&store.admitted_shared().query(stop, &query)?)?;
     let mut classes: Vec<String> = rows
         .iter()
         .filter_map(|r| r["targetClass"].as_str())
@@ -264,19 +267,17 @@ pub(crate) fn subject_class_iris_of_with_pending(
         .collect::<Vec<_>>()
         .join(" ");
 
-    // The classes are the admitted shared schema's, which the shapes load from too: a caller's
-    // `Local` or unadmitted links never add, drop or mark a class. A handle of
+    // The classes are the admitted shared schema's ([`concrete_subject_classes`]). A handle of
     // `linkStatus: local` reads the caller's private store alone; its membership counts
     // `Shared` and `Local` links together, as the model query's class test does
-    // (`sparql_builder::class_member`), and the private store then says which of the class's
+    // (`model_query::membership::class_member`), and the private store then says which of the class's
     // patterns the caller holds a `Local` link of.
     let local_read = store.reads_private_only();
-    let schema = store.admitted_shared();
     let view = store.membership_view();
 
     // Load every class's shape once, by its IRI. Shapes are cached per
     // perspective, so this is a map lookup after the first call.
-    let classes = concrete_subject_classes(stop, &schema)?;
+    let classes = concrete_subject_classes(stop, store)?;
     type ClassTriples = (String, Vec<(String, Option<String>)>);
     let mut shapes: Vec<ClassTriples> = Vec::new();
     for class in classes {

@@ -28,7 +28,7 @@ mod plan_cost;
 mod walks;
 mod where_and_count;
 
-use super::test_helpers::execute_model_query_from_json;
+use super::test_helpers::read_from_json;
 use super::types::{ModelQueryInput, ModelQueryResult};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::SparqlStore;
@@ -125,7 +125,7 @@ pub(super) async fn run(store: &SparqlStore, query: Value) -> ModelQueryResult {
         .unwrap_or_else(|e| panic!("query {query} does not parse: {e}"));
     // The guards apply to `totalCount` too, so every run asks for it.
     query.count.get_or_insert(true);
-    execute_model_query_from_json(store, "Grant", &query, SG_SHAPE_JSON)
+    read_from_json(store, "Grant", &query, SG_SHAPE_JSON)
         .await
         .unwrap()
 }

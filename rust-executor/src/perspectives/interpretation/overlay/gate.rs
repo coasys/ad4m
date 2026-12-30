@@ -116,8 +116,10 @@ async fn read_real_values(
     base: &str,
     values: &serde_json::Map<String, serde_json::Value>,
 ) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
-    let props: Vec<&str> = values.keys().map(String::as_str).collect();
-    let query = serde_json::json!({ "properties": props }).to_string();
+    let query = crate::perspectives::model_query::ModelQueryInput {
+        properties: Some(values.keys().cloned().collect()),
+        ..Default::default()
+    };
     let result_json = perspective
         .model_query(class, &query)
         .await

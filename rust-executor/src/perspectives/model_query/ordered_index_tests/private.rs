@@ -9,7 +9,7 @@ use rand::{Rng, SeedableRng};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 
-use super::super::containment::HAS_CHILD;
+use super::super::containment::{ContainmentEdge, HAS_CHILD};
 use super::super::types::{ModelQueryInput, ModelQueryResult};
 use super::{ids, pages_served, query, random_query, time_query, time_sparql, World, CHANNEL};
 use crate::agent::signatures::TestSigner;
@@ -43,14 +43,15 @@ fn add_local(world: &World, viewer: &str, links: &[LinkExpression]) {
     }
 }
 
-/// `q` on `store`, and whether the index gave its page.
+/// `q` on `store` within `edges` (none: `has_child` alone), and whether the index gave its page.
 async fn run_counted(
     world: &World,
     store: &SparqlStore,
     q: &ModelQueryInput,
+    edges: &[ContainmentEdge],
 ) -> (ModelQueryResult, bool) {
     let before = pages_served();
-    let result = world.run(store, q).await;
+    let result = world.run_within(store, q, edges).await;
     (result, pages_served() > before)
 }
 
@@ -158,16 +159,14 @@ async fn private_members_are_placed_on_the_index_page() {
                 for limit in [1, 4, 20, 100] {
                     let q = json!({
                         "offset": offset, "limit": limit, "count": true,
-                        "order": {"timestamp": order}, "parent": parent,
+                        "order": [["timestamp", order]], "parent": parent,
                     });
-                    let mut input = query(q.clone());
-                    if edges {
-                        input.containment = Some(world.edges.clone());
-                    }
+                    let input = query(q.clone());
+                    let within: &[ContainmentEdge] = if edges { &world.edges } else { &[] };
                     for viewer in [Some(READER), Some(OTHER), None] {
                         let what = format!("{viewer:?}, edges {edges}: {q}");
                         assert!(
-                            world.compare_as(viewer, &input, &what).await,
+                            world.compare_within(viewer, &input, within, &what).await,
                             "{what}: the index gives the page"
                         );
                     }
@@ -187,14 +186,14 @@ async fn the_page_holds_the_readers_private_members_only() {
         let world = &world;
         async move {
             let (result, used) =
-                run_counted(world, &world.indexed.view_for(viewer), &query(q)).await;
+                run_counted(world, &world.indexed.view_for(viewer), &query(q), &[]).await;
             assert!(used, "the index gave the page");
             result
         }
     };
     let class = page(
         READER,
-        json!({"limit": 5, "count": true, "order": {"timestamp": "DESC"}}),
+        json!({"limit": 5, "count": true, "order": [["timestamp", "DESC"]]}),
     )
     .await;
     assert_eq!(
@@ -212,7 +211,7 @@ async fn the_page_holds_the_readers_private_members_only() {
     );
     let s30 = page(
         READER,
-        json!({"limit": 1, "order": {"timestamp": "DESC"}, "parent": {"id": ch, "predicate": IN_CHANNEL}, "offset": 13}),
+        json!({"limit": 1, "order": [["timestamp", "DESC"]], "parent": {"id": ch, "predicate": IN_CHANNEL}, "offset": 13}),
     )
     .await;
     assert_eq!(
@@ -224,7 +223,7 @@ async fn the_page_holds_the_readers_private_members_only() {
     assert_eq!(class.total_count, Some(53));
     let oldest = page(
         READER,
-        json!({"limit": 6, "order": {"timestamp": "ASC"}, "parent": {"id": ch, "predicate": IN_CHANNEL}}),
+        json!({"limit": 6, "order": [["timestamp", "ASC"]], "parent": {"id": ch, "predicate": IN_CHANNEL}}),
     )
     .await;
     assert_eq!(
@@ -253,7 +252,7 @@ async fn the_page_holds_the_readers_private_members_only() {
     assert!(!under_ids.iter().any(|id| id.starts_with("si://m/o")));
     // 40 shared, loose, 11 private messages.
     assert_eq!(under.total_count, Some(52));
-    let other = page(OTHER, json!({"limit": 3, "order": {"timestamp": "DESC"}})).await;
+    let other = page(OTHER, json!({"limit": 3, "order": [["timestamp", "DESC"]]})).await;
     assert_eq!(
         ids(&other),
         ["si://m/o2", "si://m/o1", "si://m/o0"]
@@ -344,14 +343,14 @@ async fn the_index_equals_the_sparql_path_for_readers_with_private_links() {
         add_random_private(&world, &mut rng, READER, 60).await;
         add_random_private(&world, &mut rng, OTHER, 30).await;
         for n in 0..150 {
-            let (input, eligible, q) = random_query(&mut rng, &world);
+            let (input, eligible, q, edges) = random_query(&mut rng, &world);
             for viewer in [Some(READER), Some(OTHER), None] {
                 for unadmitted in [false, true] {
                     let what = format!(
                         "world {seed}, query {n}, {viewer:?}, unadmitted {unadmitted}: {q}"
                     );
                     let used_index = world
-                        .compare_reading(viewer, unadmitted, &input, &what)
+                        .compare_reading(viewer, unadmitted, &input, &edges, &what)
                         .await;
                     assert_eq!(used_index, eligible, "{what}: the index gave the page");
                 }
@@ -438,8 +437,8 @@ async fn bench_local_messages(mounted: bool) {
         .apply_diff(&[], &private, true)
         .unwrap();
     let q = match std::env::var("BENCH_QUERY").as_deref() {
-        Ok("class") => json!({"limit": 20, "count": true, "order": {"timestamp": "DESC"}}),
-        _ => json!({"limit": 20, "count": true, "order": {"timestamp": "DESC"},
+        Ok("class") => json!({"limit": 20, "count": true, "order": [["timestamp", "DESC"]]}),
+        _ => json!({"limit": 20, "count": true, "order": [["timestamp", "DESC"]],
                     "parent": {"id": ch, "predicate": IN_CHANNEL}}),
     };
     let q = query(q);
@@ -471,7 +470,7 @@ async fn bench_local_messages(mounted: bool) {
 
 /// The newest 3 of the class with the total.
 fn newest_three() -> ModelQueryInput {
-    query(json!({"limit": 3, "count": true, "order": {"timestamp": "DESC"}}))
+    query(json!({"limit": 3, "count": true, "order": [["timestamp", "DESC"]]}))
 }
 
 /// More private nodes than [`MAX_UNINDEXED_NODES`] go to SPARQL; as many as that does not.
@@ -489,7 +488,7 @@ async fn more_private_nodes_than_the_bound_go_to_sparql() {
     let reader = world.indexed.view_for(READER);
     reader.apply_diff(&[], &flags, true).unwrap();
     let q = newest_three();
-    let (at_bound, used) = run_counted(&world, &reader, &q).await;
+    let (at_bound, used) = run_counted(&world, &reader, &q, &[]).await;
     assert!(used, "the index answers at the bound");
     assert_eq!(
         ids(&at_bound),
@@ -501,7 +500,7 @@ async fn more_private_nodes_than_the_bound_go_to_sparql() {
     assert_eq!(at_bound.total_count, Some(5 + MAX_UNINDEXED_NODES));
     let past = local(flag_link(&author, "si://m/past", T0));
     reader.add_link(&past).unwrap();
-    let (past_bound, used) = run_counted(&world, &reader, &q).await;
+    let (past_bound, used) = run_counted(&world, &reader, &q, &[]).await;
     assert!(!used, "past the bound");
     let plain = run_plain(&world, &reader, &q).await;
     assert_eq!(past_bound.instances, plain.instances);
@@ -550,8 +549,8 @@ async fn unindexed_nodes_add_no_candidates_to_a_page() {
             .collect::<Vec<_>>(),
         "the newest 5 shared members, and no other candidate"
     );
-    let q = query(json!({"limit": 5, "count": true, "order": {"timestamp": "DESC"}}));
-    let (page, used) = run_counted(&world, &store, &q).await;
+    let q = query(json!({"limit": 5, "count": true, "order": [["timestamp", "DESC"]]}));
+    let (page, used) = run_counted(&world, &store, &q, &[]).await;
     assert!(used, "the index gave the page");
     let plain = run_plain(&world, &world.plain.view_for(READER), &q).await;
     assert_eq!(page.instances, plain.instances);
@@ -643,19 +642,17 @@ async fn unadmitted_members_are_placed_on_the_index_page() {
                 for limit in [1, 4, 20, 100] {
                     let q = json!({
                         "offset": offset, "limit": limit, "count": true,
-                        "order": {"timestamp": order}, "parent": parent,
+                        "order": [["timestamp", order]], "parent": parent,
                     });
-                    let mut input = query(q.clone());
-                    if edges {
-                        input.containment = Some(world.edges.clone());
-                    }
+                    let input = query(q.clone());
+                    let within: &[ContainmentEdge] = if edges { &world.edges } else { &[] };
                     for viewer in [Some(READER), Some(OTHER), None] {
                         for unadmitted in [false, true] {
                             let what =
                                 format!("{viewer:?}, unadmitted {unadmitted}, edges {edges}: {q}");
                             assert!(
                                 world
-                                    .compare_reading(viewer, unadmitted, &input, &what)
+                                    .compare_reading(viewer, unadmitted, &input, within, &what)
                                     .await,
                                 "{what}: the index gives the page"
                             );
@@ -687,16 +684,14 @@ async fn mounted_records_come_in_with_the_unadmitted_links() {
             }
             // `parent: { id }` reads over the world's containment edges.
             let contained = q["parent"].is_object() && q["parent"].get("predicate").is_none();
-            let mut input = query(q);
-            if contained {
-                input.containment = Some(edges);
-            }
-            let (result, used) = run_counted(world, &store, &input).await;
+            let input = query(q);
+            let within: &[ContainmentEdge] = if contained { &edges } else { &[] };
+            let (result, used) = run_counted(world, &store, &input, within).await;
             assert!(used, "the index gave the page");
             result
         }
     };
-    let newest = json!({"limit": 4, "count": true, "order": {"timestamp": "DESC"}});
+    let newest = json!({"limit": 4, "count": true, "order": [["timestamp", "DESC"]]});
     let admitted = page(READER, false, newest.clone()).await;
     assert_eq!(
         ids(&admitted),
@@ -739,7 +734,7 @@ async fn mounted_records_come_in_with_the_unadmitted_links() {
     // And u-shared, mount0 to mount3, out1, out2.
     assert_eq!(all.total_count, Some(59));
 
-    let oldest = json!({"limit": 7, "order": {"timestamp": "ASC"}, "parent": {"id": ch, "predicate": IN_CHANNEL}});
+    let oldest = json!({"limit": 7, "order": [["timestamp", "ASC"]], "parent": {"id": ch, "predicate": IN_CHANNEL}});
     assert_eq!(
         ids(&page(READER, true, oldest).await),
         [
@@ -771,7 +766,7 @@ async fn mounted_records_come_in_with_the_unadmitted_links() {
     let other = page(
         OTHER,
         true,
-        json!({"limit": 3, "order": {"timestamp": "DESC"}}),
+        json!({"limit": 3, "order": [["timestamp", "DESC"]]}),
     )
     .await;
     assert_eq!(
@@ -804,17 +799,17 @@ async fn the_bound_counts_shared_unadmitted_and_private_nodes() {
     let reader = world.indexed.view_for(READER);
     reader.apply_diff(&[], &private, true).unwrap();
     let q = newest_three();
-    let (at_bound, used) = run_counted(&world, &reader.with_unadmitted(), &q).await;
+    let (at_bound, used) = run_counted(&world, &reader.with_unadmitted(), &q, &[]).await;
     assert!(used, "the index answers at the bound");
     assert_eq!(at_bound.total_count, Some(5 + MAX_UNINDEXED_NODES));
     world
         .indexed
         .add_link(&forged(&author, "si://m/past", TYPE, MESSAGE, T0))
         .unwrap();
-    let (past, used) = run_counted(&world, &reader.with_unadmitted(), &q).await;
+    let (past, used) = run_counted(&world, &reader.with_unadmitted(), &q, &[]).await;
     assert!(!used, "past the bound");
     assert_eq!(past.total_count, Some(6 + MAX_UNINDEXED_NODES));
-    let (admitted, used) = run_counted(&world, &reader, &q).await;
+    let (admitted, used) = run_counted(&world, &reader, &q, &[]).await;
     assert!(used, "the admitted read counts the private nodes alone");
     assert_eq!(
         admitted.total_count,

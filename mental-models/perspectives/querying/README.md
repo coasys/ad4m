@@ -20,8 +20,8 @@ The executor answers four kinds of read over one perspective's Oxigraph store. *
 | RPC method | Engine | Code |
 |---|---|---|
 | `perspective.queryLinks` | link pattern on the store | `PerspectiveInstance::get_links` → `SparqlStore` |
-| `perspective.querySparql` | SPARQL (`engine: "sparql"`) | `sparql_query_cancellable` → `query_arbitrary` |
-| `perspective.modelQuery` | model query | `model_query` → `execute_model_query` |
+| `perspective.querySparql` | SPARQL (`engine: "sparql"`) | `sparql_query_cancellable` → `query_terms` |
+| `perspective.modelQuery` | model query | `model_query` → `read_model` |
 | `perspective.subjectClassesOf` | structural test over the links | `subject_classes_of_with_pending` |
 | `perspective.subscribe` (`sparql` or `model`) | live query | `subscribe_and_query`, `model_subscribe_and_query` |
 
@@ -38,7 +38,7 @@ The executor contains a disabled Prolog engine; it is not supported. Queries use
 - [api/perspectives_ws.rs](../../../rust-executor/src/api/perspectives_ws.rs): the handlers listed above.
 - [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): store-level queries.
 - [perspectives/model_query/](../../../rust-executor/src/perspectives/model_query): the model query engine.
-- [perspectives/subject_classes_of.rs](../../../rust-executor/src/perspectives/subject_classes_of.rs): which classes a URI is an instance of, and the membership rule (`membership_triples`).
+- [perspectives/subject_classes_of.rs](../../../rust-executor/src/perspectives/subject_classes_of.rs): which classes a URI is an instance of, and the membership rule (`membership_triples`), which a model query tests too (`class_member`, [model_query/membership.rs](../../../rust-executor/src/perspectives/model_query/membership.rs)).
 - SDK: [core/src/perspectives/PerspectiveProxy.ts](../../../core/src/perspectives/PerspectiveProxy.ts), [core/src/model/](../../../core/src/model).
 - Guide: [docs-src/pages/developer-guides/sparql-queries.mdx](../../../docs-src/pages/developer-guides/sparql-queries.mdx).
 

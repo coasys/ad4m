@@ -860,7 +860,10 @@ pub(crate) async fn model_instances(
     class: &str,
     props: &[&str],
 ) -> Vec<serde_json::Value> {
-    let query = serde_json::json!({ "properties": props }).to_string();
+    let query = crate::perspectives::model_query::ModelQueryInput {
+        properties: Some(props.iter().map(|p| p.to_string()).collect()),
+        ..Default::default()
+    };
     let result_json = perspective
         .model_query(class, &query)
         .await

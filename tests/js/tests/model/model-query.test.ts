@@ -25,6 +25,7 @@
  *   16. IncludeMap — edge cases (non-conforming nodes)
  *   17. properties field projection
  *   18. parent query
+ *   19. the typed wire: the raw modelQuery RPC and querySparql rows
  *
  * Run with:
  *   pnpm ts-mocha -p tsconfig.json --timeout 120000 --exit tests/model/model-query.test.ts
@@ -1395,5 +1396,54 @@ describe("Ad4mModel — Query API", function () {
 
     expect(results).to.have.length(1);
     expect(results[0].id).to.equal(p1.id);
+  });
+
+  // ── 19. the typed wire ─────────────────────────────────────────────────────
+
+  it("modelQuery() takes the typed query object", async () => {
+    const result = await perspective.modelQuery("TestPost", {
+      where: { title: { contains: "a" } },
+      order: [["title", "DESC"]],
+      properties: ["title"],
+      limit: 2,
+      count: true,
+    });
+
+    expect(result.instances.map((i: any) => i.title)).to.deep.equal(["Gamma", "Beta"]);
+    expect(result.totalCount).to.equal(3);
+  });
+
+  it("modelQuery() refuses a key the executor does not know, naming it", async () => {
+    for (const [query, key] of [
+      [{ limti: 1 }, "limti"],
+      [{ include: { tags: { offest: 1 } } }, "offest"],
+      [{ where: { title: { containz: "a" } } }, "containz"],
+    ] as const) {
+      let refusal = "";
+      try {
+        await perspective.modelQuery("TestPost", query as any);
+      } catch (e: any) {
+        refusal = String(e?.message ?? e);
+      }
+      expect(refusal, JSON.stringify(query)).to.include(key);
+    }
+  });
+
+  it("querySparql() rows keep the kind, datatype and language of each term", async () => {
+    const rows = await perspective.querySparql(
+      `SELECT ?post ?greeting ?number ?unbound WHERE {
+         ?post <test://title> "Alpha" .
+         BIND("hallo"@de AS ?greeting)
+         BIND(5 AS ?number)
+       }`,
+    );
+
+    expect(rows).to.deep.equal([
+      {
+        post: { type: "uri", value: p1.id },
+        greeting: { type: "literal", value: "hallo", "xml:lang": "de" },
+        number: { type: "literal", value: "5", datatype: "http://www.w3.org/2001/XMLSchema#integer" },
+      },
+    ]);
   });
 });

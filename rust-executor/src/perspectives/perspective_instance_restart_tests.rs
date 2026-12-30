@@ -225,8 +225,12 @@ async fn short_and_full_shape_terms_give_identical_reads() {
                 .add_link(&signed("ns://doc1", pred, target))
                 .unwrap();
         }
-        let read: serde_json::Value =
-            serde_json::from_str(&p.model_query("ns://Doc", "{}").await.unwrap()).unwrap();
+        let read: serde_json::Value = serde_json::from_str(
+            &p.model_query("ns://Doc", &Default::default())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let row = &read["instances"][0];
         assert_eq!(row["title"], "hello", "{read}");
         assert_eq!(row["copy"], "hello", "{read}");

@@ -1,15 +1,16 @@
 //! Class membership of a read is the structural rule over the links.
 //!
 //! A random store (valid, forged, Shared and Local links; concrete and abstract classes) is
-//! read two ways: by the id query the builder emits and by an oracle that applies the
-//! structural rule to the links in memory. The two must give the same ids for every class and
-//! both guards: a forged link is no evidence, and `Local` evidence counts for its owner's
-//! reads only. `Textual` is a class of one required property, with no flag.
+//! read two ways: by a model query (membership is the class's triples over the links) and by an
+//! oracle that applies the structural rule to the links in memory. The two must give the same ids
+//! for every class and both guards: a forged link is no evidence, and `Local` evidence counts for
+//! its owner's reads only. `Textual` is a class of one required property, with no flag.
 
-use super::sparql_builder::ids_query;
-use super::test_helpers::{flag, prop, shape, signed_link, signed_link_by};
-use super::types::{ModelQueryInput, ModelShape};
-use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use super::test_helpers::{
+    flag, prop, read_fixture, shape, signed_link, signed_link_by, StaticShapeResolver,
+};
+use super::types::{ModelQueryInput, ModelShape, OrderDirection};
+use crate::perspectives::sparql_store::SparqlStore;
 use crate::perspectives::subject_classes_of::required_triples;
 use crate::types::{LinkExpression, LinkStatus};
 use std::collections::BTreeSet;
@@ -100,10 +101,13 @@ fn oracle(facts: &[Fact], shape: &ModelShape, shared_only: bool) -> BTreeSet<Str
         .collect()
 }
 
-/// The ids the builder's id query returns for `shape` under `status`: read as the author of the
+/// The ids a model query of `shape` returns under `status`: read as the author of the
 /// links, or, for `Shared`, from the shared store alone.
-fn read(store: &SparqlStore, shape: &ModelShape, status: Option<LinkStatus>) -> BTreeSet<String> {
-    let query: ModelQueryInput = serde_json::from_value(serde_json::json!({})).unwrap();
+async fn read(
+    store: &SparqlStore,
+    shape: &ModelShape,
+    status: Option<LinkStatus>,
+) -> BTreeSet<String> {
     let view = if status == Some(LinkStatus::Shared) {
         store.shared_only()
     } else {
@@ -111,17 +115,19 @@ fn read(store: &SparqlStore, shape: &ModelShape, status: Option<LinkStatus>) -> 
     };
     let query = ModelQueryInput {
         link_status: status,
-        ..query
+        order: Some(vec![("id".to_string(), OrderDirection::ASC)]),
+        ..Default::default()
     };
-    let sparql = ids_query(shape, &query, None).expect("a class selects by membership");
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_str(&view.query(&EvalStop::none(), &sparql).unwrap()).unwrap();
-    rows.iter()
-        .filter_map(|r| r["source"].as_str().map(str::to_string))
+    read_fixture(&view, shape, &query, &StaticShapeResolver::new())
+        .await
+        .unwrap()
+        .instances
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(str::to_string))
         .collect()
 }
 
-fn check(store: &SparqlStore, facts: &[Fact], registered: &[ModelShape], round: &str) {
+async fn check(store: &SparqlStore, facts: &[Fact], registered: &[ModelShape], round: &str) {
     let mut every: Vec<ModelShape> = registered
         .iter()
         .map(|s| shape(&s.target_class, s.properties.clone()))
@@ -130,7 +136,7 @@ fn check(store: &SparqlStore, facts: &[Fact], registered: &[ModelShape], round: 
     for shape in &every {
         for (status, shared_only) in [(None, false), (Some(LinkStatus::Shared), true)] {
             let want = oracle(facts, shape, shared_only);
-            let got = read(store, shape, status.clone());
+            let got = read(store, shape, status.clone()).await;
             assert_eq!(
                 got, want,
                 "{round}: class {} under {status:?}",
@@ -192,8 +198,8 @@ fn write(store: &SparqlStore, facts: &mut Vec<Fact>, rng: &mut Rng, tick: &mut u
     }
 }
 
-#[test]
-fn a_read_by_class_equals_the_structural_rule_on_a_random_store() {
+#[tokio::test]
+async fn a_read_by_class_equals_the_structural_rule_on_a_random_store() {
     let store = SparqlStore::new(None).unwrap();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut facts: Vec<Fact> = Vec::new();
@@ -201,19 +207,19 @@ fn a_read_by_class_equals_the_structural_rule_on_a_random_store() {
 
     let first = shapes(false);
     write(&store, &mut facts, &mut rng, &mut tick, 300);
-    check(&store, &facts, &first, "after the first links");
+    check(&store, &facts, &first, "after the first links").await;
 
     // The same classes with another rule (Post needs text): the same links, other members.
     let second = shapes(true);
-    check(&store, &facts, &second, "after the classes changed");
+    check(&store, &facts, &second, "after the classes changed").await;
     write(&store, &mut facts, &mut rng, &mut tick, 300);
-    check(&store, &facts, &second, "after more links");
+    check(&store, &facts, &second, "after more links").await;
 }
 
 /// A flag value that is not an absolute IRI (`true` has no scheme) cannot be written as
 /// `<...>` in a query; membership compares the stored term.
-#[test]
-fn a_flag_value_that_is_not_an_iri_selects_by_its_term() {
+#[tokio::test]
+async fn a_flag_value_that_is_not_an_iri_selects_by_its_term() {
     let todo = shape(&class("Todo"), vec![flag("done", "ns://done", "true")]);
     let store = SparqlStore::new(None).unwrap();
     for (i, (subject, target)) in [("ns://s/yes", "true"), ("ns://s/no", "false")]
@@ -225,14 +231,14 @@ fn a_flag_value_that_is_not_an_iri_selects_by_its_term() {
             .unwrap();
     }
     assert_eq!(
-        read(&store, &todo, None),
+        read(&store, &todo, None).await,
         BTreeSet::from(["ns://s/yes".to_string()])
     );
 }
 
 /// Removing the link that carried a required predicate removes the subject from the class.
-#[test]
-fn removing_a_required_link_removes_membership() {
+#[tokio::test]
+async fn removing_a_required_link_removes_membership() {
     let post = shape(
         &class("Post"),
         vec![flag("kind", KIND, "ns://node"), required("text", TEXT)],
@@ -243,9 +249,9 @@ fn removing_a_required_link_removes_membership() {
     store.add_link(&kind).unwrap();
     store.add_link(&text).unwrap();
     let member = BTreeSet::from(["ns://s/1".to_string()]);
-    assert_eq!(read(&store, &post, None), member);
+    assert_eq!(read(&store, &post, None).await, member);
     store.remove_link(&text).unwrap();
-    assert!(read(&store, &post, None).is_empty());
+    assert!(read(&store, &post, None).await.is_empty());
     store.add_link(&text).unwrap();
-    assert_eq!(read(&store, &post, None), member);
+    assert_eq!(read(&store, &post, None).await, member);
 }

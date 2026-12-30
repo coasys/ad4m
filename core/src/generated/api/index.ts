@@ -220,6 +220,17 @@ export type { ReadOnlyReason } from "./ReadOnlyReason";
 export type { Cardinality } from "./Cardinality";
 export type { WriteStep } from "./WriteStep";
 export type { CascadeStep } from "./CascadeStep";
+export type { ContainedScope } from "./ContainedScope";
+export type { IncludeValue } from "./IncludeValue";
+export type { ModelQueryInput } from "./ModelQueryInput";
+export type { OrderDirection } from "./OrderDirection";
+export type { ProjectionInput } from "./ProjectionInput";
+export type { Scope } from "./Scope";
+export type { ScopeDirection } from "./ScopeDirection";
+export type { SparqlTerm } from "./SparqlTerm";
+export type { SparqlTriple } from "./SparqlTriple";
+export type { WhereCondition } from "./WhereCondition";
+export type { WhereOps } from "./WhereOps";
 // perspective.status and perspective.languageLog.
 export type { PerspectiveStatus } from "./PerspectiveStatus";
 export type { SyncStatus } from "./SyncStatus";

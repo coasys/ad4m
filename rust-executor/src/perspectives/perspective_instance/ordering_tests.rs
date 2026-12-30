@@ -136,21 +136,19 @@ async fn first_ordered_write_in_a_new_perspective_keeps_order() {
         }
 
         let setter_got = {
-            let query = format!(
-                r#"{{"where":{{"id":"{setter_parent}"}},"include":{{"children":true}},"deepQuery":true}}"#
-            );
+            let query =
+                format!(r#"{{"where":{{"id":"{setter_parent}"}},"include":{{"children":true}}}}"#);
             let raw = perspective
-                .model_query("Parent", &query)
+                .model_query("Parent", &serde_json::from_str(&query).unwrap())
                 .await
                 .expect("read setter parent");
             child_ids_from_model_query(&raw)
         };
         let adder_got = {
-            let query = format!(
-                r#"{{"where":{{"id":"{adder_parent}"}},"include":{{"children":true}},"deepQuery":true}}"#
-            );
+            let query =
+                format!(r#"{{"where":{{"id":"{adder_parent}"}},"include":{{"children":true}}}}"#);
             let raw = perspective
-                .model_query("Parent", &query)
+                .model_query("Parent", &serde_json::from_str(&query).unwrap())
                 .await
                 .expect("read adder parent");
             child_ids_from_model_query(&raw)
@@ -547,11 +545,9 @@ async fn remove_ordered_member(perspective: &mut PerspectiveInstance, parent: &s
 }
 
 async fn read_ordered_children(perspective: &PerspectiveInstance, parent: &str) -> Vec<String> {
-    let query = format!(
-        r#"{{"where":{{"id":"{parent}"}},"include":{{"children":true}},"deepQuery":true}}"#
-    );
+    let query = format!(r#"{{"where":{{"id":"{parent}"}},"include":{{"children":true}}}}"#);
     let raw = perspective
-        .model_query("Parent", &query)
+        .model_query("Parent", &serde_json::from_str(&query).unwrap())
         .await
         .expect("read parent");
     child_ids_from_model_query(&raw)

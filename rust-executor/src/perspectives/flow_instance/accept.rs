@@ -47,6 +47,7 @@ use crate::perspectives::flow_context::{
 use crate::perspectives::flow_evaluator::{
     recompute_evidence_hash, run_query, EvidenceItem, RequiresQueryable,
 };
+use crate::perspectives::model_query::ModelQueryInput;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::sparql_store::EvalStop;
 use crate::types::{DecoratedLinkExpression, Link, LinkQuery, LinkStatus};
@@ -307,8 +308,8 @@ pub(crate) async fn load_outputs<Q: RequiresQueryable + ?Sized>(
 ) -> anyhow::Result<HashMap<OutputRef, EvidenceItem>> {
     let mut loaded = HashMap::new();
     for output in refs {
-        let input = serde_json::json!({ "where": { "id": output.id } });
-        let matched = run_query(perspective, &output.class_name, &input)
+        let query = ModelQueryInput::having("id", &output.id);
+        let matched = run_query(perspective, &output.class_name, &query)
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -360,10 +361,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl RequiresQueryable for Answers {
-        async fn model_query(&self, class_name: &str, query_json: &str) -> anyhow::Result<String> {
+        async fn model_query(
+            &self,
+            class_name: &str,
+            query: &ModelQueryInput,
+        ) -> anyhow::Result<String> {
             self.asked.lock().unwrap().push((
                 class_name.to_string(),
-                serde_json::from_str(query_json).expect("query is JSON"),
+                serde_json::to_value(query).expect("query serializes"),
             ));
             Ok(serde_json::json!({ "instances": self.instances, "totalCount": 1 }).to_string())
         }

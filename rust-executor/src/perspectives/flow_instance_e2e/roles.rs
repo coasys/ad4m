@@ -585,9 +585,10 @@ async fn a_flow_definition_with_an_unreadable_role_gate_is_refused_before_it_is_
 ///
 /// The role query carries the author nested under the DID property
 /// (`{ owner: { eq: voter, author: admin } }`), and `model_query` joins that
-/// author on a link whose signature verifies (#1150). Killing mutation: drop
-/// the guard on the author's reifier in `link_author_join`. The forged grant
-/// then selects the role instance and the vote settles the edge.
+/// author on a link whose signature verifies (#1150): the dataset of a query holds
+/// the admitted links alone (`SparqlStore::for_query`). Killing mutation: run
+/// the role query on a `with_unadmitted` handle. The forged grant then selects
+/// the role instance and the vote settles the edge.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forged_admin_authored_grant_does_not_make_a_vote_count() {
     for (genuine, expected, why) in [

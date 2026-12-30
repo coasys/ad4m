@@ -8,14 +8,16 @@
  */
 
 import { LiveSubscription, type LiveQuery } from "./LiveQuery";
+import type { ModelQueryInput } from "../generated/api/ModelQueryInput";
+import type { Scope } from "../generated/api/Scope";
 
 export interface WakerSubscription {
   id: string;
   type: "mention" | "channel-messages";
   perspective: string;
   channel: string;
-  /** SPARQL, or with `className` a model query (JSON) over that class. */
-  query: string;
+  /** SPARQL, or with `className` a model query over that class. */
+  query: string | ModelQueryInput;
   /**
    * The class `query` reads, as a model query. A mention subscription has the
    * built-in `ad4m://TextContent`, from the executor's `get_mention_waker_config`;
@@ -37,13 +39,13 @@ export interface WakerSubscription {
    */
   did?: string;
   /**
-   * A mention subscription's second query, a model query (JSON) over
+   * A mention subscription's second query, a model query over
    * `mentionClass`, from `get_mention_waker_config`: every record whose
    * `mentions` relation links the agent's DID, with text or without (a WE
    * post's root). It runs beside `query` under the same id, so a record both
    * find wakes once, through the query that reports it first.
    */
-  mentionQuery?: string;
+  mentionQuery?: ModelQueryInput;
   /** The class `mentionQuery` reads: the built-in `ad4m://Mentioning`. */
   mentionClass?: string;
   /**
@@ -544,13 +546,18 @@ export class WakerSubscriptionManager {
     return token.epoch !== this.epoch || this.generations.get(id) !== token.gen;
   }
 
-  /** Open a live query over `query`: a model query (JSON) when `className` is set, SPARQL otherwise. */
-  private openLive(uuid: string, query: string, className?: string | string[]): LiveQuery<any> {
+  /** Open a live query over `query`: a model query when `className` is set, SPARQL otherwise. */
+  private openLive(uuid: string, query: string | ModelQueryInput, className?: string | string[]): LiveQuery<any> {
     const client = this.perspectiveClient;
     return new LiveSubscription(
       client,
       uuid,
-      (signal) => client.subscribe(uuid, className === undefined ? { sparql: query } : { className, queryJson: query }, { signal }),
+      (signal) =>
+        client.subscribe(
+          uuid,
+          className === undefined ? { sparql: query as string } : { className, query: query as ModelQueryInput },
+          { signal },
+        ),
     );
   }
 
@@ -575,7 +582,12 @@ export class WakerSubscriptionManager {
 
     if (
       sub.type === "mention" &&
-      (!sub.className || !sub.terms?.length || !sub.did || !sub.mentionQuery || !sub.mentionClass)
+      (!sub.className ||
+        typeof sub.query !== "object" ||
+        !sub.terms?.length ||
+        !sub.did ||
+        typeof sub.mentionQuery !== "object" ||
+        !sub.mentionClass)
     ) {
       // Without terms the whole-word check cannot run, so every substring
       // ("metadata" for "data") would wake the agent; without the DID no link
@@ -589,9 +601,13 @@ export class WakerSubscriptionManager {
     this.logger.info(
       `[waker] ${sub.id}: creating subscription (perspective=${sub.perspective}, type=${sub.type})`,
     );
-    this.logger.info(`[waker] ${sub.id}: ${sub.className ? `model query over ${sub.className}` : "SPARQL query"}:\n${sub.query}`);
+    this.logger.info(
+      sub.className
+        ? `[waker] ${sub.id}: model query over ${sub.className}:\n${JSON.stringify(sub.query)}`
+        : `[waker] ${sub.id}: SPARQL query:\n${sub.query}`,
+    );
     if (sub.mentionQuery) {
-      this.logger.info(`[waker] ${sub.id}: model query over ${sub.mentionClass}:\n${sub.mentionQuery}`);
+      this.logger.info(`[waker] ${sub.id}: model query over ${sub.mentionClass}:\n${JSON.stringify(sub.mentionQuery)}`);
     }
 
     const textProxy = () => this.openLive(sub.perspective, sub.query, sub.className);
@@ -1285,16 +1301,15 @@ export class WakerSubscriptionManager {
    */
   private async ancestorsOf(sub: WakerSubscription, address: string, parents: string[]): Promise<string[]> {
     if (!parents.length || this.ancestorDepth <= 0) return [];
-    const scope = { ids: parents, direction: "in", transitive: true, maxDepth: this.ancestorDepth };
+    const scope: Scope = { ids: parents, direction: "in", transitive: true, maxDepth: this.ancestorDepth };
     const seen = new Set<string>([address, ...parents]);
     return (await this.containers(sub, scope, parents)).filter((id) => !seen.has(id));
   }
 
   /** The ids of the `Container` rows `parent` scopes to, in the executor's order. */
-  private async containers(sub: WakerSubscription, parent: Record<string, unknown>, from: string[]): Promise<string[]> {
+  private async containers(sub: WakerSubscription, parent: Scope, from: string[]): Promise<string[]> {
     try {
-      const query = JSON.stringify({ parent, properties: [] });
-      const result = await this.perspectiveClient.modelQuery(sub.perspective, CONTAINER, query);
+      const result = await this.perspectiveClient.modelQuery(sub.perspective, CONTAINER, { parent, properties: [] });
       const instances: unknown = result?.instances;
       if (!Array.isArray(instances)) return [];
       return instances.map((row) => row?.id).filter((id): id is string => typeof id === "string");

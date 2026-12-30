@@ -1,6 +1,6 @@
 # Ordered index
 
-The **ordered index** answers a SPARQL query that asks for a page of a class's members in the order of their flag links, or for their count, from the [scope index](../../GLOSSARY.md). A page of a large class then costs a seek instead of a scan of every member. It serves raw SPARQL (`perspective.querySparql`) and the id and count queries of [model queries](model-queries.md) by one mechanism.
+The **ordered index** answers a SPARQL query that asks for a page of a class's members in the order of their flag links, or for their count, from the [scope index](../../GLOSSARY.md). A page of a large class then costs a seek instead of a scan of every member. It serves raw SPARQL (`perspective.querySparql`) and the page and total sub-selects of compiled [model queries](model-queries.md) by one mechanism.
 
 **Why:** A page of "the newest 20 messages" reads every member with plain SPARQL, and the cost grows with the perspective. The scope index already holds each class, and each class under one parent, in the order of the members' earliest flag links. The write of a link updates it in the same transaction, so the page is its first entries.
 
@@ -8,7 +8,7 @@ The **ordered index** answers a SPARQL query that asks for a page of a class's m
 
 <details><summary>How it works</summary>
 
-1. `SparqlStore::query` offers every `SELECT` without a `FROM` clause to `ordered::answer` before it evaluates it. A query that is not one of the shapes below runs as written.
+1. `SparqlStore::query` offers every `SELECT` without a `FROM` clause to `ordered::answer` before it evaluates it. A query that is not one of the shapes below runs as written. A compiled model query holds its page as a sub-select beside the branches that read its fields; `answer` finds it there (`sites_of`), and finds the counts too.
 2. **Shapes** are recognised in the algebra of the parsed query, not in its text:
    - a page of members by the time of their earliest flag link: `?r rdf:reifies <<( ?m <flag> <value> )>>`, `?r ad4m:timestamp ?t`, `GROUP BY ?m`, `ORDER BY` the `MIN` of `?t`, `LIMIT`, `OFFSET`. It reads the class, or the class under one parent (`<parent> <relation> ?m`, or a `UNION` of parents);
    - `COUNT(DISTINCT ?m)` of the members of a class (`?m <flag> <value>`, or `?m <flag> ?x` with a `sameTerm` filter), alone or under one parent.
@@ -31,6 +31,6 @@ The **ordered index** answers a SPARQL query that asks for a page of a class's m
 - [sparql_store/ordered.rs](../../../rust-executor/src/perspectives/sparql_store/ordered.rs): `answer`, the shape recognisers `Page::of` and `Count::of`, the placing of the unindexed nodes, `VALUES` injection.
 - [sparql_store/candidates.rs](../../../rust-executor/src/perspectives/sparql_store/candidates.rs): `flag_rule`, `Guard`, `Reader` (the unindexed nodes, windows, counts).
 - [scope_index/](../../../rust-executor/src/perspectives/scope_index): the lists, `ClassRule` and `ScopeReader`.
-- Tests: [model_query/ordered_index_tests.rs](../../../rust-executor/src/perspectives/model_query/ordered_index_tests.rs) (random equality with plain SPARQL, guards, benches), [ordered_index_tests/private.rs](../../../rust-executor/src/perspectives/model_query/ordered_index_tests/private.rs) (private and unadmitted links), [ordered_index_tests/raw.rs](../../../rust-executor/src/perspectives/model_query/ordered_index_tests/raw.rs) (raw SPARQL).
+- Tests: [model_query/ordered_index_tests.rs](../../../rust-executor/src/perspectives/model_query/ordered_index_tests.rs) (random equality with plain SPARQL, guards, benches), [ordered_index_tests/private.rs](../../../rust-executor/src/perspectives/model_query/ordered_index_tests/private.rs) (private and unadmitted links), [ordered_index_tests/raw.rs](../../../rust-executor/src/perspectives/model_query/ordered_index_tests/raw.rs) (raw SPARQL), [model_query/ordered_compiled_tests.rs](../../../rust-executor/src/perspectives/model_query/ordered_compiled_tests.rs) (the sub-selects of compiled queries).
 
 </details>

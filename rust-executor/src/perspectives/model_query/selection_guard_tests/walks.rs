@@ -27,7 +27,7 @@ async fn selection_a_forged_link_in_a_transitive_projection_is_not_counted() {
     let query = json!({
         "projections": {
             "$n": { "from": "replies", "count": true, "transitive": true },
-            "$all": { "from": "replies", "transitive": true, "order": { "id": "ASC" } },
+            "$all": { "from": "replies", "transitive": true, "order": [["id", "ASC"]] },
         }
     });
 
@@ -144,7 +144,7 @@ fn selection_a_guarded_walk_over_a_signed_cycle_terminates() {
             "transitive": true, "direction": "in" } }),
         json!({ "projections": {
             "$n": { "from": "replies", "count": true, "transitive": true },
-            "$all": { "from": "replies", "transitive": true, "order": { "id": "ASC" } },
+            "$all": { "from": "replies", "transitive": true, "order": [["id", "ASC"]] },
         } }),
     ];
 
@@ -231,10 +231,10 @@ async fn test_perf_guarded_selection_paginated_query() {
     let by_time = json!({
         "where": { "members": "sg://channel-1" },
         "limit": 50,
-        "order": { "timestamp": "DESC" },
+        "order": [["timestamp", "DESC"]],
     });
     let mut by_name = by_time.clone();
-    by_name["order"] = json!({ "name": "ASC" });
+    by_name["order"] = json!([["name", "ASC"]]);
     let mut timings = Vec::new();
     let all = store.with_unadmitted();
     for (dataset, q) in [

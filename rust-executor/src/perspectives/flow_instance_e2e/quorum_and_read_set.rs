@@ -316,7 +316,7 @@ async fn the_proposal_model_lists_only_the_votes_the_fold_counts() {
 
     let p = proposal(
         f.perspective
-            .model_query("FlowTransitionProposal", "{}")
+            .model_query("FlowTransitionProposal", &Default::default())
             .await
             .expect("query proposals"),
     );
@@ -367,7 +367,7 @@ async fn the_proposal_model_lists_only_the_votes_the_fold_counts() {
     consensus_pass(&mut f).await;
     let p = proposal(
         f.perspective
-            .model_query("FlowTransitionProposal", "{}")
+            .model_query("FlowTransitionProposal", &Default::default())
             .await
             .expect("query proposals"),
     );
@@ -379,4 +379,46 @@ async fn the_proposal_model_lists_only_the_votes_the_fold_counts() {
         f.marked().await.contains(&minted),
         "the pass marked the edge it fired — in this agent's table"
     );
+}
+
+/// Each proposal the model lists carries its own `proposer` and `acceptedBy`,
+/// the ones its links hold: the getters of the two read one proposal each.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_reads_each_proposals_own_proposer_and_votes() {
+    let mut f = seed_satisfied_fixture(None).await;
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", r#"{"n":4}"#).await;
+    let seal = seal_for(&f, "scoped").await;
+
+    let mut expected = std::collections::BTreeMap::new();
+    for id in ["first", "second", "third"] {
+        let proposer = TestSigner::generate();
+        let voter = TestSigner::generate();
+        let uri = sync_proposal_from(&mut f, &proposer, id, "identified", "scoped", &seal).await;
+        sync_vote_from(&mut f, &voter, &uri).await;
+        expected.insert(
+            uri,
+            (
+                serde_json::json!(proposer.did),
+                serde_json::json!([voter.did]),
+            ),
+        );
+    }
+
+    let raw = f
+        .perspective
+        .model_query("FlowTransitionProposal", &Default::default())
+        .await
+        .expect("query proposals");
+    let result: serde_json::Value = serde_json::from_str(&raw).expect("model_query JSON");
+    let listed: std::collections::BTreeMap<String, (serde_json::Value, serde_json::Value)> = result
+        ["instances"]
+        .as_array()
+        .expect("instances")
+        .iter()
+        .map(|p| {
+            let id = p["id"].as_str().expect("id").to_string();
+            (id, (p["proposer"].clone(), p["acceptedBy"].clone()))
+        })
+        .collect();
+    assert_eq!(listed, expected);
 }

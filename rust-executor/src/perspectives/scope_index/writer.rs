@@ -93,9 +93,9 @@ impl ClassRule {
     }
 
     /// Whether the id query of a model query of `shape` orders by this rule's
-    /// flag triple: its timestamp probe (the first flag property whose value
-    /// and predicate are IRIs, as `sparql_builder::build_timestamp_probe`
-    /// picks it) is this flag. Only then can the store answer its pages from
+    /// flag triple: the flag it orders by (the first flag property whose value
+    /// and predicate are IRIs, as `model_query::lower` picks the read
+    /// shape's `flag`) is this flag. Only then can the store answer its pages from
     /// the index (`sparql_store::ordered`), so a shape that fails this is not
     /// indexed.
     pub fn orders(&self, shape: &ModelShape) -> bool {

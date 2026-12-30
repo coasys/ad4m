@@ -1,5 +1,6 @@
 import { canonical, type Unsubscribe } from "../mirror/Entry";
 import type { PerspectiveClient } from "./PerspectiveClient";
+import type { SparqlRow } from "./SparqlBindings";
 
 /** Reply to `perspective.subscribe`. */
 export interface Subscribed {
@@ -101,8 +102,8 @@ export interface Snapshot<T> {
     initial: boolean
 }
 
-/** The rows of a SPARQL live query, as the executor serialises them. */
-export type SparqlRows = any[]
+/** The rows of a SPARQL `SELECT` live query. */
+export type SparqlRows = SparqlRow[]
 
 /** Options of a live query. */
 export interface LiveOptions {

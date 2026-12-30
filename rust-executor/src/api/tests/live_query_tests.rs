@@ -54,7 +54,7 @@ async fn subscribe_replies_json_at_revision_zero() {
 
     let reply = call(
         "perspective.subscribe",
-        json!({ "uuid": p.0, "model": { "className": "Todo", "queryJson": "{}" },
+        json!({ "uuid": p.0, "model": { "className": "Todo", "query": {} },
                 "subscriptionId": "model-sub" }),
         admin_conn_ctx("c"),
     )
@@ -155,7 +155,7 @@ fn opens(uuid: &str, id: &str) -> [(&'static str, Value); 2] {
         ),
         (
             "perspective.subscribe",
-            json!({ "uuid": uuid, "model": { "className": "Todo", "queryJson": "{}" }, "subscriptionId": id }),
+            json!({ "uuid": uuid, "model": { "className": "Todo", "query": {} }, "subscriptionId": id }),
         ),
     ]
 }
@@ -272,13 +272,13 @@ fn the_live_query_opens_are_the_methods_marked_opens() {
 async fn subscribe_takes_exactly_one_of_model_and_sparql() {
     let p = registered_perspective(&[("Todo", TODO_SDNA)]).await;
     let sparql = "SELECT ?s WHERE { ?s ?p ?o }";
-    let model = json!({ "className": "Todo", "queryJson": "{}" });
+    let model = json!({ "className": "Todo", "query": {} });
     for params in [
         json!({ "uuid": p.0, "subscriptionId": "bad", "sparql": sparql, "model": model }),
         json!({ "uuid": p.0, "subscriptionId": "bad" }),
         json!({ "uuid": p.0, "subscriptionId": "bad", "sparql": sparql, "extra": 1 }),
-        json!({ "uuid": p.0, "subscriptionId": "bad", "model": { "queryJson": "{}" } }),
-        json!({ "uuid": p.0, "subscriptionId": "bad", "model": { "className": "Todo", "classNames": ["Todo"], "queryJson": "{}" } }),
+        json!({ "uuid": p.0, "subscriptionId": "bad", "model": { "query": {} } }),
+        json!({ "uuid": p.0, "subscriptionId": "bad", "model": { "className": "Todo", "classNames": ["Todo"], "query": {} } }),
     ] {
         let err = call("perspective.subscribe", params.clone(), admin_conn_ctx("c"))
             .await

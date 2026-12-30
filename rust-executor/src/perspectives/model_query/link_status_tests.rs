@@ -9,13 +9,13 @@
 //! depend on whether the store's signature verdict is honoured by the read.
 
 use super::shape::parse_shape_from_json;
-use super::test_helpers::{execute_model_query_from_json, StaticShapeResolver};
+use super::test_helpers::{read_fixture, read_from_json, StaticShapeResolver};
 use super::types::{IncludeValue, ModelQueryInput, WhereCondition};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::SparqlStore;
 use crate::types::{Link, LinkExpression, LinkStatus};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 pub(super) const LS_SHAPE_JSON: &str = r#"{
     "className": "Card",
@@ -126,20 +126,19 @@ pub(super) fn unset(instance: &Value, key: &str) -> bool {
 
 /// #1116's "done when": an instance with one Local and one Shared property
 /// link, where the Shared-only read returns only the Shared one. Also
-/// `linkStatus: local` (the converse) and the default (both), on both
-/// instance-query plans.
+/// `linkStatus: local` (the converse) and the default (both), with and
+/// without a page.
 #[tokio::test]
 async fn link_status_shared_reads_only_the_shared_property() {
     let store = SparqlStore::new(None).unwrap();
     ls_seed(&store);
 
-    // `limit` switches to the two-phase plan, whose property query is built
-    // separately in `query.rs`.
+    // With and without a page: a `limit` cuts the page in the store.
     for limit in [None, Some(10)] {
         let read = |link_status: Option<LinkStatus>| {
             let store = &store;
             async move {
-                let result = execute_model_query_from_json(
+                let result = read_from_json(
                     store,
                     "Card",
                     &ModelQueryInput {
@@ -252,7 +251,7 @@ async fn link_status_applies_to_includes_and_reverse_relations() {
     let run = |top: Option<LinkStatus>, sub: Option<LinkStatus>| {
         let query = ModelQueryInput {
             link_status: top,
-            include: Some(HashMap::from([(
+            include: Some(std::collections::BTreeMap::from([(
                 "comments".to_string(),
                 IncludeValue::SubQuery(Box::new(ModelQueryInput {
                     link_status: sub,
@@ -265,7 +264,7 @@ async fn link_status_applies_to_includes_and_reverse_relations() {
         let shape = shape.clone();
         let resolver = &resolver;
         async move {
-            super::query::execute_model_query(
+            read_fixture(
                 &store.as_sole_private_owner(),
                 shape.as_ref(),
                 &query,
@@ -325,7 +324,7 @@ async fn link_status_restricts_links_rows() {
         let read = |link_status: Option<LinkStatus>| {
             let store = &store;
             async move {
-                execute_model_query_from_json(
+                read_from_json(
                     store,
                     "Card",
                     &ModelQueryInput {
@@ -379,7 +378,7 @@ async fn link_status_shared_does_not_select_on_a_local_value() {
         ..Default::default()
     };
 
-    let rows = execute_model_query_from_json(&store, "Card", &by_local_note(), LS_SHAPE_JSON)
+    let rows = read_from_json(&store, "Card", &by_local_note(), LS_SHAPE_JSON)
         .await
         .unwrap();
     assert!(
@@ -388,7 +387,7 @@ async fn link_status_shared_does_not_select_on_a_local_value() {
         rows.instances
     );
 
-    let count = execute_model_query_from_json(
+    let count = read_from_json(
         &store,
         "Card",
         &ModelQueryInput {
@@ -441,7 +440,7 @@ async fn link_status_shared_does_not_combine_a_local_link_with_a_forged_shared_o
     store.add_link(&valid_local).unwrap();
     store.add_link(&forged_shared).unwrap();
 
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Card",
         &ModelQueryInput {
@@ -526,7 +525,7 @@ async fn link_status_and_admission_both_apply_to_a_local_unverified_link() {
             } else {
                 store.clone()
             };
-            let result = execute_model_query_from_json(
+            let result = read_from_json(
                 &dataset,
                 "Card",
                 &ModelQueryInput {
@@ -604,7 +603,7 @@ const MIXED_SHAPE_JSON: &str = r#"{
 
 /// Membership under `linkStatus: local` counts the Shared links with the Local ones, and the
 /// values still come from Local links alone: an instance whose flag and required `title` differ
-/// in status is returned and counted, as the private type index classified it from both stores.
+/// in status is returned and counted: its class triples are read over both stores.
 /// An instance with no Local flag or required link is not one under `"local"`. Rows and counts,
 /// on both instance-query plans, under every status.
 #[tokio::test]
@@ -668,7 +667,7 @@ async fn local_membership_counts_shared_and_local_links_together() {
                     "flag {flag:?}, title {title:?}, note {note:?}; linkStatus {link_status:?}, \
                      limit {limit:?}"
                 );
-                let result = execute_model_query_from_json(
+                let result = read_from_json(
                     &store,
                     "Card",
                     &ModelQueryInput {
@@ -700,7 +699,7 @@ async fn local_membership_counts_shared_and_local_links_together() {
                     "{case}: the count agrees with the rows"
                 );
 
-                let count = execute_model_query_from_json(
+                let count = read_from_json(
                     &store,
                     "Card",
                     &ModelQueryInput {
@@ -760,7 +759,7 @@ async fn a_local_read_needs_the_flag_value_in_the_local_evidence() {
         store.add_link(&l).unwrap();
     }
     for limit in [None, Some(10), Some(0)] {
-        let result = execute_model_query_from_json(
+        let result = read_from_json(
             &store,
             "Card",
             &ModelQueryInput {

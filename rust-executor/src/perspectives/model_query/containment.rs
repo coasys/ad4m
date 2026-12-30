@@ -20,14 +20,14 @@
 //! each conforming class whose `children` is not `has_child` adds one edge with
 //! its class as the holder check. A class whose `children` is `has_child` adds
 //! nothing, because (a) covers it. Every containment read is one `UNION`
-//! branch per edge ([`contains_patterns`]): a `parent: { id }` scope, a
-//! `Traverse` with no predicate (a step, or a walk one depth at a time), the
-//! `children` of a `Container` row ([`fill_container_rows`]), and a `where`
-//! on them ([`resolve_children_where`]).
+//! branch per edge: a `parent: { id }` scope and a `Traverse` with no
+//! predicate (compiled with the query, [`super::lower`]), the `children` of a
+//! `Container` row ([`fill_container_rows`]), and a `where` on them
+//! ([`resolve_children_where`]).
 
 use super::builtin_classes::CONTAINER_URI;
 use super::links::{decorated_link, sort_link_rows, LINKS_KEY};
-use super::sparql_builder::{class_member, has_marker};
+use super::membership::{has_marker, holder_test};
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, Scope, WhereCondition};
 use super::utils::{validate_iri, values_or_str_filter};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
@@ -124,13 +124,8 @@ pub fn edges(
 
 /// One edge's patterns: `holder <p> child`, and when the edge has a holder class, that class's
 /// conformance on `holder`. `holder` and `child` are terms (`<iri>` or a variable). `local_read`:
-/// the read is of `linkStatus: local` ([`class_member`]).
-pub(super) fn edge_patterns(
-    edge: &ContainmentEdge,
-    holder: &str,
-    child: &str,
-    local_read: bool,
-) -> String {
+/// the read is of `linkStatus: local` ([`super::membership::class_member`]).
+fn edge_patterns(edge: &ContainmentEdge, holder: &str, child: &str, local_read: bool) -> String {
     let pred = format!("<{}>", edge.predicate);
     format!(
         "{holder} {pred} {child} .{}",
@@ -139,22 +134,17 @@ pub(super) fn edge_patterns(
 }
 
 /// The edge's holder class's membership of `holder`; empty for an edge any node holds through.
-/// An existence test, so a holder with two values of a required property still holds each
-/// child once.
+/// An existence test ([`holder_test`]).
 fn holder_check(edge: &ContainmentEdge, holder: &str, local_read: bool) -> String {
-    let Some(h) = &edge.holder else {
-        return String::new();
-    };
-    let member = class_member(&h.shape, holder, false, local_read);
-    match member.trim() {
-        "" => String::new(),
-        member => format!(" FILTER EXISTS {{ {member} }}"),
+    match &edge.holder {
+        Some(h) => holder_test(&h.shape, holder, local_read),
+        None => String::new(),
     }
 }
 
 /// "`holder` contains `child`" over every edge of `edges`: one `UNION` branch
 /// per edge, or the one edge's patterns alone.
-pub(super) fn contains_patterns(
+fn contains_patterns(
     edges: &[ContainmentEdge],
     holder: &str,
     child: &str,
@@ -192,20 +182,9 @@ pub fn reads_containment(query: &ModelQueryInput) -> bool {
         })
 }
 
-/// Hand `edges` to `query` and every `include` sub-query: the builder reads
-/// containment from them (see `ModelQueryInput::containment`).
-pub fn set_containment(query: &mut ModelQueryInput, edges: &ContainmentEdges) {
-    query.containment = Some(edges.clone());
-    for value in query.include.iter_mut().flat_map(|m| m.values_mut()) {
-        if let IncludeValue::SubQuery(sub) = value {
-            set_containment(sub, edges);
-        }
-    }
-}
-
 /// E with no class installed: rule (a) alone. What a query gets when no
-/// perspective resolved E for it (a caller running the pipeline on a bare
-/// store), so a containment read never matches less than `has_child` does.
+/// perspective resolved E for it (a read on a bare store), so a containment
+/// read never matches less than `has_child` does.
 pub fn has_child_only() -> ContainmentEdges {
     Arc::new(vec![ContainmentEdge::has_child()])
 }
@@ -746,11 +725,11 @@ mod tests {
             "ns://models/A_B",
             vec![flag("kind", "ns://kind", "ns://underscore")],
         );
-        let mut query: ModelQueryInput = serde_json::from_value(json!({
+        let query: ModelQueryInput = serde_json::from_value(json!({
             "parent": { "ids": ["ns://child/1"], "direction": "in" }
         }))
         .unwrap();
-        query.containment = Some(Arc::new(vec![
+        let edges = [
             ContainmentEdge::has_child(),
             ContainmentEdge {
                 predicate: "ns://items".into(),
@@ -759,12 +738,15 @@ mod tests {
                     shape: holder,
                 }),
             },
-        ]));
-        let result = super::super::query::execute_model_query(
+        ];
+        let result = super::super::read::read_model(
+            &EvalStop::none(),
             &store,
-            &read,
+            &[Arc::new(read)],
             &query,
             &StaticShapeResolver::new(),
+            None,
+            &edges,
         )
         .await
         .unwrap();

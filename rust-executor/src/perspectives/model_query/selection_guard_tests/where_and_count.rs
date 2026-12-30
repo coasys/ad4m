@@ -1,7 +1,7 @@
 //! #1120 without `linkStatus`: a link whose signature does not verify does not
 //! select, count, page or exclude an instance.
 
-use super::super::test_helpers::execute_model_query_from_json;
+use super::super::test_helpers::read_from_json;
 use super::super::types::{ModelQueryInput, ModelQueryResult};
 use super::{add, forged, ids, run, signed, SG_SHAPE_JSON};
 use crate::agent::signatures::TestSigner;
@@ -286,7 +286,7 @@ async fn selection_a_forged_link_does_not_pass_a_scope_or_a_projection_where() {
             }))
             .unwrap();
             let shape = resolver.get_shape("Grant").unwrap();
-            let got = super::super::query::execute_model_query(&dataset, &shape, &query, resolver)
+            let got = super::super::test_helpers::read_fixture(&dataset, &shape, &query, resolver)
                 .await
                 .unwrap();
             got.instances[0]["$x"].clone()
@@ -397,7 +397,7 @@ async fn selection_a_forged_link_does_not_pass_a_quantifier_or_structural_confor
         async move {
             let query: ModelQueryInput = serde_json::from_value(query).unwrap();
             let shape = resolver.get_shape(class).unwrap();
-            super::super::query::execute_model_query(&dataset, &shape, &query, resolver)
+            super::super::test_helpers::read_fixture(&dataset, &shape, &query, resolver)
                 .await
                 .unwrap()
         }
@@ -481,7 +481,7 @@ async fn selection_a_forged_flag_does_not_make_a_typed_relation_target() {
             for limit in [json!(null), json!(10)] {
                 let query: ModelQueryInput =
                     serde_json::from_value(json!({ "limit": limit })).unwrap();
-                let got = execute_model_query_from_json(&dataset, "Grant", &query, shape_json)
+                let got = read_from_json(&dataset, "Grant", &query, shape_json)
                     .await
                     .unwrap();
                 let mut v: Vec<String> = got.instances[0]["votes"]
@@ -507,7 +507,7 @@ async fn selection_a_forged_flag_does_not_make_a_typed_relation_target() {
 /// The selection guard joins a reifier per triple, so two links that both pass
 /// and assert the same triple match it twice. Every consumer deduplicates:
 /// the instance comes back once, with the same values and count as the
-/// unguarded read, on both plans and in the id phase.
+/// unguarded read, with and without a page.
 #[tokio::test]
 async fn selection_two_passing_links_on_one_triple_do_not_duplicate_an_instance() {
     let store = SparqlStore::new(None).unwrap();
@@ -527,7 +527,7 @@ async fn selection_two_passing_links_on_one_triple_do_not_duplicate_an_instance(
     for query in [
         json!({ "where": { "name": "x", "members": "sg://a/carol" } }),
         json!({ "where": { "name": "x" }, "limit": 10 }),
-        json!({ "where": { "name": "x" }, "limit": 10, "order": { "name": "ASC" } }),
+        json!({ "where": { "name": "x" }, "limit": 10, "order": [["name", "ASC"]] }),
         json!({ "limit": 10, "projections": { "$n": { "from": "members", "count": true } } }),
     ] {
         let guarded = run(&store, query.clone()).await;
@@ -545,24 +545,22 @@ async fn selection_two_passing_links_on_one_triple_do_not_duplicate_an_instance(
         );
     }
 
-    // Hydration folds identical rows, so the instances above cannot show the
-    // fan-out. The id query's rows can: one id, not one per combination of passing links
-    // (2 x 2 x 2 without `DISTINCT`).
-    let (_, shape) =
-        super::super::test_helpers::StaticShapeResolver::from_json("Grant", SG_SHAPE_JSON).unwrap();
-    let query: ModelQueryInput =
-        serde_json::from_value(json!({ "where": { "name": "x", "members": "sg://a/carol" } }))
-            .unwrap();
-    let sparql = super::super::sparql_builder::ids_query(&shape, &query, None)
-        .expect("a shape with a membership check asks for its ids");
-    let rows: Vec<Value> = serde_json::from_str(
-        &store
-            .query(
-                &crate::perspectives::sparql_store::EvalStop::none(),
-                &sparql,
-            )
-            .unwrap(),
+    // The rows of one instance fold into one, so the reads above cannot show a fan-out in the
+    // page. A page over two instances can: with one row per combination of passing links
+    // (2 x 2 x 2), the first instance would fill the page alone.
+    add(
+        &store,
+        [
+            signed(&admin, "sg://g/2", "ad4m://type", "sg://Grant", 7),
+            signed(&admin, "sg://g/2", "sg://name", "literal:string:x", 8),
+            signed(&admin, "sg://g/2", "sg://member", "sg://a/carol", 9),
+        ],
+    );
+    let page = run(
+        &store,
+        json!({ "where": { "name": "x", "members": "sg://a/carol" }, "limit": 2 }),
     )
-    .unwrap();
-    assert_eq!(rows.len(), 1, "one row per instance: {rows:?}");
+    .await;
+    assert_eq!(ids(&page), ["sg://g/1", "sg://g/2"], "{:?}", page.instances);
+    assert_eq!(page.total_count.unwrap(), 2);
 }

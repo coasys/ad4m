@@ -1,27 +1,35 @@
 import { Literal } from '../Literal';
+import type { SparqlTerm } from '../generated/api';
 import { parseLit, parseLitNumber, parseLitBoolean, parseSparqlCount } from './SparqlBindings';
+
+const term = (value: string): SparqlTerm => ({ type: 'literal', value });
 
 describe('parseLit', () => {
   it('returns empty string for undefined/null/empty', () => {
     expect(parseLit(undefined)).toBe('');
     expect(parseLit(null)).toBe('');
-    expect(parseLit('')).toBe('');
+    expect(parseLit(term(''))).toBe('');
+  });
+
+  it('reads a uri term by its value and a triple term as empty', () => {
+    expect(parseLit({ type: 'uri', value: 'app://a' })).toBe('app://a');
+    expect(parseLit({ type: 'triple', value: { subject: term('s'), predicate: term('p'), object: term('o') } })).toBe('');
   });
 
   it('returns the raw value unchanged when Literal.fromUrl throws (non-literal URI)', () => {
-    expect(parseLit('just a string')).toBe('just a string');
-    expect(parseLit('http://example.com/resource')).toBe('http://example.com/resource');
+    expect(parseLit(term('just a string'))).toBe('just a string');
+    expect(parseLit(term('http://example.com/resource'))).toBe('http://example.com/resource');
   });
 
   it('decodes literal:string: primitives', () => {
-    expect(parseLit(Literal.from('hello').toUrl())).toBe('hello');
-    expect(parseLit(Literal.from('hello world').toUrl())).toBe('hello world');
+    expect(parseLit(term(Literal.from('hello').toUrl()))).toBe('hello');
+    expect(parseLit(term(Literal.from('hello world').toUrl()))).toBe('hello world');
   });
 
   it('decodes literal:number: and literal:boolean: primitives to their string form', () => {
-    expect(parseLit(Literal.from(42).toUrl())).toBe('42');
-    expect(parseLit(Literal.from(true).toUrl())).toBe('true');
-    expect(parseLit(Literal.from(false).toUrl())).toBe('false');
+    expect(parseLit(term(Literal.from(42).toUrl()))).toBe('42');
+    expect(parseLit(term(Literal.from(true).toUrl()))).toBe('true');
+    expect(parseLit(term(Literal.from(false).toUrl()))).toBe('false');
   });
 
   // Signed-envelope literals are produced by the `literal` language on write
@@ -36,20 +44,20 @@ describe('parseLit', () => {
       data: '<p>hello</p>',
       proof: { key: 'did:key:z6MkTest#z6MkTest', signature: 'deadbeef' },
     };
-    expect(parseLit(Literal.from(envelope).toUrl())).toBe('<p>hello</p>');
+    expect(parseLit(term(Literal.from(envelope).toUrl()))).toBe('<p>hello</p>');
   });
 
   it('extracts `.data` when the envelope only carries a `data` field', () => {
-    expect(parseLit(Literal.from({ data: 'extracted' }).toUrl())).toBe('extracted');
+    expect(parseLit(term(Literal.from({ data: 'extracted' }).toUrl()))).toBe('extracted');
   });
 
   it('falls back to JSON.stringify for objects without a string `.data`', () => {
-    expect(parseLit(Literal.from({ foo: 'bar' }).toUrl())).toBe(JSON.stringify({ foo: 'bar' }));
+    expect(parseLit(term(Literal.from({ foo: 'bar' }).toUrl()))).toBe(JSON.stringify({ foo: 'bar' }));
   });
 
   it('falls back to JSON.stringify when `.data` is a non-string value', () => {
     const payload = { data: { nested: 'object' } };
-    expect(parseLit(Literal.from(payload).toUrl())).toBe(JSON.stringify(payload));
+    expect(parseLit(term(Literal.from(payload).toUrl()))).toBe(JSON.stringify(payload));
   });
 
   // Some storage backends / query paths surface signed envelopes for
@@ -65,18 +73,18 @@ describe('parseLit', () => {
       data: '<p>hello</p>',
       proof: { key: 'did:key:z6MkTest#z6MkTest', signature: 'deadbeef' },
     });
-    expect(parseLit(envelope)).toBe('<p>hello</p>');
+    expect(parseLit(term(envelope))).toBe('<p>hello</p>');
   });
 
   it('leaves plain-JSON objects without a string .data unchanged', () => {
     // Not an envelope — preserve original JSON so downstream code sees
     // exactly what was stored.
     const raw = JSON.stringify({ foo: 'bar' });
-    expect(parseLit(raw)).toBe(raw);
+    expect(parseLit(term(raw))).toBe(raw);
   });
 
   it('leaves plain text values that happen to start with `{` unchanged', () => {
-    expect(parseLit('{ not really json')).toBe('{ not really json');
+    expect(parseLit(term('{ not really json'))).toBe('{ not really json');
   });
 });
 
@@ -84,16 +92,16 @@ describe('parseLitNumber', () => {
   it('returns 0 for empty input', () => {
     expect(parseLitNumber(undefined)).toBe(0);
     expect(parseLitNumber(null)).toBe(0);
-    expect(parseLitNumber('')).toBe(0);
+    expect(parseLitNumber(term(''))).toBe(0);
   });
 
   it('decodes literal:number: bindings', () => {
-    expect(parseLitNumber(Literal.from(42).toUrl())).toBe(42);
-    expect(parseLitNumber(Literal.from(3.14).toUrl())).toBe(3.14);
+    expect(parseLitNumber(term(Literal.from(42).toUrl()))).toBe(42);
+    expect(parseLitNumber(term(Literal.from(3.14).toUrl()))).toBe(3.14);
   });
 
   it('returns 0 for non-numeric decoded values', () => {
-    expect(parseLitNumber(Literal.from('not a number').toUrl())).toBe(0);
+    expect(parseLitNumber(term(Literal.from('not a number').toUrl()))).toBe(0);
   });
 });
 
@@ -101,17 +109,17 @@ describe('parseLitBoolean', () => {
   it('returns false for empty input', () => {
     expect(parseLitBoolean(undefined)).toBe(false);
     expect(parseLitBoolean(null)).toBe(false);
-    expect(parseLitBoolean('')).toBe(false);
+    expect(parseLitBoolean(term(''))).toBe(false);
   });
 
   it('decodes literal:boolean: bindings', () => {
-    expect(parseLitBoolean(Literal.from(true).toUrl())).toBe(true);
-    expect(parseLitBoolean(Literal.from(false).toUrl())).toBe(false);
+    expect(parseLitBoolean(term(Literal.from(true).toUrl()))).toBe(true);
+    expect(parseLitBoolean(term(Literal.from(false).toUrl()))).toBe(false);
   });
 
   it('returns false for any non-"true" decoded value', () => {
-    expect(parseLitBoolean(Literal.from('yes').toUrl())).toBe(false);
-    expect(parseLitBoolean(Literal.from(1).toUrl())).toBe(false);
+    expect(parseLitBoolean(term(Literal.from('yes').toUrl()))).toBe(false);
+    expect(parseLitBoolean(term(Literal.from(1).toUrl()))).toBe(false);
   });
 });
 
@@ -123,12 +131,12 @@ describe('parseSparqlCount', () => {
   });
 
   it('parses the first row `count` value', () => {
-    expect(parseSparqlCount([{ count: '5' }])).toBe(5);
-    expect(parseSparqlCount([{ count: '0' }])).toBe(0);
-    expect(parseSparqlCount([{ count: '123' }, { count: '999' }])).toBe(123);
+    expect(parseSparqlCount([{ count: term('5') }])).toBe(5);
+    expect(parseSparqlCount([{ count: term('0') }])).toBe(0);
+    expect(parseSparqlCount([{ count: term('123') }, { count: term('999') }])).toBe(123);
   });
 
   it('returns 0 for non-integer count values', () => {
-    expect(parseSparqlCount([{ count: 'not-a-number' }])).toBe(0);
+    expect(parseSparqlCount([{ count: term('not-a-number') }])).toBe(0);
   });
 });

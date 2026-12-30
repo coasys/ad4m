@@ -78,6 +78,7 @@ pub(crate) const STATIC_TOOL_SIDE_EFFECTS: &[(&str, SideEffect)] = &[
     ("describe_perspective", SideEffect::Read),
     ("instance_create", SideEffect::Write),
     ("instance_query", SideEffect::Read),
+    ("sparql_query", SideEffect::Read),
     ("instance_get", SideEffect::Read),
     ("instance_update", SideEffect::Write),
     ("instance_add_to_collection", SideEffect::Write),

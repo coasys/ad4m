@@ -337,7 +337,11 @@ pub(super) fn evaluation_key(
     model: Option<&super::ModelSubscriptionParams>,
 ) -> String {
     match model {
-        Some(params) => format!("model\0{:?}\0{}", params.classes, params.query_json),
+        Some(params) => format!(
+            "model\0{:?}\0{}",
+            params.classes,
+            serde_json::json!(*params.query)
+        ),
         None => format!("sparql\0{query}"),
     }
 }
@@ -477,8 +481,8 @@ pub(super) static SUB_RUN_SLOTS: LazyLock<Arc<Semaphore>> =
 /// interactive pool — and return their outputs in the order they finish.
 ///
 /// A re-check reads the SPARQL store synchronously: a raw SPARQL
-/// subscription through `query_arbitrary`, a model subscription in parts
-/// of `execute_model_query`. Each re-check runs on a blocking-pool thread
+/// subscription through `query_terms`, a model subscription in parts
+/// of its model query. Each re-check runs on a blocking-pool thread
 /// that drives its future with `Handle::block_on`, so the store work never
 /// holds an async worker, nor the task that runs the perspective's
 /// background loops (`start_background_tasks` joins them on one task).
@@ -677,7 +681,7 @@ mod tests {
     #[tokio::test]
     async fn model_subscription_sends_keyed_changes_with_revisions() {
         let (mut p, _, _) = setup_perspective_no_llm(&[("Todo", TODO_SDNA)]).await;
-        let query = "{}".to_string();
+        let query = crate::perspectives::model_query::ModelQueryInput::default();
         let (id, _, initial) = p
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
@@ -794,7 +798,7 @@ mod tests {
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 "Todo".into(),
-                "{}".into(),
+                Default::default(),
                 "client-minted-model".into(),
                 "c".into(),
                 None,
@@ -844,7 +848,7 @@ mod tests {
                 .model_subscribe_and_query(
                     &crate::perspectives::sparql_store::EvalStop::none(),
                     "Todo".into(),
-                    "{}".into(),
+                    Default::default(),
                     "taken".into(),
                     connection.into(),
                     None,

@@ -6,8 +6,9 @@
 use super::*;
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::model_query::shape::load_shape_from_store;
+use crate::perspectives::model_query::test_helpers::read_union_fixture;
 use crate::perspectives::model_query::types::ModelQueryInput;
-use crate::perspectives::model_query::{execute_union_query_with_views, ModelQueryResult};
+use crate::perspectives::model_query::ModelQueryResult;
 use crate::perspectives::shacl_parser::{
     parse_shacl_to_links, ABSTRACT_PREDICATE, ALIAS_PREDICATE,
 };
@@ -50,7 +51,7 @@ fn concrete_shacl(class: &str, property: &str) -> String {
     )
 }
 
-fn all_classes() -> SparqlStore {
+pub(crate) fn all_classes() -> SparqlStore {
     let concrete = [
         // Has `text`, through its own predicate.
         (
@@ -108,7 +109,7 @@ fn link_expression(link: Link) -> LinkExpression {
 }
 
 /// Raw links, past the SHACL writer's checks.
-fn add(store: &SparqlStore, links: &[(&str, &str, &str)]) {
+pub(crate) fn add(store: &SparqlStore, links: &[(&str, &str, &str)]) {
     for (source, predicate, target) in links.iter() {
         let link = Link {
             source: source.to_string(),
@@ -130,7 +131,7 @@ fn install_class(store: &SparqlStore, name: &str, shacl: &str) {
 
 /// Shapes read straight from the store, as the perspective's cache-backed
 /// resolver reads them on a miss.
-struct StoreResolver<'a>(&'a SparqlStore);
+pub(crate) struct StoreResolver<'a>(pub(crate) &'a SparqlStore);
 
 impl ShapeResolver for StoreResolver<'_> {
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, Error> {
@@ -138,7 +139,7 @@ impl ShapeResolver for StoreResolver<'_> {
     }
 }
 
-fn resolved(store: &SparqlStore, abstract_class: &str) -> Resolution {
+pub(crate) fn resolved(store: &SparqlStore, abstract_class: &str) -> Resolution {
     let index = AbstractIndex::load(store).unwrap();
     let shape = load_shape_from_store(store, abstract_class).unwrap();
     resolve(store, &StoreResolver(store), &index, abstract_class, &shape).unwrap()
@@ -478,10 +479,13 @@ fn ids_and_texts(result: &ModelQueryResult) -> Vec<(String, String, String)> {
     rows
 }
 
-async fn run(store: &SparqlStore, resolution: &Resolution, query: &str) -> ModelQueryResult {
+pub(crate) async fn run(
+    store: &SparqlStore,
+    resolution: &Resolution,
+    query: &str,
+) -> ModelQueryResult {
     let query: ModelQueryInput = serde_json::from_str(query).unwrap();
-    execute_union_query_with_views(
-        &crate::perspectives::sparql_store::EvalStop::none(),
+    read_union_fixture(
         store,
         &resolution.classes,
         &query,

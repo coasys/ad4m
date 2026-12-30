@@ -11,12 +11,11 @@ use super::link_status_tests::{
     ls_link, ls_local_type, ls_seed, unset, LS_REMARK_SHAPE_JSON, LS_SHAPE_JSON,
 };
 use super::shape::parse_shape_from_json;
-use super::test_helpers::StaticShapeResolver;
+use super::test_helpers::{read_fixture, StaticShapeResolver};
 use super::types::{IncludeValue, ModelQueryInput, ProjectionInput};
 use crate::perspectives::sparql_store::SparqlStore;
 use crate::types::LinkStatus;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 
 /// Remark `ls://r/1`, typed by a Shared and a Local link, with a Shared
 /// `body` and a Local `aside`. Not yet related to the card.
@@ -70,7 +69,7 @@ fn ids(v: &Value) -> Vec<String> {
 
 /// A typed `@HasMany(() => Remark, { through })` ships the conformance getter
 /// the SDK generates (`buildConformanceFilter` in `core/src/model/decorators.ts`),
-/// and a relation with a getter is filled by `evaluate_getters`, not by the
+/// and a relation with a getter is filled by its getter subquery, not by the
 /// status-filtered hydration read. Here the card's only `comment` link is
 /// Local, so a Shared-only read must not list the remark, nor hydrate it
 /// through `include`. Both instance-query plans.
@@ -127,11 +126,14 @@ async fn link_status_applies_to_getter_backed_relations() {
                     limit,
                     link_status: link_status.clone(),
                     include: include.then(|| {
-                        HashMap::from([("comments".to_string(), IncludeValue::Bool(true))])
+                        std::collections::BTreeMap::from([(
+                            "comments".to_string(),
+                            IncludeValue::Bool(true),
+                        )])
                     }),
                     ..Default::default()
                 };
-                let result = super::query::execute_model_query(
+                let result = read_fixture(
                     &store.as_sole_private_owner(),
                     shape.as_ref(),
                     &query,
@@ -235,7 +237,7 @@ async fn link_status_applies_to_a_reverse_include() {
     let marked_by = |link_status: Option<LinkStatus>| {
         let query = ModelQueryInput {
             link_status,
-            include: Some(HashMap::from([(
+            include: Some(std::collections::BTreeMap::from([(
                 "markedBy".to_string(),
                 IncludeValue::Bool(true),
             )])),
@@ -245,7 +247,7 @@ async fn link_status_applies_to_a_reverse_include() {
         let shape = shape.clone();
         let resolver = &resolver;
         async move {
-            let inst = super::query::execute_model_query(
+            let inst = read_fixture(
                 &store.as_sole_private_owner(),
                 shape.as_ref(),
                 &query,
@@ -302,7 +304,7 @@ async fn link_status_applies_to_a_projection_target() {
     let remark = |link_status: Option<LinkStatus>| {
         let query = ModelQueryInput {
             link_status,
-            projections: Some(HashMap::from([(
+            projections: Some(std::collections::BTreeMap::from([(
                 "$remark".to_string(),
                 ProjectionInput {
                     from: "comments".to_string(),
@@ -320,7 +322,7 @@ async fn link_status_applies_to_a_projection_target() {
         let shape = shape.clone();
         let resolver = &resolver;
         async move {
-            let inst = super::query::execute_model_query(
+            let inst = read_fixture(
                 &store.as_sole_private_owner(),
                 shape.as_ref(),
                 &query,

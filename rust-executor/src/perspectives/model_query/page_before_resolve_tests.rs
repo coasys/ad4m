@@ -7,8 +7,7 @@
 //! stores; run them with
 //! `cargo test --release -p ad4m-executor --lib page_before_resolve -- --ignored --nocapture --test-threads=1`.
 
-use super::query::execute_model_query;
-use super::test_helpers::{execute_model_query_from_json, StaticShapeResolver};
+use super::test_helpers::{read_fixture, read_from_json, StaticShapeResolver};
 use super::types::ModelQueryInput;
 use crate::languages::language_runtime::LanguageOperation;
 use crate::languages::language_runtime_handle::LanguageRuntimeHandle;
@@ -210,9 +209,7 @@ pub(super) async fn run(
     // The tests assert the total, which a query gets only when it asks for one.
     query.count = Some(true);
     let started = Instant::now();
-    let result = execute_model_query_from_json(store, "Item", &query, shape)
-        .await
-        .unwrap();
+    let result = read_from_json(store, "Item", &query, shape).await.unwrap();
     let total = result.total_count.expect("the query asked for its total");
     (result.instances, total, started.elapsed())
 }
@@ -300,7 +297,7 @@ async fn a_reverse_property_keeps_its_source_id() {
         json!({ "where": { "kind": "post", "timestamp": { "gt": 0 } }, "limit": 10 }),
     )
     .unwrap();
-    let rows = execute_model_query(&store, &shape, &query, &resolver)
+    let rows = read_fixture(&store, &shape, &query, &resolver)
         .await
         .unwrap()
         .instances;
@@ -334,7 +331,7 @@ async fn a_post_hydration_where_on_a_file_reads_the_decoded_file() {
             ] },
             "limit": 4,
             "offset": 2,
-            "order": { "timestamp": "DESC" },
+            "order": [["timestamp", "DESC"]],
         }),
     )
     .await;
@@ -597,7 +594,7 @@ async fn bench_c_pushed_where() {
 async fn bench_d_post_hydration_order() {
     let files = FileLanguage::serve(Duration::from_millis(50)).await;
     let n = 420;
-    let order = json!({ "rank": "ASC", "title": "DESC" });
+    let order = json!([["rank", "ASC"], ["title", "DESC"]]);
     let store = seed(n, None);
     bench(
         "D scalar n=420",

@@ -330,19 +330,19 @@ export default function perspectiveTests(testContext: TestContext) {
                         // The shape of get_mention_waker_config's queries: names in
                         // TextContent text, and Mentioning's `mentions` (here `test://mentions`).
                         className: TextContent.builtinUri,
-                        query: JSON.stringify({
+                        query: {
                             where: { OR: [{ text: { contains: 'Mia', author: { not: me } } }] },
                             properties: ['text'],
                             links: ['text'],
-                        }),
+                        },
                         terms: ['Mia', me],
                         did: me,
                         mentionClass: Mentioning.builtinUri,
-                        mentionQuery: JSON.stringify({
+                        mentionQuery: {
                             where: { mentions: { eq: me, author: { not: me } } },
                             properties: ['mentions'],
                             links: ['mentions'],
-                        }),
+                        },
                     })
                     await p.add(new Link({ source: 'test://channel', predicate: 'ad4m://has_child', target: 'test://msg1' }))
                     await p.add(new Link({ source: 'test://msg1', predicate: 'test://note_text', target: Literal.from('@Miai have news').toUrl() }))

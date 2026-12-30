@@ -309,6 +309,12 @@ fn has_unresolved_token(value: &Value) -> bool {
     }
 }
 
+/// The typed query that a translated guard query spells.
+pub(crate) fn typed_query(input: &Value) -> Result<ModelQueryInput> {
+    ModelQueryInput::deserialize(input)
+        .map_err(|e| anyhow!("translated query is not a valid ModelQueryInput: {e}"))
+}
+
 /// Translate a flow-side `ModelQuery` into the JSON input `model_query`
 /// accepts. `didProperty` becomes `where.<prop> = acting_did`; `or`
 /// alternatives become an `OR` list of sub-clauses; `linkedTo` becomes
@@ -332,8 +338,7 @@ pub(crate) fn requires_query_input(
         out.insert("parent".into(), linked_to_parent(linked, record)?);
     }
     let out = Value::Object(out);
-    serde_json::from_value::<ModelQueryInput>(out.clone())
-        .map_err(|e| anyhow!("translated query is not a valid ModelQueryInput: {e}"))?;
+    typed_query(&out)?;
     // Substitution is total over the JSON tree, so a surviving token means a
     // shape it could not walk. Refuse rather than run: a role query still
     // carrying `$did` is byte-identical for every candidate, and under a
@@ -352,7 +357,7 @@ pub(crate) fn requires_query_input(
 /// `author` is a per-link condition here: a role rule's `author` names who
 /// may grant the role, so every link the rule filters on at that level must be
 /// one that author wrote. It is emitted **nested** under every field the level
-/// emits, the DID property included (see `model_query::link_author`):
+/// emits, the DID property included (see `model_query::lower::filter_of`):
 /// `{ didProperty: agent, where: { forTask: T, author: A } }` becomes
 /// `{ forTask: { eq: T, author: A }, agent: { eq: did, author: A } }`, and an
 /// operator object takes it as one more key (`{ not: v, author: A }`). Nesting
@@ -857,7 +862,7 @@ impl RoleGrantLinks {
 /// reads them off each match (#1103). There is no second link read to stub.
 #[async_trait]
 pub trait RequiresQueryable: Send + Sync {
-    async fn model_query(&self, class_name: &str, query_json: &str) -> Result<String>;
+    async fn model_query(&self, class_name: &str, query: &ModelQueryInput) -> Result<String>;
 
     /// Every predicate `class_name`'s shape declares: the links `model_query`
     /// reads as an instance of it. A role query under `author: "$did"` asks
@@ -934,8 +939,8 @@ pub(crate) fn target_names_did(target: &str, did: &str, did_literal: &str) -> bo
 
 #[async_trait]
 impl RequiresQueryable for PerspectiveInstance {
-    async fn model_query(&self, class_name: &str, query_json: &str) -> Result<String> {
-        PerspectiveInstance::model_query(self, class_name, query_json).await
+    async fn model_query(&self, class_name: &str, query: &ModelQueryInput) -> Result<String> {
+        PerspectiveInstance::model_query(self, class_name, query).await
     }
 
     /// The shape's predicates that `model_query`'s `links` can be asked for:
@@ -1024,11 +1029,9 @@ pub(crate) enum RequiresResult {
 pub(crate) async fn run_query<Q: RequiresQueryable + ?Sized>(
     perspective: &Q,
     class_name: &str,
-    input: &Value,
+    query: &ModelQueryInput,
 ) -> Result<Vec<EvidenceItem>> {
-    let raw = perspective
-        .model_query(class_name, &input.to_string())
-        .await?;
+    let raw = perspective.model_query(class_name, query).await?;
     let result: Value = serde_json::from_str(&raw)?;
     let matched = result
         .get("instances")
@@ -1059,7 +1062,9 @@ pub(crate) async fn evaluate_requires<Q: RequiresQueryable + ?Sized>(
     let mut class_names: Vec<String> = Vec::new();
     let mut evidence: Vec<EvidenceItem> = Vec::new();
     for query in requires {
-        let input = match requires_query_input(query, record, acting_did) {
+        let input = match requires_query_input(query, record, acting_did)
+            .and_then(|input| typed_query(&input))
+        {
             Ok(v) => v,
             Err(e) => return RequiresResult::Untranslatable(e),
         };
@@ -2459,11 +2464,11 @@ mod tests {
 
     #[async_trait]
     impl RequiresQueryable for StubPerspective {
-        async fn model_query(&self, class_name: &str, query_json: &str) -> Result<String> {
+        async fn model_query(&self, class_name: &str, query: &ModelQueryInput) -> Result<String> {
             self.calls
                 .lock()
                 .unwrap()
-                .push((class_name.to_string(), query_json.to_string()));
+                .push((class_name.to_string(), serde_json::to_string(query)?));
             match self.responses.get(class_name) {
                 Some(Ok(objects)) => Ok(json!({
                     "instances": objects,

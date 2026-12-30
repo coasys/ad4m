@@ -12,7 +12,7 @@
 //! holds on any machine. That read hydrates every instance; the id read
 //! hydrates 40 of 3,000 and, when it scanned, cost about as much.
 
-use super::test_helpers::execute_model_query_from_json;
+use super::test_helpers::read_from_json;
 use super::types::ModelQueryInput;
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::SparqlStore;
@@ -60,9 +60,7 @@ async fn fastest(store: &SparqlStore, query: Value, expect: &[u32]) -> Duration 
     let mut best = Duration::MAX;
     for _ in 0..5 {
         let started = Instant::now();
-        let got = execute_model_query_from_json(store, "Note", &input, SHAPE)
-            .await
-            .unwrap();
+        let got = read_from_json(store, "Note", &input, SHAPE).await.unwrap();
         best = best.min(started.elapsed());
         let mut answered: Vec<(String, String)> = got
             .instances

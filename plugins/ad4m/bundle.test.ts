@@ -77,11 +77,11 @@ describe("shipped bundle", () => {
         channel: "",
         // What get_mention_waker_config returns.
         className: "ad4m://TextContent",
-        query: "{}",
+        query: {},
         terms: ["Data", "did:key:zAgent"],
         did: "did:key:zAgent",
         mentionClass: "ad4m://Mentioning",
-        mentionQuery: "{}",
+        mentionQuery: {},
       }),
     ).rejects.toThrow(/main key not found/);
 
@@ -116,11 +116,11 @@ describe("shipped bundle", () => {
         channel: "",
         // What get_mention_waker_config returns.
         className: "ad4m://TextContent",
-        query: "{}",
+        query: {},
         terms: ["Data", "did:key:zAgent"],
         did: "did:key:zAgent",
         mentionClass: "ad4m://Mentioning",
-        mentionQuery: "{}",
+        mentionQuery: {},
       }),
     ).rejects.toThrow(/timed out after 50ms/);
 
@@ -131,7 +131,7 @@ describe("shipped bundle", () => {
 
   it("ships a manager that opens a class's model query through perspective.subscribe", async () => {
     // Mention and children subscriptions are model queries over a class
-    // (#1446). A client that dropped the class sent the JSON as SPARQL, which
+    // (#1446). A client that dropped the class sent the query as SPARQL, which
     // the executor rejects.
     const { WakerSubscriptionManager } = bundle;
     const client = liveClient(() =>
@@ -148,19 +148,19 @@ describe("shipped bundle", () => {
       onWake: () => {},
       onPersist: () => {},
     });
-    const queryJson = '{"where":{"id":"test://call"}}';
+    const query = { where: { id: "test://call" } };
     await manager.subscribe({
       id: "bundle-class",
       type: "channel-messages",
       perspective: "perspective-uuid",
       channel: "test://call",
-      query: queryJson,
+      query,
       className: "ad4m://Container",
     });
 
     expect(client.subscribe).toHaveBeenCalledWith(
       "perspective-uuid",
-      { className: "ad4m://Container", queryJson },
+      { className: "ad4m://Container", query },
       { signal: expect.any(AbortSignal) },
     );
     expect(manager.has("bundle-class")).toBe(true);

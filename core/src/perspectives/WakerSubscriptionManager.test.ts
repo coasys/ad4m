@@ -175,11 +175,11 @@ describe('WakerSubscriptionManager', () => {
     // What `get_mention_waker_config` returns: a model query over TextContent with its terms and
     // DID, and a model query over Mentioning.
     className: 'ad4m://TextContent',
-    query: JSON.stringify({ where: { OR: [{ text: { contains: 'Data', author: { not: ME } } }] }, links: ['text'] }),
+    query: { where: { OR: [{ text: { contains: 'Data', author: { not: ME } } }] }, links: ['text'] },
     terms: ['Data', ME],
     did: ME,
     mentionClass: 'ad4m://Mentioning',
-    mentionQuery: JSON.stringify({ where: { mentions: { eq: ME, author: { not: ME } } }, links: ['mentions'] }),
+    mentionQuery: { where: { mentions: { eq: ME, author: { not: ME } } }, links: ['mentions'] },
   };
 
   /**
@@ -832,8 +832,7 @@ describe('WakerSubscriptionManager', () => {
     const warnings: string[] = [];
     const client = {
       querySparql: () => Promise.reject(new Error('the waker resolves containment through Container')),
-      modelQuery: (_uuid: string, className: string, queryJson: string) => {
-        const query = JSON.parse(queryJson);
+      modelQuery: (_uuid: string, className: string, query: any) => {
         queries.push([className, query]);
         const rows = answer(query.parent);
         return Promise.resolve(
@@ -1064,7 +1063,7 @@ describe('WakerSubscriptionManager', () => {
       previousSeen?: Record<string, string[]>;
       /** Whether the restored subscription was saved after its text query read its history. */
       textHistoryRead?: boolean;
-      modelQuery?: (uuid: string, className: string, queryJson: string) => Promise<any>;
+      modelQuery?: (uuid: string, className: string, query: any) => Promise<any>;
     },
   ) {
     const delivers: Record<string, (result: any) => Promise<void>> = {};
@@ -1192,9 +1191,9 @@ describe('WakerSubscriptionManager', () => {
       () => (h.wakes.length === 1 ? new Promise((r) => { landA = r; }) : true),
       {
         // A's lookups answer at once; B's waits until the test lets it go.
-        modelQuery: (_uuid: string, _className: string, queryJson: string) => {
+        modelQuery: (_uuid: string, _className: string, query: any) => {
           const empty = { instances: [], totalCount: 0 };
-          if (!JSON.parse(queryJson).parent?.ids?.includes('test://b')) return Promise.resolve(empty);
+          if (!query.parent?.ids?.includes('test://b')) return Promise.resolve(empty);
           bLookupStarted = true;
           return new Promise((r) => { resolveB = () => r(empty); });
         },
@@ -1340,9 +1339,9 @@ describe('WakerSubscriptionManager', () => {
     });
 
     it('wakes for a part whose text is a word inside a holder already woken for', async () => {
-      const containers = (_uuid: string, _class: string, queryJson: string) =>
+      const containers = (_uuid: string, _class: string, query: any) =>
         Promise.resolve({
-          instances: tree({ 'test://part': ['test://holder'] })(JSON.parse(queryJson).parent).map((id: string) => ({ id })),
+          instances: tree({ 'test://part': ['test://holder'] })(query.parent).map((id: string) => ({ id })),
         });
       const h = await mentionHarness(10, undefined, { modelQuery: containers });
       const holder = {
@@ -1362,8 +1361,8 @@ describe('WakerSubscriptionManager', () => {
     });
 
     it('does not wake again for a part that arrives after its holder was woken for', async () => {
-      const containers = (_uuid: string, _class: string, queryJson: string) =>
-        Promise.resolve({ instances: composition(JSON.parse(queryJson).parent).map((id) => ({ id })) });
+      const containers = (_uuid: string, _class: string, query: any) =>
+        Promise.resolve({ instances: composition(query.parent).map((id) => ({ id })) });
       const h = await mentionHarness(10, undefined, { modelQuery: containers });
       await h.deliver(result(row('test://message', said)));
       await waitUntil(() => h.wakes.length > 0, 1000);
@@ -1377,8 +1376,8 @@ describe('WakerSubscriptionManager', () => {
     });
 
     it('records a wake made only of parts as delivered, without calling onWake', async () => {
-      const containers = (_uuid: string, _class: string, queryJson: string) =>
-        Promise.resolve({ instances: composition(JSON.parse(queryJson).parent).map((id) => ({ id })) });
+      const containers = (_uuid: string, _class: string, query: any) =>
+        Promise.resolve({ instances: composition(query.parent).map((id) => ({ id })) });
       const h = await mentionHarness(10, undefined, { modelQuery: containers });
       await h.deliver(result(row('test://message', said)));
       await waitUntil(() => h.wakes.length > 0, 1000);
@@ -1391,8 +1390,8 @@ describe('WakerSubscriptionManager', () => {
     // The holder was woken for with its first words; the words added to it since are news, though
     // the holder's text holds them now.
     it('wakes for a part whose words were added to its holder after the holder was woken for', async () => {
-      const containers = (_uuid: string, _class: string, queryJson: string) =>
-        Promise.resolve({ instances: composition(JSON.parse(queryJson).parent).map((id) => ({ id })) });
+      const containers = (_uuid: string, _class: string, query: any) =>
+        Promise.resolve({ instances: composition(query.parent).map((id) => ({ id })) });
       const h = await mentionHarness(10, undefined, { modelQuery: containers });
       await h.deliver(result(row('test://message', said)));
       await waitUntil(() => h.wakes.length > 0, 1000);
@@ -1406,8 +1405,8 @@ describe('WakerSubscriptionManager', () => {
     // The holder's words change while its wake is in flight: the agent was told the words the wake
     // carried, so a part with the words added meanwhile is news.
     it('wakes for a part whose words reached its holder while the holder\'s wake was in flight', async () => {
-      const containers = (_uuid: string, _class: string, queryJson: string) =>
-        Promise.resolve({ instances: composition(JSON.parse(queryJson).parent).map((id) => ({ id })) });
+      const containers = (_uuid: string, _class: string, query: any) =>
+        Promise.resolve({ instances: composition(query.parent).map((id) => ({ id })) });
       let release!: () => void;
       const held = new Promise<void>((r) => { release = r; });
       let first = true;
@@ -1430,8 +1429,8 @@ describe('WakerSubscriptionManager', () => {
 
     // A row whose text reads empty forgets the holder's words: they no longer cover a part.
     it('wakes for a part when its holder\'s text was emptied before the wake', async () => {
-      const containers = (_uuid: string, _class: string, queryJson: string) =>
-        Promise.resolve({ instances: composition(JSON.parse(queryJson).parent).map((id) => ({ id })) });
+      const containers = (_uuid: string, _class: string, query: any) =>
+        Promise.resolve({ instances: composition(query.parent).map((id) => ({ id })) });
       const h = await mentionHarness(100, undefined, { modelQuery: containers });
       await h.deliver(result(row('test://message', said)));
       await h.deliver(result({ id: 'test://message', text: '' }, row('test://message/text', said)));
@@ -1455,8 +1454,8 @@ describe('WakerSubscriptionManager', () => {
     // The order a wake covers is the holder's first or both together: a part delivered first woke
     // the agent already, and its holder wakes it again.
     it('wakes for the part and then its holder when the part arrives first', async () => {
-      const containers = (_uuid: string, _class: string, queryJson: string) =>
-        Promise.resolve({ instances: composition(JSON.parse(queryJson).parent).map((id) => ({ id })) });
+      const containers = (_uuid: string, _class: string, query: any) =>
+        Promise.resolve({ instances: composition(query.parent).map((id) => ({ id })) });
       const h = await mentionHarness(10, undefined, { modelQuery: containers });
       await h.deliver(result(row('test://message/text', said)));
       await waitUntil(() => h.wakes.length > 0, 1000);
@@ -1607,7 +1606,7 @@ describe('WakerSubscriptionManager', () => {
       type: 'channel-messages',
       perspective: 'fake-uuid',
       channel: 'test://call',
-      query: '{}',
+      query: {},
       className: 'ad4m://Container',
     });
     const rows = { instances: [{ id: 'test://call', children: ['test://block'] }], totalCount: 1 };

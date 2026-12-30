@@ -1,5 +1,5 @@
-//! The store answers the id query of a model query from the scope index, and gives what plain
-//! SPARQL gives.
+//! The store answers the page sub-select of a model query from the scope index, and gives what
+//! plain SPARQL gives.
 //!
 //! Each world is written twice: into a store whose `Message` class is indexed and ready, and into
 //! a store that has no index for it. Every query runs on both, and the two results (instances and
@@ -15,9 +15,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::containment::{ContainmentEdge, ContainmentEdges, Holder, HAS_CHILD};
-use super::query::execute_model_query;
+use super::read::read_model;
 use super::shape::parse_shape_from_json;
-use super::test_helpers::StaticShapeResolver;
+use super::test_helpers::{read_fixture, StaticShapeResolver};
 use super::types::{ModelQueryInput, ModelQueryResult, ModelShape};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::scope_index::test_support::{
@@ -26,7 +26,7 @@ use crate::perspectives::scope_index::test_support::{
 use crate::perspectives::scope_index::Readiness;
 use crate::perspectives::sparql_store::candidates::{CANCEL_SCAN, MAX_SCAN};
 use crate::perspectives::sparql_store::ordered::{
-    Hook, AFTER_READS, BEFORE_READS, INDEX_OFF, INDEX_READS, PAGES,
+    Hook, AFTER_READS, BEFORE_READS, INDEX_READS, PAGES,
 };
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::LinkExpression;
@@ -50,6 +50,7 @@ fn index_reads() -> usize {
 /// The rows of `sparql` on `store` and whether the index gave a page of them. With `index_off`
 /// the store answers on the plain path.
 pub(super) fn raw(store: &SparqlStore, sparql: &str, index_off: bool) -> (String, bool) {
+    use crate::perspectives::sparql_store::ordered::INDEX_OFF;
     INDEX_OFF.store(index_off, Ordering::SeqCst);
     let before = pages_served();
     let rows = store.query(&EvalStop::none(), sparql);
@@ -58,11 +59,11 @@ pub(super) fn raw(store: &SparqlStore, sparql: &str, index_off: bool) -> (String
     (rows, pages_served() > before)
 }
 
-/// The `source` of each row.
+/// The instance (`?s`) of each row of a page sub-select.
 pub(super) fn sources(rows: &str) -> Vec<String> {
     let rows: Vec<Value> = serde_json::from_str(rows).unwrap();
     rows.iter()
-        .map(|row| row["source"].as_str().unwrap_or_default().to_string())
+        .map(|row| row["s"].as_str().unwrap_or_default().to_string())
         .collect()
 }
 
@@ -87,7 +88,7 @@ fn channel_shape() -> ModelShape {
 pub(super) struct World {
     pub(super) indexed: SparqlStore,
     pub(super) plain: SparqlStore,
-    resolver: StaticShapeResolver,
+    pub(super) resolver: StaticShapeResolver,
     pub(super) shape: Arc<ModelShape>,
     pub(super) channels: Vec<String>,
     /// `has_child`, and the channel's messages for an instance of `Channel`.
@@ -103,8 +104,13 @@ impl World {
     }
 
     pub(super) fn with_stores(indexed: SparqlStore, plain: SparqlStore) -> Self {
+        World::of(indexed, plain, message_shape())
+    }
+
+    /// [`World::with_stores`] with `message` as the shape of the class of the members.
+    fn of(indexed: SparqlStore, plain: SparqlStore, message: ModelShape) -> Self {
         let resolver = StaticShapeResolver::new();
-        let shape = Arc::new(message_shape());
+        let shape = Arc::new(message);
         resolver.register_arc("Message", shape.clone());
         let channel = Arc::new(channel_shape());
         resolver.register_arc("Channel", channel.clone());
@@ -153,9 +159,20 @@ impl World {
     /// `has_child` links, some forged; and removals. Half the links come before the index is
     /// built, half after.
     pub(super) fn random(seed: u64, members: usize, path: Option<&str>) -> Self {
-        let world = World::with_stores(
+        World::random_of(seed, members, message_shape(), path)
+    }
+
+    /// [`World::random`] with `message` as the shape of the class of the members.
+    pub(super) fn random_of(
+        seed: u64,
+        members: usize,
+        message: ModelShape,
+        path: Option<&str>,
+    ) -> Self {
+        let world = World::of(
             SparqlStore::new(path).unwrap(),
             SparqlStore::new(None).unwrap(),
+            message,
         );
         let mut rng = StdRng::seed_from_u64(seed);
         let signers = [TestSigner::generate(), TestSigner::generate()];
@@ -233,21 +250,47 @@ impl World {
         store: &SparqlStore,
         query: &ModelQueryInput,
     ) -> ModelQueryResult {
-        execute_model_query(store, &self.shape, query, &self.resolver)
-            .await
-            .unwrap_or_else(|e| panic!("{query:?} failed: {e}"))
+        self.run_within(store, query, &[]).await
     }
 
-    /// The id query that `query` runs on `store`: the last query with the time probe.
+    /// [`World::run`] with `edges` as the containment of the read (none: `has_child` alone).
+    pub(super) async fn run_within(
+        &self,
+        store: &SparqlStore,
+        query: &ModelQueryInput,
+        edges: &[ContainmentEdge],
+    ) -> ModelQueryResult {
+        read_model(
+            &EvalStop::none(),
+            store,
+            std::slice::from_ref(&self.shape),
+            query,
+            &self.resolver,
+            None,
+            edges,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{query:?} failed: {e}"))
+    }
+
+    /// The page sub-select that `query` runs on `store`, as a query of its own: the shape the
+    /// scope index answers.
     pub(super) async fn id_sparql(&self, store: &SparqlStore, query: &ModelQueryInput) -> String {
         let before = store.queries_run().len();
         self.run(store, query).await;
-        store.queries_run()[before..]
+        let compiled = store.queries_run()[before..]
             .iter()
             .rev()
-            .find(|q| q.contains("MIN(?_first_ts_v)"))
-            .expect("the model query ran its id query")
-            .clone()
+            .find(|q| q.contains("(MIN(?t) AS ?c)"))
+            .expect("the model query ran its page query")
+            .clone();
+        let prefixes = &compiled[..compiled.find("SELECT").unwrap()];
+        let start = compiled.find("{ SELECT ?s ").expect("a page sub-select") + 2;
+        let end = start
+            + compiled[start..]
+                .find(" }\nLATERAL {")
+                .expect("the page sub-select ends before the field read");
+        format!("{prefixes}{}", &compiled[start..end])
     }
 
     /// Run `query` on both stores, check they agree, and return whether the index gave the
@@ -264,16 +307,29 @@ impl World {
         query: &ModelQueryInput,
         what: &str,
     ) -> bool {
-        self.compare_reading(viewer, false, query, what).await
+        self.compare_within(viewer, query, &[], what).await
     }
 
-    /// [`Self::compare_as`], and with `unadmitted` the read includes the links that are not
+    /// [`Self::compare_as`] with `edges` as the containment of the read.
+    pub(super) async fn compare_within(
+        &self,
+        viewer: Option<&str>,
+        query: &ModelQueryInput,
+        edges: &[ContainmentEdge],
+        what: &str,
+    ) -> bool {
+        self.compare_reading(viewer, false, query, edges, what)
+            .await
+    }
+
+    /// [`Self::compare_within`], and with `unadmitted` the read includes the links that are not
     /// admitted, as `includeUnverified` makes it ([`SparqlStore::with_unadmitted`]).
     pub(super) async fn compare_reading(
         &self,
         viewer: Option<&str>,
         unadmitted: bool,
         query: &ModelQueryInput,
+        edges: &[ContainmentEdge],
         what: &str,
     ) -> bool {
         let view = |store: &SparqlStore| {
@@ -288,9 +344,9 @@ impl World {
             }
         };
         let before = pages_served();
-        let fast = self.run(&view(&self.indexed), query).await;
+        let fast = self.run_within(&view(&self.indexed), query, edges).await;
         let used_index = pages_served() > before;
-        let slow = self.run(&view(&self.plain), query).await;
+        let slow = self.run_within(&view(&self.plain), query, edges).await;
         assert_eq!(
             ids(&fast),
             ids(&slow),
@@ -320,8 +376,12 @@ pub(super) fn query(value: Value) -> ModelQueryInput {
     serde_json::from_value(value).unwrap()
 }
 
-/// A random query, and whether the index must give its page.
-pub(super) fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput, bool, Value) {
+/// A random query, whether the index must give its page, its JSON, and the containment edges it
+/// reads (none: `has_child` alone).
+pub(super) fn random_query(
+    rng: &mut StdRng,
+    world: &World,
+) -> (ModelQueryInput, bool, Value, ContainmentEdges) {
     let mut eligible = true;
     let mut q = json!({});
     match rng.gen_range(0..10) {
@@ -339,12 +399,16 @@ pub(super) fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput,
     }
     match rng.gen_range(0..20) {
         0..=5 => {}
-        6..=10 => q["order"] = json!({"timestamp": "DESC"}),
-        11..=14 => q["order"] = json!({"timestamp": "ASC"}),
-        15 => q["order"] = json!({"createdAt": "DESC"}),
-        16 => q["order"] = json!({"updatedAt": "ASC"}),
+        6..=10 => q["order"] = json!([["timestamp", "DESC"]]),
+        11..=14 => q["order"] = json!([["timestamp", "ASC"]]),
+        15 => q["order"] = json!([["createdAt", "DESC"]]),
+        // The time of an instance's latest link: the index orders by the earliest flag link.
+        16 => {
+            q["order"] = json!([["updatedAt", "ASC"]]);
+            eligible = false;
+        }
         17..=18 => {
-            q["order"] = json!({"body": "ASC"});
+            q["order"] = json!([["body", "ASC"]]);
             eligible = false;
         }
         _ => {
@@ -354,7 +418,6 @@ pub(super) fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput,
     }
     let ch = world.channels.choose(rng).unwrap().clone();
     let mut contained = false;
-    let mut filtered = false;
     match rng.gen_range(0..20) {
         0..=4 => {}
         5..=9 => q["parent"] = json!({"id": ch, "predicate": IN_CHANNEL}),
@@ -363,8 +426,12 @@ pub(super) fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput,
             q["parent"] = json!({ "id": ch });
             contained = true;
         }
-        // Any predicate from the parent: the class scope gives the window, the query filters it.
-        18 => q["parent"] = json!({"model": "Channel", "id": ch}),
+        // A parent scope by model alone follows the declared relations whose predicate ends in
+        // `/Channel`. No class of the world declares one, so the read has no page to give.
+        18 => {
+            q["parent"] = json!({"model": "Channel", "id": ch});
+            eligible = false;
+        }
         _ => {
             // A parent with no instance under it.
             q["parent"] = json!({"id": "si://ch/none", "predicate": IN_CHANNEL});
@@ -374,25 +441,19 @@ pub(super) fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput,
         // The shared store alone: the links the index lists, with no private node to place.
         0 => q["linkStatus"] = json!("shared"),
         // A pattern of the query filters the candidates.
-        1..=3 => {
-            q["where"] = json!({"body": "literal:string:3"});
-            filtered = true;
-        }
+        1..=3 => q["where"] = json!({"body": "literal:string:3"}),
         _ => {}
     }
     if rng.gen_bool(0.2) {
         q["count"] = json!(true);
     }
-    let mut input = query(q.clone());
+    let input = query(q.clone());
+    let mut edges = ContainmentEdges::default();
     if contained && rng.gen_bool(0.5) {
-        input.containment = Some(world.edges.clone());
+        edges = world.edges.clone();
         q["containment"] = json!("has_child + Channel");
-        // A walk with a filter pages after hydration: the store gets no page to answer.
-        if filtered {
-            eligible = false;
-        }
     }
-    (input, eligible, q)
+    (input, eligible, q, edges)
 }
 
 /// About 1,000 random queries over three random worlds: the index and the plain path give the
@@ -412,9 +473,9 @@ async fn the_index_equals_the_sparql_path_on_random_queries() {
         }
         let mut rng = StdRng::seed_from_u64(seed * 1000);
         for n in 0..334 {
-            let (input, eligible, q) = random_query(&mut rng, &world);
+            let (input, eligible, q, edges) = random_query(&mut rng, &world);
             let what = format!("world {seed}, query {n}: {q}");
-            let used_index = world.compare(&input, &what).await;
+            let used_index = world.compare_within(None, &input, &edges, &what).await;
             assert_eq!(used_index, eligible, "{what}: the index gave the page");
             fast += used_index as usize;
             total += 1;
@@ -447,7 +508,7 @@ async fn one_millisecond_orders_by_iri() {
                 for parent in [json!(null), json!({"id": ch, "predicate": IN_CHANNEL})] {
                     let q = json!({
                         "offset": offset, "limit": limit,
-                        "order": {"timestamp": order}, "parent": parent
+                        "order": [["timestamp", order]], "parent": parent
                     });
                     assert!(world.compare(&query(q.clone()), &q.to_string()).await);
                 }
@@ -509,25 +570,19 @@ async fn only_a_ready_index_of_this_flag_is_read() {
     assert!(world.compare(&q, "ready").await);
 
     // A shape with another required property.
-    let stricter = Arc::new(
-        parse_shape_from_json(
-            &format!(
-                r#"{{"className":"Message","properties":{{
-                    "type":{{"predicate":"{TYPE}","required":true,"flag":true,"initial":"{MESSAGE}"}},
-                    "body":{{"predicate":"si://body","required":true}}
-                }},"relations":{{}}}}"#
-            ),
-            "Message",
-        )
-        .unwrap(),
-    );
+    let stricter = parse_shape_from_json(
+        &format!(
+            r#"{{"className":"Message","properties":{{
+                "type":{{"predicate":"{TYPE}","required":true,"flag":true,"initial":"{MESSAGE}"}},
+                "body":{{"predicate":"si://body","required":true}}
+            }},"relations":{{}}}}"#
+        ),
+        "Message",
+    )
+    .unwrap();
     let strict = |store: SparqlStore| {
-        let (stricter, q, resolver) = (stricter.clone(), &q, &world.resolver);
-        async move {
-            execute_model_query(&store, &stricter, q, resolver)
-                .await
-                .unwrap()
-        }
+        let (stricter, q, resolver) = (&stricter, &q, &world.resolver);
+        async move { read_fixture(&store, stricter, q, resolver).await.unwrap() }
     };
     let before = pages_served();
     let none = strict(world.indexed.clone()).await;
@@ -589,9 +644,9 @@ pub(super) fn time_sparql(store: &SparqlStore, sparql: &str) -> std::time::Durat
 
 /// 100,000 messages under one channel, beside 100,000 instances of another class, in a RocksDB
 /// store. The same query runs on the plain path, then (after the first build of the index) from
-/// the index: the whole query, and the id query alone. `BENCH_QUERY` picks the query: `parent`
-/// (the newest 20 under the channel, the default), `class` (the newest 20 of the class) or
-/// `offset` (20 under the channel at offset 500).
+/// the index: the whole query, and the page sub-select alone. `BENCH_QUERY` picks the query:
+/// `parent` (the newest 20 under the channel, the default), `class` (the newest 20 of the class)
+/// or `offset` (20 under the channel at offset 500).
 ///
 /// `BENCH_QUERY=parent cargo test --release --lib ordered_index_tests::bench -- --ignored --nocapture --test-threads=1`
 #[tokio::test]
@@ -640,15 +695,15 @@ async fn bench_newest_20_of_100k_under_one_parent() {
     let (name, q) = match std::env::var("BENCH_QUERY").as_deref() {
         Ok("class") => (
             "newest 20 of the class",
-            json!({"limit": 20, "order": {"timestamp": "DESC"}}),
+            json!({"limit": 20, "order": [["timestamp", "DESC"]]}),
         ),
         Ok("offset") => (
             "20 under the channel at offset 500",
-            json!({"limit": 20, "offset": 500, "order": {"timestamp": "DESC"}, "parent": {"id": ch, "predicate": IN_CHANNEL}}),
+            json!({"limit": 20, "offset": 500, "order": [["timestamp", "DESC"]], "parent": {"id": ch, "predicate": IN_CHANNEL}}),
         ),
         _ => (
             "newest 20 under the channel",
-            json!({"limit": 20, "order": {"timestamp": "DESC"}, "parent": {"id": ch, "predicate": IN_CHANNEL}}),
+            json!({"limit": 20, "order": [["timestamp", "DESC"]], "parent": {"id": ch, "predicate": IN_CHANNEL}}),
         ),
     };
     let mut q = query(q);
@@ -675,7 +730,7 @@ async fn bench_newest_20_of_100k_under_one_parent() {
     assert_eq!(pages_served() - before, 9, "the index gave every id page");
     let ratio = |a: std::time::Duration, b: std::time::Duration| a.as_secs_f64() / b.as_secs_f64();
     eprintln!(
-        "{name} (medians of 7 after 2 warm-ups):\n  whole query: plain {slow:?}, index {fast:?} ({:.0}x)\n  id query:    plain {slow_ids:?}, index {fast_ids:?} ({:.0}x)",
+        "{name} (medians of 7 after 2 warm-ups):\n  whole query: plain {slow:?}, index {fast:?} ({:.0}x)\n  page query:  plain {slow_ids:?}, index {fast_ids:?} ({:.0}x)",
         ratio(slow, fast),
         ratio(slow_ids, fast_ids)
     );
@@ -692,15 +747,17 @@ pub(super) fn small_world(n: u64) -> World {
     world
 }
 
-/// The id query of the newest `limit` messages of [`small_world`] at `offset`.
+/// The page sub-select of the newest `limit` messages of [`small_world`] at `offset`.
 async fn newest_sparql(world: &World, offset: usize, limit: usize) -> String {
-    let q = query(json!({"offset": offset, "limit": limit, "order": {"timestamp": "DESC"}}));
+    let q = query(json!({"offset": offset, "limit": limit, "order": [["timestamp", "DESC"]]}));
     world.id_sparql(&world.indexed, &q).await
 }
 
-/// The id query with its `LIMIT` replaced by `limit`.
+/// The page sub-select with its `LIMIT` replaced by `limit`.
 fn with_limit(sparql: &str, limit: &str) -> String {
-    let at = sparql.rfind("LIMIT ").expect("the id query has a LIMIT");
+    let at = sparql
+        .rfind("LIMIT ")
+        .expect("the page sub-select has a LIMIT");
     let end = sparql[at + 6..]
         .find(|c: char| !c.is_ascii_digit())
         .map_or(sparql.len(), |n| at + 6 + n);
@@ -769,7 +826,7 @@ async fn a_read_that_includes_unadmitted_links_gets_the_index_page() {
     let world = small_world(3);
     let s = TestSigner::generate();
     world.add(&forged(&s, "si://m/forged", TYPE, MESSAGE, T0 + 10));
-    let q = query(json!({"limit": 2, "count": true, "order": {"timestamp": "DESC"}}));
+    let q = query(json!({"limit": 2, "count": true, "order": [["timestamp", "DESC"]]}));
     let page = |store: SparqlStore| {
         let (world, q) = (&world, &q);
         async move {
@@ -808,8 +865,8 @@ fn noncanonical_flag() -> LinkExpression {
     odd
 }
 
-/// The id query of [`small_world`] run with `before` and `after` set as the hooks of its first
-/// read of the index: the rows, whether the index gave them, and the reads of the index.
+/// The page sub-select of [`small_world`] run with `before` and `after` set as the hooks of its
+/// first read of the index: the rows, whether the index gave them, and the reads of the index.
 async fn changed_during_the_reads(
     before: Option<Hook>,
     after: Option<Hook>,
@@ -927,31 +984,33 @@ async fn a_clear_that_ends_during_the_reads_reads_again() {
     assert_eq!(rows, raw(&world.indexed, &sparql, true).0);
 }
 
-/// The hydration read of a page must not join `VALUES ?source` with `VALUES ?predicate`:
-/// Oxigraph then scans every triple of the store, so the read of 50 instances grew with the
-/// perspective (about 0.8 s at 800 000 links, 10 s at 8 million). The predicates are a `FILTER`
-/// after the pattern then, which the planner answers by one lookup per `?source`.
+/// The field read of a page must not join a `VALUES` block of instance ids with the `VALUES`
+/// block of predicates: Oxigraph then scans every triple of the store, so the read of 50
+/// instances grew with the perspective (about 0.8 s at 800 000 links, 10 s at 8 million). The
+/// compiled query binds each instance from its page sub-select through `LATERAL`, which the
+/// planner answers by one lookup per instance.
 #[tokio::test]
-async fn the_hydration_of_a_page_does_not_join_two_values_blocks() {
+async fn the_field_read_of_a_page_binds_the_instances_from_the_page() {
     let world = World::random(7, 60, None);
     let before = world.indexed.queries_run().len();
-    let q = query(json!({"limit": 10, "order": {"timestamp": "DESC"}}));
+    let q = query(json!({"limit": 10, "order": [["timestamp", "DESC"]]}));
     let used = world.compare(&q, "newest 10").await;
     assert!(used, "the index gave the page");
     let ran = world.indexed.queries_run()[before..].to_vec();
-    let hydrations: Vec<&String> = ran
-        .iter()
-        .filter(|s| s.contains("VALUES ?source") && s.contains("ad4m://ontology/author"))
-        .collect();
-    assert!(!hydrations.is_empty(), "the page was hydrated: {ran:?}");
-    for sparql in hydrations {
+    let reads: Vec<&String> = ran.iter().filter(|s| s.contains("VALUES ?p ")).collect();
+    assert!(
+        !reads.is_empty(),
+        "the fields of the page were read: {ran:?}"
+    );
+    for sparql in reads {
         assert!(
-            !sparql.contains("VALUES ?predicate"),
+            !sparql.contains("VALUES ?s "),
             "two VALUES blocks make the planner scan the store:\n{sparql}"
         );
+        let lateral = sparql.find("LATERAL {").expect("a LATERAL field read");
         assert!(
-            sparql.contains("FILTER(?predicate IN ("),
-            "the predicates filter the links of the bound sources:\n{sparql}"
+            lateral < sparql.find("VALUES ?p ").unwrap(),
+            "the predicates are read inside the LATERAL:\n{sparql}"
         );
     }
 }
@@ -1006,7 +1065,7 @@ async fn a_local_parent_edge_of_a_shared_member_is_in_the_readers_page() {
         world.indexed.view_for(&reader).add_link(&edge).unwrap();
         world.plain.view_for(&reader).add_link(&edge).unwrap();
         let q = query(
-            json!({"limit": 20, "count": true, "order": {"timestamp": "DESC"}, "parent": parent}),
+            json!({"limit": 20, "count": true, "order": [["timestamp", "DESC"]], "parent": parent}),
         );
         assert!(
             world
@@ -1037,5 +1096,89 @@ async fn a_local_parent_edge_of_a_shared_member_is_in_the_readers_page() {
         // Drop the edge again for the next parent form.
         world.indexed.view_for(&reader).remove_link(&edge).unwrap();
         world.plain.view_for(&reader).remove_link(&edge).unwrap();
+    }
+}
+
+/// `Message` with getters: an `ASK` on the body, a scalar `SELECT` and a collection `SELECT` over
+/// `si://reply` links.
+fn getter_message_shape() -> ModelShape {
+    parse_shape_from_json(
+        &format!(
+            r#"{{
+    "className": "Message",
+    "properties": {{
+        "type": {{"predicate":"{TYPE}","required":true,"flag":true,"initial":"{MESSAGE}"}},
+        "body": {{"predicate":"si://body","required":false}},
+        "hasBody": {{"predicate":"si://body","getter":"ASK WHERE {{ <Base> <si://body> ?b }}"}}
+    }},
+    "relations": {{
+        "replies": {{"predicate":"si://reply","kind":"hasMany",
+            "getter":"SELECT ?target WHERE {{ <Base> <si://reply> ?target }}"}},
+        "firstReply": {{"predicate":"si://reply","kind":"hasOne",
+            "getter":"SELECT ?r WHERE {{ <Base> <si://reply> ?r }} ORDER BY ?r LIMIT 1"}}
+    }}
+}}"#
+        ),
+        "Message",
+    )
+    .expect("the getter shape parses")
+}
+
+/// Getters inside a page query: on random worlds and windows, the index and the plain store
+/// return the same instances with the same getter values, and each value is the one the links
+/// say.
+#[tokio::test]
+async fn getter_values_are_exact_on_the_index_and_the_plain_path() {
+    for (seed, members) in [(11u64, 150usize), (12, 90)] {
+        let world = World::random_of(seed, members, getter_message_shape(), None);
+        let signer = TestSigner::generate();
+        let all = world.run(&world.indexed, &query(json!({}))).await.instances;
+        let mut rng = StdRng::seed_from_u64(seed * 77);
+        let mut replies: std::collections::HashMap<String, Vec<String>> = Default::default();
+        for (n, inst) in all.iter().enumerate() {
+            let id = inst["id"].as_str().unwrap().to_string();
+            for k in 0..rng.gen_range(0..4) {
+                let reply = format!("si://reply/{seed}-{n}-{k}");
+                world.add(&signed(&signer, &id, "si://reply", &reply, T0 + k as u64));
+                replies.entry(id.clone()).or_default().push(reply);
+            }
+        }
+        for n in 0..60 {
+            let mut q = json!({});
+            if rng.gen_bool(0.7) {
+                q["limit"] = json!(rng.gen_range(1..30));
+            }
+            if rng.gen_bool(0.3) {
+                q["offset"] = json!(rng.gen_range(0..40));
+            }
+            if rng.gen_bool(0.5) {
+                q["order"] = json!([["timestamp", "DESC"]]);
+            }
+            let what = format!("world {seed}, query {n}: {q}");
+            world.compare(&query(q.clone()), &what).await;
+            for inst in world.run(&world.indexed, &query(q)).await.instances {
+                let id = inst["id"].as_str().unwrap();
+                let mut expected = replies.get(id).cloned().unwrap_or_default();
+                expected.sort();
+                let mut got: Vec<String> = inst["replies"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{what}: {inst}"))
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect();
+                got.sort();
+                assert_eq!(got, expected, "{what}: replies of {id}");
+                assert_eq!(
+                    inst["firstReply"].as_str().map(str::to_string),
+                    expected.first().cloned(),
+                    "{what}: firstReply of {id}"
+                );
+                assert_eq!(
+                    inst["hasBody"],
+                    json!(inst["body"].is_string()),
+                    "{what}: hasBody of {id}"
+                );
+            }
+        }
     }
 }
