@@ -1655,8 +1655,7 @@ is the proof value of the device key named by `pass.key` over `req` in domain
 `coasys:membrane-request`. A service behind a reverse proxy takes `aud` from the `Host` header
 of the request, so the proxy passes `Host` on; the identity store takes it from its `MEMBRANE_AUD` setting and asks for a header only when that is set.
 
-**The check** (`ad4m_identity_core::verify_header`; the Workers of the gateway and of the relay-login service run it as WASM,
-the link server as a TypeScript port that the same vectors pin): the header parses; the pass
+**The check** (`ad4m_identity_core::verify_header`; the Workers of the gateway and of the relay-login service and the link server run it as WASM): the header parses; the pass
 names a `did:scid:coasys:1`; neither the pass nor the request has expired or lives too long;
 `aud`, `method`, `path` and `bodyHash` are those of the request; one of the service's store keys
 verifies `passSig`; the pass's key verifies `sig`. A failed check names its reason:

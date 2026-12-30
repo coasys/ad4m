@@ -1397,6 +1397,8 @@ jobs:
       - run:
           name: Install core dependencies
           command: cd ./core && pnpm install --no-frozen-lockfile
+      # The link server's tests start it with membrane store keys, which loads `@coasys/identity-wasm`.
+      - build_identity_wasm
       - run:
           # The root `pnpm test` minus the two cargo packages, which run in rust-tests.
           name: JS unit tests

@@ -9,21 +9,21 @@ A self-hostable link language server for [AD4M](https://github.com/coasys/ad4m).
 ## Quickstart
 
 ```bash
-npx @coasys/link-server --port 3456 --data ./my-data
-```
-
-Or with Docker:
-
-```bash
 cd link-server
 docker compose up -d
+```
+
+Or from a checkout of this repository (see [Development](#development)):
+
+```bash
+node dist/index.js --port 3456 --data ./my-data
 ```
 
 The server generates its own JWT signing secret on first run (`<data-dir>/data.sqlite`) and creates rooms on demand — there's no separate provisioning step.
 
 ## Run with Docker
 
-Build and start the server:
+Build and start the server. The image builds from the repo root (compose does that): it compiles the membrane check, the Rust code of `ad4m-identity-core`, to WASM, so the first build takes a few minutes and needs the whole checkout. Without compose: `docker build -f link-server/Dockerfile -t link-server .` from the repo root.
 
 ```bash
 cd link-server
@@ -338,6 +338,7 @@ Client -> server: `auth { token }` (first message only), `telepresence-signal { 
 ## Development
 
 ```bash
+pnpm --filter @coasys/identity-wasm build   # once, for `npm test` and for a server with membrane store keys (needs Rust, the wasm32 target and the wasm-bindgen CLI of Cargo.lock); a server without keys never loads it
 npm install       # NODE_ENV must not be "production" or devDependencies won't install
 npm test          # node's built-in test runner, tests/*.test.ts
 npm run build     # tsc -> dist/

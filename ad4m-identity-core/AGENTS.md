@@ -208,7 +208,7 @@ the key hash, the reader's `Seen` marks (version, backdated receipt, older attes
 the store's check and the record JSON; `tests/requests.rs` expiry, `confirm-revoke` keys and `verify_posted`.
 `vectors/devices.json` pins them with fixed X25519 secrets and the RNG stream of
 `tests/common::TestRng`.
-`vectors/membrane.json` pins the header: a valid one and one case for each refusal reason, as `{header, aud, method, path, body, now, storeKeys, result}`; `link-server/tests/membrane.test.ts` and `identity-wasm/scripts/smoke.mjs` run it too.
+`vectors/membrane.json` pins the header: a valid one and one case for each refusal reason, as `{header, aud, method, path, body, now, storeKeys, result}`; `identity-wasm/scripts/smoke.mjs`, the gateway's and relay-login's `wasm.test.mjs` run it through the WASM build. The link server runs that build, so it has no copy of the rule.
 `tests/document.rs` covers the DID document mapping (live, revoked, bot, rotated,
 ended, past the head, member order); `vectors/document.json` pins the document and metadata
 of the log of `log.json` at the head and after every seq.

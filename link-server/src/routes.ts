@@ -305,7 +305,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       const member = room !== undefined && ctx.db.isMember(roomId, body.did);
       if (ctx.membraneStoreKeys.length > 0 && !member && (room === undefined || ctx.autoAdmit)) {
         try {
-          await verifyMembrane(String(request.headers[MEMBRANE_HEADER] ?? ""), {
+          verifyMembrane(String(request.headers[MEMBRANE_HEADER] ?? ""), {
             aud: String(request.headers.host ?? ""),
             method: request.method,
             path: request.url.split("?")[0],

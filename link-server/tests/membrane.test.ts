@@ -1,59 +1,31 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import * as ed from "@noble/ed25519";
 import { base58 } from "@scure/base";
-import {
-  MEMBRANE_HEADER,
-  MembraneError,
-  PASS_DOMAIN,
-  REQUEST_DOMAIN,
-  hashText,
-  signingBytes,
-  verifyMembrane,
-} from "../src/membrane.js";
+import { MEMBRANE_HEADER } from "../src/membrane.js";
 import { createTestAgent, signChallenge, startTestServer, type TestAgent } from "./helpers.js";
 
-// ---- the vectors of the Rust reference ----
+// The rule itself (every reason, the path escapes, the TTLs) is the Rust code of
+// `ad4m-identity-core`, tested against `vectors/membrane.json` there and in `identity-wasm`. These
+// tests pin that the write route runs it and answers its reasons.
 
-interface Vector {
-  name: string;
-  header: string;
-  aud: string;
-  method: string;
-  path: string;
-  body: string;
-  now: number;
-  storeKeys: string[];
-  result: { pass?: { did: string; key: string; exp: number }; error?: string };
-}
+const PASS_DOMAIN = "coasys:membrane-pass";
+const REQUEST_DOMAIN = "coasys:membrane-request";
 
-const vectors = JSON.parse(
-  readFileSync(new URL("../../ad4m-identity-core/vectors/membrane.json", import.meta.url), "utf8")
-).cases as Vector[];
+/** The bytes a key signs for `value` under `domain`: the RFC 8785 text of `value` plus `domain`. Keys here are plain strings and values strings or counts. */
+const signingBytes = (domain: string, value: Record<string, string | number>): Uint8Array => {
+  const all: Record<string, string | number> = { ...value, domain };
+  const text = Object.keys(all)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${JSON.stringify(all[key])}`)
+    .join(",");
+  return new TextEncoder().encode(`{${text}}`);
+};
 
-for (const v of vectors) {
-  test(`membrane vector: ${v.name}`, async () => {
-    const expected = {
-      aud: v.aud,
-      method: v.method,
-      path: v.path,
-      body: Buffer.from(v.body, "utf8"),
-      now: v.now,
-      storeKeys: v.storeKeys,
-    };
-    if (v.result.pass) {
-      assert.deepEqual(await verifyMembrane(v.header, expected), v.result.pass);
-    } else {
-      await assert.rejects(verifyMembrane(v.header, expected), (e: unknown) => {
-        assert.ok(e instanceof MembraneError);
-        assert.equal(e.reason, v.result.error);
-        return true;
-      });
-    }
-  });
-}
+/** The multihash text of the SHA-256 of `bytes` (`Qm...`). */
+const hashText = (bytes: Uint8Array): string =>
+  base58.encode(Uint8Array.from([0x12, 0x20, ...createHash("sha256").update(bytes).digest()]));
 
 // ---- a link server with the membrane on ----
 

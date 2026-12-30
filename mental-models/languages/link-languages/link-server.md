@@ -34,7 +34,7 @@ The **link server** is a self-hosted Node.js process, separate from the executor
 - [link-server/src/server.ts](../../../link-server/src/server.ts): `buildServer`, wiring.
 - [link-server/src/routes.ts](../../../link-server/src/routes.ts): HTTP routes, `removeMember`, the render cursor.
 - [link-server/src/db.ts](../../../link-server/src/db.ts): schema, `commit`, `liveEntries`, `entriesSince`, `missing`.
-- [link-server/src/membrane.ts](../../../link-server/src/membrane.ts): the membrane check, a port of `ad4m-identity-core`'s `membrane.rs` tested against its vectors.
+- [link-server/src/membrane.ts](../../../link-server/src/membrane.ts): the membrane check: it runs `ad4m-identity-core`'s `membrane.rs` as `@coasys/identity-wasm`.
 - [link-server/src/auth.ts](../../../link-server/src/auth.ts): `did:key` decoding, challenges, `hashMessageForVerify`, JWT sessions.
 - [link-server/src/encryption.ts](../../../link-server/src/encryption.ts), [ws.ts](../../../link-server/src/ws.ts), [telepresence.ts](../../../link-server/src/telepresence.ts), [operator.ts](../../../link-server/src/operator.ts), [operator-page.ts](../../../link-server/src/operator-page.ts).
 - [link-server/src/rate-limit.ts](../../../link-server/src/rate-limit.ts): `SlidingWindowLimiter`, requests or bytes per key and window.

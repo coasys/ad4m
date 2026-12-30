@@ -532,6 +532,8 @@ export async function startLinkServer(ctx) {
   if (!existsSync(path.join(server, probe))) {
     runStep(ctx, 'link-server: pnpm install', 'pnpm', ['--filter', '@coasys/link-server', 'install', '--frozen-lockfile', '--prod=false'], { cwd: ctx.root, logFile: logOf(ctx, 'install-link-server') });
   }
+  // The server loads it at start for its membrane check (`tsc` does not need it).
+  ensureIdentityWasm(ctx, 'link-server');
   if (!existsSync(entry)) {
     runStep(ctx, 'link-server: build', 'pnpm', ['--filter', '@coasys/link-server', 'build'], { cwd: ctx.root, logFile: logOf(ctx, 'build-link-server') });
   }
@@ -574,6 +576,13 @@ export async function startRelayLogin(ctx, vars) {
   return startWorker(ctx, { name: 'relay-login', packageName: 'relay-login', port: ctx.ports['relay-login'], vars, health: '', persist: false });
 }
 
+/** `@coasys/identity-wasm` (the membrane check of the Workers and the link server), built when `pkg/` is missing. */
+function ensureIdentityWasm(ctx, name) {
+  if (!existsSync(path.join(ctx.root, 'identity-wasm', 'pkg', 'identity_bg.wasm'))) {
+    runStep(ctx, `${name}: pnpm build @coasys/identity-wasm`, 'pnpm', ['--filter', '@coasys/identity-wasm', 'build'], { cwd: ctx.root, logFile: logOf(ctx, 'build-identity-wasm') });
+  }
+}
+
 /** A Worker of this repository under `wrangler dev --local`; it takes the universe's identity store key. `health` is a GET path that answers 2xx; empty means the port taking connections. */
 async function startWorker(ctx, { name, packageName, port, vars, health, persist }) {
   const dir = dirOf(ctx, name);
@@ -582,9 +591,7 @@ async function startWorker(ctx, { name, packageName, port, vars, health, persist
   ensureInstalled(ctx, workerPackage, path.join('node_modules', '.bin', 'wrangler'), packageName);
   const wrangler = path.join(workerPackage, 'node_modules', '.bin', 'wrangler');
   // The worker checks the membrane with the WASM build of `ad4m-identity-core`.
-  if (!existsSync(path.join(ctx.root, 'identity-wasm', 'pkg', 'identity_bg.wasm'))) {
-    runStep(ctx, `${name}: pnpm build @coasys/identity-wasm`, 'pnpm', ['--filter', '@coasys/identity-wasm', 'build'], { cwd: ctx.root, logFile: logOf(ctx, 'build-identity-wasm') });
-  }
+  ensureIdentityWasm(ctx, name);
   const settings = { STORE_KEYS: ctx.running.store.key, ...vars };
   const attempt = (compatibilityDate) => {
     const started = spawnService({
