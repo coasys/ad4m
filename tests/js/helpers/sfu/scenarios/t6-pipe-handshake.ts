@@ -21,7 +21,7 @@
  * run id per cluster), so node-1 drives establish_pipe.
  */
 
-import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
+import { Scenario, ScenarioContext, ScenarioResult, scenarioClock } from "../scenario.js";
 import { WebRtcPeer } from "../peer.js";
 import { startCluster } from "../cascade.js";
 import {
@@ -52,7 +52,8 @@ export const t6PipeHandshake: Scenario = {
 
   async run(ctx: ScenarioContext): Promise<ScenarioResult> {
     const { branch } = ctx;
-    const startTime = Date.now();
+    const clock = scenarioClock();
+    const startTime = clock.startTime;
     const samples: ScenarioResult["samples"] = [];
     const metrics: Record<string, unknown> = {};
 
@@ -239,8 +240,8 @@ export const t6PipeHandshake: Scenario = {
         passed,
         startTime,
         endTime,
-        durationMs: endTime - startTime,
-        metrics,
+        durationMs: endTime - startTime - clock.setupMs(),
+        metrics: { ...metrics, userSetupMs: clock.setupMs() },
         samples,
         summary:
           `T6: cascade — pipes=${JSON.stringify(perNodePipeCounts)} ` +

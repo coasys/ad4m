@@ -5,12 +5,13 @@
  */
 
 import { expect } from "chai";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { classify, perfMetrics, words, writePerfResults } from "../helpers/sfu/perf.js";
-import type { ScenarioResult } from "../helpers/sfu/scenario.js";
+import { classify, perfMetrics, recordSetupWhenThrown, words, writePerfResults } from "../helpers/sfu/perf.js";
+import { scenarioClock, type ScenarioResult } from "../helpers/sfu/scenario.js";
+import { userSetupCounter } from "../helpers/tenants.js";
 
 function result(metrics: Record<string, any>, samples: ScenarioResult["samples"] = []): ScenarioResult {
   return { scenario: "x", branch: "test", startTime: 1, endTime: 2, durationMs: 1234, passed: true, metrics, samples, summary: "" };
@@ -115,6 +116,134 @@ describe("SFU perf metrics", () => {
       expect(file).to.equal(join(dir, "nested", "sfu-t3.json"));
       const doc = JSON.parse(readFileSync(file!, "utf8"));
       expect(doc.metrics.map((x: any) => x.metric)).to.deep.equal(["sfu.t3.duration_ms", "sfu.t3.pipeWaitMs"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("scenario clock: the time spent making users", () => {
+  // A clock that only moves when the test says so, and bodies that end when the test says so.
+  const setup = () => {
+    let t = 0;
+    const counter = userSetupCounter(() => t);
+    const body = () => {
+      let end!: () => void;
+      const done = new Promise<void>((resolve) => (end = resolve));
+      return { run: () => done, end };
+    };
+    return {
+      counter,
+      body,
+      at: (ms: number) => void (t = ms),
+      clock: (startTime: number) => scenarioClock(startTime, () => t, counter.ms),
+    };
+  };
+
+  it("counts overlapping and nested setup once, and leaves it out of elapsedMs", async () => {
+    const w = setup();
+    const clock = w.clock(0);
+    const a = w.body();
+    const b = w.body();
+    const inner = w.body();
+    w.at(0);
+    const first = w.counter.count(a.run);
+    w.at(10);
+    // A second mint while the first runs, with another counted inside it.
+    const second = w.counter.count(() => w.counter.count(inner.run).then(b.run));
+    w.at(50);
+    a.end();
+    await first;
+    // One mint is still running: the setup so far is the 50 ms since the first began.
+    expect(clock.setupMs()).to.equal(50);
+    w.at(80);
+    inner.end();
+    b.end();
+    await second;
+    // Two overlapping setups from 0 to 80 are 80 ms, not 140 or 150.
+    expect(clock.setupMs()).to.equal(80);
+    w.at(100);
+    // 100 ms went by; 80 of them were setup.
+    expect(clock.elapsedMs()).to.equal(20);
+    expect(clock.setupMs()).to.equal(80);
+  });
+
+  it("starts at zero for a later clock, so one scenario's users are not another's", async () => {
+    const w = setup();
+    const earlier = w.body();
+    w.at(0);
+    const p = w.counter.count(earlier.run);
+    w.at(30);
+    earlier.end();
+    await p;
+    const later = w.clock(30);
+    expect(later.setupMs()).to.equal(0);
+    const next = w.body();
+    const q = w.counter.count(next.run);
+    w.at(55);
+    next.end();
+    await q;
+    expect(later.setupMs()).to.equal(25);
+    expect(later.elapsedMs()).to.equal(0);
+  });
+
+  it("counts a body that throws", async () => {
+    const w = setup();
+    const clock = w.clock(0);
+    w.at(0);
+    const failing = w.counter.count(async () => {
+      w.at(40);
+      throw new Error("mint failed");
+    });
+    let message = "";
+    await failing.catch((e: Error) => (message = e.message));
+    expect(message).to.equal("mint failed");
+    expect(clock.setupMs()).to.equal(40);
+  });
+
+  it("records userSetupMs as a time metric", () => {
+    expect(classify("userSetupMs")).to.deep.equal({ unit: "ms", better: "lower" });
+    const m = byName(perfMetrics("s3-sfu", result({ userSetupMs: 18000 })));
+    expect(m["sfu.s3-sfu.userSetupMs"].value).to.equal(18000);
+  });
+
+  it("records the setup a thrown scenario spent, and writes nothing when the scenario returns", async () => {
+    const w = setup();
+    const dir = mkdtempSync(join(tmpdir(), "sfu-perf-"));
+    try {
+      w.at(0);
+      let message = "";
+      await recordSetupWhenThrown("t3", async () => {
+        await w.counter.count(async () => {
+          w.at(40);
+          throw new Error("socket lost");
+        });
+        return result({});
+      }, w.counter.ms, dir).catch((e: Error) => (message = e.message));
+      expect(message).to.equal("socket lost");
+      const doc = JSON.parse(readFileSync(join(dir, "sfu-t3.json"), "utf8"));
+      expect(doc.passed).to.equal(false);
+      // The thrown run has no duration: only the setup the counter moved, 40 ms.
+      expect(doc.metrics).to.deep.equal([
+        { metric: "sfu.t3.userSetupMs", value: 40, unit: "ms", better: "lower" },
+      ]);
+
+      const kept = mkdtempSync(join(tmpdir(), "sfu-perf-"));
+      try {
+        w.at(40);
+        const returned = await recordSetupWhenThrown("s3-sfu", async () => {
+          await w.counter.count(async () => {
+            w.at(70);
+          });
+          return result({ userSetupMs: 30 });
+        }, w.counter.ms, kept);
+        // A returned result is the caller's to record. This writes no file, so the
+        // caller's writePerfResults stays the only one and a passing run is unchanged.
+        expect(returned.metrics.userSetupMs).to.equal(30);
+        expect(existsSync(join(kept, "sfu-s3-sfu.json"))).to.equal(false);
+      } finally {
+        rmSync(kept, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

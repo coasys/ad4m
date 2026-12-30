@@ -9,7 +9,7 @@
  * after.
  */
 
-import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
+import { Scenario, ScenarioContext, ScenarioResult, scenarioClock } from "../scenario.js";
 import { WebRtcPeer } from "../peer.js";
 import { startCluster, CascadeNode } from "../cascade.js";
 import {
@@ -38,7 +38,8 @@ export const m3CascadeFailover: Scenario = {
 
   async run(ctx: ScenarioContext): Promise<ScenarioResult> {
     const { branch } = ctx;
-    const startTime = Date.now();
+    const clock = scenarioClock();
+    const startTime = clock.startTime;
     const samples: ScenarioResult["samples"] = [];
     const metrics: Record<string, unknown> = {};
 
@@ -233,8 +234,8 @@ export const m3CascadeFailover: Scenario = {
       passed,
       startTime,
       endTime,
-      durationMs: endTime - startTime,
-      metrics,
+      durationMs: endTime - startTime - clock.setupMs(),
+      metrics: { ...metrics, userSetupMs: clock.setupMs() },
       samples,
       summary:
         `M3: failover — initial A=${metrics["initialNodeAParticipants"]}, B=${metrics["initialNodeBParticipants"]} → ` +

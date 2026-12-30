@@ -12,7 +12,7 @@
  * decision at the moment they joined.
  */
 
-import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
+import { Scenario, ScenarioContext, ScenarioResult, scenarioClock } from "../scenario.js";
 import { WebRtcPeer } from "../peer.js";
 import { startCluster, CascadeNode } from "../cascade.js";
 import {
@@ -34,7 +34,8 @@ export const t4SfuCascade3Node: Scenario = {
 
   async run(ctx: ScenarioContext): Promise<ScenarioResult> {
     const { branch } = ctx;
-    const startTime = Date.now();
+    const clock = scenarioClock();
+    const startTime = clock.startTime;
     const samples: ScenarioResult["samples"] = [];
     const metrics: Record<string, unknown> = {};
 
@@ -185,8 +186,8 @@ export const t4SfuCascade3Node: Scenario = {
       passed,
       startTime,
       endTime,
-      durationMs: endTime - startTime,
-      metrics,
+      durationMs: endTime - startTime - clock.setupMs(),
+      metrics: { ...metrics, userSetupMs: clock.setupMs() },
       samples,
       summary:
         `T4: 3-node cascade — peers=${PEER_COUNT}, landed=${metrics["totalLanded"]}, ` +

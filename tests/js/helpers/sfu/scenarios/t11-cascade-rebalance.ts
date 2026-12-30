@@ -23,7 +23,7 @@
  * path as cascade failover, already covered by M3/T7.
  */
 
-import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
+import { Scenario, ScenarioContext, ScenarioResult, scenarioClock } from "../scenario.js";
 import { WebRtcPeer } from "../peer.js";
 import { startCluster } from "../cascade.js";
 import {
@@ -58,7 +58,8 @@ export const t11CascadeRebalance: Scenario = {
 
   async run(ctx: ScenarioContext): Promise<ScenarioResult> {
     const { branch } = ctx;
-    const startTime = Date.now();
+    const clock = scenarioClock();
+    const startTime = clock.startTime;
     const samples: ScenarioResult["samples"] = [];
     const metrics: Record<string, unknown> = {};
 
@@ -166,7 +167,7 @@ export const t11CascadeRebalance: Scenario = {
         ),
       ]);
 
-      const migrateLatencyMs = Date.now() - startTime;
+      const migrateLatencyMs = clock.elapsedMs();
       metrics["migrateLatencyMs"] = migrateLatencyMs;
 
       if (!migrateResult) {
@@ -177,9 +178,9 @@ export const t11CascadeRebalance: Scenario = {
           passed: false,
           startTime,
           endTime,
-          durationMs: endTime - startTime,
+          durationMs: endTime - startTime - clock.setupMs(),
           summary: `T11: no sfu-migrate event within ${MIGRATE_TIMEOUT_MS}ms`,
-          metrics,
+          metrics: { ...metrics, userSetupMs: clock.setupMs() },
           samples,
         };
       }
@@ -205,14 +206,14 @@ export const t11CascadeRebalance: Scenario = {
         passed: allCorrect,
         startTime,
         endTime,
-        durationMs: endTime - startTime,
+        durationMs: endTime - startTime - clock.setupMs(),
         summary: allCorrect
           ? `T11: rebalance migrate event received in ${migrateLatencyMs}ms, ` +
             `target=${migrateResult.targetDid.slice(-8)}, ` +
             `migrateTo=${node1Did.slice(-8)}`
           : `T11: migrate event incorrect — ` +
             `targetCorrect=${correctTarget}, roomCorrect=${correctRoom}`,
-        metrics,
+        metrics: { ...metrics, userSetupMs: clock.setupMs() },
         samples,
       };
     } finally {

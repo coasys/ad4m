@@ -53,6 +53,35 @@ export async function refusalOf(call: () => Promise<unknown>): Promise<string | 
     );
 }
 
+// The time this process has spent minting tenants (one executor each, about 5 to 9 s a tenant).
+// A timing that is not about users takes it out; `scenarioClock` in `sfu/scenario.ts` does so.
+// Mints that overlap count once, and a mint inside `mintMany` counts as part of it. `now` is
+// replaceable, so a test can give exact times.
+export function userSetupCounter(now: () => number = Date.now) {
+    let setupMs = 0;
+    let depth = 0;
+    let since = 0;
+    return {
+        /** Runs `body`, and adds its wall time to the counter when it is the outermost one running. */
+        async count<T>(body: () => Promise<T>): Promise<T> {
+            if (depth++ === 0) since = now();
+            try {
+                return await body();
+            } finally {
+                if (--depth === 0) setupMs += now() - since;
+            }
+        },
+        /** The ms counted so far, including a body that is still running. */
+        ms(): number {
+            return setupMs + (depth > 0 ? now() - since : 0);
+        },
+    };
+}
+
+const userSetup = userSetupCounter();
+export const countAsUserSetup = userSetup.count;
+export const tenantSetupMs = userSetup.ms;
+
 export class TenantFactory {
     private minted = 0;
     private readonly opened = new Set<number>();
@@ -130,7 +159,11 @@ export class TenantFactory {
     /**
      * A new tenant of `host`, `label` for the failure messages. Several `mint`s may run at once.
      */
-    async mint(host: TenantHost, label: string): Promise<Tenant> {
+    mint(host: TenantHost, label: string): Promise<Tenant> {
+        return countAsUserSetup(() => this.mintTenant(host, label));
+    }
+
+    private async mintTenant(host: TenantHost, label: string): Promise<Tenant> {
         await this.openSignups(host);
         const index = this.minted++;
         const ports = await getFreePorts(3);
@@ -178,10 +211,12 @@ export class TenantFactory {
     async mintMany(host: TenantHost, label: string, count: number, concurrency = 4): Promise<Tenant[]> {
         const tenants: Tenant[] = new Array(count);
         let next = 0;
-        await Promise.all(
-            Array.from({ length: Math.min(concurrency, count) }, async () => {
-                for (let i = next++; i < count; i = next++) tenants[i] = await this.mint(host, `${label}-${i}`);
-            }),
+        await countAsUserSetup(() =>
+            Promise.all(
+                Array.from({ length: Math.min(concurrency, count) }, async () => {
+                    for (let i = next++; i < count; i = next++) tenants[i] = await this.mint(host, `${label}-${i}`);
+                }),
+            ),
         );
         return tenants;
     }

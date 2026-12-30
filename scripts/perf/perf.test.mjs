@@ -195,6 +195,18 @@ describe("thresholds.json", () => {
     assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
   });
 
+  test("sfu.*.userSetupMs is not judged: 18000 to 28000 is no regression", () => {
+    // The committed file. Later rules win, so this rule, not the general sfu.* rule
+    // (min_delta 500), is what judge applies. Without it, 28000 against a median of
+    // 18000 is 1.56x and 10000 ms worse, and that is a regression.
+    const rules = loadThresholds();
+    const baseline = [18000, 18000, 18000];
+    for (const metric of ["sfu.s3-sfu.userSetupMs", "sfu.t3.userSetupMs"]) {
+      const rec = { job: "integration-tests-sfu", metric, value: 28000, unit: "ms", better: "lower", params: {} };
+      assert.equal(judge(rec, baseline, limitsFor(rec, rules)).regressed, false, metric);
+    }
+  });
+
   test("the s2 cascade's download per peer depends on where the peers land: 3x for its mean and median, 100x for its minimum", () => {
     const rules = loadThresholds();
     const limits = (metric) => limitsFor({ job: "integration-tests-sfu", metric }, rules);

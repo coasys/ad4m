@@ -8,8 +8,9 @@ import { fileURLToPath } from "node:url";
 import { InstrumentedClient } from "./client.js";
 import { startExecutor, waitForHealth, stopExecutor, sleep, ExecutorConfig } from "./executor.js";
 import { Scenario, ScenarioContext } from "./scenario.js";
-import { writePerfResults } from "./perf.js";
+import { recordSetupWhenThrown, writePerfResults } from "./perf.js";
 import { getFreePort, registerPorts, deregisterPorts } from "../ports.js";
+import { tenantSetupMs } from "../tenants.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -142,7 +143,9 @@ export function sfuScenario(
         tmpDirBase: runDir!,
         executorPath,
       };
-      const result = await scenario.run(ctx);
+      // A throw writes userSetupMs from the setup counter and rethrows. A result
+      // is recorded below, the same write a passing run had before.
+      const result = await recordSetupWhenThrown(scenario.id, () => scenario.run(ctx), tenantSetupMs);
       // Numbers for the nightly performance history (only when PERF_RESULTS_DIR is set).
       writePerfResults(scenario.id, result);
       // mocha's diff view can cut an assertion message to its first word ("FAILED"),
