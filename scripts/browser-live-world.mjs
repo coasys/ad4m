@@ -120,13 +120,14 @@ async function executor(name, port) {
 const ctx = createContext({ stateDir: gatewayState, skip: ['hosting-index'] })
 if (!(await isPortFree(ctx.ports.gateway))) throw new Error(`port ${ctx.ports.gateway} (the gateway) is held by ${portOwner(ctx.ports.gateway) ?? 'a process this user cannot see'}`)
 mkdirSync(gatewayState, { recursive: true, mode: 0o700 })
-await startGateway(ctx)
-// From here on world.json exists, so the caller's `stop` runs and stops the gateway too.
+// world.json exists before the gateway starts, so the caller's `stop` runs and stops the gateway too,
+// also when the start is cut off while it waits for the gateway.
 save()
+await startGateway(ctx)
 
 const linkUrl = `http://127.0.0.1:${first + 4}`
 if (await fetch(`${linkUrl}/health`).then((r) => r.ok, () => false)) throw new Error(`something answers at ${linkUrl} already`)
-started(spawn(process.execPath, [links, '--port', String(first + 4), '--data', path.join(dir, 'links')], { detached: true, cwd: dir, env: { ...process.env, AUTO_ADMIT: 'true' }, stdio: ['ignore', log('links'), log('links-errors')] }))
+started(spawn(process.execPath, [links, '--host', '127.0.0.1', '--port', String(first + 4), '--data', path.join(dir, 'links')], { detached: true, cwd: dir, env: { ...process.env, AUTO_ADMIT: 'true' }, stdio: ['ignore', log('links'), log('links-errors')] }))
 if (!(await poll(() => fetch(`${linkUrl}/health`).then((r) => r.ok, () => false), 20_000))) throw new Error(`the link server did not start, see ${dir}/links-errors.log`)
 
 const one = await executor('one', first)
