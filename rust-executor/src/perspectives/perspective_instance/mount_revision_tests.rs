@@ -179,6 +179,63 @@ async fn unmount_refuses_while_the_entry_in_force_is_dated_in_the_future() {
     assert!(p.get_shape(&classes[0]).is_ok(), "the shapes were removed");
 }
 
+/// A release of a class dated after the mount's entry frees the class in
+/// the final state the ownership check reads — skew inside `future_slack`
+/// admits such a release — while the log rule still refuses the new entry
+/// where it lands: at its position, the class is held. The refused mount
+/// writes nothing: orphaned shapes are held by no purpose, so they block
+/// the class for every later mount, and they sync to peers.
+#[tokio::test]
+async fn a_mount_refused_by_a_later_release_writes_nothing() {
+    use super::super::mount_entry::SharedMount;
+    use crate::agent::signatures::TestSigner;
+    let lang = load_mount_test_language().await;
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    // Purpose "a" claims the class the mount wants; the release of it is
+    // dated after the entry the mount is about to sign.
+    p.hold_purpose_at(
+        "a",
+        "lang://other",
+        vec!["mounttest://MountThing".to_string()],
+        chrono::Utc::now() - chrono::Duration::seconds(1),
+    )
+    .await;
+    let release = SharedMount::empty("a").to_link().unwrap();
+    let mut release = LinkExpression::from(
+        TestSigner::generate().sign_at(release, chrono::Utc::now() + chrono::Duration::minutes(2)),
+    );
+    release.status = Some(LinkStatus::Shared);
+    assert!(release.compute_proof_valid());
+    p.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(vec![release]))
+        .unwrap();
+    let before = p.get_links(&LinkQuery::default()).await.unwrap().len();
+
+    p.mount_purpose_by(&lang, Some("b"), &ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        p.get_links(&LinkQuery::default()).await.unwrap().len(),
+        before,
+        "the refused mount wrote links"
+    );
+    assert!(
+        p.get_shape("mounttest://MountThing").is_err(),
+        "the refused mount left its class shapes behind"
+    );
+    // The orphan blocks the class: the next mount of it meets
+    // "it exists and is not from a mount".
+    let error = p
+        .mount_purpose_by(&lang, Some("c"), &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !error.contains("it exists and is not from a mount"),
+        "orphaned shapes block the class: {error}"
+    );
+}
+
 /// A mount replacing a purpose's entry in the entry's own millisecond can
 /// lose the hash tie with the shapes already written: like an unmount, it
 /// waits the millisecond out first, then rechecks. The frozen mount clock

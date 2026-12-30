@@ -414,7 +414,9 @@ impl PerspectiveInstance {
         let _installing = lifecycles.install_lock().await;
         let sdna = self.sdna_change_mutex.clone();
         let sdna_changing = sdna.lock().await;
-        let in_force = self.purposes_in_force().await?;
+        let now = mount_now();
+        let entries = self.mount_entries().await?;
+        let in_force = mounts_in_force(entries.clone(), now);
         let current = in_force.get(purpose).and_then(|p| p.entry.as_ref());
         if let Some(dated) = current.map(|e| e.timestamp) {
             if dated > mount_now() {
@@ -434,6 +436,44 @@ impl PerspectiveInstance {
         self.check_class_ownership(lang_address, purpose, &parsed, &in_force)
             .await?;
         pause(lang_address, MountPoint::OwnershipChecked).await;
+        // The diff commits the shapes and the entry together, so the entry
+        // must also go in only where the log rule accepts it: replay the
+        // entries with this one where it lands — its millisecond, or the
+        // next when the wait above moved it past the entry in force's. A
+        // tie in its millisecond goes to the greater hash; judge both ends
+        // of it.
+        let author = crate::agent::did_for_context(context)?;
+        let mut position = chrono::DateTime::from_timestamp_millis(now.timestamp_millis()).unwrap();
+        if let Some(dated) = current.map(|e| e.timestamp) {
+            position = position.max(dated + chrono::Duration::milliseconds(1));
+        }
+        for hash in ["0".repeat(64), "f".repeat(64)] {
+            let candidate = EntryLink {
+                entry: entry.clone(),
+                author: author.clone(),
+                timestamp: position,
+                hash,
+            };
+            let mut log = entries.clone();
+            log.push(candidate.clone());
+            let judged = mounts_in_force(log, now);
+            let in_force = judged.get(purpose).and_then(|p| p.entry.as_ref());
+            if in_force != Some(&candidate) {
+                let why = judged
+                    .get(purpose)
+                    .and_then(|p| {
+                        p.refused
+                            .iter()
+                            .find(|(e, _)| e.hash == candidate.hash)
+                            .map(|(_, r)| r.to_string())
+                    })
+                    .unwrap_or_else(|| "a newer entry owns the purpose".to_string());
+                return Err(anyhow!(
+                    "cannot mount {lang_address} in purpose {purpose}: the entry would be \
+                     refused: {why}"
+                ));
+            }
+        }
         let dropped: Vec<String> = in_force
             .get(purpose)
             .map(|p| {
