@@ -5,6 +5,7 @@
 //! the startup pass; `mount_resync_loop` the periodic one.
 use super::*;
 use crate::perspectives::perspective_instance::sign_link_batch;
+use crate::perspectives::perspective_instance::LinksChanged;
 use crate::types::LinkStatus;
 
 impl PerspectiveInstance {
@@ -457,34 +458,8 @@ impl PerspectiveInstance {
         let sdna = self.sdna_change_mutex.clone();
         let sdna_changing = sdna.lock().await;
         let now = mount_now();
-        let entries = self.mount_entries().await?;
-        let in_force = mounts_in_force(entries.clone(), now);
-        let current = in_force.get(purpose).and_then(|p| p.entry.as_ref());
-        if let Some(dated) = current.map(|e| e.timestamp) {
-            if dated > mount_now() {
-                return Err(anyhow!(
-                    "cannot mount {lang_address} in purpose {purpose}: the entry in force is dated \
-                     in the future ({dated}); retry after {dated}"
-                ));
-            }
-        }
-        if let Some(expected) = expected_revision {
-            if current.map(|e| e.hash.as_str()) != Some(expected) {
-                return Err(anyhow!(
-                    "cannot install shapes for {lang_address}: the mount entry in purpose {purpose} changed"
-                ));
-            }
-        }
-        self.check_class_ownership(lang_address, purpose, &parsed, &in_force)
-            .await?;
-        pause(lang_address, MountPoint::OwnershipChecked).await;
-        // The diff commits the shapes and the entry together, so the entry
-        // must also go in only where the log rule accepts it. Sign it now
-        // and replay the entries with the signed expression — its real
-        // timestamp and hash decide where the log lands it, and a stored
-        // claim or release dated between a guessed position and the
-        // signing cannot refuse an entry the replay passed after its
-        // shapes were written. Refused: write nothing.
+        // Sign the entry once: each try below replays this expression, its
+        // real timestamp and hash deciding where the log lands it.
         let link = entry.to_link()?;
         link.validate()?;
         let anchor = crate::identity::anchor_for(&crate::agent::did_for_context(context)?);
@@ -498,37 +473,80 @@ impl PerspectiveInstance {
             LinkStatus::Shared,
         )))
         .ok_or_else(|| anyhow!("the mount entry does not read back"))?;
-        let mut log = entries.clone();
-        log.push(candidate.clone());
-        let judged = mounts_in_force(log, now);
-        if judged.get(purpose).and_then(|p| p.entry.as_ref()) != Some(&candidate) {
-            let why = judged
+        // A peer diff commits under `persist_lock` alone, so the log a try
+        // replays can change before its write lands. The write goes in only
+        // where the replayed entry links still stand (`persist_link_diff_if`
+        // checks `expected` under that lock); on a change the same signed
+        // entry is replayed against the log as it is then — a claim that
+        // landed in between refuses it there, and nothing is written.
+        for attempt in 0..4 {
+            let (entries, expected_log) = self.mount_log().await?;
+            let in_force = mounts_in_force(entries.clone(), now);
+            let current = in_force.get(purpose).and_then(|p| p.entry.as_ref());
+            if let Some(dated) = current.map(|e| e.timestamp) {
+                if dated > mount_now() {
+                    return Err(anyhow!(
+                        "cannot mount {lang_address} in purpose {purpose}: the entry in force is dated \
+                         in the future ({dated}); retry after {dated}"
+                    ));
+                }
+            }
+            if let Some(expected) = expected_revision {
+                if current.map(|e| e.hash.as_str()) != Some(expected) {
+                    return Err(anyhow!(
+                        "cannot install shapes for {lang_address}: the mount entry in purpose {purpose} changed"
+                    ));
+                }
+            }
+            self.check_class_ownership(lang_address, purpose, &parsed, &in_force)
+                .await?;
+            pause(lang_address, MountPoint::OwnershipChecked).await;
+            let mut log = entries.clone();
+            log.push(candidate.clone());
+            let judged = mounts_in_force(log, now);
+            if judged.get(purpose).and_then(|p| p.entry.as_ref()) != Some(&candidate) {
+                let why = judged
+                    .get(purpose)
+                    .and_then(|p| {
+                        p.refused
+                            .iter()
+                            .find(|(e, _)| e.hash == candidate.hash)
+                            .map(|(_, r)| r.to_string())
+                    })
+                    .unwrap_or_else(|| "a newer entry owns the purpose".to_string());
+                return Err(anyhow!(
+                    "cannot mount {lang_address} in purpose {purpose}: the entry would be \
+                     refused: {why}"
+                ));
+            }
+            let dropped: Vec<String> = in_force
                 .get(purpose)
-                .and_then(|p| {
-                    p.refused
+                .map(|p| {
+                    p.classes()
                         .iter()
-                        .find(|(e, _)| e.hash == candidate.hash)
-                        .map(|(_, r)| r.to_string())
+                        .filter(|c| !classes.contains(c))
+                        .cloned()
+                        .collect()
                 })
-                .unwrap_or_else(|| "a newer entry owns the purpose".to_string());
-            return Err(anyhow!(
-                "cannot mount {lang_address} in purpose {purpose}: the entry would be \
-                 refused: {why}"
-            ));
+                .unwrap_or_default();
+            match self
+                .register_shapes_holding_sdna_lock(
+                    parsed.clone(),
+                    LinkMutations::default(),
+                    vec![signed.clone()],
+                    &dropped,
+                    context,
+                    std::slice::from_ref(&expected_log),
+                )
+                .await
+            {
+                Err(e) if e.is::<LinksChanged>() && attempt < 3 => continue,
+                res => {
+                    res?;
+                    break;
+                }
+            }
         }
-        let dropped: Vec<String> = in_force
-            .get(purpose)
-            .map(|p| {
-                p.classes()
-                    .iter()
-                    .filter(|c| !classes.contains(c))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let extra = LinkMutations::default();
-        self.register_shapes_holding_sdna_lock(parsed, extra, vec![signed], &dropped, context)
-            .await?;
         drop(sdna_changing);
         self.purposes_in_force()
             .await?

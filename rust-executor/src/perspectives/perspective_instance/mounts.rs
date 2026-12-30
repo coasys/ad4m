@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, HashSet};
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
 
+use super::expected_links::ExpectedLinks;
 use super::mount_classes::ClaimedClasses;
 use super::mount_entry::{
     languages_in_force, mounts_in_force, EntryLink, PurposeInForce, MOUNT_ENTRY_PREDICATE,
@@ -336,6 +337,13 @@ impl PerspectiveInstance {
 impl PerspectiveInstance {
     /// Every mount entry in the store that counts (hook H2).
     pub(crate) async fn mount_entries(&self) -> Result<Vec<EntryLink>, AnyError> {
+        Ok(self.mount_log().await?.0)
+    }
+
+    /// The mount log as one read: the entries that count and, beside them,
+    /// the stored entry links as an [`ExpectedLinks`] — for a commit that
+    /// must go in only where this log still stands (`persist_link_diff_if`).
+    pub(crate) async fn mount_log(&self) -> Result<(Vec<EntryLink>, ExpectedLinks), AnyError> {
         let links = self
             .get_links(&LinkQuery {
                 source: Some(MOUNT_ENTRY_SOURCE.to_string()),
@@ -343,11 +351,13 @@ impl PerspectiveInstance {
                 ..Default::default()
             })
             .await?;
-        Ok(links
+        let expected = ExpectedLinks::of_read(MOUNT_ENTRY_SOURCE, MOUNT_ENTRY_PREDICATE, &links);
+        let entries = links
             .iter()
             .filter(|l| self.entry_counts(l))
             .filter_map(EntryLink::from_link)
-            .collect())
+            .collect();
+        Ok((entries, expected))
     }
 
     /// The mounts in force, by purpose (the log rule, `mount_entry`).

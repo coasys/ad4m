@@ -424,3 +424,91 @@ async fn a_record_of_a_class_the_mount_did_not_install_writes_nothing() {
         "links of another class were written: {forged:?}"
     );
 }
+
+// --- A peer claim between the check and the write ---------------------------
+
+/// A peer's claim of the same class that lands between the mount's
+/// ownership check and its write — while the entry is being signed — is
+/// caught by the write's expected-links check: the write commits only
+/// where the log it replayed still stands, the same signed entry is
+/// replayed against the changed log, where the claim refuses it, and the
+/// claimant's shapes stay as it wrote them.
+#[tokio::test]
+async fn a_claim_landing_during_entry_signing_keeps_its_shapes() {
+    use super::mount_entry::SharedMount;
+    use crate::agent::signatures::TestSigner;
+    use crate::perspectives::shacl_parser::{shape_links, SHACLShape};
+    let lang = load_mount_test_language().await;
+    let (p, _shapes, _ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+
+    // The claim and the shapes it wrote land together in one peer diff,
+    // while the mount is parked after its ownership check. Dated older than
+    // the entry the mount is about to sign, so it holds the class first.
+    let claimant = TestSigner::generate();
+    let at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let sign = |link: Link| {
+        let mut link = LinkExpression::from(claimant.sign_at(link, at));
+        link.status = Some(LinkStatus::Shared);
+        assert!(link.compute_proof_valid());
+        link
+    };
+    let claim = sign(
+        SharedMount::mount(
+            "a",
+            "lang://other",
+            None,
+            vec!["mounttest://MountThing".to_string()],
+        )
+        .to_link()
+        .unwrap(),
+    );
+    let their_shape: SHACLShape = serde_json::from_value(json!({
+        "target_class": "mounttest://MountThing",
+        "properties": [{"path": "mounttest://claimed", "name": "claimed", "datatype": "xsd:string", "max_count": 1}]
+    }))
+    .unwrap();
+    let mut theirs = vec![claim.clone()];
+    theirs.extend(
+        shape_links(their_shape, "MountThing")
+            .unwrap()
+            .into_iter()
+            .map(sign),
+    );
+
+    let gate = gates::arm(&lang, MountPoint::OwnershipChecked);
+    let mut mounting = p.clone();
+    let l = lang.clone();
+    let mount = tokio::spawn(async move { mounting.mount(&l).await });
+    tokio::time::timeout(Duration::from_secs(10), gate.arrived())
+        .await
+        .expect("the mount did not reach the ownership check");
+    p.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(theirs.clone()))
+        .unwrap();
+    gate.release();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), mount)
+        .await
+        .expect("the mount deadlocked")
+        .unwrap()
+        .expect_err("a mount refused for a class already held returned Ok");
+    assert!(error.to_string().contains("held by purpose a"), "{error}");
+    for link in &theirs {
+        assert!(
+            holds(&p, link).await,
+            "the claimant's link was removed: {link:?}"
+        );
+    }
+    let entries = links_at(
+        &p,
+        mount_entry::MOUNT_ENTRY_SOURCE,
+        mount_entry::MOUNT_ENTRY_PREDICATE,
+    )
+    .await;
+    assert_eq!(
+        entries.len(),
+        1,
+        "the refused mount wrote its entry: {entries:?}"
+    );
+    assert_eq!(entries[0].author, claimant.did);
+}

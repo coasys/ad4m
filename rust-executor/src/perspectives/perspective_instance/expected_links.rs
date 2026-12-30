@@ -27,6 +27,35 @@ pub struct ExpectedLinks {
     links: Vec<HeldLink>,
 }
 
+impl ExpectedLinks {
+    /// What a caller read from `source` along `predicate`, for a write that
+    /// must go in only where it still stands
+    /// ([`PerspectiveInstance::persist_link_diff_if`]): the same tuples
+    /// `links_held` compares at the write.
+    pub(crate) fn of_read(
+        source: &str,
+        predicate: &str,
+        read: &[DecoratedLinkExpression],
+    ) -> Self {
+        ExpectedLinks {
+            source: source.to_string(),
+            predicate: predicate.to_string(),
+            links: held_links(read),
+        }
+    }
+}
+
+/// The `(author, timestamp, target)` tuples of `read`, sorted as
+/// `links_held` returns them.
+fn held_links(read: &[DecoratedLinkExpression]) -> Vec<HeldLink> {
+    let mut links: Vec<HeldLink> = read
+        .iter()
+        .map(|l| (l.author.clone(), l.timestamp.clone(), l.data.target.clone()))
+        .collect();
+    links.sort();
+    links
+}
+
 /// [`PerspectiveInstance::commit_batch_if`] found a link it expected changed, and wrote nothing.
 #[derive(Debug)]
 pub struct LinksChanged;
@@ -75,11 +104,7 @@ impl PerspectiveInstance {
         let Some(batch) = batches.get_mut(batch_id) else {
             return;
         };
-        let mut links: Vec<HeldLink> = links
-            .iter()
-            .map(|l| (l.author.clone(), l.timestamp.clone(), l.data.target.clone()))
-            .collect();
-        links.sort();
+        let links = held_links(links);
         if batch
             .reads
             .iter()
@@ -167,6 +192,31 @@ impl PerspectiveInstance {
             .collect();
         links.sort();
         Ok(links)
+    }
+
+    /// [`Self::persist_link_diff`], committing only if the store still holds
+    /// each of `expected` when the diff is written: checked and written under
+    /// `persist_lock`, as `commit_batch_if` checks a batch's reads. If one
+    /// changed, nothing is written and the error is [`LinksChanged`].
+    pub(crate) async fn persist_link_diff_if(
+        &self,
+        diff: &PerspectiveDiff,
+        own: bool,
+        expected: &[ExpectedLinks],
+    ) -> Result<crate::perspectives::monotonic::RetractionEffects, AnyError> {
+        // The store judges each link from the key map without I/O: fill it for the
+        // signers first (the key index and their logs, through the agent language).
+        let _signers = crate::identity::prepare_link_signers(&diff.additions).await;
+        let _persisting = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for e in expected {
+            if self.links_held(&e.source, &e.predicate)? != e.links {
+                return Err(LinksChanged.into());
+            }
+        }
+        self.write_link_diff(diff, own)
     }
 
     /// [`Self::commit_batch`], if the store still holds each of `expected` when the batch is

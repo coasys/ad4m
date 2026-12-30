@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use ts_rs::TS;
 
+use super::expected_links::ExpectedLinks;
 use super::PerspectiveInstance;
 use crate::agent::AgentContext;
 use crate::perspectives::shacl_parser::{
@@ -320,8 +321,16 @@ impl PerspectiveInstance {
         drop_classes: &[String],
         context: &AgentContext,
     ) -> Result<RegisterResult, AnyError> {
-        self.register_shapes_inner(shapes, extra, Vec::new(), drop_classes, context, false)
-            .await
+        self.register_shapes_inner(
+            shapes,
+            extra,
+            Vec::new(),
+            drop_classes,
+            context,
+            false,
+            &[],
+        )
+        .await
     }
 
     /// [`Self::register_shapes_with`] for a caller that already holds
@@ -329,7 +338,9 @@ impl PerspectiveInstance {
     /// one hold, so no other registration lands in between). `presigned`
     /// are already signed additions committed in the same diff — a mount
     /// signs its entry itself so the log rule can judge its real timestamp
-    /// and hash before the diff commits it.
+    /// and hash before the diff commits it. `expected`, when given, is
+    /// checked under `persist_lock` (`persist_link_diff_if`): the diff
+    /// commits only while the expected links still stand.
     pub(crate) async fn register_shapes_holding_sdna_lock(
         &mut self,
         shapes: Vec<SHACLShape>,
@@ -337,9 +348,18 @@ impl PerspectiveInstance {
         presigned: Vec<LinkExpression>,
         drop_classes: &[String],
         context: &AgentContext,
+        expected: &[ExpectedLinks],
     ) -> Result<RegisterResult, AnyError> {
-        self.register_shapes_inner(shapes, extra, presigned, drop_classes, context, true)
-            .await
+        self.register_shapes_inner(
+            shapes,
+            extra,
+            presigned,
+            drop_classes,
+            context,
+            true,
+            expected,
+        )
+        .await
     }
 
     async fn register_shapes_inner(
@@ -350,22 +370,23 @@ impl PerspectiveInstance {
         drop_classes: &[String],
         context: &AgentContext,
         sdna_held: bool,
+        expected: &[ExpectedLinks],
     ) -> Result<RegisterResult, AnyError> {
         let has_extra = !extra.additions.is_empty()
             || !extra.removals.is_empty()
             || !presigned.is_empty()
             || !drop_classes.is_empty();
-        let mut expected: BTreeMap<String, Vec<Link>> = BTreeMap::new();
+        let mut given: BTreeMap<String, Vec<Link>> = BTreeMap::new();
         for shape in shapes {
             let target_class = shape.target_class.clone();
             let links = shape_links(shape, &class_name_of(&target_class))?;
-            if expected.insert(target_class.clone(), links).is_some() {
+            if given.insert(target_class.clone(), links).is_some() {
                 return Err(anyhow!(
                     "Two shapes for class '{target_class}' in one call: give each class once."
                 ));
             }
         }
-        let shape_uris: BTreeMap<&str, &str> = expected
+        let shape_uris: BTreeMap<&str, &str> = given
             .iter()
             .flat_map(|(target_class, links)| {
                 links
@@ -376,7 +397,7 @@ impl PerspectiveInstance {
                     .map(move |l| (l.target.as_str(), target_class.as_str()))
             })
             .collect();
-        if shape_uris.len() < expected.len() {
+        if shape_uris.len() < given.len() {
             return Err(anyhow!(
                 "Two classes in one call share a shape URI: give each class its own."
             ));
@@ -390,7 +411,7 @@ impl PerspectiveInstance {
         // its commit, what this call would see had it taken the mutex
         // first.
         if let Some((own_links, generation)) = self.shape_own_links()?.filter(|_| !has_extra) {
-            let all_unchanged = expected.iter().all(|(target_class, links)| {
+            let all_unchanged = given.iter().all(|(target_class, links)| {
                 let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
                 own_links.get(target_class) == Some(&wanted)
             });
@@ -398,7 +419,7 @@ impl PerspectiveInstance {
                 self.refuse_held_shape_uris(&shape_uris)?;
                 self.refresh_owed_type_index();
                 return Ok(RegisterResult {
-                    unchanged: expected.keys().cloned().collect(),
+                    unchanged: given.keys().cloned().collect(),
                     written: Vec::new(),
                     generation,
                 });
@@ -432,14 +453,14 @@ impl PerspectiveInstance {
         // links the classes being written are about to store, plus what
         // every other registered class's shape resolves to now.
         let mut retained_triples = BTreeSet::new();
-        for links in expected.values() {
+        for links in given.values() {
             retained_triples.extend(links.iter().map(triple));
         }
-        let handled: BTreeSet<String> = expected.keys().chain(drop_classes).cloned().collect();
+        let handled: BTreeSet<String> = given.keys().chain(drop_classes).cloned().collect();
         // What the dropped and rewritten classes hold and no class in this call stores.
         let mut doomed: Vec<DecoratedLinkExpression> = Vec::new();
         for target_class in drop_classes {
-            if expected.contains_key(target_class) {
+            if given.contains_key(target_class) {
                 continue;
             }
             doomed.extend(
@@ -448,7 +469,7 @@ impl PerspectiveInstance {
                     .filter(|l| !retained_triples.contains(&triple(&l.data))),
             );
         }
-        for (target_class, links) in expected {
+        for (target_class, links) in given {
             let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
             let stored = self.own_shape_links(&target_class)?;
             let held: BTreeSet<Triple> = stored.iter().map(|l| triple(&l.data)).collect();
@@ -518,8 +539,14 @@ impl PerspectiveInstance {
             || !mutations.removals.is_empty()
             || !presigned.is_empty()
         {
-            self.link_mutations_presigned(mutations, presigned, LinkStatus::Shared, context)
-                .await?;
+            self.link_mutations_presigned(
+                mutations,
+                presigned,
+                LinkStatus::Shared,
+                context,
+                expected,
+            )
+            .await?;
             // The write dropped every cached shape (`write_link_diff`): the
             // cache is keyed by what readers ask for, a class's IRI and its
             // name, and a new class of a name can change which class the name
@@ -533,7 +560,7 @@ impl PerspectiveInstance {
                 log::warn!("register_shapes: '{target_class}' is stored but does not load: {e:#}");
             }
         }
-        // In `expected`'s order: sorted by target class IRI.
+        // In `given`'s order: sorted by target class IRI.
         Ok(RegisterResult {
             unchanged,
             written,

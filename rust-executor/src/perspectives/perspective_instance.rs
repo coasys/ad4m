@@ -2718,7 +2718,7 @@ impl PerspectiveInstance {
         status: LinkStatus,
         context: &AgentContext,
     ) -> Result<DecoratedPerspectiveDiff, AnyError> {
-        self.link_mutations_presigned(mutations, Vec::new(), status, context)
+        self.link_mutations_presigned(mutations, Vec::new(), status, context, &[])
             .await
     }
 
@@ -2727,13 +2727,16 @@ impl PerspectiveInstance {
     /// caller's signature stands, none is made again. A mount's shape
     /// install signs its entry before the write so the log rule can
     /// refuse it before anything is committed; the diff then commits the
-    /// same expression.
+    /// same expression. `expected`, when given, is checked under
+    /// `persist_lock` (`persist_link_diff_if`): the diff commits only
+    /// while the expected links still stand.
     pub(crate) async fn link_mutations_presigned(
         &mut self,
         mutations: LinkMutations,
         presigned: Vec<LinkExpression>,
         status: LinkStatus,
         context: &AgentContext,
+        expected: &[ExpectedLinks],
     ) -> Result<DecoratedPerspectiveDiff, AnyError> {
         if !mutations.additions.is_empty() || !presigned.is_empty() {
             if let Some(agent_did) = context.managed_did() {
@@ -2814,7 +2817,7 @@ impl PerspectiveInstance {
         };
 
         // Write to SPARQL store (primary storage for links)
-        self.persist_link_diff(&store_diff, true)
+        self.persist_link_diff_if(&store_diff, true, expected)
             .await?
             .fold_into(&mut decorated_diff);
 
@@ -4741,14 +4744,7 @@ impl PerspectiveInstance {
         diff: &PerspectiveDiff,
         own: bool,
     ) -> Result<super::monotonic::RetractionEffects, AnyError> {
-        // The store judges each link from the key map without I/O: fill it for the
-        // signers first (the key index and their logs, through the agent language).
-        let _signers = crate::identity::prepare_link_signers(&diff.additions).await;
-        let _persisting = self
-            .persist_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.write_link_diff(diff, own)
+        self.persist_link_diff_if(diff, own, &[]).await
     }
 
     /// The store write of [`Self::persist_link_diff`], for a caller that holds `persist_lock`
