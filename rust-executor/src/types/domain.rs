@@ -534,8 +534,22 @@ pub struct OnlineAgent {
 }
 
 /// Read the list a link language's `telepresenceGetOnlineAgents` answers with.
+///
+/// p-diff-sync answers `null` for an active agent it cannot reach (`get_agents_status` answers
+/// `None` on a network error), and the language puts that `null` into the list. One unreachable
+/// peer must not hide every other agent: a `null` entry is dropped.
 pub fn parse_online_agents(json: &str) -> Result<Vec<OnlineAgent>, serde_json::Error> {
-    serde_json::from_str(json)
+    let entries: Vec<Option<OnlineAgent>> = serde_json::from_str(json)?;
+    let total = entries.len();
+    let agents: Vec<OnlineAgent> = entries.into_iter().flatten().collect();
+    if agents.len() != total {
+        log::debug!(
+            "online agents: dropped {} null entries of {}",
+            total - agents.len(),
+            total
+        );
+    }
+    Ok(agents)
 }
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
