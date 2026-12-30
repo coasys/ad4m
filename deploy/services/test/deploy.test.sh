@@ -96,9 +96,11 @@ env_file() { # env_file <service> <environment> <port> [extra line]
   printf 'DEPLOY_PORT=%s\nDEPLOY_SECRETS_DIR=%s\n%s\n' "$3" "$T/secrets" "${4:-}" >"$T/config/$1-$2.env"
   chmod 600 "$T/config/$1-$2.env"
 }
-env_file identity-store production "$PORT_BASE" 'POW_BITS=4'
-env_file identity-store staging $((PORT_BASE + 1))
-env_file link-server staging $((PORT_BASE + 2)) 'AUTO_ADMIT=false'
+STORE_ENV=$'POW_BITS=4\nMEMBRANE_AUD=ids.example'
+env_file identity-store production "$PORT_BASE" "$STORE_ENV"
+env_file identity-store staging $((PORT_BASE + 1)) 'MEMBRANE_AUD=ids.example'
+LINK_ENV=$'AUTO_ADMIT=false\nMEMBRANE_STORE_KEYS=z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166'
+env_file link-server staging $((PORT_BASE + 2)) "$LINK_ENV"
 echo secret >"$T/secrets/token"
 chmod 644 "$T/secrets/token"
 
@@ -214,9 +216,19 @@ check "staging and production do not share a volume" bash -c "docker volume insp
 # --- The staging store is its own: another key.
 check "the staging store deploys" deploy $S staging "$STORE_V1"
 check "its head key is its own" test "$(store_key $S staging)" != "$KEY1"
+env_file $S staging $((PORT_BASE + 1)) 'POW_BITS=4'
+! deploy $S staging "$STORE_V2" && rc=0 || rc=$?
+check "an identity store without MEMBRANE_AUD is refused" test "$rc" = 0
+for blank in '' ' ' $'\t' $' \t '; do
+  env_file $S staging $((PORT_BASE + 1)) "POW_BITS=4"$'\n'"MEMBRANE_AUD=$blank"
+  ! deploy $S staging "$STORE_V2" >"$T/out" 2>&1 && rc=0 || rc=$?
+  check "an identity store whose MEMBRANE_AUD is '$blank' is refused" test "$rc" = 0
+  check "and the error names MEMBRANE_AUD" grep -q "MEMBRANE_AUD is missing, empty or blank" "$T/out"
+done
+env_file $S staging $((PORT_BASE + 1)) 'MEMBRANE_AUD=ids.example'
 
 # --- keygen makes the key before the first start, and the store then uses it.
-env_file $S production "$PORT_BASE" 'POW_BITS=4'
+env_file $S production "$PORT_BASE" "$STORE_ENV"
 docker rm -f "$(container $S production)" >/dev/null
 docker volume rm "$P-$S-production-data" >/dev/null
 keygen() { COASYS_DEPLOY_IMAGE_REPO=${2%@*} "$DEPLOY" keygen "$1" "$2"; }
@@ -231,6 +243,13 @@ check "and the key is still the one served" eq "$(store_key $S production)" "$KG
 
 # --- The link server: the same script, its own table.
 L=link-server
+env_file $L staging $((PORT_BASE + 2)) 'AUTO_ADMIT=false'
+! deploy $L staging "$LINK_V1" && rc=0 || rc=$?
+check "a link server without MEMBRANE_STORE_KEYS is refused" test "$rc" = 0
+env_file $L staging $((PORT_BASE + 2)) $'AUTO_ADMIT=false\nMEMBRANE_STORE_KEYS= , '
+! deploy $L staging "$LINK_V1" && rc=0 || rc=$?
+check "a link server whose MEMBRANE_STORE_KEYS names no key is refused" test "$rc" = 0
+env_file $L staging $((PORT_BASE + 2)) "$LINK_ENV"
 check "the link server deploys" deploy $L staging "$LINK_V1"
 check "its /health answers" healthy $((PORT_BASE + 2)) /health
 check "it runs its digest" eq "$(running_image $L staging)" "$LINK_V1"
