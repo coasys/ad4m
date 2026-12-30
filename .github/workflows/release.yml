@@ -156,6 +156,8 @@ jobs:
           body: |
             See the assets to download this version and install: the Coasys browser for Linux (`.AppImage`) and macOS (`.dmg`), the headless executor and the CLI client. Each file has a `.sha256` beside it.
 
+            **Have your recovery phrase ready before you update from the WE Coasys app.** The Coasys browser replaces it and starts with a data folder of its own, so you restore your ID with the recovery phrase. The WE app's data stays on disk.
+
             The headless executor for servers is `ad4m-cli-executor-linux-<version>-x64` (Linux x86_64) or `ad4m-cli-executor-macos-<version>-aarch64` (macOS, Apple silicon). Each has a `.sha256` file beside it. Download both into one folder and check the binary before you run it:
 
             ```

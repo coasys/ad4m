@@ -16,9 +16,9 @@
 # The universe table is the one of the browser's release contract (coasys-browser scripts/release.sh):
 #
 #   universe     product         app id                        identity site
-#   development  Coasys Dev      org.coasys.browser.dev        dev.coasys.id
-#   staging      Coasys Staging  org.coasys.browser.staging    staging.coasys.id
-#   production   Coasys          org.coasys.browser            coasys.id
+#   development  Coasys Dev      org.coasys.app.dev        dev.coasys.id
+#   staging      Coasys Staging  org.coasys.app.staging    staging.coasys.id
+#   production   Coasys          org.coasys.app            coasys.id
 #
 # Tested by scripts/build-browser.test.sh.
 set -euo pipefail
@@ -37,9 +37,9 @@ if [ -z "$target" ] || [ -z "$universe" ] || [ ! -d "$dir" ]; then
 fi
 
 case "$universe" in
-  development) product="Coasys Dev" app_id="org.coasys.browser.dev" site="dev.coasys.id" ;;
-  staging) product="Coasys Staging" app_id="org.coasys.browser.staging" site="staging.coasys.id" ;;
-  production) product="Coasys" app_id="org.coasys.browser" site="coasys.id" ;;
+  development) product="Coasys Dev" app_id="org.coasys.app.dev" site="dev.coasys.id" ;;
+  staging) product="Coasys Staging" app_id="org.coasys.app.staging" site="staging.coasys.id" ;;
+  production) product="Coasys" app_id="org.coasys.app" site="coasys.id" ;;
   *) fail "unknown universe '$universe'" ;;
 esac
 dir="$(cd "$dir" && pwd)"

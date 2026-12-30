@@ -186,15 +186,15 @@ appimage() { # <dir> <universe> <product> <app id> <executor universe>
   chmod +x "$dir/Coasys.AppImage"
 }
 if [ "$(uname -s)" = Linux ]; then
-  appimage "$TMP/l-dev" development "Coasys Dev" org.coasys.browser.dev development
+  appimage "$TMP/l-dev" development "Coasys Dev" org.coasys.app.dev development
   expect_pass "a development AppImage" "$check" electron-linux development "$TMP/l-dev"
   expect_fail "a staging build holding the development AppImage" "is not named Coasys Staging" "$check" electron-linux staging "$TMP/l-dev"
-  appimage "$TMP/l-id" development "Coasys Dev" org.coasys.browser.staging development
-  expect_fail "an AppImage with another app id" "does not name the app org.coasys.browser.dev" "$check" electron-linux development "$TMP/l-id"
-  appimage "$TMP/l-exec" development "Coasys Dev" org.coasys.browser.dev staging
+  appimage "$TMP/l-id" development "Coasys Dev" org.coasys.app.staging development
+  expect_fail "an AppImage with another app id" "does not name the app org.coasys.app.dev" "$check" electron-linux development "$TMP/l-id"
+  appimage "$TMP/l-exec" development "Coasys Dev" org.coasys.app.dev staging
   expect_fail "an AppImage holding another universe's executor" "is not a development build" "$check" electron-linux development "$TMP/l-exec"
-  appimage "$TMP/l-prefix" production "Coasys" org.coasys.browser.dev development
-  expect_fail "the production id is not found in the development id" "does not name the app org.coasys.browser of the production" "$check" electron-linux production "$TMP/l-prefix"
+  appimage "$TMP/l-prefix" production "Coasys" org.coasys.app.dev development
+  expect_fail "the production id is not found in the development id" "does not name the app org.coasys.app of the production" "$check" electron-linux production "$TMP/l-prefix"
   mkdir "$TMP/l-none"
   expect_fail "no AppImage" "no Coasys.AppImage" "$check" electron-linux development "$TMP/l-none"
 fi
@@ -208,12 +208,12 @@ macapp() { # <dir> <app name> <bundle id> <executor universe>
   (cd "$tree" && python3 -I -m zipfile -c "$dir/Coasys.zip" "$2.app") >/dev/null
   echo dmg >"$dir/Coasys.dmg"
 }
-macapp "$TMP/m-stg" "Coasys Staging" org.coasys.browser.staging staging
+macapp "$TMP/m-stg" "Coasys Staging" org.coasys.app.staging staging
 expect_pass "a staging mac app" "$check" electron-mac staging "$TMP/m-stg"
 expect_fail "a development build holding the staging app" "not Coasys Dev.app" "$check" electron-mac development "$TMP/m-stg"
-macapp "$TMP/m-id" "Coasys Staging" org.coasys.browser staging
-expect_fail "a mac app with another bundle id" "has the bundle id 'org.coasys.browser', not org.coasys.browser.staging" "$check" electron-mac staging "$TMP/m-id"
-macapp "$TMP/m-exec" "Coasys Staging" org.coasys.browser.staging development
+macapp "$TMP/m-id" "Coasys Staging" org.coasys.app staging
+expect_fail "a mac app with another bundle id" "has the bundle id 'org.coasys.app', not org.coasys.app.staging" "$check" electron-mac staging "$TMP/m-id"
+macapp "$TMP/m-exec" "Coasys Staging" org.coasys.app.staging development
 expect_fail "a mac app holding another universe's executor" "is not a staging build" "$check" electron-mac staging "$TMP/m-exec"
 rm "$TMP/m-stg/Coasys.dmg"
 expect_fail "a mac build without the dmg" "no Coasys.dmg" "$check" electron-mac staging "$TMP/m-stg"
