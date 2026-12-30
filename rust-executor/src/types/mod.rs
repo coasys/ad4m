@@ -22,5 +22,5 @@ pub use domain::{
     PerspectiveStateFilter, PerspectiveUnsignedInput, PromptOutput, QuerySubscriptionUpdate,
     QuerySubscriptionUpdateEvent, QueryUpdatesLagged, ReadinessStatus, RequestContext, Resource,
     ResourceInput, RuntimeInfo, SentMessage, TranscriptionTextFilter, UniverseDescriptor,
-    UniverseIdentityStore, UserStatistics,
+    UniverseIdentityStore, UserStatistics, RUNTIME_FEATURES,
 };

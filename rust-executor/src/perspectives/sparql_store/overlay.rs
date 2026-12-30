@@ -3,9 +3,10 @@
 //!
 //! [`Overlay`] gives the evaluator the quads of both stores for every pattern, so a query joins
 //! across them with no change to its text: a class whose instance has links in both stores
-//! still matches, `OPTIONAL` and `FILTER NOT EXISTS` see both, and a named graph (a derived
-//! graph, the receipts) is the union of the graph of each store. A quad both stores hold is
-//! given once. A read of `linkStatus: local` has the private store alone (`shared` is `None`).
+//! still matches, `OPTIONAL` and `FILTER NOT EXISTS` see both, and a named graph (the
+//! receipts) is the union of the graph of each store. A quad both stores hold is
+//! given once. A read of `linkStatus: local` has the private store alone (`private_only`) as
+//! its default graph; its membership test reads both (**Membership** below).
 //!
 //! **Admission.** A store keeps the quads of a link whose proof does not hold in
 //! [`UNADMITTED_GRAPH`], so its default graph holds admitted links only. The overlay never
@@ -19,16 +20,15 @@
 //! status and nothing a peer gossiped. A property that must come only from `Local` links reads
 //! its values there.
 //!
-//! The current-value graph is the one graph where the union is not the answer. A private store
-//! holds the current value of a subject it has links a class reads of, worked out from its links and the
-//! shared ones ([`current`](super::current)). That value replaces the shared store's value of
-//! the same subject and property: the overlay drops a shared quad of the graph when the private
-//! store holds a value for its subject and predicate.
+//! **Membership.** The graph [`VIEW_LINKS_GRAPH`] is the default graph of both stores, in a read
+//! of `linkStatus: local` too: a class's membership test under that status reads its links
+//! there, so the shared links count towards which instances the read returns and not towards
+//! their values.
 //!
 //! The private store of one agent is the only private store an overlay is built from, so the
 //! privacy of a `Local` link does not depend on the query.
 
-use super::{current, type_index, HeldStore, LOCAL_LINKS_GRAPH, RECEIPTS_GRAPH, UNADMITTED_GRAPH};
+use super::{HeldStore, LOCAL_LINKS_GRAPH, RECEIPTS_GRAPH, UNADMITTED_GRAPH, VIEW_LINKS_GRAPH};
 use oxigraph::model::*;
 use oxigraph::sparql::QueryDataset;
 use oxigraph::store::{StorageError, Store};
@@ -36,24 +36,6 @@ use spareval::{InternalQuad, QueryableDataset};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::type_index::{WIDE_CURRENT, WIDE_TYPES};
-fn hidden(g: &GraphName) -> bool {
-    matches!(g,GraphName::NamedNode(n) if matches!(n.as_str(),WIDE_TYPES|WIDE_CURRENT))
-}
-fn translate(g: &mut GraphName, wide: bool) -> bool {
-    if let GraphName::NamedNode(n) = g {
-        let name = match (wide, n.as_str()) {
-            (true, WIDE_TYPES) | (false, type_index::ALL_GRAPH) => type_index::ALL_GRAPH,
-            (true, WIDE_CURRENT) | (false, current::ALL_GRAPH) => current::ALL_GRAPH,
-            (_, WIDE_TYPES | WIDE_CURRENT | type_index::ALL_GRAPH | current::ALL_GRAPH) => {
-                return false
-            }
-            _ => return true,
-        };
-        *n = NamedNode::new_unchecked(name);
-    }
-    true
-}
 /// Sets on a query the dataset of a read that needs no [`Overlay`] (the shared store's admitted
 /// links): the store without [`UNADMITTED_GRAPH`]. The graph is left out of what a `FROM` or
 /// `FROM NAMED` clause asks for, and a query with no `FROM NAMED` gets the named graphs a store
@@ -63,7 +45,7 @@ pub(super) fn admitted_only(dataset: &mut QueryDataset) {
         let unadmitted = GraphName::NamedNode(NamedNode::new_unchecked(UNADMITTED_GRAPH));
         let kept = asked
             .iter()
-            .filter(|g| **g != unadmitted && !hidden(g))
+            .filter(|g| **g != unadmitted)
             .cloned()
             .collect();
         dataset.set_default_graph(kept);
@@ -72,13 +54,13 @@ pub(super) fn admitted_only(dataset: &mut QueryDataset) {
         Some(asked) => asked
             .iter()
             .filter(
-                |g| !matches!(g, NamedOrBlankNode::NamedNode(n) if matches!(n.as_str(),UNADMITTED_GRAPH|WIDE_TYPES|WIDE_CURRENT)),
+                |g| !matches!(g, NamedOrBlankNode::NamedNode(n) if n.as_str() == UNADMITTED_GRAPH),
             )
             .cloned()
             .collect(),
-        None => [type_index::ALL_GRAPH, current::ALL_GRAPH, RECEIPTS_GRAPH]
-            .map(|g| NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(g)))
-            .to_vec(),
+        None => vec![NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(
+            RECEIPTS_GRAPH,
+        ))],
     };
     dataset.set_available_named_graphs(named);
 }
@@ -86,8 +68,11 @@ pub(super) fn admitted_only(dataset: &mut QueryDataset) {
 /// The stores a caller's read covers, and whether it reads the links that are not admitted.
 #[derive(Clone)]
 pub(super) struct Overlay {
-    /// The perspective's shared store; `None` for a read of the private store alone.
-    pub(super) shared: Option<Arc<HeldStore>>,
+    /// The perspective's shared store.
+    pub(super) shared: Arc<HeldStore>,
+    /// The default graph and the named graphs leave the shared store out: a read of
+    /// `linkStatus: local`. [`VIEW_LINKS_GRAPH`] still reads it.
+    pub(super) private_only: bool,
     /// The caller's private store, when it has one.
     pub(super) private: Option<Arc<HeldStore>>,
     /// The default graph includes [`UNADMITTED_GRAPH`].
@@ -221,6 +206,31 @@ impl Overlay {
             graph => Box::new(pattern.matches(store, graph.as_ref())),
         }
     }
+
+    /// The quads of `shared` (when given) and of the private store the pattern matches, a quad
+    /// both hold given once.
+    fn union_of(&self, pattern: &Pattern, shared: Option<&Arc<HeldStore>>) -> Quads {
+        let from_shared: Quads = match shared {
+            None => Box::new(std::iter::empty()),
+            Some(shared) => self.quads_of(pattern, shared),
+        };
+        let from_private: Quads = match &self.private {
+            None => Box::new(std::iter::empty()),
+            Some(private) => {
+                let shared_for_private = shared.cloned();
+                Box::new(self.quads_of(pattern, private).filter(move |quad| {
+                    match quad {
+                        // A quad the shared store holds too is already given.
+                        Ok(quad) => !shared_for_private
+                            .as_ref()
+                            .is_some_and(|shared| shared.contains(quad).unwrap_or(false)),
+                        Err(_) => true,
+                    }
+                }))
+            }
+        };
+        Box::new(from_shared.chain(from_private))
+    }
 }
 
 impl QueryableDataset<'static> for Overlay {
@@ -258,98 +268,41 @@ impl QueryableDataset<'static> for Overlay {
             }));
         }
 
-        let wide = self.unadmitted;
-        if pattern.graph.as_ref().is_some_and(hidden) {
-            return Box::new(std::iter::empty());
+        let view = GraphName::NamedNode(NamedNode::new_unchecked(VIEW_LINKS_GRAPH));
+        if pattern.graph.as_ref() == Some(&view) {
+            // The default graph of both stores, under this name, whatever the read's status.
+            pattern.graph = Some(GraphName::DefaultGraph);
+            return Box::new(
+                self.union_of(&pattern, Some(&self.shared))
+                    .map(move |quad| {
+                        quad.map(|mut quad| {
+                            quad.graph_name = view.clone();
+                            internal(quad)
+                        })
+                    }),
+            );
         }
-        if wide {
-            if let Some(GraphName::NamedNode(n)) = &mut pattern.graph {
-                match n.as_str() {
-                    type_index::ALL_GRAPH => *n = NamedNode::new_unchecked(WIDE_TYPES),
-                    current::ALL_GRAPH => *n = NamedNode::new_unchecked(WIDE_CURRENT),
-                    _ => (),
-                }
-            }
-        }
-        let shared_current = GraphName::NamedNode(NamedNode::new_unchecked(if wide {
-            WIDE_CURRENT
-        } else {
-            current::ALL_GRAPH
-        }));
-        let current_graph = shared_current.clone();
-        let from_shared: Quads = match &self.shared {
-            None => Box::new(std::iter::empty()),
-            Some(shared) => {
-                let private_for_shared = self.private.clone();
-                Box::new(
-                    self.quads_of(&pattern, shared)
-                        .filter(move |quad| match quad {
-                            // The private value of a subject and property replaces the shared one.
-                            Ok(quad) if quad.graph_name == shared_current => {
-                                private_for_shared.as_ref().is_none_or(|private| {
-                                    private
-                                        .quads_for_pattern(
-                                            Some(quad.subject.as_ref()),
-                                            Some(quad.predicate.as_ref()),
-                                            None,
-                                            Some(quad.graph_name.as_ref()),
-                                        )
-                                        .next()
-                                        .is_none()
-                                })
-                            }
-                            _ => true,
-                        }),
-                )
-            }
-        };
 
-        let from_private: Quads = match &self.private {
-            None => Box::new(std::iter::empty()),
-            Some(private) => {
-                let shared_for_private = self.shared.clone();
-                Box::new(self.quads_of(&pattern, private).filter(move |quad| {
-                    match quad {
-                        // A current value is always the private store's: the shared copy of
-                        // it, equal or not, was left out above. Any other quad the shared
-                        // store holds too is already given.
-                        Ok(quad) => {
-                            quad.graph_name == current_graph
-                                || !shared_for_private
-                                    .as_ref()
-                                    .is_some_and(|shared| shared.contains(quad).unwrap_or(false))
-                        }
-                        Err(_) => true,
-                    }
-                }))
-            }
-        };
-        Box::new(from_shared.chain(from_private).filter_map(move |mut quad| {
-            if let Ok(q) = &mut quad {
-                if !translate(&mut q.graph_name, wide) {
-                    return None;
-                }
-            }
-            Some(quad.map(internal))
-        }))
+        let shared = (!self.private_only).then_some(&self.shared);
+        Box::new(
+            self.union_of(&pattern, shared)
+                .map(|quad| quad.map(internal)),
+        )
     }
 
     fn internal_named_graphs(&self) -> impl Iterator<Item = Result<Term, StorageError>> + use<> {
         let unadmitted = GraphName::NamedNode(NamedNode::new_unchecked(UNADMITTED_GRAPH));
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for store in [&self.shared, &self.private].into_iter().flatten() {
+        let shared = (!self.private_only).then_some(&self.shared);
+        for store in [shared, self.private.as_ref()].into_iter().flatten() {
             for graph in store.named_graphs() {
                 match graph {
                     Ok(graph) => {
                         if GraphName::from(graph.clone()) == unadmitted {
                             continue;
                         }
-                        let mut g = GraphName::from(graph);
-                        if !translate(&mut g, self.unadmitted) {
-                            continue;
-                        }
-                        let term = match g {
+                        let term = match GraphName::from(graph) {
                             GraphName::NamedNode(n) => Term::NamedNode(n),
                             GraphName::BlankNode(n) => Term::BlankNode(n),
                             _ => continue,

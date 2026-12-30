@@ -739,16 +739,14 @@ impl Reader<'_> {
     }
 
     fn page(&self, query: &ReadQuery) -> Result<Instances, Error> {
-        let unadmitted = self.store.reads_unadmitted();
-        let compiled = compile(self.classes, query, self.shapes, unadmitted)?;
+        let compiled = compile(self.classes, query, self.shapes)?;
         let rows = self.rows(&compiled.sparql)?;
         Ok(rows::instances(&compiled.plan, self.shapes, &rows))
     }
 
     /// How many instances `query` matches, whatever its page.
     fn total(&self, query: &ReadQuery) -> Result<usize, Error> {
-        let unadmitted = self.store.reads_unadmitted();
-        let rows = self.rows(&total(self.classes, query, self.shapes, unadmitted)?)?;
+        let rows = self.rows(&total(self.classes, query, self.shapes)?)?;
         Ok(rows
             .first()
             .and_then(|row| row.get("cnt"))
@@ -899,7 +897,6 @@ impl Reader<'_> {
                 &frontier,
                 bound * frontier.len(),
                 &excluded,
-                self.store.reads_unadmitted(),
             )?;
             let rows = self.rows(&sparql)?;
             let mut next: Vec<String> = Vec::new();

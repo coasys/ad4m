@@ -887,6 +887,9 @@ pub struct RuntimeInfo {
     pub ad4m_executor_commit: Option<String>,
     pub is_initialized: bool,
     pub is_unlocked: bool,
+    /// Optional executor features a client can test for, e.g. `hostingAutoPayout`
+    /// (the `hosting.payout*` RPCs).
+    pub features: Vec<String>,
     /// The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
     /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
     /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `unytBootstrapUrl`,
@@ -918,7 +921,7 @@ pub struct UniverseDescriptor {
     /// The gateway URL the bootstrap store (language bundles) is fetched through.
     pub bootstrap_store_gateway: String,
     /// The base URL (no path) of the universe's identity services, when it has them: the email
-    /// check a new identity needs (`{identityServices}/api/vouch`). The local universe has none.
+    /// check a new identity needs (the page `{identityServices}/email`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_services: Option<String>,
     /// The Unyt signers this universe's `unytJoin` accepts.
@@ -945,6 +948,9 @@ pub struct UniverseIdentityStore {
     /// The store keys (multikeys) a signed head must carry.
     pub keys: Vec<String>,
 }
+
+/// The values of [`RuntimeInfo::features`].
+pub const RUNTIME_FEATURES: &[&str] = &["hostingAutoPayout"];
 
 /// Readiness status returned by the `runtimeReadiness` query.
 /// Each field indicates whether a subsystem has completed initialization.

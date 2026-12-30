@@ -4,10 +4,7 @@
 //
 // - Default (no `storagePath` setting): ad4m:host storageGet/storagePut.
 //   That KV store is scoped to this executor and this language, so
-//   languages published here are only visible to this executor. For
-//   local/standalone deployments the seed's bundle carries the bootstrap
-//   languages (the BOOTSTRAP table), so the language-language never
-//   needs network access.
+//   languages published here are only visible to this executor.
 //
 // - Shared (`{"storagePath": "<dir>"}` in the language settings): files
 //   `meta-<address>.json` and `bundle-<address>.js` in <dir>, written and
@@ -31,11 +28,6 @@ import {
 export const name = "local-language-store";
 export const version = "0.2.0";
 
-// The other bootstrap languages' `meta-<address>` and `bundle-<address>` entries. The table
-// below is empty in this file; bootstrap-languages/local/languages.mjs fills it in the bundle
-// of the seed, so the system languages load with nothing stored.
-const BOOTSTRAP = /*bootstrap*/{};
-
 // Shared directory, or "" for KV mode.
 let storagePath = "";
 
@@ -53,7 +45,7 @@ function filePath(key) {
     return (storagePath + "/" + key + ext).replace(/\/+/g, "/");
 }
 
-// Returns the stored string, or the bootstrap language's entry, or null when there is none.
+// Returns the stored string, or null when there is none.
 function load(key) {
     let stored = null;
     if (!storagePath) {
@@ -65,7 +57,7 @@ function load(key) {
             stored = null;
         }
     }
-    return stored || BOOTSTRAP[key] || null;
+    return stored || null;
 }
 
 function store(key, value) {

@@ -1,12 +1,9 @@
 use super::*;
 use crate::agent::signatures::TestSigner;
-use crate::perspectives::sparql_store::current::SingleProperty;
 use crate::types::{Link, LinkStatus};
 
 const TYPE: &str = "ad4m://type";
 const MESSAGE: &str = "flux://message";
-const CLASS: &str = "flux://Message";
-const POST: &str = "flux://Post";
 const HAS: &str = "ad4m://has_child";
 const BODY: &str = "flux://body";
 
@@ -18,7 +15,6 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let store = SparqlStore::new(None).unwrap();
-        store.set_type_rules(rules()).unwrap();
         Fixture {
             store,
             signer: TestSigner::generate(),
@@ -69,24 +65,8 @@ impl Fixture {
     }
 }
 
-fn rules() -> TypeRules {
-    TypeRules {
-        classes: vec![ClassRule {
-            class: CLASS.to_string(),
-            flags: vec![(TYPE.to_string(), MESSAGE.to_string())],
-            required: vec![],
-            single: vec![SingleProperty {
-                predicate: BODY.to_string(),
-                local: false,
-            }],
-        }],
-        abstracts: vec![(POST.to_string(), vec![CLASS.to_string()])],
-        ..Default::default()
-    }
-}
-
 fn reads(query: &str) -> ReadSet {
-    read_set(&[query], &rules())
+    read_set(&[query])
 }
 
 fn is_open(set: &ReadSet) -> bool {
@@ -152,54 +132,49 @@ fn a_write_in_another_channel_does_not_wake_a_channel_query() {
     assert!(f.wakes(&set, "x:a", HAS, "x:m4"));
 }
 
+/// A class's membership test reads its flag link where it lies: in the default graph, or in the
+/// view graph of a `linkStatus: local` read, which a shared and a `Local` write both reach.
 #[test]
-fn the_type_index_reads_the_membership_links_of_the_class() {
+fn a_membership_test_reads_the_flag_link_of_the_class() {
     let f = Fixture::new();
-    for class in [CLASS, POST] {
-        let set = reads(&format!(
-            "SELECT ?s WHERE {{ GRAPH <{}> {{ ?s a <{class}> }} }}",
-            type_index::ALL_GRAPH
-        ));
+    for graph in [None, Some(VIEW_LINKS_GRAPH)] {
+        let flag = format!("?s <{TYPE}> <{MESSAGE}>");
+        let pattern = match graph {
+            Some(g) => format!("GRAPH <{g}> {{ {flag} }}"),
+            None => flag,
+        };
+        let set = reads(&format!("SELECT ?s WHERE {{ {pattern} }}"));
         assert!(!is_open(&set), "{set:?}");
-        assert!(f.wakes(&set, "x:m1", TYPE, MESSAGE), "{class}");
-        assert!(!f.wakes(&set, "x:m1", TYPE, "flux://channel"), "{class}");
-        assert!(!f.wakes(&set, "x:m1", BODY, "x:hi"), "{class}");
+        assert!(f.wakes(&set, "x:m1", TYPE, MESSAGE), "{graph:?}");
+        assert!(
+            f.wakes_as(&set, f.link("x:m2", TYPE, MESSAGE, true)),
+            "{graph:?}"
+        );
+        assert!(!f.wakes(&set, "x:m1", TYPE, "flux://channel"), "{graph:?}");
+        assert!(!f.wakes(&set, "x:m1", BODY, "x:hi"), "{graph:?}");
     }
-    let one = reads(&format!(
-        "ASK {{ GRAPH <{}> {{ <x:m1> a <{CLASS}> }} }}",
-        type_index::ALL_GRAPH
-    ));
+    let one = reads(&format!("ASK {{ <x:m1> <{TYPE}> <{MESSAGE}> }}"));
     assert!(f.wakes(&one, "x:m1", TYPE, MESSAGE));
     assert!(!f.wakes(&one, "x:m2", TYPE, MESSAGE));
 }
 
-#[test]
-fn a_current_value_reads_the_property_and_the_membership_of_its_subject() {
-    let f = Fixture::new();
-    let set = reads(&format!(
-        "SELECT ?v WHERE {{ GRAPH <{}> {{ <x:m1> <{BODY}> ?v }} }}",
-        current::ALL_GRAPH
-    ));
-    assert!(!is_open(&set), "{set:?}");
-    assert!(f.wakes(&set, "x:m1", BODY, "x:hi"));
-    assert!(f.wakes(&set, "x:m1", TYPE, MESSAGE));
-    assert!(!f.wakes(&set, "x:m2", BODY, "x:hi"));
-    assert!(!f.wakes(&set, "x:m1", HAS, "x:hi"));
-}
-
+/// The members of a class in one channel, the membership test in the view graph: a write on a
+/// member of another channel does not wake the query, one on a member of this channel does.
 #[test]
 fn typed_members_of_a_channel_wake_for_that_channel_alone() {
     let f = Fixture::new();
     f.message("x:a", "x:m1");
     f.message("x:b", "x:m2");
     let set = reads(&format!(
-        "SELECT ?m ?body WHERE {{ <x:a> <{HAS}> ?m . GRAPH <{}> {{ ?m a <{CLASS}> }} \
-         GRAPH <{}> {{ ?m <{BODY}> ?body }} }}",
-        type_index::ALL_GRAPH,
-        current::ALL_GRAPH
+        "SELECT ?m ?body WHERE {{ <x:a> <{HAS}> ?m . \
+         GRAPH <{VIEW_LINKS_GRAPH}> {{ ?m <{TYPE}> <{MESSAGE}> }} ?m <{BODY}> ?body }}"
     ));
+    assert!(!is_open(&set), "{set:?}");
     assert!(!f.wakes(&set, "x:m2", BODY, "x:in-b"));
+    assert!(!f.wakes(&set, "x:m2", TYPE, MESSAGE));
+    assert!(!f.wakes(&set, "x:m1", TYPE, "flux://Other"));
     assert!(f.wakes(&set, "x:m1", BODY, "x:in-a"));
+    assert!(f.wakes(&set, "x:m1", TYPE, MESSAGE));
 }
 
 #[test]
@@ -253,8 +228,8 @@ fn removing_all_links_of_a_row_in_one_write_wakes_its_query() {
         format!("SELECT * WHERE {{ <x:a> <{HAS}> ?m . ?m <{BODY}> ?b }}"),
         format!("SELECT * WHERE {{ ?m <{TYPE}> <{MESSAGE}> . <x:a> <{HAS}> ?m . ?m <{BODY}> ?b }}"),
         format!(
-            "SELECT * WHERE {{ <x:a> <{HAS}> ?m . GRAPH <{}> {{ ?m a <{CLASS}> }} ?m <{BODY}> ?b }}",
-            type_index::ALL_GRAPH
+            "SELECT * WHERE {{ <x:a> <{HAS}> ?m . \
+             GRAPH <{VIEW_LINKS_GRAPH}> {{ ?m <{TYPE}> <{MESSAGE}> }} ?m <{BODY}> ?b }}"
         ),
     ] {
         let f = Fixture::new();

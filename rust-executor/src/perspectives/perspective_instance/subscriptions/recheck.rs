@@ -119,9 +119,24 @@ pub(in crate::perspectives::perspective_instance) fn recheck_concurrency() -> us
 pub(in crate::perspectives::perspective_instance) static RECHECK_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(recheck_concurrency())));
 
+/// The share of the pool's slots subscription-driven runs — a model
+/// subscription's first run and every re-check (`RunLane::Subscription`),
+/// and a SPARQL live query's first eval and every re-check
+/// ([`run_rechecks`]) — may hold at once: half of [`RECHECK_SLOTS`], at
+/// least one. Interactive `modelQuery` calls wait on `RECHECK_SLOTS`
+/// alone, so a burst of subscription opens or a re-check pass can fill at
+/// most this many of the pool: the reads a client is waiting on keep the
+/// other half instead of queueing behind live queries. On a one-core
+/// executor the share is the whole pool — an interactive read can wait
+/// behind a live query there.
+pub(in crate::perspectives::perspective_instance) static SUB_RUN_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new((recheck_concurrency() / 2).max(1))));
+
 /// Run one pass's subscription re-checks off the async workers, each
-/// holding a permit of `slots` while it runs, and return their outputs in
-/// the order they finish.
+/// holding a permit of `share` and one of `pool` while it runs — the two
+/// slots a subscription-driven model run holds (`RunLane`), which cap
+/// subscription work at the share without letting it run beside a full
+/// interactive pool — and return their outputs in the order they finish.
 ///
 /// A re-check reads the SPARQL store synchronously: a raw SPARQL
 /// subscription through `query_terms`, a model subscription in parts
@@ -129,24 +144,35 @@ pub(in crate::perspectives::perspective_instance) static RECHECK_SLOTS: LazyLock
 /// that drives its future with `Handle::block_on`, so the store work never
 /// holds an async worker, nor the task that runs the perspective's
 /// background loops (`start_background_tasks` joins them on one task).
-/// A re-check is spawned only once it holds a permit, so all passes of all
-/// perspectives together run at most `slots`' permits of re-checks; one
-/// that panics is logged and yields nothing.
+/// A re-check is spawned only once it holds both permits — `share` first,
+/// `pool` second, the order a subscription model run takes them in — so all
+/// passes of all perspectives together run at most `share`'s permits of
+/// re-checks; one that panics is logged and yields nothing.
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::perspectives::perspective_instance) async fn run_rechecks<T: Send + 'static>(
     checks: Vec<BoxFuture<'static, T>>,
-    slots: &Arc<Semaphore>,
+    share: &Arc<Semaphore>,
+    pool: &Arc<Semaphore>,
 ) -> Vec<T> {
     let runtime = tokio::runtime::Handle::current();
     let mut running = tokio::task::JoinSet::new();
     let mut outputs = Vec::with_capacity(checks.len());
     for check in checks {
-        let permit = slots
+        let share_permit = share
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the re-check share semaphore is never closed");
+        let permit = pool
             .clone()
             .acquire_owned()
             .await
             .expect("the re-check semaphore is never closed");
-        running.spawn_blocking(blocking_check(runtime.clone(), permit, check));
+        running.spawn_blocking(blocking_check(
+            runtime.clone(),
+            vec![share_permit, permit],
+            check,
+        ));
     }
     while let Some(joined) = running.join_next().await {
         match joined {
@@ -158,39 +184,42 @@ pub(in crate::perspectives::perspective_instance) async fn run_rechecks<T: Send 
 }
 
 /// The web executor's (wasm32) `run_rechecks`: one thread and no blocking pool, so the
-/// re-checks run here, one after another, each holding a permit of `slots` while it runs
-/// (the slots are shared with every other perspective's passes, as on native).
+/// re-checks run here, one after another, each holding a permit of `share` and one of
+/// `pool` while it runs (the slots are shared with every other perspective's passes, as
+/// on native).
 #[cfg(target_arch = "wasm32")]
 pub(in crate::perspectives::perspective_instance) async fn run_rechecks<T: Send + 'static>(
     checks: Vec<BoxFuture<'static, T>>,
-    slots: &Arc<Semaphore>,
+    share: &Arc<Semaphore>,
+    pool: &Arc<Semaphore>,
 ) -> Vec<T> {
     let mut outputs = Vec::with_capacity(checks.len());
     for check in checks {
-        // `acquire` fails only on a closed semaphore, and this one is never closed.
-        let _permit = slots.acquire().await;
+        // `acquire` fails only on a closed semaphore, and these are never closed.
+        let _share = share.acquire().await;
+        let _permit = pool.acquire().await;
         outputs.push(check.await);
     }
     outputs
 }
 
 /// One check as the closure a blocking-pool thread runs: it drives `check` on
-/// `runtime` and holds `permit` until the check ends.
+/// `runtime` and holds `permits` until the check ends.
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::perspectives::perspective_instance) fn blocking_check<T: Send + 'static>(
     runtime: tokio::runtime::Handle,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permits: Vec<tokio::sync::OwnedSemaphorePermit>,
     check: BoxFuture<'static, T>,
 ) -> impl FnOnce() -> T + Send + 'static {
     move || {
-        let _permit = permit;
+        let _permits = permits;
         runtime.block_on(check)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{run_rechecks, RECHECK_SLOTS};
+    use super::{run_rechecks, RECHECK_SLOTS, SUB_RUN_SLOTS};
     use std::time::Duration;
 
     /// A pass never runs more re-checks at once than its semaphore has
@@ -216,7 +245,8 @@ mod tests {
             .collect();
 
         let slots = Arc::new(tokio::sync::Semaphore::new(3));
-        let mut outputs = run_rechecks(checks, &slots).await;
+        let pool = Arc::new(tokio::sync::Semaphore::new(20));
+        let mut outputs = run_rechecks(checks, &slots, &pool).await;
 
         outputs.sort();
         assert_eq!(outputs, (0..20).collect::<Vec<_>>());
@@ -248,9 +278,10 @@ mod tests {
         };
 
         let slots = Arc::new(tokio::sync::Semaphore::new(3));
+        let pool = Arc::new(tokio::sync::Semaphore::new(20));
         let (a, b) = tokio::join!(
-            run_rechecks(pass(0), &slots),
-            run_rechecks(pass(10), &slots)
+            run_rechecks(pass(0), &slots, &pool),
+            run_rechecks(pass(10), &slots, &pool)
         );
 
         let mut outputs = [a, b].concat();
@@ -266,7 +297,7 @@ mod tests {
         let check = Box::pin(async { std::thread::current().id() })
             as futures::future::BoxFuture<'static, std::thread::ThreadId>;
 
-        let ran_on = run_rechecks(vec![check], &RECHECK_SLOTS).await;
+        let ran_on = run_rechecks(vec![check], &SUB_RUN_SLOTS, &RECHECK_SLOTS).await;
 
         assert_eq!(ran_on.len(), 1);
         assert_ne!(ran_on[0], caller);
@@ -282,9 +313,61 @@ mod tests {
         ];
 
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
-        let mut outputs = run_rechecks(checks, &slots).await;
+        let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+        let mut outputs = run_rechecks(checks, &slots, &pool).await;
 
         outputs.sort();
         assert_eq!(outputs, vec![1, 3]);
+    }
+
+    /// A check takes its share permit first, then a pool permit, and holds
+    /// both while it runs — the two slots a subscription model run holds, so
+    /// subscription work cannot run beside a full interactive pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recheck_holds_its_share_and_a_pool_slot_while_it_runs() {
+        use std::sync::Arc;
+
+        let share = Arc::new(tokio::sync::Semaphore::new(1));
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let (inside_tx, inside_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let running = run_rechecks(
+            vec![Box::pin(async move {
+                inside_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                1usize
+            }) as futures::future::BoxFuture<'static, usize>],
+            &share,
+            &pool,
+        );
+
+        let driver = async {
+            inside_rx.await.unwrap();
+            assert_eq!(
+                share.available_permits(),
+                0,
+                "the running check holds its share permit"
+            );
+            assert_eq!(
+                pool.available_permits(),
+                0,
+                "the running check holds its pool permit"
+            );
+            // A second check of the same pass queues on the share alone.
+            let queued = tokio::spawn({
+                let share = share.clone();
+                async move {
+                    let _ = share.acquire().await.unwrap();
+                }
+            });
+            tokio::task::yield_now().await;
+            assert!(!queued.is_finished(), "the share is what bounds a pass");
+            queued.abort();
+            release_tx.send(()).unwrap();
+        };
+        let (outputs, ()) = tokio::join!(running, driver);
+        assert_eq!(outputs, vec![1]);
+        assert_eq!(share.available_permits(), 1);
+        assert_eq!(pool.available_permits(), 1);
     }
 }

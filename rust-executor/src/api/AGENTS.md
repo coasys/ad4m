@@ -22,27 +22,27 @@ client's delayed ACK (about 40 ms on Linux). A new listener must set it too.
 `languages`, `neighbourhoods`, `perspectives` (largest; also SHACL + interpretation
 handlers), `runtime`, `config` (`runtime.config`, `runtime.setConfig`), `users`, `identity`,
 `key_login` (login with a device key and the calls of key sessions; the work is in
-`identity::key_login`), `agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`,
-the only method that writes links: an ordered list of ops over `perspectives/instances/`, either
-validated instance writes (the same functions as the MCP `instance_*` tools) or raw link ops
-(`addLink`, `addLinkExpression`, `removeLink`, `updateLink`); a refused write is a `WsRpcError` with the
+`identity::key_login`), `agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`:
+an ordered list of validated instance writes over `perspectives/instances/`, the same
+functions as the MCP `instance_*` tools; a refused write is a `WsRpcError` with the
 `InstanceError` plus the failing op's `opIndex` as `data`: 422 for a shape violation, see the
 module doc; the guard is `perspective:UPDATE`, and a call with `returns: { kind: "rows" }` also needs
 `perspective:READ`, so a write-only caller is refused before anything is written).
 Each exposes `register_ws_handlers(&mut HandlerMap)`
 called from `ws_handler::build_handler_map`.
 
-Handler shape (`perspectives_ws.rs::query_prolog` is representative):
+Handler shape (`perspectives_ws.rs::add_link` is representative):
 
 ```rust
-async fn query_prolog(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let query = params.require_str("query")?;
-    let perspective = guarded_perspective_as(&params, &ctx).await?; // the guard checked access
+async fn add_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: AddLinkRequest = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let mut perspective = guarded_perspective(&params).await?;     // the guard checked access
     let agent_context = ctx.acts_as();                              // the grant's agent, or the main agent
     ...
     Ok(serde_json::to_value(result)?)
 }
-// registered with .guard(Guard::perspective(perspective_query_capability))
+// registered with .guard(Guard::perspective(perspective_update_capability))
 ```
 
 A guard (next section) checks the capability and the access, so the handler does neither: a
@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-268 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 62, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+273 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 57, Owns 62, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 24.
 
 | Method | Guard |
 |---|---|
@@ -302,8 +302,13 @@ the guard checked:
 | `host.tenants` | `Operator` |
 | `host.usage` | `Cap(runtime.hosting:READ)` |
 | `hosting.info` | `Cap(runtime.hosting:READ)` |
+| `hosting.payoutConfig` | `Operator` |
+| `hosting.payoutLog` | `Operator` |
+| `hosting.payoutNow` | `Operator`, local only |
+| `hosting.payoutStatus` | `Operator` |
 | `hosting.requestPayment` | `Cap(runtime.hosting:UPDATE)` |
 | `hosting.setHotWallet` | `Cap(agent:UPDATE)` |
+| `hosting.setPayoutConfig` | `Operator`, local only |
 | `hosting.wallet` | `Executor(runtime.hosting:READ)` |
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
 | `identity.acceptJoin` | `Operator`, local only |

@@ -1621,15 +1621,15 @@ fn refuse_abstract_misuse(shape: &SHACLShape, class_name: &str) -> Result<(), Er
     Ok(())
 }
 
-/// A shape holds no write programs: the executor derives every link write from what the shape
-/// declares about each property. The one action a shape may declare is `call`, a write its
-/// language makes itself.
 /// Whether a stored action name is a language interaction: `interact`, or `call`, the name
 /// older shapes carry.
 pub(crate) fn is_interaction_action(action: &str) -> bool {
     matches!(action, "interact" | "call")
 }
 
+/// A shape holds no write programs: the executor derives every link write from what the shape
+/// declares about each property. The one action a shape may declare is a language
+/// interaction ([`is_interaction_action`]), a write its language makes itself.
 fn refuse_write_programs(shape: &SHACLShape, class_name: &str) -> Result<(), Error> {
     let mut actions = shape
         .constructor_actions

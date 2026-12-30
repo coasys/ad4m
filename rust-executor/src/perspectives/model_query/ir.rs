@@ -26,7 +26,7 @@ pub enum Op {
 }
 
 /// Who wrote a link: the author is one of `in`, none of `not_in`, and contains `contains`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorTest {
     #[serde(default, rename = "in")]
@@ -84,6 +84,12 @@ pub enum Filter {
     },
     Not {
         not: Box<Filter>,
+    },
+    /// Leaves of one field that one of its links must pass together: the operators of one
+    /// condition, such as the two bounds of `between`.
+    OneLink {
+        #[serde(rename = "oneLink")]
+        one_link: Vec<Filter>,
     },
     /// A question about the members of a relation. Its `author` restricts the links of the
     /// relation.
@@ -146,7 +152,7 @@ pub struct IncludeSpec {
     pub first: bool,
     /// Give each member as its id, not as a record.
     pub ids: bool,
-    /// Read each member as the class that the type index gives it.
+    /// Read each member as its most specific class by the membership rule.
     pub polymorphic: Option<bool>,
     /// Class IRIs that come first when a member is of more than one class.
     pub prefer_classes: Vec<String>,
@@ -245,12 +251,13 @@ pub struct Aggregation {
     pub linked: Option<LinkTest>,
 }
 
-/// One way a node holds another: a link of `predicate`, from an instance of `holder` if set.
+/// One way a node holds another: a link of `predicate`, from an instance of the class of
+/// `holder` if set ([`super::membership::holder_test`]).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Edge {
     pub predicate: String,
-    #[serde(default)]
-    pub holder: Option<String>,
+    #[serde(skip)]
+    pub holder: Option<std::sync::Arc<super::types::ModelShape>>,
 }
 
 /// A walk from anchors to the instances: `anchor --edge--> instance`, or the other way when

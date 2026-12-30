@@ -616,3 +616,79 @@ async fn a_local_link_signed_elsewhere_wakes_the_storing_agents_subscriptions() 
         );
     }
 }
+
+/// A link whose signature does not verify changes the answer of a query that includes the
+/// unverified links and of no other: the first gets it, the second keeps its revision. A write
+/// over a predicate neither reads runs neither; a verified link reaches both.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unverified_link_reaches_only_the_queries_that_include_unverified_links() {
+    let (mut p, _, ctx) = setup_perspective_no_llm(&[]).await;
+    let query = "SELECT ?s WHERE { ?s <test://unverified> ?o }";
+    for (id, include) in [("unverified-widened", true), ("unverified-admitted", false)] {
+        let first = p
+            .subscribe_and_query(
+                &EvalStop::none(),
+                query.into(),
+                id.into(),
+                "c".into(),
+                None,
+                Some(include),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.result, Some(json!([])), "{id}");
+    }
+
+    add(
+        &mut p,
+        &ctx,
+        LinkStatus::Shared,
+        link("test://s", "test://elsewhere", "test://x"),
+    )
+    .await;
+    p.check_subscribed_queries().await;
+    assert_eq!(
+        reruns::count("unverified-widened"),
+        0,
+        "no query reads test://elsewhere"
+    );
+    assert_eq!(
+        reruns::count("unverified-admitted"),
+        0,
+        "no query reads test://elsewhere"
+    );
+
+    let other = TestSigner::generate();
+    let mut forged =
+        LinkExpression::from(other.sign(link("test://forged", "test://unverified", "test://x")));
+    forged.proof.signature = other
+        .sign(link("test://forged", "test://unverified", "test://y"))
+        .proof
+        .signature;
+    p.add_link_expression(forged, LinkStatus::Shared, None)
+        .await
+        .unwrap();
+    p.check_subscribed_queries().await;
+    let (revision, rows) = p.held_result("unverified-widened").expect("subscribed");
+    assert_eq!(revision, 1);
+    assert!(rows.to_string().contains("test://forged"), "{rows}");
+    assert_eq!(
+        p.held_result("unverified-admitted"),
+        Some((0, json!([]))),
+        "the admitted links did not change"
+    );
+
+    add(
+        &mut p,
+        &ctx,
+        LinkStatus::Shared,
+        link("test://valid", "test://unverified", "test://x"),
+    )
+    .await;
+    p.check_subscribed_queries().await;
+    for (id, revision) in [("unverified-widened", 2), ("unverified-admitted", 1)] {
+        let (at, rows) = p.held_result(id).expect("subscribed");
+        assert_eq!(at, revision, "{id}");
+        assert!(rows.to_string().contains("test://valid"), "{id}: {rows}");
+    }
+}

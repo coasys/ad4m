@@ -68,7 +68,9 @@ preferClasses?: Array<string>,
  * `None` (the default) reads both, subject to the class's `local` flags.
  * The query reads the dataset of those stores
  * ([`SparqlStore::for_query`](crate::perspectives::sparql_store::SparqlStore::for_query)),
- * so no pattern of the query tests the status.
+ * so no pattern of the query tests the status, save the class test of a `Local` read:
+ * it counts the `Shared` links too and needs a `Local` link of one of the class's flags or
+ * required properties ([`super::membership::class_member`]).
  */
 linkStatus?: LinkStatus, 
 /**

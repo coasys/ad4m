@@ -3,7 +3,7 @@
 use super::*;
 
 impl Compiler<'_> {
-    /// The links of `node`: its fields, the winners, the types of its members.
+    /// The links of `node`: its fields and the classes of its members.
     pub(super) fn fields(
         &mut self,
         node: &str,
@@ -22,10 +22,10 @@ impl Compiler<'_> {
         };
         let mut forward: Vec<String> = Vec::new();
         let mut reverse: Vec<String> = Vec::new();
-        let mut current: Vec<String> = Vec::new();
         let mut local: Vec<String> = Vec::new();
-        let mut targeted_f: Vec<String> = Vec::new();
-        let mut targeted_r: Vec<String> = Vec::new();
+        // `(predicate, class)` of the relations whose members must be of a class.
+        let mut targeted_f: Vec<(String, String)> = Vec::new();
+        let mut targeted_r: Vec<(String, String)> = Vec::new();
         let mut ordered = false;
         let known = classes.is_some_and(|c| !c.is_empty());
         let push = |list: &mut Vec<String>, p: &str| {
@@ -44,21 +44,19 @@ impl Compiler<'_> {
                 } else {
                     push(&mut forward, &f.predicate);
                 }
-                if f.current && !self.dataset.local_only && !self.dataset.unadmitted {
-                    push(&mut current, &f.predicate);
-                }
                 if f.local && !self.dataset.shared_only {
                     push(&mut local, &f.predicate);
                 }
-                if f.relation && self.shapes.member_class(f).is_some() {
-                    push(
-                        if f.reverse {
-                            &mut targeted_r
-                        } else {
-                            &mut targeted_f
-                        },
-                        &f.predicate,
-                    );
+                if let Some(class) = self.shapes.member_class(f).filter(|_| f.relation) {
+                    let list = if f.reverse {
+                        &mut targeted_r
+                    } else {
+                        &mut targeted_f
+                    };
+                    let pair = (f.predicate.clone(), class.to_string());
+                    if !list.contains(&pair) {
+                        list.push(pair);
+                    }
                 }
                 ordered |= f.ordering.is_some();
             }
@@ -89,39 +87,41 @@ impl Compiler<'_> {
                 "{{ {} BIND(\"f\" AS ?_side) {decode} }}",
                 facts(n, "?p", "?o", true)
             ));
-            out.push(format!(
-                "{{ GRAPH derived:all {{ {n} a ?_c }} BIND(\"k\" AS ?_side) }}"
-            ));
-            out.push(format!(
-                "{{ GRAPH derived:current {{ {n} ?p ?o }} BIND(\"c\" AS ?_side) {decode} }}"
-            ));
-            let mut seen_f: Vec<String> = Vec::new();
-            let mut seen_r: Vec<String> = Vec::new();
+            // The classes of the node, each tested on its links. The test is a pattern of the
+            // branch, not an `EXISTS`: a branch of a `UNION` is evaluated apart from the patterns
+            // that bind the node, so an `EXISTS` there would see the node unbound.
+            let mut classes: Vec<Arc<ReadShape>> = self
+                .shapes
+                .all()
+                .filter(|s| s.member.tests_class())
+                .cloned()
+                .collect();
+            classes.sort_by(|a, b| a.class_iri.cmp(&b.class_iri));
+            for shape in &classes {
+                let test = self.member(shape, n)?;
+                out.push(format!(
+                    "{{ {test} BIND({} AS ?_c) BIND(\"k\" AS ?_side) }}",
+                    class_term(&shape.class_iri)
+                ));
+            }
             for shape in self.shapes.all() {
                 for f in shape
                     .fields
                     .iter()
                     .filter(|f| f.relation && f.getter.is_none())
                 {
-                    if self.shapes.member_class(f).is_some() {
-                        push(
-                            if f.reverse { &mut seen_r } else { &mut seen_f },
-                            &f.predicate,
-                        );
+                    if let Some(class) = self.shapes.member_class(f) {
+                        let list = if f.reverse {
+                            &mut targeted_r
+                        } else {
+                            &mut targeted_f
+                        };
+                        let pair = (f.predicate.clone(), class.to_string());
+                        if !list.contains(&pair) {
+                            list.push(pair);
+                        }
                     }
                 }
-            }
-            if !seen_f.is_empty() {
-                out.push(format!(
-                    "{{ {} {n} ?p ?o . GRAPH derived:all {{ ?o a ?_c }} BIND(\"t\" AS ?_side) }}",
-                    preds(&seen_f)?
-                ));
-            }
-            if !seen_r.is_empty() {
-                out.push(format!(
-                    "{{ {} ?o ?p {n} . GRAPH derived:all {{ ?o a ?_c }} BIND(\"u\" AS ?_side) }}",
-                    preds(&seen_r)?
-                ));
             }
         } else {
             if !forward.is_empty() {
@@ -145,22 +145,20 @@ impl Compiler<'_> {
                     facts(n, "?p", "?o", true)
                 ));
             }
-            if !current.is_empty() {
+        }
+        // The members of a relation that names a class, each tested on its own links.
+        for (side, list) in [("t", &targeted_f), ("u", &targeted_r)] {
+            for (predicate, class) in list {
+                let link = if side == "t" {
+                    format!("{n} ?p ?o .")
+                } else {
+                    format!("?o ?p {n} .")
+                };
+                let test = self.class_test("?o", class);
                 out.push(format!(
-                    "{{ {} GRAPH derived:current {{ {n} ?p ?o }} BIND(\"c\" AS ?_side) {decode} }}",
-                    preds(&current)?
-                ));
-            }
-            if !targeted_f.is_empty() {
-                out.push(format!(
-                    "{{ {} {n} ?p ?o . GRAPH derived:all {{ ?o a ?_c }} BIND(\"t\" AS ?_side) }}",
-                    preds(&targeted_f)?
-                ));
-            }
-            if !targeted_r.is_empty() {
-                out.push(format!(
-                    "{{ {} ?o ?p {n} . GRAPH derived:all {{ ?o a ?_c }} BIND(\"u\" AS ?_side) }}",
-                    preds(&targeted_r)?
+                    "{{ {} {link} FILTER EXISTS {{ {test} }} BIND({} AS ?_c) BIND(\"{side}\" AS ?_side) }}",
+                    preds(std::slice::from_ref(predicate))?,
+                    class_term(class)
                 ));
             }
         }
@@ -207,5 +205,14 @@ impl Compiler<'_> {
             out.push("{ BIND(\"f\" AS ?_side) FILTER(false) }".to_string());
         }
         Ok(out.join("\nUNION\n"))
+    }
+}
+
+/// A class IRI as a term that binds `?_c`: the IRI, or its text when it cannot be written as one.
+fn class_term(class: &str) -> String {
+    if is_iri_text(class) {
+        format!("<{class}>")
+    } else {
+        text(class)
     }
 }

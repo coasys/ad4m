@@ -64,7 +64,8 @@ pub enum Position {
 /// A condition on the term of one position.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Guard {
-    /// The term is one of these, written as N-Triples writes them (`VALUES`).
+    /// The term is one of these, written as N-Triples writes them (`VALUES`, or a
+    /// `FILTER` such as `sameTerm(?v, <c>)`).
     OneOf(Arc<BTreeSet<String>>),
     /// The dataset links the term over `predicate`: `term predicate other`
     /// when `outgoing`, `other predicate term` otherwise.

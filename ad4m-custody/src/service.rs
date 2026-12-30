@@ -70,7 +70,7 @@ pub use ad4m_identity_steps::RestoreDevice;
 use ad4m_identity_steps::{
     enrol_again, finish_restore, joined, linked_entry, listed, lock_out_of, record_note,
     revoke_again, rotate_with_words as rotate_words, without_denial, words_refused, MakeWords,
-    NewDevice, PublishError, NOT_THESE_WORDS, WRONG_CONFIRM,
+    NewDevice, PublishError, Refused, NOT_THESE_WORDS, WRONG_CONFIRM,
 };
 
 static CLOCK: SystemClock = SystemClock;
@@ -457,14 +457,22 @@ pub enum Screen {
     PendingRefused { did: String, message: String },
     /// The step stopped. Nothing was published unless the message says so.
     Failed { message: String },
-    /// The email check before a new identity: type an email address, to get a code at it.
-    /// `error`: why the last one did not go.
-    EnterEmail { error: Option<String> },
-    /// The code the vouching service sent to `email`. `error`: why the last code was refused.
-    EnterEmailCode {
-        email: String,
-        error: Option<String>,
+    /// The email check before a new identity runs on the identity services' page, in the system
+    /// browser. `urlOpened`: the browser was asked to open it (when not, the window says so, and
+    /// [`StepInput::OpenEmailPage`] asks again). `note`: why the check starts again. The window
+    /// sends [`StepInput::WaitEmailCheck`] and draws the screen until it is answered; Cancel
+    /// ends the step. `discard`: the check is of an identity already made here and kept (the
+    /// store wants a token for it), and [`StepInput::Discard`] is accepted: it asks to forget
+    /// that identity (the same confirmation as for one the store refused for good).
+    CheckEmailInBrowser {
+        #[serde(rename = "urlOpened")]
+        url_opened: bool,
+        note: Option<String>,
+        discard: bool,
     },
+    /// The email page was not answered in time. [`StepInput::OpenEmailPage`] starts the check
+    /// again, with a new page and the same DID.
+    EmailCheckTimedOut,
 }
 
 impl Screen {
@@ -634,23 +642,19 @@ pub enum StepInput {
     },
     /// Yes on `RemoveMaster`.
     Remove,
-    /// Forget the identity on `PendingRefused`, which can never be published.
+    /// Forget the identity on `PendingRefused`, which can never be published. On
+    /// `CheckEmailInBrowser` with `discard` set: ask to forget the pending identity (answered
+    /// with `PendingRefused`, whose `Discard` does it).
     Discard,
     /// On `MasterNotKept` (type the 12 words again) or `RestoreNotLinked` (link this computer
     /// again).
     TryAgain,
-    /// On `EnterEmail`: the address to send a code to.
-    Email {
-        email: String,
-    },
-    /// On `EnterEmailCode`: the code from the email.
-    EmailCode {
-        code: String,
-    },
-    /// On `EnterEmailCode`: send a new code to the same address.
-    NewCode,
-    /// On `EnterEmailCode`: go back to `EnterEmail`, to type another address.
-    ChangeEmail,
+    /// On `CheckEmailInBrowser`: wait for the page's answer. Answered with the screen of the
+    /// step after the check (the window sends it once, right after it draws the waiting screen).
+    WaitEmailCheck,
+    /// On `CheckEmailInBrowser`: open the same page again, in the browser (answered with the
+    /// same screen, `urlOpened` set). On `EmailCheckTimedOut`: start the check again.
+    OpenEmailPage,
 }
 
 impl std::fmt::Debug for StepInput {
@@ -677,10 +681,8 @@ impl std::fmt::Debug for StepInput {
             StepInput::Remove => "remove",
             StepInput::Discard => "discard",
             StepInput::TryAgain => "try-again",
-            StepInput::Email { .. } => "email",
-            StepInput::EmailCode { .. } => "email-code",
-            StepInput::NewCode => "new-code",
-            StepInput::ChangeEmail => "change-email",
+            StepInput::WaitEmailCheck => "wait-email-check",
+            StepInput::OpenEmailPage => "open-email-page",
         };
         f.write_str(name)
     }
@@ -2092,12 +2094,26 @@ async fn create_on<R: ExecutorRpc>(
     if let Err(PublishError::Failed(e)) = &finished {
         if ad4m_identity_steps::needs_vouch(e) {
             if let Some(did) = pending_did(executor, vault).await {
-                let Some(token) = vouch_token(executor, &did, vault, address, rx, reply).await
-                else {
-                    return;
-                };
-                if let Some(token) = token {
-                    finished = finish_pending(executor, vault, Some(token.as_str())).await;
+                // The person may discard the pending identity instead of checking an address.
+                match vouch_token(executor, &did, None, true, vault, address, rx, reply).await {
+                    EmailCheck::Token(token) => {
+                        finished = finish_pending(executor, vault, Some(token.as_str())).await;
+                    }
+                    EmailCheck::NotAsked => {}
+                    EmailCheck::Ended => return,
+                    EmailCheck::Discard => {
+                        let asked = PublishError::Refused(Refused {
+                            message: format!(
+                                "{did} was made here, and the identity store wants an email \
+                                 check for it before it takes it."
+                            ),
+                            key_taken: false,
+                        });
+                        if !offer_discard(executor, vault, address, rx, reply, &asked).await {
+                            return;
+                        }
+                        finished = Ok(None);
+                    }
                 }
             }
         }
@@ -2199,18 +2215,17 @@ async fn create_on<R: ExecutorRpc>(
         }
     }
 
-    // The universe's identity services check an email address before a new identity: the token
-    // they give for the right code is bound to the DID the words make, and goes to the store
+    // The universe's identity services check an email address before a new identity, on their
+    // page: the token the page gives is bound to the DID the words make, and goes to the store
     // with event #0.
     let did = match flow.new_did(&status) {
         Ok(did) => did,
         Err(e) => return answer(reply, Ok(failed(&e))),
     };
-    let Some(token) = vouch_token(executor, &did, vault, address, rx, reply).await else {
-        return;
-    };
-    if let Some(token) = token {
-        flow.vouched_by(token.as_str());
+    match vouch_token(executor, &did, None, false, vault, address, rx, reply).await {
+        EmailCheck::Token(token) => flow.vouched_by(token.as_str()),
+        EmailCheck::NotAsked => {}
+        EmailCheck::Ended | EmailCheck::Discard => return,
     }
 
     // A new identity's item goes where a new item goes. The macOS keychain asks when the item is
@@ -2229,10 +2244,35 @@ async fn create_on<R: ExecutorRpc>(
     // The create flow names the vault beside master #0 (`Vault::vault_id`) once the identity has
     // its scid; nothing is known of it here.
     let this = this_computer(None, true, None);
-    let screen = match flow
-        .finish(executor, &unlocking, this, &CLOCK, &RANDOM)
-        .await
-    {
+    // A token the store refuses (it ran out its 30 minutes, or was spent) starts the check again
+    // for the same DID; the incept kept here is published with the new token.
+    let finished = loop {
+        let finished = flow
+            .finish(executor, &unlocking, this.clone(), &CLOCK, &RANDOM)
+            .await;
+        match &finished {
+            Err(e) if ad4m_identity_steps::needs_vouch(e) => {
+                match vouch_token(
+                    executor,
+                    &did,
+                    Some(TOKEN_REFUSED),
+                    false,
+                    vault,
+                    address,
+                    rx,
+                    reply,
+                )
+                .await
+                {
+                    EmailCheck::Token(token) => flow.vouched_by(token.as_str()),
+                    EmailCheck::NotAsked => break finished,
+                    EmailCheck::Ended | EmailCheck::Discard => return,
+                }
+            }
+            _ => break finished,
+        }
+    };
+    let screen = match finished {
         Ok(created) => {
             let note = match &created.record {
                 Some(Err(e)) => {
@@ -2257,188 +2297,183 @@ async fn create_on<R: ExecutorRpc>(
 
 // ─── the email check ─────────────────────────────────────────────────────────────
 
-/// What the code screen says when the vouching service does not answer as it should.
-const CHECKS_UNAVAILABLE: &str = "Email checks are not available now. Try again later.";
-
-/// Why `email` is not an address to send a code to, or `None`. Only its form: the service says
-/// nothing of whether an address exists.
-fn email_problem(email: &str) -> Option<&'static str> {
-    let well_formed = email.len() <= 254
-        && !email.chars().any(char::is_whitespace)
-        && email.split_once('@').is_some_and(|(name, domain)| {
-            !name.is_empty()
-                && !domain.contains('@')
-                && domain.split('.').count() >= 2
-                && domain.split('.').all(|part| !part.is_empty())
-        });
-    (!well_formed).then_some("That is not an email address. Check it and try again.")
-}
-
-/// The code as the person typed it, without spaces or dashes; `None` when it is empty or longer
-/// than the service's codes.
-fn email_code(typed: &str) -> Option<String> {
-    let code: String = typed
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .collect();
-    (!code.is_empty() && code.len() <= 32).then_some(code)
-}
-
-/// Words a person reads for an answer of the vouching service that is not one of the code's own
-/// refusals.
-fn platform_problem(e: &crate::platform::PlatformError) -> String {
-    use crate::platform::PlatformError;
-    match e {
-        PlatformError::Unreachable(why) => {
-            log::warn!("custody: the vouching service did not answer: {why}");
-            "Could not reach the email check service. Check your connection and try again.".into()
-        }
-        PlatformError::Refused { status: 400, .. } => {
-            "The email check service did not take that email address. Check it and try again."
-                .into()
-        }
-        PlatformError::Refused { status: 429, .. } => {
-            "Too many tries. Wait a few minutes and try again.".into()
-        }
-        PlatformError::Refused { status, error } => {
-            log::warn!("custody: the vouching service answered {status} {error:?}");
-            CHECKS_UNAVAILABLE.into()
-        }
-        PlatformError::WrongCode { .. }
-        | PlatformError::TooManyTries
-        | PlatformError::Expired
-        | PlatformError::AlreadyVouched => {
-            unreachable!("the code's own refusals are worded where verify is called")
-        }
-    }
+/// How an email check ended ([`vouch_token`]).
+enum EmailCheck {
+    /// The page's one-use token, for event #0.
+    Token(zeroize::Zeroizing<String>),
+    /// The universe has no identity services: no check, no token.
+    NotAsked,
+    /// The person asked to discard the pending identity (offered only for one kept here). The
+    /// request is the reply.
+    Discard,
+    /// The step ended: cancelled, failed or the app gone, and the screen is answered.
+    Ended,
 }
 
 /// The vouching token for `did`, from the universe's identity services' email check
-/// ([`check_email`]). `Some(None)` when the universe has no identity services; `None` when the
-/// step has ended (the person left, or a failure was answered).
+/// ([`check_email`]); `note` is what the window is told first, when the check starts again. The
+/// one place both creates (a new identity, and the pending one the store wants a token for) start
+/// the check. `discardable`: the identity is kept here, so the check offers
+/// [`StepInput::Discard`].
+#[allow(clippy::too_many_arguments)]
 async fn vouch_token<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     did: &str,
+    note: Option<&str>,
+    discardable: bool,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
-) -> Option<Option<zeroize::Zeroizing<String>>> {
+) -> EmailCheck {
     match executor.identity_services().await {
         Ok(Some(services)) => {
-            let platform = crate::platform::Platform::new(&services);
-            check_email(&platform, did, vault, address, rx, reply)
-                .await
-                .map(Some)
+            check_email(&services, did, note, discardable, vault, address, rx, reply).await
         }
-        Ok(None) => Some(None),
+        Ok(None) => EmailCheck::NotAsked,
         Err(e) => {
             answer(reply, Ok(failed(&ClientError::Rpc(e))));
-            None
+            EmailCheck::Ended
         }
     }
 }
 
-/// The email check of a new identity `did`: an address, then the code the vouching service sends
-/// to it, then the service's one-use token, which the caller sends with event #0. `None` when the
-/// step ended first (a cancel, a closed window). The token goes nowhere but the executor.
+/// The email check of a new identity `did`, on the identity services' page at `site`: custody
+/// listens on the loopback ([`crate::email_page`]), opens the page in the system browser, and
+/// takes the one-use token the page sends back, which the caller sends with event #0. The window
+/// draws [`Screen::CheckEmailInBrowser`] and sends [`StepInput::WaitEmailCheck`], which this holds
+/// until the page answers; [`StepInput::OpenEmailPage`] opens the page again meanwhile. The
+/// token, the state and the address are never logged, and the address never comes here. With
+/// `discardable`, the screen offers [`StepInput::Discard`]: the step answers the wait it holds
+/// with `NoStep`, keeps the request of the discard as the reply, and answers
+/// [`EmailCheck::Discard`].
+#[allow(clippy::too_many_arguments)]
 async fn check_email(
-    platform: &crate::platform::Platform,
+    site: &str,
     did: &str,
+    note: Option<&str>,
+    discardable: bool,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
-) -> Option<zeroize::Zeroizing<String>> {
-    use crate::platform::PlatformError;
-    answer(reply, Ok(Screen::EnterEmail { error: None }));
-
-    // The address the last code went to; `None` on `EnterEmail`.
-    let mut sent: Option<String> = None;
-    loop {
-        let input = next_input(vault, address, rx, reply).await?;
-        let screen = match (input, sent.clone()) {
-            (StepInput::Email { email }, None) => {
-                let email = email.trim().to_string();
-                if let Some(problem) = email_problem(&email) {
-                    Screen::EnterEmail {
-                        error: Some(problem.into()),
-                    }
-                } else {
-                    match platform.start(&email, did).await {
-                        Ok(()) => {
-                            sent = Some(email.clone());
-                            Screen::EnterEmailCode { email, error: None }
-                        }
-                        Err(e) => Screen::EnterEmail {
-                            error: Some(platform_problem(&e)),
-                        },
-                    }
-                }
-            }
-            (StepInput::ChangeEmail, Some(_)) => {
-                sent = None;
-                Screen::EnterEmail { error: None }
-            }
-            (StepInput::NewCode, Some(email)) => {
-                let error = platform.start(&email, did).await.err();
-                Screen::EnterEmailCode {
-                    email,
-                    error: error.map(|e| platform_problem(&e)),
-                }
-            }
-            (StepInput::EmailCode { code }, Some(email)) => {
-                let Some(code) = email_code(&code) else {
+) -> EmailCheck {
+    use crate::email_page::{open_in_browser, EmailListener, PageAnswer};
+    let mut note = note.map(str::to_string);
+    'page: loop {
+        // The listener is bound before the browser opens, and a new page has its own state.
+        let mut listener =
+            match EmailListener::bind_for(site, did, crate::email_page::lifetime()).await {
+                Ok(listener) => listener,
+                Err(e) => {
+                    log::warn!("custody: the email page could not be set up: {e}");
                     answer(
                         reply,
-                        Ok(Screen::EnterEmailCode {
-                            email,
-                            error: Some("Type the code from the email.".into()),
+                        Ok(Screen::Failed {
+                            message: "The email check could not start on this computer.".into(),
                         }),
                     );
-                    continue;
-                };
-                let refused = |error: String| Screen::EnterEmailCode {
-                    email: email.clone(),
-                    error: Some(error),
-                };
-                match platform.verify(&email, did, &code).await {
-                    Ok(token) => {
-                        // The window is told the check passed by the screen of the next step.
-                        return Some(token);
-                    }
-                    Err(PlatformError::WrongCode { tries_left }) => {
-                        refused(format!("That code is not right. {tries_left} tries left."))
-                    }
-                    Err(PlatformError::TooManyTries) => {
-                        sent = None;
-                        Screen::EnterEmail {
-                            error: Some("Too many wrong codes. Send a new code.".into()),
+                    return EmailCheck::Ended;
+                }
+            };
+        let mut url_opened = open_in_browser(listener.url());
+        answer(
+            reply,
+            Ok(Screen::CheckEmailInBrowser {
+                url_opened,
+                note: note.take(),
+                discard: discardable,
+            }),
+        );
+        let mut waiting = false;
+        loop {
+            let request = tokio::select! {
+                page = listener.answer(), if waiting => {
+                    match page {
+                        PageAnswer::Token(token) => return EmailCheck::Token(token),
+                        PageAnswer::Cancelled => {
+                            answer_ended(reply, EMAIL_CANCELLED);
+                            return EmailCheck::Ended;
+                        }
+                        PageAnswer::TimedOut => {
+                            answer(reply, Ok(Screen::EmailCheckTimedOut));
+                            break;
                         }
                     }
-                    Err(PlatformError::Expired) => refused(
-                        "That code has expired, or none is waiting. Send a new code.".into(),
-                    ),
-                    Err(PlatformError::AlreadyVouched) => {
-                        sent = None;
-                        Screen::EnterEmail {
-                            error: Some(
-                                "This email address already checks another identity. Use another address."
-                                    .into(),
-                            ),
-                        }
-                    }
-                    Err(e) => refused(platform_problem(&e)),
+                }
+                request = rx.recv() => request,
+            };
+            match request {
+                None => return EmailCheck::Ended,
+                Some(Request::Cancel(r)) => {
+                    // The wait the window holds is answered, so no call of it is left hanging.
+                    answer_ended(reply, EMAIL_CANCELLED);
+                    let _ = r.send(None);
+                    return EmailCheck::Ended;
+                }
+                Some(Request::Step(StepInput::WaitEmailCheck, r)) if !waiting => {
+                    waiting = true;
+                    *reply = Some(r);
+                }
+                Some(Request::Step(StepInput::OpenEmailPage, r)) => {
+                    url_opened = open_in_browser(listener.url());
+                    // The screen is the answer to this request; a wait stays held.
+                    let _ = r.send(Ok(Screen::CheckEmailInBrowser {
+                        url_opened,
+                        note: None,
+                        discard: discardable,
+                    }));
+                }
+                Some(Request::Step(StepInput::Discard, r)) if discardable => {
+                    // A wait the window holds is ended; the discard's own answer is the next
+                    // screen.
+                    answer(reply, Err(CustodyError::NoStep));
+                    *reply = Some(r);
+                    return EmailCheck::Discard;
+                }
+                Some(Request::Step(_, r)) => {
+                    let _ = r.send(Err(CustodyError::WrongInput));
+                }
+                Some(Request::Start(_, r)) => {
+                    let _ = r.send(Err(CustodyError::Busy));
+                }
+                Some(Request::Forget(r)) => {
+                    let _ = r.send(Err(CustodyError::Busy));
+                }
+                Some(Request::Public(r)) => {
+                    let _ = r.send(public_state(vault, address).await);
                 }
             }
-            _ => {
-                answer(reply, Err(CustodyError::WrongInput));
-                continue;
+        }
+        // Timed out: the person starts the check again, or cancels.
+        drop(listener);
+        loop {
+            match next_input(vault, address, rx, reply).await {
+                None => return EmailCheck::Ended,
+                Some(StepInput::OpenEmailPage) => continue 'page,
+                Some(_) => answer(reply, Err(CustodyError::WrongInput)),
             }
-        };
-        answer(reply, Ok(screen));
+        }
     }
 }
+
+/// The step ends with `message` (the person cancelled on the page).
+fn answer_ended(reply: &mut Reply, message: &str) {
+    answer(
+        reply,
+        Ok(Screen::Failed {
+            message: message.into(),
+        }),
+    );
+}
+
+/// What a cancelled email check says.
+// Neutral on purpose: a check for a kept identity, or after a refused token, leaves that identity
+// kept, so "nothing was made" would not always be true.
+const EMAIL_CANCELLED: &str = "The email check was cancelled.";
+
+/// What the window is told when the store refused the token and the check starts again.
+const TOKEN_REFUSED: &str = "The email check ran out of time. Check your email address again.";
 
 /// After `finish_pending` failed in a create: whether the create goes on to new words.
 ///
@@ -6828,6 +6863,8 @@ mod tests {
         device: KeySigner,
         held: RefCell<Option<String>>,
         refuse_publish: Cell<bool>,
+        /// Vouching tokens the store refuses event #0 for (`403 forbidden: "vouch"`).
+        refuse_vouch: RefCell<Vec<String>>,
         /// A store that wants a vouching token: a publish without `vouchToken` answers
         /// `vouch-required`.
         vouch_required: Cell<bool>,
@@ -6885,6 +6922,7 @@ mod tests {
                 device: KeySigner::new(&[5u8; 32], 0),
                 held: RefCell::new(None),
                 refuse_publish: Cell::new(false),
+                refuse_vouch: RefCell::new(Vec::new()),
                 vouch_required: Cell::new(false),
                 refuse_for_good: RefCell::new(None),
                 publish_attempts: Cell::new(0),
@@ -7128,6 +7166,16 @@ mod tests {
                 }
                 "identity.publish" => {
                     self.publish_attempts.set(self.publish_attempts.get() + 1);
+                    // The store's refusal of a vouching token, as the executor words it.
+                    if p["vouchToken"]
+                        .as_str()
+                        .is_some_and(|t| self.refuse_vouch.borrow().iter().any(|r| r == t))
+                    {
+                        return Err(RpcError {
+                            code: 403,
+                            message: "forbidden: \"vouch\"".into(),
+                        });
+                    }
                     if let Some((code, message)) = self.refuse_for_good.borrow().clone() {
                         return Err(RpcError { code, message });
                     }
@@ -7912,95 +7960,242 @@ mod tests {
             .unwrap());
     }
 
-    /// A create in a universe with identity services: the words, then the email check, then the
-    /// identity, whose event #0 goes out with the service's token, bound to the DID the words
-    /// make.
-    #[tokio::test]
-    async fn a_create_checks_the_email_and_publishes_with_the_services_token() {
-        let (services, taken) = crate::platform::tests::fake_service(vec![
-            (202, json!({})),
-            (400, json!({ "error": "code", "triesLeft": 4 })),
-            (200, json!({ "token": "t-1" })),
-        ])
-        .await;
+    /// The words of a create, as a person confirms them: the screen after them.
+    async fn confirm_words(window: &Window, first: Screen) -> Screen {
+        let Screen::ShowWords { words } = first else {
+            panic!("{first:?}");
+        };
+        let Screen::ConfirmWords { positions, .. } = window.step(StepInput::WordsWritten).await
+        else {
+            panic!("expected the confirm screen");
+        };
+        let answers = [
+            words[positions[0] - 1].clone().into(),
+            words[positions[1] - 1].clone().into(),
+        ];
+        window.step(StepInput::Words { answers }).await
+    }
+
+    /// An executor in a universe whose identity services are at `https://dev.coasys.id`, and the
+    /// opens of the system browser recorded.
+    fn executor_with_email_page() -> ViaExecutor<FakeExecutor> {
+        crate::email_page::tests::record_opens();
         let executor = ViaExecutor::new(FakeExecutor::new());
         executor.rpc().answer(
             "runtime.info",
-            json!({ "universe": { "name": "development", "identityServices": services } }),
+            json!({ "universe": { "name": "development", "identityServices": "https://dev.coasys.id" } }),
         );
+        executor
+    }
+
+    /// What the email page in the browser does: sends `answer` (the query after `state=`) to the
+    /// listener of the page last opened, and what the other requests a browser makes did.
+    async fn page_answers(answer: &str) {
+        use crate::email_page::tests::{get, opens, parts};
+        let url = opens().pop().expect("the browser was opened");
+        let (state, port) = parts(&url);
+        // Requests that are not the page's answer change nothing.
+        assert!(get(port, "/favicon.ico").await.starts_with("HTTP/1.1 404"));
+        let wrong = "W".repeat(state.len());
+        assert!(get(port, &format!("/email?state={wrong}&{answer}"))
+            .await
+            .starts_with("HTTP/1.1 404"));
+        assert!(get(port, &format!("/email?state={state}&{answer}"))
+            .await
+            .starts_with("HTTP/1.1 200"));
+    }
+
+    /// A create in a universe with identity services: the words, then the email check on the
+    /// services' page in the browser, then the identity, whose event #0 goes out with the token
+    /// the page sent back, bound to the DID the words make.
+    #[tokio::test]
+    async fn a_create_checks_the_email_in_the_browser_and_publishes_with_the_token() {
+        let executor = executor_with_email_page();
         let vault = memory_vault(crate::store::StoreKind::Keychain);
         let screens = run_create_on(&executor, &vault, |window, first| async move {
-            let Screen::ShowWords { words } = first else {
-                panic!("{first:?}");
-            };
-            let Screen::ConfirmWords { positions, .. } = window.step(StepInput::WordsWritten).await
-            else {
-                panic!("expected the confirm screen");
-            };
-            let answers = [
-                words[positions[0] - 1].clone().into(),
-                words[positions[1] - 1].clone().into(),
-            ];
-            let mut seen = vec![window.step(StepInput::Words { answers }).await];
-            for input in [
-                StepInput::Email {
-                    email: "not an address".into(),
-                },
-                StepInput::Email {
-                    email: " a@example.org ".into(),
-                },
-                StepInput::EmailCode {
-                    code: "000000".into(),
-                },
-                StepInput::EmailCode {
-                    code: "123 456".into(),
-                },
-            ] {
-                seen.push(window.step(input).await);
-            }
+            let mut seen = vec![confirm_words(&window, first).await];
+            // The page again: the same page, for the same listener.
+            seen.push(window.step(StepInput::OpenEmailPage).await);
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("token=tok-1")
+            );
+            seen.push(waited);
             seen
         })
         .await;
-        assert_eq!(screens[0], Screen::EnterEmail { error: None });
-        assert!(
-            matches!(&screens[1], Screen::EnterEmail { error: Some(e) } if e.contains("not an email")),
-            "{screens:?}"
-        );
-        assert_eq!(
-            screens[2],
-            Screen::EnterEmailCode {
-                email: "a@example.org".into(),
-                error: None
-            }
-        );
-        assert!(
-            matches!(&screens[3], Screen::EnterEmailCode { error: Some(e), .. } if e.contains("4 tries left")),
-            "{screens:?}"
-        );
-        let Screen::IdentityReady { did, .. } = &screens[4] else {
+        let waiting = Screen::CheckEmailInBrowser {
+            url_opened: true,
+            note: None,
+            discard: false,
+        };
+        assert_eq!(screens[0], waiting);
+        assert_eq!(screens[1], waiting);
+        let Screen::IdentityReady { did, .. } = &screens[2] else {
             panic!("{screens:?}");
         };
-        let taken = taken.lock().unwrap().clone();
-        assert_eq!(
-            taken,
-            vec![
-                (
-                    "/api/vouch/email/start".to_string(),
-                    json!({ "email": "a@example.org", "did": did })
-                ),
-                (
-                    "/api/vouch/email/verify".to_string(),
-                    json!({ "email": "a@example.org", "did": did, "code": "000000" })
-                ),
-                (
-                    "/api/vouch/email/verify".to_string(),
-                    json!({ "email": "a@example.org", "did": did, "code": "123456" })
-                ),
-            ]
-        );
+        let opens = crate::email_page::tests::opens();
+        assert_eq!(opens.len(), 2);
+        assert_eq!(opens[0], opens[1], "the same page, state and listener");
+        let url = url::Url::parse(&opens[0]).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(url.host_str(), Some("dev.coasys.id"));
+        assert_eq!(url.path(), "/email");
+        assert_eq!(query["did"], *did);
+        assert!(query["return"].starts_with("http://127.0.0.1:"));
+        assert!(query["return"].ends_with("/email"));
         let published = executor.rpc().called("identity.publish");
         assert_eq!(published.len(), 1);
-        assert_eq!(published[0]["vouchToken"], json!("t-1"));
+        assert_eq!(published[0]["vouchToken"], json!("tok-1"));
+    }
+
+    /// The store refuses the token (expired): the check starts again for the same DID, with a new
+    /// page and state, and the identity is published with the new token.
+    #[tokio::test]
+    async fn a_token_the_store_refuses_starts_the_email_check_again_for_the_same_did() {
+        let executor = executor_with_email_page();
+        executor.rpc().refuse_vouch.borrow_mut().push("old".into());
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let mut seen = vec![confirm_words(&window, first).await];
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("token=old")
+            );
+            seen.push(waited);
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("token=new")
+            );
+            seen.push(waited);
+            seen
+        })
+        .await;
+        assert_eq!(
+            screens[1],
+            Screen::CheckEmailInBrowser {
+                url_opened: true,
+                note: Some(TOKEN_REFUSED.into()),
+                discard: false
+            }
+        );
+        let Screen::IdentityReady { did, .. } = &screens[2] else {
+            panic!("{screens:?}");
+        };
+        let opens = crate::email_page::tests::opens();
+        assert_eq!(opens.len(), 2);
+        let did_of = |url: &str| {
+            url::Url::parse(url)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "did")
+                .map(|(_, v)| v.into_owned())
+        };
+        assert_eq!(did_of(&opens[0]).as_deref(), Some(did.as_str()));
+        assert_eq!(did_of(&opens[1]).as_deref(), Some(did.as_str()));
+        assert_ne!(
+            crate::email_page::tests::parts(&opens[0]).0,
+            crate::email_page::tests::parts(&opens[1]).0,
+            "a new page has a state of its own"
+        );
+        let tokens: Vec<_> = executor
+            .rpc()
+            .called("identity.publish")
+            .iter()
+            .map(|p| p["vouchToken"].clone())
+            .collect();
+        assert_eq!(tokens, vec![json!("old"), json!("new")]);
+    }
+
+    /// `error=cancelled` from the page ends the step with nothing made, and closes the listener.
+    #[tokio::test]
+    async fn a_cancel_on_the_email_page_ends_the_step() {
+        let executor = executor_with_email_page();
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let mut seen = vec![confirm_words(&window, first).await];
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("error=cancelled")
+            );
+            seen.push(waited);
+            seen
+        })
+        .await;
+        assert!(
+            matches!(&screens[1], Screen::Failed { message } if message.contains("cancelled")),
+            "{screens:?}"
+        );
+        assert!(executor.rpc().called("identity.publish").is_empty());
+        let (_, port) = crate::email_page::tests::parts(&crate::email_page::tests::opens()[0]);
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err());
+    }
+
+    /// The window's Cancel ends the step and closes the listener, with or without a wait held.
+    #[tokio::test]
+    async fn the_windows_cancel_ends_the_email_check_and_closes_the_listener() {
+        let executor = executor_with_email_page();
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let seen = vec![confirm_words(&window, first).await];
+            let (wait_tx, wait) = oneshot::channel();
+            window
+                .tx
+                .send(Request::Step(StepInput::WaitEmailCheck, wait_tx))
+                .unwrap();
+            let (cancel_tx, cancel) = oneshot::channel();
+            window.tx.send(Request::Cancel(cancel_tx)).unwrap();
+            assert_eq!(cancel.await.unwrap(), None);
+            // The held wait is answered, not left hanging.
+            assert!(matches!(wait.await.unwrap(), Ok(Screen::Failed { .. })));
+            seen
+        })
+        .await;
+        assert!(matches!(screens[0], Screen::CheckEmailInBrowser { .. }));
+        let (_, port) = crate::email_page::tests::parts(&crate::email_page::tests::opens()[0]);
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err());
+        assert!(executor.rpc().called("identity.publish").is_empty());
+    }
+
+    /// A page not answered in time says so and offers the check again, with a new listener.
+    #[tokio::test]
+    async fn an_email_page_not_answered_in_time_can_be_started_again() {
+        let executor = executor_with_email_page();
+        crate::email_page::tests::set_lifetime(Duration::from_millis(150));
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let mut seen = vec![confirm_words(&window, first).await];
+            seen.push(window.step(StepInput::WaitEmailCheck).await);
+            seen.push(window.step(StepInput::OpenEmailPage).await);
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("token=tok-2")
+            );
+            seen.push(waited);
+            seen
+        })
+        .await;
+        assert_eq!(screens[1], Screen::EmailCheckTimedOut);
+        assert!(matches!(
+            screens[2],
+            Screen::CheckEmailInBrowser {
+                url_opened: true,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&screens[3], Screen::IdentityReady { .. }),
+            "{screens:?}"
+        );
+        let opens = crate::email_page::tests::opens();
+        assert_eq!(opens.len(), 2);
+        assert_ne!(opens[0], opens[1]);
+        let published = executor.rpc().called("identity.publish");
+        assert_eq!(published[0]["vouchToken"], json!("tok-2"));
     }
 
     /// A universe with no identity services asks for no email, and publishes with no token.
@@ -8034,20 +8229,11 @@ mod tests {
 
     /// A pending identity whose first send carried no token the store took (`vouch-required`) is
     /// not refused for good: the create offers the email check again for the same pending DID,
-    /// and publishes the kept incept with the new token.
+    /// on the page, and publishes the kept incept with the new token.
     #[tokio::test]
     async fn a_pending_incept_the_store_wants_a_token_for_gets_a_new_email_check() {
-        let (services, taken) = crate::platform::tests::fake_service(vec![
-            (202, json!({})),
-            (200, json!({ "token": "t-2" })),
-        ])
-        .await;
         let dir = tempfile::tempdir().unwrap();
-        let executor = ViaExecutor::new(FakeExecutor::new());
-        executor.rpc().answer(
-            "runtime.info",
-            json!({ "universe": { "name": "development", "identityServices": services } }),
-        );
+        let executor = executor_with_email_page();
         executor.rpc().refuse_publish.set(true);
         executor.rpc().vouch_required.set(true);
         let vault = open_vault(dir.path());
@@ -8066,137 +8252,196 @@ mod tests {
 
         let screens = run_create_on(&executor, &vault, |window, first| async move {
             let mut seen = vec![first];
-            for input in [
-                StepInput::Email {
-                    email: "a@example.org".into(),
-                },
-                StepInput::EmailCode {
-                    code: "123456".into(),
-                },
-            ] {
-                seen.push(window.step(input).await);
-            }
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("token=t-2")
+            );
+            seen.push(waited);
             seen
         })
         .await;
         assert_eq!(
             screens[0],
-            Screen::EnterEmail { error: None },
+            Screen::CheckEmailInBrowser {
+                url_opened: true,
+                note: None,
+                discard: true
+            },
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[1], Screen::EnterEmailCode { .. }),
+            matches!(&screens[1], Screen::IdentityReady { did: made, .. } if *made == did),
             "{screens:?}"
         );
-        assert!(
-            matches!(&screens[2], Screen::IdentityReady { did: made, .. } if *made == did),
-            "{screens:?}"
-        );
-        let taken = taken.lock().unwrap().clone();
-        assert_eq!(taken[0].1["did"], json!(did));
+        let opens = crate::email_page::tests::opens();
+        assert_eq!(opens.len(), 1);
+        let url = url::Url::parse(&opens[0]).unwrap();
+        let page_did = url
+            .query_pairs()
+            .find(|(k, _)| k == "did")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(page_did.as_deref(), Some(did.as_str()));
         let published = executor.rpc().called("identity.publish");
         assert_eq!(published.last().unwrap()["vouchToken"], json!("t-2"));
         assert!(vault.pending_incepts().unwrap().is_empty());
     }
 
-    /// The email check's own refusals: a spent code or an address that vouches another identity
-    /// sends the person back to the address, an expired code asks for a new one to the same
-    /// address, the address can be changed, and a service that fails is not the person's fault.
+    /// The email check of a pending identity offers to discard it: the discard asks the same
+    /// confirmation as for one the store refused for good, and then nothing is pending.
     #[tokio::test]
-    async fn the_email_check_words_each_refusal_of_the_service() {
-        let (services, taken) = crate::platform::tests::fake_service(vec![
-            (202, json!({})),
-            (429, json!({ "error": "tries" })),
-            (202, json!({})),
-            (409, json!({ "error": "already-vouched" })),
-            (202, json!({})),
-            (202, json!({})),
-            (410, json!({ "error": "expired" })),
-            (202, json!({})),
-            (503, json!({ "error": "vouch-unavailable" })),
-        ])
-        .await;
-        let executor = ViaExecutor::new(FakeExecutor::new());
-        executor.rpc().answer(
-            "runtime.info",
-            json!({ "universe": { "name": "development", "identityServices": services } }),
-        );
-        let vault = memory_vault(crate::store::StoreKind::Keychain);
+    async fn the_email_check_of_a_pending_incept_can_discard_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = executor_with_email_page();
+        executor.rpc().refuse_publish.set(true);
+        executor.rpc().vouch_required.set(true);
+        let vault = open_vault(dir.path());
+        let failed_create = confirmed(42)
+            .finish(
+                &executor,
+                &vault.unlocking(pass()),
+                this_computer(None, true, Some((0, VaultId([1; 16])))),
+                &CLOCK,
+                &RANDOM,
+            )
+            .await;
+        assert!(failed_create.is_err(), "{failed_create:?}");
+        let scid = vault.pending_incepts().unwrap()[0].scid.clone();
+        let did = did_of(&scid);
+
         let screens = run_create_on(&executor, &vault, |window, first| async move {
-            let Screen::ShowWords { words } = first else {
-                panic!("{first:?}");
-            };
-            let Screen::ConfirmWords { positions, .. } = window.step(StepInput::WordsWritten).await
-            else {
-                panic!("expected the confirm screen");
-            };
-            let answers = [
-                words[positions[0] - 1].clone().into(),
-                words[positions[1] - 1].clone().into(),
-            ];
-            let mut seen = vec![window.step(StepInput::Words { answers }).await];
-            let email = || StepInput::Email {
-                email: "a@example.org".into(),
-            };
-            let code = || StepInput::EmailCode {
-                code: "111111".into(),
-            };
-            for input in [
-                email(),
-                code(),
-                email(),
-                code(),
-                email(),
-                StepInput::NewCode,
-                code(),
-                StepInput::ChangeEmail,
-                email(),
-                code(),
-            ] {
-                seen.push(window.step(input).await);
-            }
+            let mut seen = vec![first];
+            seen.push(window.step(StepInput::Discard).await);
+            seen.push(window.step(StepInput::Discard).await);
             seen
         })
         .await;
-        let code_error = |screen: &Screen| match screen {
-            Screen::EnterEmailCode { error, .. } => error.clone(),
-            other => panic!("{other:?}"),
-        };
-        let address_error = |screen: &Screen| match screen {
-            Screen::EnterEmail { error } => error.clone(),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(screens.len(), 11, "{screens:?}");
-        assert!(matches!(
-            screens[1],
-            Screen::EnterEmailCode { error: None, .. }
-        ));
-        assert!(address_error(&screens[2])
-            .unwrap()
-            .contains("Too many wrong codes"));
-        assert!(address_error(&screens[4])
-            .unwrap()
-            .contains("already checks another identity"));
         assert_eq!(
-            code_error(&screens[6]),
-            None,
-            "a new code went to the address"
+            screens[0],
+            Screen::CheckEmailInBrowser {
+                url_opened: true,
+                note: None,
+                discard: true
+            },
+            "{screens:?}"
         );
-        assert!(code_error(&screens[7]).unwrap().contains("expired"));
-        assert_eq!(address_error(&screens[8]), None);
-        assert!(matches!(
-            screens[9],
-            Screen::EnterEmailCode { error: None, .. }
-        ));
-        assert!(code_error(&screens[10]).unwrap().contains("not available"));
-        let paths: Vec<String> = taken
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(p, _)| p.clone())
-            .collect();
-        assert_eq!(paths.len(), 9);
-        assert!(executor.rpc().called("identity.publish").is_empty());
+        assert!(
+            matches!(&screens[1], Screen::PendingRefused { did: asked, .. } if *asked == did),
+            "{screens:?}"
+        );
+        // Discarded: the create goes on to new words.
+        assert!(
+            matches!(&screens[2], Screen::ShowWords { words } if words.len() == 12),
+            "{screens:?}"
+        );
+        assert!(vault.pending_incepts().unwrap().is_empty());
+        assert_eq!(vault.publishing().refusal_of(&scid), None);
+    }
+
+    /// Asked on the email check but not confirmed, the pending identity stays kept.
+    #[tokio::test]
+    async fn a_discard_asked_on_the_email_check_is_not_done_until_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = executor_with_email_page();
+        executor.rpc().refuse_publish.set(true);
+        executor.rpc().vouch_required.set(true);
+        let vault = open_vault(dir.path());
+        let _ = confirmed(43)
+            .finish(
+                &executor,
+                &vault.unlocking(pass()),
+                this_computer(None, true, Some((0, VaultId([1; 16])))),
+                &CLOCK,
+                &RANDOM,
+            )
+            .await;
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            vec![first, window.step(StepInput::Discard).await]
+        })
+        .await;
+        assert!(
+            matches!(&screens[1], Screen::PendingRefused { .. }),
+            "{screens:?}"
+        );
+        assert_eq!(vault.pending_incepts().unwrap().len(), 1);
+    }
+
+    /// A fresh create's check has nothing kept to discard: it does not offer it, and refuses it.
+    #[tokio::test]
+    async fn the_email_check_of_a_new_identity_does_not_offer_discard() {
+        let executor = executor_with_email_page();
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let checking = confirm_words(&window, first).await;
+            let (tx, rx) = oneshot::channel();
+            window
+                .tx
+                .send(Request::Step(StepInput::Discard, tx))
+                .unwrap();
+            let refused = rx.await.unwrap();
+            assert!(
+                matches!(refused, Err(CustodyError::WrongInput)),
+                "{refused:?}"
+            );
+            vec![checking]
+        })
+        .await;
+        assert!(
+            matches!(
+                &screens[0],
+                Screen::CheckEmailInBrowser { discard: false, .. }
+            ),
+            "{screens:?}"
+        );
+    }
+
+    /// A second quiet finish does not ask the store again for a token it said it wants; a finish
+    /// with a token publishes; forgetting clears what was remembered.
+    #[tokio::test]
+    async fn a_store_that_wants_a_token_is_not_asked_again_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = ViaExecutor::new(FakeExecutor::new());
+        executor.rpc().refuse_publish.set(true);
+        executor.rpc().vouch_required.set(true);
+        let vault = open_vault(dir.path());
+        let _ = confirmed(44)
+            .finish(
+                &executor,
+                &vault.unlocking(pass()),
+                this_computer(None, true, Some((0, VaultId([1; 16])))),
+                &CLOCK,
+                &RANDOM,
+            )
+            .await;
+        let scid = vault.pending_incepts().unwrap()[0].scid.clone();
+        let before = executor.rpc().publish_attempts.get();
+
+        // The first finish asks the store, which wants a token.
+        let first = finish_pending(&executor, &vault, None).await;
+        let Err(PublishError::Failed(e)) = &first else {
+            panic!("{first:?}");
+        };
+        assert!(ad4m_identity_steps::needs_vouch(e), "{e:?}");
+        assert_eq!(executor.rpc().publish_attempts.get(), before + 1);
+
+        // Reads and further finishes with no token answer the same, asking nothing.
+        finish_pending_quietly(&executor, &vault).await;
+        let again = finish_pending(&executor, &vault, None).await;
+        let Err(PublishError::Failed(e)) = &again else {
+            panic!("{again:?}");
+        };
+        assert!(ad4m_identity_steps::needs_vouch(e), "{e:?}");
+        assert_eq!(executor.rpc().publish_attempts.get(), before + 1);
+
+        // Forgotten, the store is asked again.
+        vault.publishing().forget(&scid);
+        let _ = finish_pending(&executor, &vault, None).await;
+        assert_eq!(executor.rpc().publish_attempts.get(), before + 2);
+
+        // A token is always offered to the store, and the incept publishes.
+        let created = finish_pending(&executor, &vault, Some("t-3")).await;
+        assert!(matches!(created, Ok(Some(_))), "{created:?}");
+        assert_eq!(executor.rpc().publish_attempts.get(), before + 3);
+        assert!(vault.pending_incepts().unwrap().is_empty());
     }
 
     #[test]
@@ -8281,31 +8526,28 @@ mod tests {
             (screen["screen"].as_str(), screen["keyId"].as_str()),
             (Some("unlinked"), Some("d2"))
         );
-        let screen = serde_json::to_value(Screen::EnterEmailCode {
-            email: "a@example.org".into(),
-            error: None,
-        })
-        .unwrap();
         assert_eq!(
-            (screen["screen"].as_str(), screen["email"].as_str()),
-            (Some("enter-email-code"), Some("a@example.org"))
+            serde_json::to_value(Screen::CheckEmailInBrowser {
+                url_opened: false,
+                note: None,
+                discard: true
+            })
+            .unwrap(),
+            json!({
+                "screen": "check-email-in-browser",
+                "urlOpened": false,
+                "note": null,
+                "discard": true
+            })
         );
         assert_eq!(
-            serde_json::to_value(Screen::EnterEmail { error: None }).unwrap()["screen"],
-            "enter-email"
+            serde_json::to_value(Screen::EmailCheckTimedOut).unwrap(),
+            json!({ "screen": "email-check-timed-out" })
         );
-        let input: StepInput =
-            serde_json::from_str(r#"{"kind":"email","email":"a@example.org"}"#).unwrap();
-        assert!(matches!(input, StepInput::Email { .. }));
-        let input: StepInput =
-            serde_json::from_str(r#"{"kind":"email-code","code":"123456"}"#).unwrap();
-        assert!(matches!(input, StepInput::EmailCode { .. }));
-        for (kind, want) in [("new-code", true), ("change-email", false)] {
-            let input: StepInput =
-                serde_json::from_str(&format!(r#"{{"kind":"{kind}"}}"#)).unwrap();
-            assert_eq!(matches!(input, StepInput::NewCode), want, "{kind}");
-            assert_eq!(matches!(input, StepInput::ChangeEmail), !want, "{kind}");
-        }
+        let input: StepInput = serde_json::from_str(r#"{"kind":"wait-email-check"}"#).unwrap();
+        assert!(matches!(input, StepInput::WaitEmailCheck));
+        let input: StepInput = serde_json::from_str(r#"{"kind":"open-email-page"}"#).unwrap();
+        assert!(matches!(input, StepInput::OpenEmailPage));
         let step: IdentityStep = serde_json::from_str(r#"{"kind":"add-device"}"#).unwrap();
         assert_eq!(step, IdentityStep::AddDevice);
         let step: IdentityStep = serde_json::from_str(r#"{"kind":"retry-send"}"#).unwrap();

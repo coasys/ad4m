@@ -12,10 +12,7 @@ use super::types::{
     IncludeValue, ModelQueryInput, ModelShape, OrderDirection, ProjectionInput, Scope,
     ScopeDirection, ShapeProperty, ShapeResolver, WhereCondition, WhereOps,
 };
-use crate::perspectives::sparql_store::target_to_storage_term;
-use crate::perspectives::subject_classes_of::{
-    membership_triples, required_triples, single_valued,
-};
+use crate::perspectives::subject_classes_of::{membership_triples, required_triples};
 use crate::types::LinkStatus;
 use anyhow::Error;
 use serde::Deserialize;
@@ -58,12 +55,7 @@ pub fn read_shapes(
         found.push(shape);
     }
     Shapes::new(found.iter().map(|s| {
-        let mut read = read_shape(
-            s,
-            &by_name,
-            abstracts,
-            resolver.has_type_rule(&s.target_class),
-        );
+        let mut read = read_shape(s, &by_name, abstracts);
         read.model = Some(s.clone());
         Arc::new(read)
     }))
@@ -110,17 +102,13 @@ fn target_where(p: &ShapeProperty) -> Option<Arc<TargetWhere>> {
 }
 
 /// One class as the compiler reads it. `named` resolves the names that relations give to classes.
-/// `indexed` says that the type index holds the class's instances: when it does not (the index
-/// is out of date, or the class has no rule), membership is tested on the class's required links.
 pub fn read_shape(
     shape: &ModelShape,
     named: &HashMap<String, Arc<ModelShape>>,
     abstracts: Option<&AbstractIndex>,
-    indexed: bool,
 ) -> ReadShape {
-    let singles = single_valued(shape);
-    // A built-in's own rows are the nodes no stored class describes: the type index never holds
-    // them, so an instance is a node with a link of the built-in's relation.
+    // A built-in's own rows are the nodes no stored class describes, so an instance is a node
+    // with a link of the built-in's relation.
     let own_rows = builtin(&shape.target_class).and_then(|b| b.member.as_ref());
     let triples = match own_rows {
         Some(_) => Vec::new(),
@@ -138,17 +126,18 @@ pub fn read_shape(
             .and_then(|t| named.get(t))
             .map(|t| t.target_class.clone());
         let is_relation = relation.is_some() || p.is_collection;
-        // A class that no link identifies has no members in the index, hence no current values.
-        let current = !triples.is_empty()
-            && !is_relation
+        let current = !is_relation
             && !many(p)
             && !p.is_flag
             && !p.local
             && !reverse
             && p.getter.is_none()
-            && singles
+            && super::utils::looks_like_absolute_iri(&p.predicate)
+            // A predicate that a collection of the class also reads has many values.
+            && !shape
+                .properties
                 .iter()
-                .any(|s| s.predicate == p.predicate && s.local == p.local);
+                .any(|other| many(other) && other.predicate == p.predicate);
         fields.push(ReadField {
             name: p.name.clone(),
             predicate: p.predicate.clone(),
@@ -169,28 +158,18 @@ pub fn read_shape(
     }
     let member = if let Some(p) = own_rows.and_then(|m| m.properties.first()) {
         Membership::Link(p.predicate.clone())
-    } else if !triples.is_empty() && indexed {
-        Membership::Type
     } else if !triples.is_empty() {
-        log::debug!(
-            "No usable membership rule for {}; testing links directly",
-            shape.target_class
-        );
         // A triple that cannot be written as an IRI makes the whole class unmatchable, rather
         // than easier to match with the property left out.
         match required_triples(shape) {
-            Some(t)
-                if t.iter().all(|(p, v)| {
-                    super::utils::emittable_iri(p) && v.as_deref().is_none_or(structural_value_ok)
-                }) =>
-            {
+            Some(t) if t.iter().all(|(p, _)| super::utils::emittable_iri(p)) => {
                 Membership::Structural(t)
             }
             _ => Membership::Never,
         }
     } else {
-        // A class the type index has no rule for: what the write path reads to say that an
-        // instance of it is there.
+        // A class with no rule: what the write path reads to say that an instance of it is
+        // there.
         Membership::Any(existence_predicates(shape))
     };
     let flag = shape
@@ -227,15 +206,6 @@ pub fn read_shape(
         probe,
         fields,
         model: None,
-    }
-}
-
-/// Whether the value of a required triple can be written into a query: a value that is an IRI
-/// must be one a query can carry.
-fn structural_value_ok(value: &str) -> bool {
-    match target_to_storage_term(value) {
-        oxigraph::model::Term::NamedNode(n) => super::utils::emittable_iri(n.as_str()),
-        _ => true,
     }
 }
 
@@ -444,7 +414,7 @@ impl<'a> Lowering<'a> {
             .iter()
             .map(|e| Edge {
                 predicate: e.predicate.clone(),
-                holder: e.holder.as_ref().map(|h| h.class.clone()),
+                holder: e.holder.as_ref().map(|h| h.shape.clone()),
             })
             .collect()
     }
@@ -683,6 +653,12 @@ fn written_by(filter: Filter, author: &AuthorTest) -> Result<Filter, Error> {
                 .map(|f| written_by(f, author))
                 .collect::<Result<_, _>>()?,
         },
+        Filter::OneLink { one_link } => Filter::OneLink {
+            one_link: one_link
+                .into_iter()
+                .map(|f| written_by(f, author))
+                .collect::<Result<_, _>>()?,
+        },
         Filter::Leaf {
             field,
             op,
@@ -838,9 +814,13 @@ fn condition(field: &str, cond: &WhereCondition) -> Result<Filter, Error> {
         let op = if not.is_array() { Op::Nin } else { Op::Ne };
         tests.push(leaf(field, op, not.clone(), author.clone()));
     }
+    // The bounds and `contains` of one condition test one link, so a range holds when one value
+    // lies in it, not when one link passes the low bound and another the high one. `not` stays
+    // apart: it asks that no link holds the value.
+    let mut bounds: Vec<Filter> = Vec::new();
     if let Some((low, high)) = ops.between {
-        tests.push(leaf(field, Op::Gte, number(low), author.clone()));
-        tests.push(leaf(field, Op::Lte, number(high), author.clone()));
+        bounds.push(leaf(field, Op::Gte, number(low), author.clone()));
+        bounds.push(leaf(field, Op::Lte, number(high), author.clone()));
     }
     for (op, bound) in [
         (Op::Lt, ops.lt),
@@ -849,17 +829,16 @@ fn condition(field: &str, cond: &WhereCondition) -> Result<Filter, Error> {
         (Op::Gte, ops.gte),
     ] {
         if let Some(b) = bound {
-            tests.push(leaf(field, op, number(b), author.clone()));
+            bounds.push(leaf(field, op, number(b), author.clone()));
         }
     }
     if let Some(c) = &ops.contains {
-        tests.push(Filter::Leaf {
-            field: field.to_string(),
-            op: Op::Contains,
-            value: c.clone(),
-            case_sensitive: None,
-            author: author.clone(),
-        });
+        bounds.push(leaf(field, Op::Contains, c.clone(), author.clone()));
+    }
+    if bounds.len() > 1 {
+        tests.push(Filter::OneLink { one_link: bounds });
+    } else {
+        tests.extend(bounds);
     }
     if tests.is_empty() {
         return Ok(if author.is_none() {

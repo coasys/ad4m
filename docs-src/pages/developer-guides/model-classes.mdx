@@ -512,16 +512,19 @@ type-checking query, below), never in an order someone chose. Add `ordering` to 
 tasks: string[] = [];
 ```
 
-Assigning the array (`board.tasks = [c, a, b]` then `save()`, or `setTasks([c, a, b])`) writes
-ordering entries alongside the member links. Concurrent reorders by different agents merge rather
-than overwrite each other.
+Assigning the array (`board.tasks = [c, a, b]` then `save()`, or `setTasks([c, a, b])`) writes an
+ordering entry for every member, including one that was just appended. `addTasks(c)` does the same
+for that one member: it records the new member at the end, rather than leaving it to link
+timestamps. An `add*` that declares an interaction `adder` invokes that interaction instead of
+writing the member link and records no position. Concurrent reorders by different agents merge rather than
+overwrite each other.
 
 The member links decide what is in the relation; the entries decide only where things go. A member
 with no entry is still returned, after every positioned member. A member has no entry when it was
 written:
 
-- by `add*`, which writes the member link only
-- by raw `addLink`, an MCP tool, or a peer that does not know the strategy
+- by a raw `perspective.add`, the link API or an `addLink` command, which store the member link and nothing else: a raw link write gives no order guarantee, order comes from `set*`, `add*` and `save()`
+- by an MCP tool or a peer whose executor does not record the strategy
 - before the relation had `ordering`
 
 Where those members go depends on how the relation is read:
@@ -844,7 +847,7 @@ This default is a contract, not an optimisation that may change. Two options cha
 
 ### Paging by Offset
 
-`paginate(pageSize, pageNumber)` pages by `offset` and returns the total with each page. Any offset is served: on a class, a `parent` scope or a link read in timestamp order, the executor's ordered index walks to the offset, and a very deep page costs the walk, not a full query. A row added while you page shifts every later page, so a row can repeat or be skipped; re-read from the start when that matters.
+`paginate(pageSize, pageNumber)` pages by `offset` and returns the total with each page. Any offset is served. On a class with a flag, or under a `parent`, in timestamp order, the executor reads a page at an offset up to 1,000 from its ordered index; a deeper page is a full query. A row added while you page shifts every later page, so a row can repeat or be skipped; re-read from the start when that matters.
 
 ```typescript
 const page = await Message.paginate(perspective, 50, 3, { order: { createdAt: "DESC" } });
@@ -888,7 +891,7 @@ const recipes = await Recipe.findAll(perspective, {
 
 `eq` exists so a value can sit beside `author` in one operator object (see below). It takes a value or an array (any of), and cannot be combined with the other value operators.
 
-A single-valued property can hold more than one link, when two agents each wrote a value. `where` matches any of them, while `order` and the `$` counts read the current value, the one the instance shows. An empty string counts as no value for `not` and `order`.
+A single-valued property can hold more than one link, when two agents each wrote a value. `where` matches any of them, and the operators of one condition test one link: `{ priority: { gte: 6, lte: 8 } }` and `between` hold when one value lies in the range, not when one link is above 6 and another below 8. `order` and the `$` counts read the current value, the one the instance shows. An empty string counts as no value for `not` and `order`.
 
 ### Filtering by Author
 
@@ -1231,9 +1234,9 @@ Use `linkStatus: "shared"` when the result is shown to another user: no Local li
 
 `linkStatus` does not widen what is read: unless the read includes unverified links, a link whose signature did not verify is [not read](#unverified-links) under any status.
 
-Class membership comes from the executor's type index, which keeps two answers: one from Shared links only, and one for each agent that has Local flag or required-property links, from those and the Shared links. `"shared"` reads the first, `"local"` the second, and a read with no status both. A link whose signature did not verify gives no membership, except in a read that includes unverified links, which uses separate membership that counts all evidence.
+Class membership is tested over the links the read covers: the flags and required properties of the class. `"shared"` reads the Shared links only, `"local"` the agent's Local links together with the Shared ones, and a read with no status both. A link whose signature did not verify gives no membership, except in a read that includes unverified links, which counts all evidence.
 
-A link makes an instance a member when it is a flag or a required property of the class. A class with no flag value and no required property is not in the index. A query for it tests the links when it runs, and `linkStatus` applies to that test.
+A link makes an instance a member when it is a flag or a required property of the class. A class with no flag value and no required property has a weaker test, over the links the read covers, and `linkStatus` applies to that test.
 
 | Flag link | `linkStatus` unset | `"local"` | `"shared"` |
 | --- | --- | --- | --- |

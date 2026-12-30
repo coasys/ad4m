@@ -49,10 +49,8 @@ const named = { Ad4mModel, Model, Property, Optional, ReadOnly, Flag,
 console.log(JSON.stringify({ missing: Object.keys(named).filter(k => named[k] === undefined) }));
 `;
 
-const CROSS_ENTRY_PROBE = `
-import { getPropertiesMetadata, getRelationsMetadata } from ${JSON.stringify(libUrl("index.js"))};
-import { Model, Optional, HasMany } from ${JSON.stringify(libUrl("model.js"))};
-class CrossEntry {}
+/** The same decorator and metadata probe, run after each loader's imports. */
+const CROSS_ENTRY_BODY = `class CrossEntry {}
 Model({ name: "CrossEntry", namespace: "xentry://" })(CrossEntry);
 Optional({ through: "xentry://title" })(CrossEntry.prototype, "title");
 HasMany({ through: "xentry://member" })(CrossEntry.prototype, "members");
@@ -65,21 +63,15 @@ console.log(JSON.stringify({
 }));
 `;
 
+const CROSS_ENTRY_PROBE = `
+import { getPropertiesMetadata, getRelationsMetadata } from ${JSON.stringify(libUrl("index.js"))};
+import { Model, Optional, HasMany } from ${JSON.stringify(libUrl("model.js"))};
+${CROSS_ENTRY_BODY}`;
+
 const CROSS_ENTRY_PROBE_CJS = `
 const { getPropertiesMetadata, getRelationsMetadata } = require(${JSON.stringify(libPath("index.cjs"))});
 const { Model, Optional, HasMany } = require(${JSON.stringify(libPath("model.cjs"))});
-class CrossEntry {}
-Model({ name: "CrossEntry", namespace: "xentry://" })(CrossEntry);
-Optional({ through: "xentry://title" })(CrossEntry.prototype, "title");
-HasMany({ through: "xentry://member" })(CrossEntry.prototype, "members");
-const props = getPropertiesMetadata(CrossEntry);
-const rels = getRelationsMetadata(CrossEntry);
-console.log(JSON.stringify({
-  title: props.title?.through ?? null,
-  members: rels.members?.predicate ?? null,
-  generateSHACL: typeof CrossEntry.generateSHACL,
-}));
-`;
+${CROSS_ENTRY_BODY}`;
 
 describe("built package entries", () => {
     beforeAll(() => {

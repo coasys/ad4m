@@ -17,9 +17,9 @@ A **SPARQL query** (`perspective.querySparql`) runs a caller's read-only SPARQL 
 
 Agents reach the same path through the MCP tool `sparql_query` ([MCP server](../../agents/interfaces/mcp-server.md)).
 5. Two custom functions are registered: `<ad4m://fn/expression_data>(?x)` gives the `data` of a signed expression (an `rdf:JSON` literal) and the lexical form of any other literal, `<ad4m://fn/strip_html>(?x)` removes HTML tags. A link target is stored as a typed RDF literal (an `xsd:` type for a string, number or boolean, `rdf:JSON` for JSON), so a query compares and sorts it with standard SPARQL. The exception is a signed expression: `STR` gives its whole envelope, so a query compares its data through `expression_data`.
-6. A query that asks for a page of a class, of the links of one source and predicate, or for a count, in time order is answered from the [ordered index](ordered-index.md) when its shape and dataset allow it, with the rows plain evaluation gives.
+6. A query that asks for a page of a class's members in the order of their flag links, or for their count, is answered from the [ordered index](ordered-index.md) when its shape and dataset allow it, with the rows plain evaluation gives.
 7. The prefixes of the [prefix table](../links/link-expressions.md) are declared in each query.
-8. The default graph holds the links. A query names a derived graph to read the [type index](type-index.md) or the [current values](current-values.md).
+8. The default graph holds the links.
 
 Read a link with its metadata. SPARQL reads admitted links by default, those with a `valid` verdict ([Link verdicts](../links/verdicts.md)).
 

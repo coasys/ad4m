@@ -46,6 +46,7 @@
 //! | [`abstract_classes`] | Abstract classes: the concrete classes one reads, and the views it reads them through |
 //! | [`builtin_classes`] | Built-in abstract classes (`ad4m://TextContent`, `ad4m://Container`), addressed by URI and never stored |
 //! | [`containment`] | Containment through `Container`: the edge set, and the patterns and rows that read it |
+//! | [`membership`] | A class test as patterns over the links: the class's flags and required properties |
 
 pub(crate) mod abstract_classes;
 pub(crate) mod builtin_classes;
@@ -67,10 +68,6 @@ mod id_list_plan_tests;
 #[cfg(test)]
 mod include_limit_tests;
 #[cfg(test)]
-mod index_measure_tests;
-#[cfg(test)]
-mod index_membership_tests;
-#[cfg(test)]
 mod integration_tests;
 pub(crate) mod ir;
 mod late;
@@ -84,6 +81,9 @@ mod link_status_relation_tests;
 mod link_status_tests;
 mod links;
 pub(crate) mod lower;
+pub(crate) mod membership;
+#[cfg(test)]
+mod membership_tests;
 #[cfg(test)]
 mod ordered_compiled_tests;
 #[cfg(test)]

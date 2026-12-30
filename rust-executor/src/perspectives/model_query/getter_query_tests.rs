@@ -359,7 +359,6 @@ async fn read_post(store: &SparqlStore, query: Value) -> Vec<Value> {
         &SHAPE.replace("\"className\": \"Post\"", "\"className\": \"post://Post\""),
     )
     .expect("a shape");
-    super::test_helpers::ensure_type_rules(store, &[shape.as_ref()], &resolver);
     let input: ModelQueryInput = serde_json::from_value(query).expect("a query");
     read_model(
         &EvalStop::none(),

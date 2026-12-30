@@ -1,8 +1,9 @@
 //! The compiler: a [`ReadQuery`] and the classes it reads become one SPARQL 1.2 query.
 //!
 //! The query asks the dataset of the caller. Its default graph holds the admitted links only, so
-//! the text adds no guard. The type index (`derived:all`) holds one `?s a <Class>` for each
-//! instance and the current-value graph the winning value of each single-valued field.
+//! the text adds no guard. It reads the links alone: a class is its flags and required
+//! properties as triple patterns ([`super::membership`]), the current value of a single-valued
+//! field the target of its latest link, and the time of creation the time of the class's flag.
 //!
 //! A query has two parts. The page is a sub-select of the instance ids (membership, walk, filter,
 //! order, `LIMIT`); its shape is the one the ordered index answers when the order is the time of
@@ -20,8 +21,6 @@ mod links;
 mod page;
 
 use filter::{filter_fields, is_universal, only_ids};
-#[cfg(test)]
-pub(crate) use links::since_pattern;
 
 use super::getter_query::{
     conformance_predicates, getter_pattern, is_generated_relation_getter, is_readable_getter,
@@ -29,6 +28,7 @@ use super::getter_query::{
 };
 use super::ir::*;
 use super::read_shape::{Membership, ReadField, ReadShape, Shapes};
+use crate::perspectives::sparql_store::VIEW_LINKS_GRAPH;
 use anyhow::{anyhow, Error};
 use regex::Regex;
 use serde_json::Value;
@@ -37,8 +37,7 @@ use std::sync::{Arc, OnceLock};
 /// The prefixes of the text the compiler writes.
 pub const PREFIX_LINES: &str = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n\
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n\
-PREFIX ad4m: <ad4m://ontology/>\n\
-PREFIX derived: <ad4m://derived/>\n";
+PREFIX ad4m: <ad4m://ontology/>\n";
 
 pub const LOCAL_LINKS: &str = "ad4m://graph/local";
 pub const COLLECTION_ORDER: &str = "ad4m://collection_order";
@@ -61,22 +60,6 @@ pub fn iri(value: &str) -> Result<String, Error> {
     } else {
         refuse(format!("\"{value}\" cannot be written as an IRI"))
     }
-}
-
-/// The pattern that keeps `node` to the instances of `class` in the type index. A class whose
-/// name cannot be written as an IRI is compared by its text.
-fn typed(node: &str, class: &str) -> String {
-    if is_iri_text(class) {
-        return format!("GRAPH derived:all {{ {node} a <{class}> }}");
-    }
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (node, class).hash(&mut hasher);
-    let var = format!("?_ty{:x}", hasher.finish());
-    format!(
-        "GRAPH derived:all {{ {node} a {var} }} FILTER(STR({var}) = {})",
-        text(class)
-    )
 }
 
 pub fn text(value: &str) -> String {
@@ -158,21 +141,19 @@ fn sign(op: Op) -> &'static str {
     }
 }
 
-/// What the read asks of the store besides the links: where the winning values are.
+/// Which links the read's dataset holds.
 #[derive(Debug, Clone, Copy)]
 pub struct Dataset {
     /// The read holds the Shared links only: a Local field has no value.
     pub shared_only: bool,
-    /// The read holds the Local links only: no winner is kept.
+    /// The read holds the Local links only: a class is tested on the caller's view
+    /// ([`super::membership::triples_member`]).
     pub local_only: bool,
-    /// The read holds the links that are not admitted: the derived graphs do not cover them.
-    pub unadmitted: bool,
 }
 
 impl Dataset {
-    pub fn of(status: Option<LinkStatusOnly>, unadmitted: bool) -> Self {
+    pub fn of(status: Option<LinkStatusOnly>) -> Self {
         Dataset {
-            unadmitted,
             shared_only: status == Some(LinkStatusOnly::Shared),
             local_only: status == Some(LinkStatusOnly::Local),
         }
@@ -220,21 +201,18 @@ pub struct Compiled {
 }
 
 /// The query of a read. `classes` come in the order in which one claims an instance of two of
-/// them. `unadmitted` says that the dataset holds the links that are not admitted too
-/// ([`SparqlStore::with_unadmitted`](crate::perspectives::sparql_store::SparqlStore::with_unadmitted)):
-/// the derived graphs, which hold the admitted links alone, answer nothing about them.
+/// them.
 pub fn compile(
     classes: &[Arc<ReadShape>],
     query: &ReadQuery,
     shapes: &Shapes,
-    unadmitted: bool,
 ) -> Result<Compiled, Error> {
     if classes.is_empty() {
         return refuse("a read of no class");
     }
     let mut c = Compiler {
         shapes,
-        dataset: Dataset::of(query.link_status, unadmitted),
+        dataset: Dataset::of(query.link_status),
         union: query.union,
         counter: 0,
     };
@@ -251,14 +229,13 @@ pub fn per_anchor(
     frontier: &[String],
     limit: usize,
     exclude: &[String],
-    unadmitted: bool,
 ) -> Result<String, Error> {
     let Some(walk) = &query.walk else {
         return refuse("a step of no walk");
     };
     let mut c = Compiler {
         shapes,
-        dataset: Dataset::of(query.link_status, unadmitted),
+        dataset: Dataset::of(query.link_status),
         union: query.union,
         counter: 0,
     };
@@ -310,14 +287,13 @@ pub fn total(
     classes: &[Arc<ReadShape>],
     query: &ReadQuery,
     shapes: &Shapes,
-    unadmitted: bool,
 ) -> Result<String, Error> {
     if classes.is_empty() {
         return refuse("a count of no class");
     }
     let mut c = Compiler {
         shapes,
-        dataset: Dataset::of(query.link_status, unadmitted),
+        dataset: Dataset::of(query.link_status),
         union: query.union,
         counter: 0,
     };
@@ -341,7 +317,7 @@ pub fn total(
 pub fn steps(walk: &Walk, frontier: &[String]) -> Result<String, Error> {
     let c = Compiler {
         shapes: &Shapes::default(),
-        dataset: Dataset::of(None, false),
+        dataset: Dataset::of(None),
         union: false,
         counter: 0,
     };
@@ -410,7 +386,7 @@ mod tests {
             class_iri: iri.into(),
             is_abstract: false,
             required: 1,
-            member: Membership::Type,
+            member: Membership::Structural(vec![("ad4m://type".into(), Some(iri.into()))]),
             flag: Some(("ad4m://type".into(), Some(iri.into()))),
             probe: None,
             fields,
@@ -432,9 +408,7 @@ mod tests {
         let page = shape("Page", "test://Page", vec![field("text", "test://text")]);
         let shapes = Shapes::new([book.clone(), page]);
         let query: ReadQuery = serde_json::from_str(json).expect("a query");
-        compile(&[book], &query, &shapes, false)
-            .expect("compiles")
-            .sparql
+        compile(&[book], &query, &shapes).expect("compiles").sparql
     }
 
     #[test]

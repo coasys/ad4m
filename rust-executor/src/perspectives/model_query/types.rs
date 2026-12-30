@@ -637,7 +637,9 @@ pub struct ModelQueryInput {
     /// `None` (the default) reads both, subject to the class's `local` flags.
     /// The query reads the dataset of those stores
     /// ([`SparqlStore::for_query`](crate::perspectives::sparql_store::SparqlStore::for_query)),
-    /// so no pattern of the query tests the status.
+    /// so no pattern of the query tests the status, save the class test of a `Local` read:
+    /// it counts the `Shared` links too and needs a `Local` link of one of the class's flags or
+    /// required properties ([`super::membership::class_member`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub link_status: Option<crate::types::LinkStatus>,
@@ -656,7 +658,7 @@ pub struct ModelQueryInput {
 }
 
 impl ModelQueryInput {
-    /// The query for the instanceswhose `field` is `value`.
+    /// The query for the instances whose `field` is `value`.
     pub fn having(field: &str, value: impl Into<String>) -> Self {
         Self {
             where_clause: Some(BTreeMap::from([(
@@ -1114,11 +1116,6 @@ impl ModelShape {
 /// typically supply a static implementation pre-populated with `ModelShape`
 /// instances.
 pub trait ShapeResolver: Send + Sync {
-    /// Store-backed resolvers check that this shape has a usable membership rule.
-    fn has_type_rule(&self, _class: &str) -> bool {
-        true
-    }
-
     fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error>;
 }
 

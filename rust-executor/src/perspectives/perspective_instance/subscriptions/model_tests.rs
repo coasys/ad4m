@@ -466,7 +466,7 @@ async fn memos() -> PerspectiveInstance {
 }
 
 /// A node of a class with no flag becomes an instance when its last required property lands:
-/// the type index lists it, and that write re-runs the subscription. A write of one of the
+/// its membership test now holds, and that write re-runs the subscription. A write of one of the
 /// properties alone, on a node that lacks the other, may wake the query (it reads both
 /// properties), but the node is no member: the result stays at its revision and nothing is sent.
 #[tokio::test(flavor = "multi_thread")]
@@ -1049,4 +1049,46 @@ async fn forty_classes_rerun_counts() {
     assert_eq!(reaction, 2, "C3 (its record) and Reaction (a new record)");
     assert_eq!(title, 1, "only C2");
     assert_eq!(own, 1, "only C7");
+}
+
+/// A `linkStatus: local` read tests membership over the shared links and the viewer's `Local`
+/// ones (`GRAPH <ad4m://graph/view>`), and the read set names those links: a `Shared` flag of
+/// another class runs nothing, the viewer's `Local` flag of the class runs the query and adds
+/// the member.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_read_wakes_for_the_flag_links_of_its_membership_test() {
+    let mut p = blog().await;
+    let main = crate::agent::did_for_context(&AgentContext::main_agent()).unwrap();
+    let mut viewer = p.viewed_as(Some(&main));
+    let (id, first) = subscribe(&viewer, "Post", json!({"linkStatus": "local"})).await;
+    assert!(ids(&first).is_empty(), "{first}");
+
+    record(&mut p, "ns://c1", "Comment", &[]).await;
+    check(&p).await;
+    assert_eq!(
+        reruns::count(&id),
+        0,
+        "a Comment's flag is read by no Post rule"
+    );
+
+    viewer
+        .add_link(
+            Link {
+                source: "ns://p1".into(),
+                predicate: Some(FLAG.into()),
+                target: "ns://post".into(),
+            },
+            LinkStatus::Local,
+            None,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .expect("the Local flag");
+    check(&p).await;
+    assert_eq!(
+        reruns::count(&id),
+        1,
+        "the viewer's Local flag of a Post runs the query"
+    );
+    assert_eq!(ids(&last_result(&viewer, &id).await), vec!["ns://p1"]);
 }
