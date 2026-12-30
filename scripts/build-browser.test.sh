@@ -73,7 +73,7 @@ make_browser() {
 #!/usr/bin/env bash
 set -euo pipefail
 echo "$COASYS_UNIVERSE|$AD4M_DIR|$VERSION|${AD4M_EXECUTOR:-}|${AD4M_CUSTODY:-}|$1" >"$PWD/release.env"
-wasm-bindgen --version >"$PWD/bindgen.txt"
+bash -c 'wasm-bindgen --version' >"$PWD/bindgen.txt"
 case "$COASYS_UNIVERSE" in development) site=dev.coasys.id ;; staging) site=staging.coasys.id ;; *) site=coasys.id ;; esac
 site="${FIXTURE_SITE:-$site}"
 mkdir -p "out/$1"
@@ -150,8 +150,10 @@ mkdir -p "$TMP/old-bin" "$TMP/xdg/wasm-bindgen-0.2.127"
 printf '#!/bin/sh\necho "wasm-bindgen 0.2.118"\n' >"$TMP/old-bin/wasm-bindgen"
 printf '#!/bin/sh\necho "wasm-bindgen 0.2.127 (cached)"\n' >"$TMP/xdg/wasm-bindgen-0.2.127/wasm-bindgen"
 chmod +x "$TMP/old-bin/wasm-bindgen" "$TMP/xdg/wasm-bindgen-0.2.127/wasm-bindgen"
-if out="$(cd "$TMP" && env -u COASYS_UNIVERSE CI= PATH="$TMP/old-bin:$PATH" XDG_CACHE_HOME="$TMP/xdg" BROWSER_DIR="$browser" "$root/scripts/build-browser.sh" web 2>&1)"; then
-  [ "$(cat "$browser/bindgen.txt")" = "wasm-bindgen 0.2.127 (cached)" ] && ok "a CLI at another version gives way to the cached release" || fail "release.sh saw '$(cat "$browser/bindgen.txt")'"
+# A BASH_ENV that puts the old CLI first again, as CircleCI's does, in each bash the build starts.
+echo "export PATH=\"$TMP/old-bin:\$PATH\"" >"$TMP/bash_env"
+if out="$(cd "$TMP" && env -u COASYS_UNIVERSE CI= PATH="$TMP/old-bin:$PATH" BASH_ENV="$TMP/bash_env" XDG_CACHE_HOME="$TMP/xdg" BROWSER_DIR="$browser" "$root/scripts/build-browser.sh" web 2>&1)"; then
+  [ "$(cat "$browser/bindgen.txt")" = "wasm-bindgen 0.2.127 (cached)" ] && ok "a CLI at another version gives way to the cached release, also under a BASH_ENV" || fail "release.sh saw '$(cat "$browser/bindgen.txt")'"
 else
   fail "web build with an old CLI: $out"
 fi

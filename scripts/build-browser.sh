@@ -121,6 +121,9 @@ if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $bindgen" ]; then
     mv "$bindgen_dir.part" "$bindgen_dir"
   fi
   export PATH="$bindgen_dir:$PATH"
+  # Each bash script of the build would run BASH_ENV first, and CircleCI's puts its own PATH (with
+  # its own wasm-bindgen) back in front. This shell already ran it.
+  unset BASH_ENV
 fi
 
 cargo_target="${CARGO_TARGET_DIR:-$root/target}"
