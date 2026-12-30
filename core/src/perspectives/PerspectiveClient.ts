@@ -337,23 +337,23 @@ export class PerspectiveClient {
     }
 
     async mount(uuid: string, languageAddress: string, purpose?: string): Promise<boolean> {
-        return await this.#apiClient.call(
+        return await this.#wrote(uuid, this.#apiClient.call(
             'perspective.mount', purpose === undefined
                 ? { uuid, languageAddress }
                 : { uuid, languageAddress, purpose }
-        )
+        ))
     }
 
     async unmount(uuid: string, languageAddress: string): Promise<boolean> {
-        return await this.#apiClient.call(
+        return await this.#wrote(uuid, this.#apiClient.call(
             'perspective.unmount', { uuid, languageAddress }
-        )
+        ))
     }
 
     async syncMount(uuid: string, languageAddress: string): Promise<MountSyncReport> {
-        return await this.#apiClient.call(
+        return await this.#wrote(uuid, this.#apiClient.call(
             'perspective.syncMount', { uuid, languageAddress }
-        )
+        ))
     }
 
     async mounts(uuid: string): Promise<MountInfo[]> {

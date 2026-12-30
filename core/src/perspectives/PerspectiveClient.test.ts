@@ -430,6 +430,11 @@ describe('PerspectiveProxy.querySparql shares in-flight calls', () => {
             () => client.mintFlowReceipt('u', 'flow://1'),
             // The validated instance write.
             () => client.mutate('u', [{ op: 'create', class: 'C' }]),
+            // A mount writes the record mirror, unmount removes it, and a
+            // sync can do both.
+            () => client.mount('u', 'lang://m'),
+            () => client.unmount('u', 'lang://m'),
+            () => client.syncMount('u', 'lang://m'),
         ]
         for (const write of writes) {
             const executor = executorAnsweringAtSendTime()
