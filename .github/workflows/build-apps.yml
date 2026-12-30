@@ -79,16 +79,13 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # In a reusable workflow github.event is the caller's event. Exact repository equality
-  # rejects fork PRs (and missing head metadata); non-PR pushes/dispatches are eligible.
-  # Releases ignore the opt-in variable and remain GitHub-hosted.
   executor-linux:
     needs: fetch-executor-linux
     if: ${{ always() && !cancelled() && (inputs.publish || needs.fetch-executor-linux.result != 'success' || needs.fetch-executor-linux.outputs.reused != 'true') }}
     # A release uses the larger GitHub-hosted runner named by the repository variable
-    # RELEASE_RUNNER_LINUX when it is set (coasys/ops, deploy/github-setup.md); the others keep
-    # their runner.
-    runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || (inputs.publish && vars.RELEASE_RUNNER_LINUX) || 'ubuntu-latest' }}
+    # RELEASE_RUNNER_LINUX when it is set (coasys/ops, deploy/github-setup.md).
+    # Not on the self-hosted runner: this job runs in a container, and that machine has no Docker.
+    runs-on: ${{ (inputs.publish && vars.RELEASE_RUNNER_LINUX) || 'ubuntu-latest' }}
     container:
       image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
     steps:
@@ -308,6 +305,9 @@ jobs:
   electron-linux:
     needs: [fetch-executor-linux, executor-linux]
     if: ${{ always() && !cancelled() && (needs.executor-linux.result == 'success' || (needs.fetch-executor-linux.result == 'success' && needs.fetch-executor-linux.outputs.reused == 'true')) }}
+    # In a reusable workflow github.event is the caller's event. Exact repository equality
+    # rejects fork PRs (and missing head metadata); non-PR pushes/dispatches are eligible.
+    # Releases ignore the opt-in variable and remain GitHub-hosted.
     runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
