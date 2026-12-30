@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+
 use deno_core::anyhow::anyhow;
 use deno_core::error::AnyError;
 use uuid::Uuid;
@@ -186,8 +189,9 @@ async fn join_loaded_neighbourhood(
     Ok(handle)
 }
 
-/// Adds `context` as an owner of a stored neighbourhood whose perspective did
-/// not open. The row is that neighbourhood: a second perspective is not created.
+/// Adds `context` as an owner of a neighbourhood `failed_to_open` names.
+/// There is no instance to update. The row is that neighbourhood: a second
+/// perspective is not created.
 async fn join_stored_neighbourhood(
     url: &str,
     context: &crate::agent::AgentContext,
@@ -203,25 +207,59 @@ async fn join_stored_neighbourhood(
         .ok_or_else(|| anyhow!("Perspective with shared_url '{}' not found", url))
 }
 
+/// One lock per neighbourhood address, held for the whole join.
+///
+/// `add_perspective` writes the row, opens the store, then registers the
+/// instance. A second join in that gap finds the row and no instance. Two
+/// joins that both find no row each create a perspective. The guard is `Send`
+/// (`futures_util::lock`): a join is spawned, and the handler that awaits this
+/// function must stay `Send`.
+fn lock_for_address(url: &str) -> Arc<futures_util::lock::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<futures_util::lock::Mutex<()>>>>> =
+        OnceLock::new();
+    LOCKS
+        .get_or_init(StdMutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(url.to_string())
+        .or_insert_with(|| Arc::new(futures_util::lock::Mutex::new(())))
+        .clone()
+}
+
 pub async fn install_neighbourhood_with_context(
     url: String,
     context: &crate::agent::AgentContext,
 ) -> Result<PerspectiveHandle, AnyError> {
     let _total = span(format!("join {}", url));
+    // Held until this function returns, so the second join finds the finished
+    // perspective. The `Arc` outlives the guard: the guard borrows it.
+    let address_lock = lock_for_address(&url);
+    let _address = address_lock.lock().await;
 
     // One address is one perspective. The in-memory registry is filled from
     // the database at start-up (`open_at_start`), after a join can arrive.
     // A row for this address is that neighbourhood even while its instance
     // is not in the registry yet: wait for the fill, then join that one.
+    // The web executor never calls `open_at_start`, so `opened()` does not
+    // end there.
     if let Some(existing) = loaded_neighbourhood(&url) {
         return join_loaded_neighbourhood(&existing, &url, context).await;
     }
-    if stored_neighbourhood(&url)?.is_some() {
-        crate::perspectives::opened().await;
-        if let Some(existing) = loaded_neighbourhood(&url) {
-            return join_loaded_neighbourhood(&existing, &url, context).await;
+    if let Some(stored) = stored_neighbourhood(&url)? {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::perspectives::opened().await;
+            if let Some(existing) = loaded_neighbourhood(&url) {
+                return join_loaded_neighbourhood(&existing, &url, context).await;
+            }
         }
-        return join_stored_neighbourhood(&url, context).await;
+        if crate::perspectives::failed_to_open(&stored.uuid) {
+            return join_stored_neighbourhood(&url, context).await;
+        }
+        return Err(anyhow!(
+            "Neighbourhood {} is already stored and its perspective is not open",
+            url
+        ));
     }
 
     let expression_ref = ExpressionRef::try_from(url.to_string())?;
