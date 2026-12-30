@@ -79,7 +79,8 @@ pub fn needs_vouch(e: &ClientError) -> bool {
 
 /// How a refused publish of a kept incept stands: `None` when trying again may work (the store or
 /// the executor did not answer, a rate limit, a head signed by a key this build does not trust, a
-/// vouching token missing or not taken: [`needs_vouch`]); else why it never will, and whether
+/// vouching token missing or not taken: [`needs_vouch`], a proof of work below bits the store
+/// raised meanwhile); else why it never will, and whether
 /// this device's key is the reason.
 pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
     if needs_vouch(e) {
@@ -100,6 +101,20 @@ pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
                 message: format!(
                     "The identity store holds a different log for {did}, so publishing this one \
                      cannot work."
+                ),
+                key_taken: false,
+            })
+        }
+        // A proof below the store's bits: the store raised them after the publish read them, and
+        // the next publish reads them again.
+        ClientError::Rpc(e) if e.code == 403 && e.message.starts_with("forbidden: \"pow\"") => None,
+        // A store that admits a new log by proof of work only, at more bits than a device
+        // solves: the append went without a proof, and the store's own words are no help.
+        ClientError::Rpc(e) if e.code == 400 && e.message.starts_with("invalid: pow-required") => {
+            Some(Refused {
+                message: format!(
+                    "The identity store admits a new identity only after a proof of work that costs \
+                     more than this device does, so {did} cannot be published to it."
                 ),
                 key_taken: false,
             })
@@ -342,10 +357,20 @@ mod tests {
         }
         let other = ClientError::Rpc(RpcError {
             code: 403,
-            message: "forbidden: \"pow\"".into(),
+            message: "forbidden: \"claim\"".into(),
         });
         assert!(!needs_vouch(&other));
         assert!(refused_for_good(&other, did).is_some());
+    }
+
+    #[test]
+    fn a_weak_proof_of_work_is_not_for_good() {
+        let e = ClientError::Rpc(RpcError {
+            code: 403,
+            message: "forbidden: \"pow\"".into(),
+        });
+        assert!(!needs_vouch(&e));
+        assert!(refused_for_good(&e, "did:scid:coasys:1:x").is_none());
     }
 
     #[test]
@@ -358,6 +383,26 @@ mod tests {
         assert!(
             !refused.message.to_lowercase().contains("try again")
                 && !refused.message.contains("Discard"),
+            "{}",
+            refused.message
+        );
+    }
+
+    #[test]
+    fn a_proof_only_store_that_asks_too_much_is_refused_in_plain_words() {
+        let e = ClientError::Rpc(RpcError {
+            code: 400,
+            message: "invalid: pow-required".into(),
+        });
+        assert!(!needs_vouch(&e));
+        let refused = refused_for_good(&e, "did:scid:coasys:1:x").expect("for good");
+        assert!(
+            refused.message.contains("proof of work"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            !refused.message.contains("pow-required"),
             "{}",
             refused.message
         );

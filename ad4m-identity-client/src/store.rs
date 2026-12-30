@@ -1184,8 +1184,10 @@ impl ViaStore {
     /// A proof of work for the new log `scid` at the bits `GET /v1/pow` publishes. It solves in
     /// rounds of [`POW_ROUND_TRIES`] and gives the thread back to the caller's executor between
     /// them, so no round holds it for long. A store that asks for more than
-    /// [`pow::MAX_SOLVE_BITS`] is refused (`502`): the solver would not end.
-    async fn proof_of_work(&self, scid: &str) -> Result<ad4m_ldk::identity::Pow, RpcError> {
+    /// [`pow::MAX_SOLVE_BITS`] gets no proof (`None`): the solver would not end. The append then
+    /// goes without one, and the store chooses its admission: an email-check store answers
+    /// `vouch-required` (a token needs no work), a proof-only store refuses with `pow-required`.
+    async fn proof_of_work(&self, scid: &str) -> Result<Option<ad4m_ldk::identity::Pow>, RpcError> {
         let (status, body) = self.send("GET", "/v1/pow", None, Auth::None).await?;
         if status != 200 {
             return Err(refused(status, &body));
@@ -1193,19 +1195,15 @@ impl ViaStore {
         let params: ad4m_ldk::identity::PowParams = serde_json::from_slice(&body)
             .map_err(|e| bad_reply(format!("the store served {e}")))?;
         if params.bits > pow::MAX_SOLVE_BITS {
-            return Err(bad_reply(format!(
-                "the store asks for a proof of {} bits, more than the {} this device solves",
-                params.bits,
-                pow::MAX_SOLVE_BITS
-            )));
+            return Ok(None);
         }
         let mut start = 0u128;
         loop {
             if let Some(found) = pow::solve_range(scid, params.bits, start, POW_ROUND_TRIES) {
-                return Ok(ad4m_ldk::identity::Pow {
+                return Ok(Some(ad4m_ldk::identity::Pow {
                     nonce: found.nonce,
                     bits: found.bits,
-                });
+                }));
             }
             start = start.wrapping_add(u128::from(POW_ROUND_TRIES));
             YieldNow(false).await;
@@ -1233,7 +1231,7 @@ impl ViaStore {
         // A new log with no vouching token carries a proof of work (event #0 only; the store
         // ignores a proof for a log it holds).
         let pow = if vouch.is_none() && events.iter().any(|e| e.seq == 0) {
-            Some(self.proof_of_work(&scid).await?)
+            self.proof_of_work(&scid).await?
         } else {
             None
         };

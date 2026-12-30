@@ -797,7 +797,9 @@ the store checks against its own `bits` (or `previousBits` for 10 minutes after 
 never the proof's. The proof binds to the SCID, which covers master #0, the commitment and every
 listed key, so one proof admits one log. A client takes `bits` from the host (`GET /v1/pow`) and
 tries nonces in rounds; a proof below the host's bits is `403 pow`. A new log with no `vouch` and
-no `pow` is `403 pow-required`.
+no `pow` is `403 pow-required`. A client may decline to solve above a cost it bounds (the
+reference clients stop at 26 bits) and send the append with no `pow`: a host that requires a
+`vouch` answers `vouch-required` whatever its bits, and a proof-only host answers `pow-required`.
 
 # Part C — Wallet profile (informative)
 

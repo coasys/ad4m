@@ -210,7 +210,9 @@ tests name them by these names.
 - **Without a token** a `#0` is admitted with `admitted_by = 'brake'` when `VOUCH_REQUIRED` is
   off and it carries a `pow` that meets `POW_BITS` (`403 pow` below it, `403 pow-required`
   with none). With `VOUCH_REQUIRED`
-  on it is `403 vouch-required`, a proof of work included. No address or global buckets, no
+  on it is `403 vouch-required`, a proof of work included, and `POW_BITS` does not matter: a
+  client that does not solve above `MAX_SOLVE_BITS` (26) sends no proof, gets `vouch-required`
+  and publishes again with a token alone. No address or global buckets, no
   `/metrics`, no pairing routes. The brake (per-address buckets, a store-wide ceiling) belongs
   in `log::admit_new_log`, which runs once event #0 has replayed and before the rest of the
   append replays.

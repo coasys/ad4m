@@ -466,3 +466,22 @@ async fn a_settled_page_carries_no_note_and_the_page_with_the_head_does() {
     assert!(last.vouched);
     assert!(last.note.is_some());
 }
+
+// A store that requires a token asks for no work: with `POW_BITS` above what a client solves, a
+// new log with a token and no proof is admitted, and one without a token is refused for the
+// token (`vouch-required`), not for the proof.
+#[tokio::test]
+async fn a_required_token_admits_a_new_log_with_no_proof_at_any_pow_bits() {
+    let server = VouchServer::start(NOTE_TIME).await;
+    let required = TestStore::with_settings(Settings {
+        vouch_required: true,
+        pow_bits: 27,
+        ..TestStore::vouch_settings(&server.url())
+    });
+    let alice = Person::new("alice");
+    let reply = required.append(&alice.scid(), &[&alice.events[0]]).await;
+    assert_error(&reply, StatusCode::FORBIDDEN, "vouch-required");
+    server.give("t-alice", "alice@example.org");
+    let reply = post_new(&required, &alice, json!({ "vouch": "t-alice" })).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+}

@@ -230,7 +230,9 @@ publish with "the agent language does not serve identity-append". ad4m's identit
 ## The email check
 
 `create` asks for no email check and no captcha: event #0 goes to the store with no token, and the
-executor (`identity.publish`) solves the store's proof of work for it. Only a store that requires a
+executor (`identity.publish`) solves the store's proof of work for it (above `MAX_SOLVE_BITS`, 26,
+it sends none and lets the store choose, so a store with `VOUCH_REQUIRED` and a high `POW_BITS`
+still reaches the email check; a proof-only store at that cost refuses the create). Only a store that requires a
 vouching token (`VOUCH_REQUIRED`) answers `vouch-required`, and then `create` runs the email check,
 when the executor's universe sets `identityServices` (`runtime.info`). The check runs on that host's
 page, `<identityServices>/email` (the site and its API are one host, so no second setting). It

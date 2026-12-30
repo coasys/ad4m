@@ -717,11 +717,9 @@ impl IdentityService {
         // A new log with no vouching token carries a proof of work (the store ignores one for
         // a log it holds, so only event #0 pays).
         let pow = if params.vouch_token.is_none() && events.iter().any(|e| e.seq == 0) {
-            Some(
-                self.proof_of_work(&scid)
-                    .await
-                    .map_err(PublishFailure::refused)?,
-            )
+            self.proof_of_work(&scid)
+                .await
+                .map_err(PublishFailure::refused)?
         } else {
             None
         };
@@ -794,26 +792,25 @@ impl IdentityService {
 
     /// A proof of work for the new log `scid` at the bits the store publishes. It solves on a
     /// blocking thread, so no runtime thread waits for it. A store that asks for more than
-    /// [`pow::MAX_SOLVE_BITS`] is refused: the solver would not end.
-    async fn proof_of_work(&self, scid: &str) -> Result<ad4m_ldk::identity::Pow, WsRpcError> {
+    /// [`pow::MAX_SOLVE_BITS`] gets no proof (`None`): the solver would not end. The append then
+    /// goes without one, and the store chooses its admission: an email-check store answers
+    /// `vouch-required` (a token needs no work), a proof-only store refuses with `pow-required`.
+    async fn proof_of_work(
+        &self,
+        scid: &str,
+    ) -> Result<Option<ad4m_ldk::identity::Pow>, WsRpcError> {
         let bits = self.backend.pow_params().await.map_err(backend_error)?.bits;
         if bits > pow::MAX_SOLVE_BITS {
-            return Err(error(
-                502,
-                format!(
-                    "the store asks for a proof of {bits} bits, more than the {} this executor solves",
-                    pow::MAX_SOLVE_BITS
-                ),
-            ));
+            return Ok(None);
         }
         let scid = scid.to_string();
         let found = crate::rt::spawn_blocking(move || pow::solve(&scid, bits))
             .await
             .map_err(|e| error(500, format!("the proof of work did not finish: {e}")))?;
-        Ok(ad4m_ldk::identity::Pow {
+        Ok(Some(ad4m_ldk::identity::Pow {
             nonce: found.nonce,
             bits: found.bits,
-        })
+        }))
     }
 
     /// Takes the events the store accepted into the cache, and records the identity for `agent`
@@ -1831,6 +1828,8 @@ mod tests {
         vouches: std::sync::Mutex<Vec<Option<String>>>,
         /// The `pow` of every append request, in order.
         pows: std::sync::Mutex<Vec<Option<ad4m_ldk::identity::Pow>>>,
+        /// The bits `pow_params` answers.
+        pow_bits: std::sync::atomic::AtomicU8,
         /// Answers every append `409` with the head of the log it holds, appending nothing.
         conflict: bool,
         /// Claims taken (each counts, whether or not its answer arrives).
@@ -1855,6 +1854,7 @@ mod tests {
                 appends: std::sync::atomic::AtomicUsize::new(0),
                 vouches: std::sync::Mutex::new(Vec::new()),
                 pows: std::sync::Mutex::new(Vec::new()),
+                pow_bits: std::sync::atomic::AtomicU8::new(8),
                 conflict,
                 claims: std::sync::atomic::AtomicUsize::new(0),
                 claim_error: std::sync::Mutex::new(None),
@@ -1914,7 +1914,12 @@ mod tests {
             self.inner.key_owner(multikey, wait_s).await
         }
         async fn pow_params(&self) -> Result<ad4m_ldk::identity::PowParams, IdentityError> {
-            self.inner.pow_params().await
+            let bits = self.pow_bits.load(std::sync::atomic::Ordering::SeqCst);
+            Ok(ad4m_ldk::identity::PowParams {
+                bits,
+                previous_bits: bits,
+                changed_at: 0,
+            })
         }
         async fn append(
             &self,
@@ -2209,28 +2214,34 @@ mod tests {
         crate::test_utils::setup_wallet();
         crate::test_utils::setup_agent();
         let main = AgentContext::main_agent();
-        let backend = Arc::new(RecordingStore::new(vec![], false));
-        let service = service_on(backend.clone());
-        Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
-        let cosigned = service
-            .cosign_incept(&main, &incept_listing(&main, 55), false)
-            .await
-            .unwrap();
-        let scid = Event::from_json(&cosigned).unwrap().scid;
+        // One store per case: a store holds one event #0 per log. Each entry: the log's scid and
+        // the proofs its appends carried.
+        let mut cases = Vec::new();
         for token in [None, Some("token-1".to_string())] {
+            let backend = Arc::new(RecordingStore::new(vec![], false));
+            let service = service_on(backend.clone());
+            Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
+            let (main_did, _) = device_key(&main).unwrap();
+            Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+            let cosigned = service
+                .cosign_incept(&main, &incept_listing(&main, 55), false)
+                .await
+                .unwrap();
+            let scid = Event::from_json(&cosigned).unwrap().scid;
             let _ = service
                 .publish(
                     &main,
                     &PublishParams {
-                        events: vec![cosigned.clone()],
+                        events: vec![cosigned],
                         vouch_token: token,
                     },
                 )
                 .await;
+            cases.push((scid, backend.pows.lock().unwrap().clone()));
         }
-        let pows = backend.pows.lock().unwrap().clone();
-        assert_eq!(pows.len(), 2, "{pows:?}");
-        let sent = pows[0].clone().expect("no token: a proof of work");
+        let [(scid, untokened), (_, tokened)] = <[_; 2]>::try_from(cases).unwrap();
+        let [sent] = <[_; 1]>::try_from(untokened).unwrap();
+        let sent = sent.expect("no token: a proof of work");
         assert_eq!(sent.bits, 8);
         assert!(ad4m_identity_core::pow::check(
             &scid,
@@ -2240,7 +2251,43 @@ mod tests {
             },
             8
         ));
-        assert_eq!(pows[1], None, "a vouching token and no proof");
+        assert_eq!(tokened, vec![None], "a vouching token and no proof");
+    }
+
+    /// A store that asks for more bits than [`pow::MAX_SOLVE_BITS`] gets no proof, and the
+    /// publish is not refused for it: the store decides (an email-check store answers
+    /// `vouch-required`, a proof-only store `pow-required`).
+    #[tokio::test]
+    async fn publish_of_event_zero_above_the_solve_cap_sends_no_proof_and_no_refusal() {
+        let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let main = AgentContext::main_agent();
+        let backend = Arc::new(RecordingStore::new(vec![], false));
+        backend.pow_bits.store(
+            ad4m_identity_core::pow::MAX_SOLVE_BITS + 1,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let service = service_on(backend.clone());
+        Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
+        let (main_did, _) = device_key(&main).unwrap();
+        Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+        let cosigned = service
+            .cosign_incept(&main, &incept_listing(&main, 56), false)
+            .await
+            .unwrap();
+        service
+            .publish(
+                &main,
+                &PublishParams {
+                    events: vec![cosigned],
+                    vouch_token: None,
+                },
+            )
+            .await
+            .expect("the store was asked, and it refuses nothing here");
+        assert_eq!(*backend.pows.lock().unwrap(), vec![None]);
+        assert_eq!(*backend.vouches.lock().unwrap(), vec![None]);
     }
 
     /// A `409` replay whose store head lies past the submitted events (the log moved on since)

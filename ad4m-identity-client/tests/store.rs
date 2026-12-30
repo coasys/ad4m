@@ -350,9 +350,8 @@ async fn a_create_with_no_token_carries_a_proof_of_work() {
     assert_eq!(page.status, 200);
 }
 
-// A store that asks for more bits than a device solves is refused before any append.
-#[tokio::test]
-async fn a_store_that_asks_for_too_many_bits_gets_no_proof_and_no_log() {
+/// A store that asks for more bits than a device solves, and requires a vouching token or not.
+fn costly_store(vouch_required: bool) -> (Router, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(
         Db::open(dir.path().join("store.sqlite")).unwrap(),
@@ -360,24 +359,65 @@ async fn a_store_that_asks_for_too_many_bits_gets_no_proof_and_no_log() {
         system_clock(),
         Settings {
             pow_bits: ad4m_identity_core::pow::MAX_SOLVE_BITS + 1,
+            vouch_required,
             ..Settings::default()
         },
     );
-    let router = router(store);
+    (router(store), dir)
+}
+
+// A proof-only store that asks for more bits than a device solves: the device does not solve
+// (the test would not end), the append goes without a proof, and the store's own
+// `pow-required` is the refusal. No log is made.
+#[tokio::test]
+async fn a_proof_only_store_that_asks_for_too_many_bits_refuses_the_append_without_a_solve() {
+    let (router, _dir) = costly_store(false);
     let phone = phone(&router, 1, None);
+    let vault = MemoryVault::new();
     let refused = confirmed(60)
-        .finish(
-            &phone,
-            &MemoryVault::new(),
-            this_phone(),
-            &SystemClock,
-            &OsRandom,
-        )
+        .finish(&phone, &vault, this_phone(), &SystemClock, &OsRandom)
         .await
         .expect_err("a proof this costly is not solved");
     assert!(
-        matches!(&refused, ClientError::Rpc(e) if e.code == 502 && e.message.contains("bits")),
+        matches!(&refused, ClientError::Rpc(e) if e.code == 400 && e.message == "invalid: pow-required"),
         "{refused:?}"
+    );
+    assert_eq!(
+        vault.pending_incepts().unwrap().len(),
+        1,
+        "the incept is kept"
+    );
+}
+
+// A store that requires a vouching token asks for no work, whatever its bits: a fresh create
+// is answered `vouch-required` (which custody turns into the email check), not refused for
+// its difficulty, and the resume of the kept incept with a token sends the token and no proof
+// (the store reaches the redeem; this store has no vouching service).
+#[tokio::test]
+async fn a_vouch_required_store_with_costly_bits_asks_for_a_token_not_for_work() {
+    let (router, _dir) = costly_store(true);
+    let phone = phone(&router, 1, None);
+    let vault = MemoryVault::new();
+    let fresh = confirmed(60)
+        .finish(&phone, &vault, this_phone(), &SystemClock, &OsRandom)
+        .await
+        .expect_err("a new log needs a token");
+    assert!(
+        matches!(&fresh, ClientError::Rpc(e) if e.code == 400 && e.message.starts_with("invalid: vouch-required")),
+        "{fresh:?}"
+    );
+    assert_eq!(
+        vault.pending_incepts().unwrap().len(),
+        1,
+        "the incept is kept"
+    );
+
+    let resumed = ad4m_identity_client::flows::create::resume(&phone, &vault, Some("a-token"))
+        .await
+        .expect_err("the token reaches the store, which has no vouching service to redeem it");
+    assert!(
+        matches!(&resumed, ClientError::Rpc(e) if e.code == 503 && e.message.contains("vouch-unavailable")),
+        "{resumed:?}"
     );
 }
 
