@@ -4020,6 +4020,16 @@ impl SparqlStore {
         }
     }
 
+    /// A handle that reads the admitted links alone, in the same stores as
+    /// this one: a query that sends `includeUnverified: false` on a handle
+    /// already widened.
+    pub(crate) fn admitted(&self) -> SparqlStore {
+        SparqlStore {
+            unadmitted: false,
+            ..self.clone()
+        }
+    }
+
     /// Background computation has no caller and cannot inherit a query override.
     pub(super) fn processing_view(&self) -> Self {
         Self {

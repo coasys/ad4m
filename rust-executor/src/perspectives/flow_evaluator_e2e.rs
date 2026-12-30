@@ -881,9 +881,12 @@ async fn flow_requires_rejects_unsigned_mounted_records() {
         .set_include_unverified_by_default(true)
         .await
         .unwrap();
+    // Widen the handle the flow reads through too: `f.satisfied()` runs on
+    // `f.perspective`, so only a widened `f.perspective` puts the unsigned
+    // mirror in the dataset the flow evidence check must exclude.
+    f.perspective = f.perspective.admitting(None);
     let ordinary: serde_json::Value = serde_json::from_str(
         &f.perspective
-            .admitting(None)
             .model_query("mounttest://MountThing", "{}")
             .await
             .unwrap(),

@@ -3206,6 +3206,15 @@ impl PerspectiveInstance {
         view
     }
 
+    /// This perspective without the links that are not admitted in its
+    /// dataset: a query's `includeUnverified: false` read on a handle that
+    /// was widened. `admitting` only ever widens, so it cannot say this.
+    pub(crate) fn admitted(&self) -> PerspectiveInstance {
+        let mut view = self.clone();
+        view.sparql_store = Arc::new(self.sparql_store.admitted());
+        view
+    }
+
     /// The handle for a caller's choice of `includeUnverified`: `Some(true)` adds the links
     /// that are not admitted, `Some(false)` reads the admitted links alone, and `None` follows
     /// the perspective's setting `includeUnverifiedByDefault` as it is now.
@@ -4430,9 +4439,31 @@ impl PerspectiveInstance {
         query_json: &str,
         shape_wait: Duration,
     ) -> Result<String, anyhow::Error> {
-        let mut query_input: super::model_query::ModelQueryInput = serde_json::from_str(query_json)
-            .map_err(|e| anyhow::anyhow!("Failed to parse model query: {}", e))?;
+        let query_input: super::model_query::ModelQueryInput = serde_json::from_str(query_json)
+            .map_err(|e| anyhow!("Failed to parse model query: {}", e))?;
+        // The query's own `includeUnverified` scopes the run's dataset:
+        // `true` adds the unadmitted links, `false` reads the admitted
+        // links alone — even on a handle widened for another read, which
+        // `admitting` cannot narrow back.
+        let scoped = match query_input.include_unverified {
+            Some(true) => self.with_unadmitted(),
+            Some(false) => self.admitted(),
+            None => self.clone(),
+        };
+        return scoped
+            .model_query_classes_scoped(stop, classes, query_input, shape_wait)
+            .await;
+    }
 
+    /// [`Self::model_query_classes_within`]'s work, on the dataset
+    /// `includeUnverified` chose.
+    async fn model_query_classes_scoped(
+        &self,
+        stop: &EvalStop,
+        classes: &super::model_query::QueryClasses,
+        mut query_input: super::model_query::ModelQueryInput,
+        shape_wait: Duration,
+    ) -> Result<String, anyhow::Error> {
         // A malformed `after` fails the same way however the query would have
         // been answered: the empty results below (a hard-wired class nothing
         // wrote yet, a producedByFlow filter nothing passes) must not take an
