@@ -24,13 +24,15 @@ runs:
         rm -rf "$dir"
         scripts/fetch-browser.sh "$dir" "${{ steps.pin.outputs.ref }}"
         echo "BROWSER_DIR=$dir" >> "$GITHUB_ENV"
-        # The browser's page is built with the pnpm its web/package.json names. The checkout is
-        # outside the workspace, so pnpm/action-setup gets the version as a value.
-        echo "pnpm=$(sed -n 's/.*"packageManager": *"pnpm@\([0-9.]*\).*/\1/p' "$dir/web/package.json")" >> "$GITHUB_OUTPUT"
+        # The browser's page is built with the pnpm its web/package.json names.
+        # pnpm/action-setup joins package_json_file to the workspace, so it gets a relative path.
+        # A `version` input instead fails: the action also reads ad4m's package.json, whose
+        # packageManager names another pnpm.
+        echo "package_json=$(realpath --relative-to="$GITHUB_WORKSPACE" "$dir/web/package.json")" >> "$GITHUB_OUTPUT"
 
     - uses: pnpm/action-setup@v4
       with:
-        version: ${{ steps.browser.outputs.pnpm }}
+        package_json_file: ${{ steps.browser.outputs.package_json }}
         dest: ${{ runner.temp }}/setup-pnpm
 
     - uses: actions/setup-node@v4
