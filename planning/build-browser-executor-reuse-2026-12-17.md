@@ -1,7 +1,7 @@
-# Build WE: commit-addressed executor reuse
+# Build browser: commit-addressed executor reuse
 
-`Build WE` calls `build-apps.yml` with `publish: false`. Its normal PR matrix is Linux
-executor/Electron, Android and web. macOS executor/Electron jobs run only for a manual
+`Build browser` calls `build-apps.yml` with `publish: false`. Its normal PR matrix is Linux
+executor/Electron and web (there is no Android job: the browser has no phone build yet). macOS executor/Electron jobs run only for a manual
 `workflow_dispatch` or a PR carrying `build:macos`; label changes retrigger the workflow.
 The reusable boolean `macos` defaults false, but `publish: true` always builds macOS.
 All its jobs check out the PR
@@ -14,9 +14,8 @@ packages and native code must agree. A workflow dispatch uses `github.sha`.
 | --- | --- | --- |
 | Linux x64 executor | CircleCI `build` (`coasys/marvin`, Linux machine), `pnpm build-libs` | Local `/var/lib/ci-artifacts/<SHA>/` stash, restored by other CircleCI jobs |
 | Linux x64 published executor | CircleCI `publish-executor`, requires `build`, light pool on same host | `https://executor.ad4m.dev/<SHA>/manifest.json`, gzip/zstd binary, compressed SHA-256, uncompressed size, glibc floor; retained 35 days |
-| Linux Electron | GitHub fetch job, or `executor-linux` source fallback in the pinned Ubuntu 22.04 build container | GitHub `executor-linux` run artifact → `$RUNNER_TEMP/executor/ad4m-executor` → `AD4M_EXECUTOR` in `build-we.sh electron-linux` |
-| macOS arm64 Electron | GitHub `executor-macos`: `pnpm build-libs`, plus custody | `executor-macos` artifact → `AD4M_EXECUTOR` / `AD4M_CUSTODY` → `build-we.sh electron-mac` |
-| Android | `build-we.sh android` builds `ad4m-phone-custody` via WE's cargo-ndk script | Phone library, **not** a headless executor |
+| Linux Electron | GitHub fetch job, or `executor-linux` source fallback in the pinned Ubuntu 22.04 build container | GitHub `executor-linux` run artifact → `$RUNNER_TEMP/executor/ad4m-executor` → `AD4M_EXECUTOR` in `build-browser.sh electron-linux` |
+| macOS arm64 Electron | GitHub `executor-macos`: `pnpm build-libs`, plus custody | `executor-macos` artifact → `AD4M_EXECUTOR` / `AD4M_CUSTODY` → `build-browser.sh electron-mac` |
 | Web | JS packages and Coasys web app | No native executor |
 
 CircleCI does **not** publish macOS, Windows, iOS or Android executors. This reusable
@@ -76,7 +75,7 @@ No signing or full multi-platform app build is claimed by those checks.
 
 ## Optional Marvin GitHub runners
 
-The four Linux build jobs (`executor-linux`, `electron-linux`, `android`, `web`) select
+The three Linux build jobs (`executor-linux`, `electron-linux`, `web`) select
 `[self-hosted, linux, x64, marvin-gh]` **only** when unpublished, repository variable
 `USE_SELF_HOSTED` is exactly `true`, and either there is no PR event (push/dispatch) or
 the PR head repository's full name equals `github.repository`. Missing PR-head metadata
@@ -104,7 +103,7 @@ Runner provisioning prerequisites (operator-owned, not global installs in build 
   work-directory owner; the host-native job must not inherit container-owned files.
 
 Checkout explicitly cleans/reset state, and always-cleanup removes ignored/untracked
-products (including WE, node_modules and targets). Shared workspaces are prohibited;
+products (including the browser checkout, node_modules and targets). Shared workspaces are prohibited;
 cleaning is scoped to the runner's own checkout. Cleanup after a lost runner process
 is not guaranteed; the next checkout cleans again. Host-native jobs disable persisted
 checkout credentials. Bare-runner mutable Cargo/Rustup/npm/pnpm/Gradle/Electron/XDG and

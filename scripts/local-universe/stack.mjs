@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 import { alive, bootTime, ensureNativeModule, freePort, groupAlive, healthy, isListening, isPortFree, ownsGroup, portOwner, processStart, sameBoot, sleep, spawnService, stopGroup, until } from './processes.mjs';
 import { rpcCall } from './rpc.mjs';
+import { Custody } from './custody.mjs';
 import { publishLocalLanguages } from '../../bootstrap-languages/local/languages.mjs';
 import { ROOT, readLocalUniverse } from './universe.mjs';
 
@@ -992,7 +993,7 @@ export async function readLog(storeUrl, scid) {
 /** The scid of a `did:scid:…` (the last segment of any DID the executor reports). */
 export const scidOf = (did) => did.split(':').at(-1);
 
-export { Custody } from './custody.mjs';
+export { Custody };
 
 /**
  * A token of the `CAPTCHA=local` provider, as its widget page asks for it after the click: the binding of this DID and a
@@ -1006,4 +1007,53 @@ export async function localCaptcha(pageUrl, did) {
   if (!response.ok) throw new Error(`POST ${pageUrl}/api/captcha/local/token answered ${response.status}`);
   const { token } = await response.json();
   return { token, nonce };
+}
+
+/**
+ * `moved` plus a free port for every other service and for an executor, all distinct, so parallel runs and other programs on
+ * this machine never collide. The gateway keeps the port of `universes.json`: the languages of the seed name it, so an
+ * executor reaches it only there (a second universe at the same time fails on that port).
+ * Returns `{ports, executorPort}`, the options of the same name of `startUniverse`.
+ */
+export async function freePorts(moved = {}) {
+  const ports = { ...moved };
+  const taken = new Set(Object.values(moved));
+  for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'hosting-index', 'holochain', 'web-app']) {
+    ports[name] ??= await freePort(taken);
+  }
+  const executorPort = await freePort(taken);
+  return { ports, executorPort };
+}
+
+/**
+ * A single-user executor (`startExecutor` with `executorOptions`: `name`, `port`) with its own `ad4m-custody` and a vouched
+ * identity made through the email check, the way the desktop's first run makes it, with the captcha of the universe
+ * (`local` answers it; `off` needs none). The link server takes a room's creator and a joiner by auto-admit only with a
+ * pass of the universe's identity store, and the bootstrap store gateway takes a write only with one; the store gives a
+ * pass only to a vouched identity, so an executor that shares a space needs one. Throws when the store does not hold the
+ * key log as vouched.
+ * Returns `{executor, custody, did, screens, vouched}`. The executor runs in the universe (its `stop` stops it); the caller
+ * stops `custody` (on a failure here it is stopped before the throw).
+ */
+export async function executorWithIdentity(universe, executorOptions = {}) {
+  const { ctx, services } = universe;
+  const binary = findProgram('ad4m-custody', { root: ctx.root });
+  if (!binary) throw new Error('No ad4m-custody found. Set AD4M_CUSTODY or AD4M_TARGET_DIR, or build it: cargo build -p ad4m-custody.');
+  const credential = randomUUID();
+  const executor = await startExecutor(ctx, { ...executorOptions, custodyCredential: credential, multiUser: false, holochain: false });
+  const custody = new Custody({ binary, executorPort: executor.port, credential });
+  try {
+    const identity = await custody.createIdentity({
+      email: `${executor.name}-${Date.now()}@example.test`,
+      servicesUrl: services['identity-site'].url,
+      codeFor: (address) => codeFor(services.mail.url, address),
+      captchaFor: ctx.captcha === 'local' ? ({ did }) => localCaptcha(services['captcha-page'].url, did) : undefined,
+    });
+    const log = await readLog(services.store.url, scidOf(identity.did));
+    if (log.vouched !== true) throw new Error(`the store holds ${identity.did} with vouched=${JSON.stringify(log.vouched)}, not true`);
+    return { executor, custody, did: identity.did, screens: identity.screens, vouched: log.vouched };
+  } catch (error) {
+    await custody.stop();
+    throw error;
+  }
 }

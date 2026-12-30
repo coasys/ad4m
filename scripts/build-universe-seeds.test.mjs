@@ -71,7 +71,7 @@ test('the local languages are published as the language-language reads them: the
     assert.strictEqual(meta.data.address, address, role)
   }
   const serverLinkMeta = JSON.parse(stored.get(`meta-${addresses.serverLinkLanguage}`))
-  // WE lists a template that declares SERVER_URL as a server language.
+  // An app lists a template that declares SERVER_URL as a server language.
   assert.deepStrictEqual(serverLinkMeta.data.possibleTemplateParams, ['SERVER_URL', 'UID'])
 })
 

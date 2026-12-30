@@ -10,7 +10,7 @@ export type AISessionCreate = { title: string | null, model: string | null,
  */
 defaultPerspective: string | null, 
 /**
- * The perspective holding the agent's WE template library.
+ * The perspective holding the agent's template library.
  */
 libraryPerspective: string | null, 
 /**

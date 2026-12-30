@@ -25,14 +25,14 @@ pub struct InstanceCreateParams {
     /// Optional parent URI. The new instance is also put under this node (e.g.
     /// a Message inside a Channel), the way the node holds children: its
     /// class's own `children` relation when it has one (a block's
-    /// `we://child`), else `ad4m://has_child`.
+    /// own child predicate), else `ad4m://has_child`.
     pub parent: Option<String>,
 }
 
 impl Ad4mMcpHandler {
     /// Create an instance of any subject class.
     #[tool(
-        description = "Create a new instance of a subject class. class_name is one of the class names from describe_perspective; properties is a JSON object of property values (single JSON value per scalar property, array of item URIs per collection). Required properties must be present; every value is validated against the class schema (property, expected type, cardinality are named on rejection). Optionally pass parent to also put the instance under another node (e.g. a Message into a Channel): through the parent class's own children relation when it has one (a block's we://child), else with an ad4m://has_child link. Returns the new instance's base_uri (its id). Example: instance_create(perspective_id, class_name='Message', properties={\"body\": \"Hello\"}, parent='<channel uri>')."
+        description = "Create a new instance of a subject class. class_name is one of the class names from describe_perspective; properties is a JSON object of property values (single JSON value per scalar property, array of item URIs per collection). Required properties must be present; every value is validated against the class schema (property, expected type, cardinality are named on rejection). Optionally pass parent to also put the instance under another node (e.g. a Message into a Channel): through the parent class's own children relation when it has one (a block's own child predicate), else with an ad4m://has_child link. Returns the new instance's base_uri (its id). Example: instance_create(perspective_id, class_name='Message', properties={\"body\": \"Hello\"}, parent='<channel uri>')."
     )]
     pub async fn instance_create(&self, params: Parameters<InstanceCreateParams>) -> String {
         let p = &params.0;

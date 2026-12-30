@@ -47,13 +47,13 @@ signing iframe: browsers partition a frame's storage by the top-level site.
 - The verifier goes to no signer call: a signer cannot redeem a code it was given.
 - The signer is the app's code, but trust nothing in its answer beyond its shape: the executor URL
   is checked for its scheme, and the executor checks the code, the statement and the origin.
-- The message types in `src/messages.ts` are the contract with the coasys.id Connect page (WE
-  `apps/identity-site`, which imports them); the signer types (`ConnectSigner`, `SignInRequest`,
+- The message types in `src/messages.ts` are the contract with the coasys.id Connect page (the
+  identity site, which imports them); the signer types (`ConnectSigner`, `SignInRequest`,
   `ConnectGrant`, `RenewRequest`, `RenewProof`, `ConnectApp`) are the contract with an app's own
   signer. Change them only together with those.
 - Post to the auth origin only (never `*`), and take a message only through `isSiteMessage`.
 - Entry points `@coasys/connect`, `/core` (default export `Ad4mConnect`) and `/utils`
-  (`getLocal`, `setLocal`) are used by WE. Keep them.
+  (`getLocal`, `setLocal`) are used by apps. Keep them.
 
 ## Commands
 

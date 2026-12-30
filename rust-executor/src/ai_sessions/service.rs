@@ -82,7 +82,7 @@ pub struct AiSessionCreate {
     /// The perspective the conversation is about, as a hint for the model. Not a limit.
     #[serde(default)]
     pub default_perspective: Option<String>,
-    /// The perspective holding the agent's WE template library.
+    /// The perspective holding the agent's template library.
     #[serde(default)]
     pub library_perspective: Option<String>,
     /// What the session's tools may do. Absent: everything the caller holds.

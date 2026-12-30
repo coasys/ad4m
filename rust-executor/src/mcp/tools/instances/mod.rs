@@ -16,7 +16,7 @@
 //!
 //! Correctness is unchanged. Every write through the typed tools is validated
 //! against the class's SHACL shape *before* anything is written
-//! ([`validate_properties`]); the one exception is [`commands`]'s
+//! ([`shared::validate::validate_properties`]); the one exception is [`commands`]'s
 //! `execute_commands`, the deliberate raw-SDNA escape hatch documented in its
 //! own module doc, which applies `{action, source, predicate, target}`
 //! commands with no SHACL validation at all. A validation
@@ -40,8 +40,6 @@
 //!   of the children under a node that carry text, through the built-in
 //!   TextContent
 //! - [`commands`] — `execute_commands`, raw SDNA actions on an instance
-//! - [`template_tools`] — `template_read` + `template_update`: a WE template, edited by WE's
-//!   own rules (`tool_bundles::builtin`)
 //! - [`validate`] — the text of a validation failure, and `filter` checks
 //! - this file — the describe projection of a property, and the tools'
 //!   text for the shared write core's errors
@@ -58,7 +56,6 @@ pub mod commands;
 pub mod create;
 pub mod describe;
 pub mod query;
-pub mod template_tools;
 pub mod transcript;
 pub mod update;
 pub(crate) mod validate;
@@ -74,17 +71,20 @@ pub use describe::DescribePerspectiveParams;
 pub use query::{InstanceGetParams, InstanceQueryParams};
 pub use transcript::InstanceTranscriptParams;
 pub use update::{InstanceRemoveParams, InstanceUpdateParams};
-pub(crate) use validate::{
-    normalize_filter, validate_properties, validation_failure, ValidationError, WriteMode,
-};
+pub(crate) use validate::{normalize_filter, validation_failure, ValidationError};
 
 pub(crate) use crate::perspectives::instances::{
-    class_properties, fetch_instance, find_property, generate_instance_uri, link_target,
-    subject_class, PropView,
+    class_properties, find_property, generate_instance_uri, link_target, PropView,
 };
 // What the tests reach through `use super::*` from before the write core moved out.
 #[cfg(test)]
-use crate::{perspectives::instances::friendly_type, types::LinkQuery};
+use crate::{
+    perspectives::instances::{
+        friendly_type, subject_class,
+        validate::{ValidatedWrite, WriteMode},
+    },
+    types::LinkQuery,
+};
 
 use super::Ad4mMcpHandler;
 use crate::perspectives::instances::{self as shared, InstanceError, ReadOnlyReason};
@@ -274,19 +274,6 @@ pub(super) fn not_found(class_name: &str, base_uri: &str) -> String {
         "No {class_name} instance found at '{base_uri}'. Check base_uri and class_name; use \
          instance_query to list existing {class_name} instances."
     ))
-}
-
-/// Reject scalar writes to properties the SDNA can't actually set ([`shared::check_setters`]).
-pub(super) async fn check_setters(
-    perspective: &PerspectiveInstance,
-    shape: &ModelShape,
-    scalars: &Map<String, Value>,
-) -> Vec<ValidationError> {
-    shared::check_setters(perspective, shape, scalars)
-        .await
-        .iter()
-        .map(ValidationError::from)
-        .collect()
 }
 
 // Shared with the flow engine's role/tombstone matching (which must accept
