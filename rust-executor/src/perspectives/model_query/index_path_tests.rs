@@ -29,9 +29,9 @@ use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::LinkExpression;
 
 /// The flag value of class `Channel`.
-const CHANNEL: &str = "si://Channel";
+pub(super) const CHANNEL: &str = "si://Channel";
 /// The pages the index gave on this thread so far.
-fn pages_served() -> usize {
+pub(super) fn pages_served() -> usize {
     PAGES_SERVED.with(|n| n.get())
 }
 
@@ -53,25 +53,25 @@ fn channel_shape() -> ModelShape {
 
 /// Two stores with the same links: `indexed` reads `Message` from the scope
 /// index, `plain` only from SPARQL.
-struct World {
-    indexed: SparqlStore,
-    plain: SparqlStore,
+pub(super) struct World {
+    pub(super) indexed: SparqlStore,
+    pub(super) plain: SparqlStore,
     resolver: StaticShapeResolver,
-    shape: Arc<ModelShape>,
-    channels: Vec<String>,
+    pub(super) shape: Arc<ModelShape>,
+    pub(super) channels: Vec<String>,
     /// `has_child`, and the channel's messages for an instance of `Channel`.
-    edges: ContainmentEdges,
+    pub(super) edges: ContainmentEdges,
 }
 
 impl World {
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         World::with_stores(
             SparqlStore::new(None).unwrap(),
             SparqlStore::new(None).unwrap(),
         )
     }
 
-    fn with_stores(indexed: SparqlStore, plain: SparqlStore) -> Self {
+    pub(super) fn with_stores(indexed: SparqlStore, plain: SparqlStore) -> Self {
         let resolver = StaticShapeResolver::new();
         let shape = Arc::new(message_shape());
         resolver.register_arc("Message", shape.clone());
@@ -96,7 +96,7 @@ impl World {
         }
     }
 
-    fn add(&self, link: &LinkExpression) {
+    pub(super) fn add(&self, link: &LinkExpression) {
         self.indexed.add_link(link).unwrap();
         self.plain.add_link(link).unwrap();
     }
@@ -108,7 +108,7 @@ impl World {
 
     /// Index `Message` in `indexed`, build it to the end, and check it is
     /// ready.
-    fn index(&self) {
+    pub(super) fn index(&self) {
         let (rule, _) = self
             .indexed
             .scope_index_register(&self.shape)
@@ -123,7 +123,7 @@ impl World {
     /// authors and forged flags; channel links and `has_child` links, some
     /// forged; and removals. Half the links come before the index is built,
     /// half after.
-    fn random(seed: u64, members: usize, path: Option<&str>) -> Self {
+    pub(super) fn random(seed: u64, members: usize, path: Option<&str>) -> Self {
         let world = World::with_stores(
             SparqlStore::new(path).unwrap(),
             SparqlStore::new(None).unwrap(),
@@ -199,7 +199,11 @@ impl World {
         world
     }
 
-    async fn run(&self, store: &SparqlStore, query: &ModelQueryInput) -> ModelQueryResult {
+    pub(super) async fn run(
+        &self,
+        store: &SparqlStore,
+        query: &ModelQueryInput,
+    ) -> ModelQueryResult {
         execute_model_query(store, &self.shape, query, &self.resolver)
             .await
             .unwrap_or_else(|e| panic!("{query:?} failed: {e}"))
@@ -208,10 +212,25 @@ impl World {
     /// Run `query` on both stores, check they agree, and return whether the
     /// indexed store gave the page from the index.
     async fn compare(&self, query: &ModelQueryInput, what: &str) -> bool {
+        self.compare_as(None, query, what).await
+    }
+
+    /// [`Self::compare`] on both stores read as `viewer` (the shared store
+    /// and the viewer's private store), or with no viewer.
+    pub(super) async fn compare_as(
+        &self,
+        viewer: Option<&str>,
+        query: &ModelQueryInput,
+        what: &str,
+    ) -> bool {
+        let view = |store: &SparqlStore| match viewer {
+            Some(did) => store.view_for(did),
+            None => store.clone(),
+        };
         let before = pages_served();
-        let fast = self.run(&self.indexed, query).await;
+        let fast = self.run(&view(&self.indexed), query).await;
         let used_index = pages_served() > before;
-        let slow = self.run(&self.plain, query).await;
+        let slow = self.run(&view(&self.plain), query).await;
         assert_eq!(
             ids(&fast),
             ids(&slow),
@@ -229,7 +248,7 @@ impl World {
     }
 }
 
-fn ids(result: &ModelQueryResult) -> Vec<String> {
+pub(super) fn ids(result: &ModelQueryResult) -> Vec<String> {
     result
         .instances
         .iter()
@@ -237,12 +256,12 @@ fn ids(result: &ModelQueryResult) -> Vec<String> {
         .collect()
 }
 
-fn query(value: Value) -> ModelQueryInput {
+pub(super) fn query(value: Value) -> ModelQueryInput {
     serde_json::from_value(value).unwrap()
 }
 
 /// A random query and whether the index path must answer it.
-fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput, bool, Value) {
+pub(super) fn random_query(rng: &mut StdRng, world: &World) -> (ModelQueryInput, bool, Value) {
     let mut eligible = true;
     let mut q = json!({});
     match rng.gen_range(0..10) {
@@ -475,13 +494,13 @@ async fn only_a_ready_index_of_this_flag_is_read() {
     assert!(strict.instances.is_empty(), "no message has a body");
 }
 
-fn median(mut samples: Vec<std::time::Duration>) -> std::time::Duration {
+pub(super) fn median(mut samples: Vec<std::time::Duration>) -> std::time::Duration {
     samples.sort();
     samples[samples.len() / 2]
 }
 
 /// Time `query` on `store`: 2 warm-up runs, then the median of 7.
-async fn time_query(
+pub(super) async fn time_query(
     world: &World,
     store: &SparqlStore,
     query: &ModelQueryInput,
@@ -641,7 +660,7 @@ fn small_world(n: u64) -> World {
     world
 }
 
-fn newest_first(offset: usize, limit: usize) -> SparqlPagination {
+pub(super) fn newest_first(offset: usize, limit: usize) -> SparqlPagination {
     SparqlPagination {
         sort_key: SortKey::Timestamp,
         direction: OrderDirection::DESC,

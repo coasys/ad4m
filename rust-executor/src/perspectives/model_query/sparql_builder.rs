@@ -432,6 +432,23 @@ fn selection_of(conformance: &str, where_extra: &str) -> String {
     format!("{conformance}\n{where_extra}\nFILTER(isIRI(?source))")
 }
 
+/// The id phase of the timestamp order ([`build_instance_sparql`] with [`SortKey::Timestamp`])
+/// over `sources` alone and with no window: each of them the query selects, with its
+/// `?_first_ts`. A query with a `where` needs a resolver: this one has none.
+pub(super) fn timestamp_ids_of(
+    shape: &ModelShape,
+    query: &ModelQueryInput,
+    sources: &[String],
+) -> String {
+    let (conformance, where_extra) = build_query_patterns(shape, query, None);
+    let selection = selection_of(&conformance, &where_extra);
+    let ts_probe = build_timestamp_probe(shape);
+    let sources = values_or_str_filter("source", sources);
+    format!(
+        "SELECT ?source (MIN(?_first_ts_v) AS ?_first_ts) WHERE {{\n    {sources}\n    {ts_probe}\n{selection}\n}} GROUP BY ?source"
+    )
+}
+
 /// [`ids_query_of`] for a read's own shape and input.
 pub(super) fn ids_query(
     shape: &ModelShape,

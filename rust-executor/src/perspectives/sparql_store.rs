@@ -3704,47 +3704,54 @@ impl SparqlStore {
         })
     }
 
-    /// Whether the viewer of this handle has a private store holding a member of the class of
-    /// the flag triple `(predicate, value)`: a class the scope index serves has the flag alone
-    /// as its membership rule. Such a class does not read through the scope index, which lists
-    /// shared members only.
-    pub(crate) fn viewer_holds_flag(&self, predicate: &str, value: &str) -> bool {
-        let (Ok(predicate), Ok(value)) = (NamedNode::new(predicate), NamedNode::new(value)) else {
+    /// The IRIs at the open end of the links in the viewer's private store (the graphs this
+    /// handle reads) that match `<subject> <predicate> <object>` with one end open: the
+    /// subjects of `?s <predicate> <object>` when `subject` is `None`, else the objects of
+    /// `<subject> <predicate> ?o`. Ends that are not IRIs are left out. Added to `out`;
+    /// `false` when `out` would hold more than `max`. A handle without a private store, or
+    /// with terms that are not IRIs, adds nothing.
+    ///
+    /// The scope index lists the members that shared links make: these are the nodes whose
+    /// membership or flag time the viewer's private links can change (see
+    /// `model_query::index_path`).
+    pub(crate) fn viewer_private_ends(
+        &self,
+        subject: Option<&str>,
+        predicate: &str,
+        object: Option<&str>,
+        max: usize,
+        out: &mut HashSet<String>,
+    ) -> Result<bool, Error> {
+        let Some(private) = self.view_private() else {
+            return Ok(true);
+        };
+        let iri = |s: Option<&str>| s.map(NamedNode::new).transpose();
+        let (Ok(subject), Ok(predicate), Ok(object)) =
+            (iri(subject), NamedNode::new(predicate), iri(object))
+        else {
             // Not IRIs: no link of the store has them.
-            return false;
+            return Ok(true);
         };
-        self.view_private().is_some_and(|p| {
-            self.read_graphs().into_iter().any(|graph| {
-                p.store
-                    .quads_for_pattern(
-                        None,
-                        Some(predicate.as_ref()),
-                        Some(value.as_ref().into()),
-                        Some(graph),
-                    )
-                    .next()
-                    .is_some()
-            })
-        })
-    }
-
-    /// Whether the viewer of this handle has a private store holding a link out of `subject`
-    /// (any predicate) in the graphs this handle reads. Such a subject's `Under` list in the
-    /// scope index, which is made of shared links, may lack members the viewer's dataset has, and
-    /// a holder check of a containment edge on it may pass only on the private links.
-    pub(crate) fn viewer_holds_links_of(&self, subject: &str) -> bool {
-        let Ok(subject) = NamedNode::new(subject) else {
-            // Not an IRI: no link of the store has it as its subject.
-            return false;
-        };
-        self.view_private().is_some_and(|p| {
-            self.read_graphs().into_iter().any(|graph| {
-                p.store
-                    .quads_for_pattern(Some(subject.as_ref().into()), None, None, Some(graph))
-                    .next()
-                    .is_some()
-            })
-        })
+        for graph in self.read_graphs() {
+            for quad in private.store.quads_for_pattern(
+                subject.as_ref().map(|s| s.as_ref().into()),
+                Some(predicate.as_ref()),
+                object.as_ref().map(|o| o.as_ref().into()),
+                Some(graph),
+            ) {
+                let quad = quad?;
+                let end = match (&subject, quad.subject, quad.object) {
+                    (None, NamedOrBlankNode::NamedNode(s), _) => s.into_string(),
+                    (Some(_), _, Term::NamedNode(o)) => o.into_string(),
+                    _ => continue,
+                };
+                out.insert(end);
+                if out.len() > max {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Close every private store of this perspective and delete their directories (the
