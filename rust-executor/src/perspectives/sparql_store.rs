@@ -5018,16 +5018,40 @@ impl SparqlStore {
     }
 
     /// Every link the mount ledger marks for `lang`, read through the mark
-    /// (one query; no scan of the perspective's other links).
+    /// (one query per store; no scan of the perspective's other links).
     pub(crate) fn mount_marked_links(
         &self,
         lang: &str,
     ) -> Result<Vec<DecoratedLinkExpression>, Error> {
         let owner = Literal::new_simple_literal(lang);
-        self.query_decorated_links(
+        self.query_decorated_links_per_store(
             &EvalStop::none(),
             &decorated_links_query(&format!("?reifier <{ONT_MOUNTED_BY}> {owner} ."), "true"),
         )
+    }
+
+    /// `query_decorated_links` on each store this handle reads, on its own. A
+    /// Shared link and its Local mirror have the same identity, so their one
+    /// reifier carries both stores' annotations: a query over the overlay
+    /// joins them into rows for links that exist in neither store — a mirror
+    /// marked `Local` could be read with the shared copy's verdict metadata.
+    fn query_decorated_links_per_store(
+        &self,
+        stop: &EvalStop,
+        query: &str,
+    ) -> Result<Vec<DecoratedLinkExpression>, Error> {
+        let mut views = Vec::with_capacity(2);
+        if !self.private_only {
+            views.push(self.shared_only());
+        }
+        if self.view_private().is_some() {
+            views.push(self.private_only());
+        }
+        let mut links = Vec::new();
+        for view in views {
+            links.extend(view.query_decorated_links(stop, query)?);
+        }
+        Ok(links)
     }
 
     /// Every language whose mount ledger marks at least one link, sorted.
@@ -5328,11 +5352,8 @@ impl SparqlStore {
                 .lock()
                 .unwrap()
                 .push(sources.iter().map(|s| s.to_string()).collect());
-            let links = self.query_decorated_links(
-                stop,
-                &decorated_links_query(&format!("VALUES ?source {{ {values} }}"), "true"),
-            )?;
-            for link in links {
+            let query = decorated_links_query(&format!("VALUES ?source {{ {values} }}"), "true");
+            for link in self.query_decorated_links_per_store(stop, &query)? {
                 // The index reader skips empty required metadata as well as
                 // store metadata predicates. Keep exactly that read view.
                 if !link.author.is_empty()

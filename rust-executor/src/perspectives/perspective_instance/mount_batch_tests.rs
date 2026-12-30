@@ -545,6 +545,93 @@ async fn mount_equal_timestamp_winner_is_independent_of_reader_order() {
     );
 }
 
+/// A Shared link and the mount's Local mirror of it have the same identity,
+/// so both stores hold one reifier. A decorated read over the overlay joins
+/// the reifier's annotations across the two stores: the signed copy's
+/// verdict crosses with the mirror's `Local` status into a row that exists
+/// in neither store, and the duplicate `Local` rows make `write_record`
+/// keep one and doom the other — removing the real mirror copy by its
+/// reifier. Each store must be read on its own.
+#[tokio::test]
+async fn mount_batch_read_does_not_doom_a_mirror_beside_its_shared_copy() {
+    use crate::agent::signatures::TestSigner;
+    use crate::perspectives::model_query::utils::literal_target;
+    use chrono::{SecondsFormat, TimeZone};
+
+    let lang = load_mount_test_language().await;
+    let (mut batched, mut reference) = mounted_pair(&lang).await;
+    let source = format!("{lang}://t1");
+    let signer = TestSigner::generate();
+    let when = chrono::Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let timestamp = when.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let data = Link {
+        source: source.clone(),
+        predicate: Some("mounttest://title".into()),
+        target: literal_target(&json!("kept")).unwrap(),
+    }
+    .normalize();
+    let mut shared = LinkExpression::from(signer.sign_at(data.clone(), when));
+    shared.status = Some(LinkStatus::Shared);
+    // The mirror copy repeats the record's provenance without signing it.
+    let mut mirror = shared.clone();
+    mirror.status = Some(LinkStatus::Local);
+    mirror.proof = ExpressionProof::default();
+    for p in [&mut batched, &mut reference] {
+        crate::perspectives::unregister_mount(&lang, &p.uuid);
+        p.sparql_store.add_link(&shared).unwrap();
+        p.sparql_store
+            .add_mount_links(&[mirror.clone()], &lang)
+            .unwrap();
+    }
+    for (p, batch) in [(&mut batched, true), (&mut reference, false)] {
+        let mut current = if batch {
+            p.sparql_store
+                .with_unadmitted()
+                .query_links_by_sources(&EvalStop::none(), &[source.clone()])
+                .unwrap()
+                .remove(&source)
+                .unwrap()
+        } else {
+            p.with_unadmitted()
+                .get_links(&LinkQuery {
+                    source: Some(source.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        };
+        let mut written = p.mount_written(&lang).unwrap();
+        let (report, complete) = p
+            .write_record(
+                &lang,
+                &mut written,
+                StagedRecord {
+                    address: "t1".to_string(),
+                    source: source.clone(),
+                    links: vec![data.clone()],
+                    author: Some(signer.did.clone()),
+                    timestamp: Some(timestamp.clone()),
+                },
+                &mut current,
+            )
+            .await
+            .unwrap();
+        assert!(complete);
+        assert_eq!((report.added, report.removed), (0, 0));
+        assert_eq!(current.len(), 1, "{current:?}");
+        assert_eq!(current[0].status, Some(LinkStatus::Local));
+        assert_eq!(
+            p.mirror_view()
+                .unwrap()
+                .sparql_store
+                .mount_written(&lang)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
 #[tokio::test]
 async fn mount_resync_with_non_iri_source_matches_deltas() {
     let lang = load_mount_test_language().await;
