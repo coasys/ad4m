@@ -154,7 +154,14 @@ impl MountFlights {
                 let id = self.next_flight_id();
                 let (tx, rx) = tokio::sync::watch::channel(None);
                 tokio::spawn(async move {
-                    let _ = tx.send(Some(start().await));
+                    // A panicking install must still report through `tx`:
+                    // dropped unsent, the flight's waiters would see no result
+                    // and every later call would join the dead flight forever.
+                    let outcome = match tokio::spawn(start()).await {
+                        Ok(result) => result,
+                        Err(_) => Err("language install panicked".to_string()),
+                    };
+                    let _ = tx.send(Some(outcome));
                 });
                 installs.insert(address.to_string(), InstallFlight { id, rx: rx.clone() });
                 (id, rx)
@@ -654,6 +661,32 @@ mod tests {
             .await;
         assert!(next.is_ok(), "{next:?}");
         assert_eq!(restarted.load(Ordering::SeqCst), 1);
+    }
+
+    /// An install whose task panics reports `Failed` through the result
+    /// channel — dropped unsent, the waiters and every later call would join
+    /// a dead flight. The cleared flight lets the next call install anew.
+    #[tokio::test]
+    async fn a_panicked_install_reports_failed_and_clears_the_flight() {
+        let flights = MountFlights::default();
+        let address = format!("install-panic-{}", uuid::Uuid::new_v4());
+        let outcome = flights
+            .join_language_install(&address, Duration::from_secs(1), || async {
+                panic!("install died")
+            })
+            .await;
+        assert!(
+            matches!(outcome, Err(super::MountInstallWait::Failed(ref message)) if message.contains("panicked")),
+            "{outcome:?}"
+        );
+        assert!(
+            !flights.installs.lock().unwrap().contains_key(&address),
+            "the panicked flight stayed in the map"
+        );
+        let retried = flights
+            .join_language_install(&address, Duration::from_secs(1), || async { Ok(()) })
+            .await;
+        assert!(retried.is_ok(), "{retried:?}");
     }
 
     #[tokio::test]
