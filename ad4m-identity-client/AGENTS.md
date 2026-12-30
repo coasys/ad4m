@@ -310,8 +310,9 @@ master key for the person.
   keeping that index or a later one) reports the index the vault keeps. With neither a stage
   nor such a key, `rotate::keep` stores it from the words only while the custody epoch did not
   move since before the publish.
-- `create` publishes no proof of work: the store has no brake yet and admits a `#0` without
-  one; the `pow` step comes with the brake.
+- `create` sends a proof of work with event #0 when it has no vouching token, solved up to
+  `MAX_SOLVE_BITS` (26). Above that it sends no proof, and the store decides (`vouch-required` or
+  `pow-required`). A vouching token replaces the proof.
 - **A master key leaves the vault only sealed.** `MasterSigner::seal_self` builds, signs and
   seals the `master` body inside the signer; the payload's copy of the secret is wiped there.
   It goes only to a device key valid at the head, without the bot or the sign-in mark, that the log lets

@@ -9,8 +9,9 @@
 # has no executor of its own): see `AGENTS.md`. With no
 # computer at all, it makes an identity from new words, restores one from its 12 words and rotates
 # the master key with them (`src/steps.rs`, over the steps `ad4m-identity-steps` shares with the
-# desktop). It sends no proof of work: the store requires none, and when it gets a brake the proof
-# goes into ad4m's `ViaStore` and the executor together.
+# desktop). Event #0 without a vouching token carries a proof of work, solved up to
+# `MAX_SOLVE_BITS` (26) by `ViaStore`. Above that it sends no proof, and the store decides. A
+# vouching token replaces the proof.
 [package]
 name = "ad4m-phone-custody"
 version = "0.1.0"

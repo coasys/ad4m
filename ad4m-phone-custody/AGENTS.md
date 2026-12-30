@@ -18,7 +18,9 @@ depend on `ad4m-custody` (which keeps master keys on a computer) or on the execu
   and how an app shows each.
 - **Without a computer.** It makes an identity from new words, restores one from its 12 words and
   rotates the master key with them (`src/steps.rs`, over the steps `ad4m-identity-steps` shares
-  with the desktop). It sends no proof of work: the store requires none.
+  with the desktop). Event #0 without a vouching token carries a proof of work, solved up to
+  `MAX_SOLVE_BITS` (26). Above that it sends no proof, and the store decides. A vouching token
+  replaces the proof.
 
 | Path | What it holds |
 |---|---|
