@@ -388,9 +388,13 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
   (`AD4M_ADMIN_CREDENTIAL`, or `AD4M_ADMIN_CREDENTIAL_FILE`), never on the
   command line, and give a new one at each start.
 - **`--log-dir <folder>`** (`log_dir`): the log goes to
-  `<folder>/executor-0.log`; the five newest runs stay (`executor-1.log` is
-  the run before), and a file stops at 50 MiB. `runtime.logTail { lines }`
-  (operator, at most 2000) returns its newest lines.
+  `<folder>/executor-0.log`. A file that reaches 50 MiB is rotated up
+  (`executor-1.log` is the one before) and the log goes on in a new
+  `executor-0.log` — a run's parts and whole runs age out the same way.
+  The five newest files stay, at most 250 MiB of the executor's files; a
+  file the executor did not write is never removed. `runtime.logTail
+  { lines }` (operator, at most 2000) returns the newest lines, also when
+  they cross a file boundary.
 - **`--custody-channel`**: this executor serves the custody channel
   (`identity.custodyStatus`, `identity.inboxSealed`, and `identity.inboxAck`,
   which with the channel on only the custody service may call) to the custody

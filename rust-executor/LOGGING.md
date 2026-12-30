@@ -159,12 +159,12 @@ read leaves a trace. A slow failed call stays one `rpc.slow` line; its `outcome`
 the error. The line holds no error message, query text or values. No info line is
 written for a call that succeeds. A caller can make a call fail at will, so one
 connection writes at most 60 `rpc.error` lines a minute. The rest are counted, and the
-next line written carries the count as `suppressed=<n>`. Over all connections, one
-run writes at most 10,000 `rpc.error` lines (about 4 MB, under a tenth of a run's
-50 MiB log file), so failed calls cannot fill the file and push out the warnings and
-operator actions after them. The last of them carries `run_limit=10000`. `rpc.error` leaves out a model call's
+next line of that connection carries the count as `suppressed=<n>`. All connections
+together write at most 300 a minute, so many failing clients cannot push the warnings and
+operator actions out of the kept files within a day. `rpc.error` leaves out a model call's
 shape and class names, which `rpc.slow` keeps: every field it holds is bounded (the
-longest, `origin`, at 512 bytes), so the line budget bounds its bytes too. Both budgets count only lines the filter
+longest, `origin`, at 512 bytes), so a budget of lines bounds the bytes too.
+Both budgets count only lines the filter
 writes: while `ws_rpc` is below info, failed calls spend nothing and keep the count. The `method` field of both
 lines holds at most 64 bytes, because a caller can send any name. `kind=response` is an ordinary
 reply; `kind=initial` is a live-query opening reply. Sizes are serialized UTF-8
