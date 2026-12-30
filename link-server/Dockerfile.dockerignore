@@ -1,0 +1,12 @@
+# The build context is the repo root. Send only what the Dockerfile copies.
+*
+!Cargo.lock
+!ad4m-hash-chain
+!ad4m-identity-core
+!identity-wasm/scripts
+!link-server/package*.json
+!link-server/tsconfig.json
+!link-server/src
+!link-server/tests
+**/target
+**/node_modules

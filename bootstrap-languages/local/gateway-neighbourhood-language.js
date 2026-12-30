@@ -744,8 +744,8 @@ var language = defineLanguage({
   },
   expression: {
     async create(neighbourhood) {
-      const address = hash(JSON.stringify(neighbourhood));
       const expression = agentCreateSignedExpression(neighbourhood);
+      const address = hash(JSON.stringify(expression.data));
       const neighbourhoodPostData = {
         key: address,
         value: JSON.stringify(expression)

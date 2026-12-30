@@ -251,7 +251,7 @@ async fn get_config(params: Value, ctx: Arc<RequestContext>) -> Result<Value, Ws
     let p: SfuNeighbourhoodParams = parse(params)?;
     let did = member_did(&ctx, &p.neighbourhood_url)?;
     let cfg = service()?
-        .get_config(&p.neighbourhood_url, &did)
+        .get_config(&p.neighbourhood_url, &did, &ctx.session.acts_as())
         .await
         .map_err(map_room_err)?;
     Ok(serde_json::to_value(cfg)?)
