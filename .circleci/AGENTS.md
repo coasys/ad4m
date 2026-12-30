@@ -47,7 +47,7 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   host at once (two PRs, or a PR and a dev push). Suites that bind fixed ports clash then; the
   nightly jobs have serial groups for this reason. Both start the local universe's gateway on the
   seed's fixed `127.0.0.1:8787`; `browser-live` also clears and removes the shared
-  `~/.cache/coasys-browser` and binds fixed ports.
+  `~/.cache/coasys-browser` and serves its page on the fixed port 4177.
 - `integration-tests-agent-harness` needs Docker. No workflow runs it now, because no
   runner host has Docker; to run it again, put it back in `nightly-llm-e2e`. A resource class does not provide Docker:
   every `coasys/marvin` host that can take the job must have Docker Engine, and each
@@ -125,22 +125,24 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   checkout's `@coasys/ad4m` and `@coasys/connect` (`tsc --noEmit`; the rest of the browser's own
   `checks.yml` (units, `cargo test`, `check.mjs`, `check-harm.mjs`) does not depend on ad4m and
   runs in the browser's CI), (3) builds the link server (`link-server/dist`; `build` stashes it for other jobs, this
-  job does not restore it) and starts two executors of this checkout
-  (`target/release/ad4m-executor`, restored by `restore_binaries`) with it
-  (`scripts/browser-live-world.mjs`, local universe: the executors share their profiles through a
-  folder and their languages and neighbourhoods through the bootstrap store gateway, which it
-  starts with `startGateway` of `scripts/local-universe/stack.mjs` and the wrangler of the
-  `.ci/identity-services` checkout, as `integration-tests-local-universe` does; a space `Live` is
-  shared over the link server with the seed's server link language; the browser's
-  `scripts/ad4m-world.mjs` starts one executor only), and (4) opens the page headless against the first one
+  job does not restore it) and starts the world of `scripts/browser-live-world.mjs`: the local
+  universe of the `.ci/identity-services` checkout without the hosting index (`startUniverse` of
+  `scripts/local-universe/stack.mjs`) and two executors of this checkout
+  (`target/release/ad4m-executor` and `identity-store`, restored by `restore_binaries`) in it, each
+  made by `executorWithIdentity` of that module, as the sync phase of
+  `integration-tests-local-universe` makes its two: its own `ad4m-custody` (built by the job's
+  `build_custody`) and a vouched identity made through the email check, since the link server and
+  the gateway take only an identity with a pass of the universe's store. A space `Live` is shared
+  over the link server with the seed's server link language (the browser's `scripts/ad4m-world.mjs`
+  starts one executor only). (4) It opens the page headless against the first executor
   (`scripts/browser-smoke.mjs`, through the `#ad4m=<url>&token=<token>` link of the browser's
   `web/src/ad4m/door.ts`, with the browser's `scripts/lib.mjs`). With a read token it passes when
   the page settles, its connection to the executor carries frames both ways, the executor answers
   with a result and the page logs no console error. With a token that may write it makes a record
   in `Live` the way the browser's `check-write.mjs` does, and it passes when the executor has the
   record, the page shows it again after a reload, and the second executor (which joined `Live`
-  by its neighbourhood URL) has it too (the write reached it over the link server). Ports: five
-  from `AD4M_PORT` (default 14180), and the gateway's 8787. The smoke test launches `CHROME`, else a system Chrome, else the
+  by its neighbourhood URL) has it too (the write reached it over the link server). Ports: the
+  page's 4177 and the gateway's 8787; the other services and the executors take free ports. The smoke test launches `CHROME`, else a system Chrome, else the
   Chromium of the browser's own Playwright, which `browser-live.sh` installs (the job installs its
   system libraries first). The runner needs Rust with `wasm32-unknown-unknown`.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,

@@ -118,7 +118,7 @@ Use `--captcha off,local` to run both, each in its own universe. `--api-only` le
 
 After the identity phase, each universe runs the sync phase, unless `--no-link-server` is set:
 
-1. It starts two executors (`startExecutor` with a `name`, on free ports) and gives each a vouched identity through its own custody and the email check (as in `off`, also with `--api-only`): the link server and the gateway take a room's creator, a joiner and a write only with a pass of the universe's identity store, which only a vouched identity gets. They share no store of neighbourhoods or languages: each finds what the other made only in the universe's gateway.
+1. It starts two executors (`executorWithIdentity` of `stack.mjs`: `startExecutor` with a `name`, on free ports) and gives each a vouched identity through its own custody and the email check (as in `off`, also with `--api-only`): the link server and the gateway take a room's creator, a joiner and a write only with a pass of the universe's identity store, which only a vouched identity gets. They share no store of neighbourhoods or languages: each finds what the other made only in the universe's gateway.
 2. Executor A applies the server link language template of the seed. It passes the link server's URL as `SERVER_URL`, as WE does. A creates a perspective, publishes it as a neighbourhood and adds a link. The test requires the neighbourhood, and the meta and bundle of the language A made, in the gateway.
 3. Executor B joins the neighbourhood URL, waits for `LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED` or `SYNCED`, and reads A's link. B adds a link, and A reads it.
 4. The test opens `<state>/link-server/data.sqlite` read-only. It requires one room with A as admin, both DIDs as members, and the links of both as commits.
@@ -127,7 +127,7 @@ The identity and the sync phase need `AD4M_EXECUTOR` and `AD4M_CUSTODY` (or `AD4
 `pnpm local:test` runs the unit tests (no network, no sibling checkout).
 
 CI runs `--captcha off,local --api-only` (with the sync phase and the gateway) in `integration-tests-local-universe` and the unit tests in `deploy-scripts`. The job installs `better-sqlite3` for the link server with `pnpm --filter @coasys/link-server install`.
-The job checks out the public `coasys/identity-services` at the commit in `.circleci/identity-services.ref` (a `dev` commit; write a newer one there when it passes the job and `browser-live`, whose world starts the gateway with `startGateway` and that checkout's wrangler) into `.ci/identity-services` of its own working folder, passes it with `--identity-services`, and passes `--no-hosting-index`, because
+The job checks out the public `coasys/identity-services` at the commit in `.circleci/identity-services.ref` (a `dev` commit; write a newer one there when it passes the job and `browser-live`, whose world starts this universe with `startUniverse` and its executors with `executorWithIdentity`) into `.ci/identity-services` of its own working folder, passes it with `--identity-services`, and passes `--no-hosting-index`, because
 `adam-executor-index` is private. A job with a read token for that repository clones it beside this one and drops the flag.
 
 ## Use as a module
@@ -142,7 +142,9 @@ const universe = await startUniverse({ stateDir, captcha: 'off', skip: ['hosting
 await universe.stop();
 ```
 
-`ports` moves any service's port by its name, as `--port` does, and also `web-app`: the app address that the identity site lists (a test that serves the web app on a free port passes it).
+`ports` moves any service's port by its name, as `--port` does, and also `web-app`: the app address that the identity site lists (a test that serves the web app on a free port passes it). `freePorts()` gives a free port to every service but the gateway, and one for an executor (`{ports, executorPort}`, options of `startUniverse`).
+
+`executorWithIdentity(universe, { name, port })` starts a single-user executor with its own `ad4m-custody` and makes a vouched identity through the email check, with the universe's captcha. It returns `{executor, custody, did, screens, vouched}`; `universe.stop()` stops the executor, the caller stops `custody`. The e2e's identity and sync phases and `scripts/browser-live-world.mjs` use it.
 
 ## `status --json`
 

@@ -1,6 +1,7 @@
 /**
  * The page of the Coasys browser against the executors of this checkout, in two parts. The world is the
- * one of scripts/browser-live-world.mjs: a first executor, a second one, and a link server between them.
+ * one of scripts/browser-live-world.mjs: the local universe, with a first executor, a second one (each with
+ * a vouched identity) and its link server between them.
  * The page and its helpers come from the browser's own scripts/lib.mjs.
  *
  * 1. The page reaches an executor: it is opened headless against the first one, by the address and the

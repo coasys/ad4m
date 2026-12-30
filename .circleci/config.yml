@@ -819,6 +819,17 @@ commands:
             fi
             pnpm --filter @coasys/identity-wasm run build
 
+  build_custody:
+    description: "Build target/release/ad4m-custody, the custody service the local universe's executors make their identities with"
+    steps:
+      - run:
+          # ad4m-custody links ad4m-client, which takes `ad4m-client/vendored`: no system OpenSSL here.
+          name: Build ad4m-custody
+          command: |
+            bash .circleci/scripts/with-release-root.sh \
+              cargo build --release -p ad4m-custody --bin ad4m-custody --features ad4m-client/vendored
+          no_output_timeout: 30m
+
 jobs:
   build:
     machine: true
@@ -1441,10 +1452,11 @@ jobs:
   # The Coasys browser (the commit of browser.ref) against this commit, in scripts/browser-live.sh:
   # its web app built by scripts/build-browser.sh with this commit's SDK, a typecheck of the page against
   # that SDK (the browser's own CI runs its other checks), and a live test that opens the built
-  # page headless against two executors `build` made, the local universe's bootstrap store gateway
-  # (its wrangler from the identity-services checkout) and a link server (scripts/browser-smoke.mjs,
-  # in the world of scripts/browser-live-world.mjs): it connects, writes, shows the write after a
-  # reload, and the second executor gets it.
+  # page headless against the first of two executors `build` made (scripts/browser-smoke.mjs). The world
+  # is scripts/browser-live-world.mjs: the local universe of the identity-services checkout without the
+  # hosting index, as in integration-tests-local-universe, and each executor with an identity made through
+  # ad4m-custody (built here), since the link server and the gateway take only a vouched identity.
+  # The page connects, writes, shows the write after a reload, and the second executor gets it.
   browser-live:
     machine: true
     resource_class: coasys/marvin-light
@@ -1460,6 +1472,10 @@ jobs:
       - restore_binaries
       - test_artifacts_dir
       - checkout_identity_services
+      - build_custody
+      # The gateway Worker and the link server check the membrane with `@coasys/identity-wasm`. The
+      # shared workdir can hold an older `pkg/` from another branch, which the universe would not rebuild.
+      - build_identity_wasm
       - run:
           # The runner persists across jobs: a checkout left by an earlier run may be at another
           # commit. scripts/build-browser.sh clones the commit of browser.ref into the empty folder.
@@ -1811,13 +1827,7 @@ jobs:
       - setup_integration_test_environment:
           local: true
       - checkout_identity_services
-      - run:
-          # ad4m-custody links ad4m-client, which takes `ad4m-client/vendored`: no system OpenSSL here.
-          name: Build ad4m-custody
-          command: |
-            bash .circleci/scripts/with-release-root.sh \
-              cargo build --release -p ad4m-custody --bin ad4m-custody --features ad4m-client/vendored
-          no_output_timeout: 30m
+      - build_custody
       - run:
           # link-server/dist comes from build's stash; this installs the native better-sqlite3
           # module that the link server and the e2e's room check need.
@@ -2799,8 +2809,8 @@ workflows:
           requires:
             - build
           # One at a time, and not beside integration-tests-local-universe: the job clears and removes
-          # the shared ~/.cache/coasys-browser, its page and world take fixed ports (4177, 14180 to
-          # 14184), and its gateway takes the seed's 127.0.0.1:8787, as that job's does.
+          # the shared ~/.cache/coasys-browser, its page takes the fixed port 4177, and its universe's
+          # gateway takes the seed's 127.0.0.1:8787, as that job's does.
           serial-group: << pipeline.project.slug >>/local-universe
       # On a PR unless every changed file is on its skip list (the job's path gate).
       - integration-tests-sfu-e2e:
