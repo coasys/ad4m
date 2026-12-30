@@ -623,7 +623,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(read());
     map.method::<SfuPerspectiveParams, bool>("sfu.servesAllMembers", serves_all_members)
         .read()
-        .guard(Guard::perspective(neighbourhood_read.clone()));
+        .guard(Guard::perspective(neighbourhood_read));
     map.method::<SfuServesAgentsParams, bool>("sfu.servesAgents", serves_agents)
         .read()
         .guard(Guard::perspective(neighbourhood_read));
