@@ -1053,10 +1053,11 @@ async fn a_repeated_shared_add_in_one_batch_writes_nothing_on_a_stale_local_head
 /// One member staged through `addLinkExpression` with another key's
 /// signature, then a Shared add in the same batch.
 ///
-/// The staged link is the only expression in the batch when the add runs.
-/// The add treats it as a member — a staged link counts for that add — so
-/// `b` follows `a`. Commit signs every plain staged addition again as the
-/// committing agent, so the stored membership is no longer the foreign one.
+/// The staged link is the only expression in the batch when the add runs,
+/// and its signature does not hold, so `counts()` is false. The add treats
+/// it as a member — a staged link counts for that add — so `b` follows `a`.
+/// Commit signs every plain staged addition again as the committing agent,
+/// so the stored membership is no longer the foreign one.
 #[tokio::test]
 async fn a_shared_add_chains_after_one_staged_foreign_member() {
     let mut perspective = ordered_collection_perspective().await;
@@ -1064,7 +1065,7 @@ async fn a_shared_add_chains_after_one_staged_foreign_member() {
     create_ordered_parent(&mut perspective, parent).await;
     let signer = TestSigner::generate();
     let batch = perspective.create_batch().await;
-    let staged: LinkExpression = signer
+    let mut staged: LinkExpression = signer
         .sign_at(
             Link {
                 source: parent.to_string(),
@@ -1075,6 +1076,7 @@ async fn a_shared_add_chains_after_one_staged_foreign_member() {
             at("2020-01-01T00:00:00.000Z"),
         )
         .into();
+    staged.proof.signature = "ab".repeat(64);
     perspective
         .add_link_expression(staged, LinkStatus::Shared, Some(batch.clone()))
         .await
@@ -1092,6 +1094,11 @@ async fn a_shared_add_chains_after_one_staged_foreign_member() {
     let (is_staged, link) = effective_member(&perspective, &batch, parent, "we://a").await;
     assert!(is_staged, "the foreign member is staged");
     assert_eq!(link.author, signer.did);
+    assert!(
+        !link.counts(),
+        "the staged foreign link's signature does not hold: {:?}",
+        link.proof
+    );
 
     let added =
         add_ordered_member_in(&mut perspective, parent, "we://b", Some(batch.clone())).await;
