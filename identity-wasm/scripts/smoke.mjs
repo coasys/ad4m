@@ -40,6 +40,19 @@ const opened = identity.openNodeOffer(held, created.events, "https://store.examp
 assert.equal(opened.signedOffer.offer.kind, "node");
 assert.ok(opened.offerString.length > 0);
 
+const bot = identity.openBotOffer(held, created.events, "https://store.example", 1_800_000_000);
+assert.equal(bot.signedOffer.offer.kind, "bot");
+assert.ok(bot.offerLink.endsWith(`#${bot.offerString}`));
+// A claim that parses, with a co-signature of no key: a bot offer refuses the signature, a node
+// offer is refused for its kind before that.
+const botClaim = {
+  deviceKey: identity.ed25519Multikey(new Uint8Array(32).fill(7)), encKey: identity.EncKey.generate().multikey(),
+  canKeepMaster: false, hint: null, coSig: identity.proofValue(new Uint8Array(64)), claimedAt: 1_800_000_001,
+};
+assert.throws(() => identity.checkBotClaim(bot.signedOffer, botClaim), (e) => e.reason === "cosig");
+assert.throws(() => identity.checkBotClaim(opened.signedOffer, botClaim), (e) => e.reason === "NotABotOffer");
+assert.throws(() => identity.signBotAdd(held, created.events, opened.signedOffer, botClaim), (e) => e.reason === "NotABotOffer");
+
 const statement = {
   v: 1, purpose: "login", scid: created.did, key: master.publicKeyMultibase,
   executor: "did:key:z6MkExecutor", audience: "https://host.example", challenge: "c-1",
@@ -57,12 +70,18 @@ const codes = new identity.CodeChain();
 assert.equal(codes.revealFor("offer"), codes.revealFor("offer"));
 const deviceText = identity.deviceString(deviceKey, enc.multikey(), identity.newR(), codes.commit, 1_800_000_300, undefined, "https://store.example");
 assert.ok(identity.deviceLink(deviceText).includes("#coasys:device:1:"));
-const link = identity.BrowserLink.open(held, created.events, identity.deviceLink(deviceText), "https://store.example", "did:key:z6MkStore", 1_800_000_000);
+const link = identity.DeviceLink.open(held, created.events, identity.deviceLink(deviceText), "https://store.example", "did:key:z6MkStore", 1_800_000_000, "sign-in");
 const requests = link.requests();
 assert.equal(requests.signedOffer.offer.deviceKey, deviceKey);
 assert.equal(requests.signedOffer.offer.kind, "sign-in");
 assert.ok(requests.inboxPath.startsWith("/v1/inbox/pre/"));
 assert.equal(requests.signedOffer.offer.offerId, link.offerId);
+// The page reads the kind first; a browser's code opens no link for an app.
+assert.equal(identity.deviceStringKind(deviceText), "sign-in");
+assert.throws(
+  () => identity.DeviceLink.open(held, created.events, deviceText, "https://store.example", "did:key:z6MkStore", 1_800_000_000, "device"),
+  (e) => e.reason === "NotAnApp",
+);
 assert.throws(() => identity.checkClaim(requests.signedOffer, {}));
 assert.throws(() => identity.statementBytes({ ...statement, client: { kind: "native" } }), (e) => e.reason === "NotWeb");
 // The private record: version 1 with the words' recovery key and this page as its first device.

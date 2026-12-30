@@ -31,8 +31,9 @@ ad4m-client = { path = "../rust-client" }
 ad4m-ldk = { path = "../ad4m-ldk/rust" }
 # Make, restore and rotate-with-words, the steps the phone (`ad4m-phone-custody`) runs too.
 ad4m-identity-steps = { path = "../ad4m-identity-steps" }
-# `io-std` and `io-util`: the sidecar's lines on stdin and stdout.
-tokio = { version = "1", features = ["rt", "sync", "macros", "time", "io-std", "io-util"] }
+# `io-std` and `io-util`: the sidecar's lines on stdin and stdout. `net`: the email page's loopback
+# listener (`email_page`).
+tokio = { version = "1", features = ["rt", "sync", "macros", "time", "io-std", "io-util", "net"] }
 serde = { version = "1", features = ["derive"] }
 # `raw_value`: the sidecar borrows a step's input from its line (`src/sidecar.rs`).
 serde_json = { version = "1", features = ["raw_value"] }
@@ -50,8 +51,8 @@ bs58 = "0.5"
 dirs = "5"
 # Reads the address of a host the person types (`cloud::host_url`).
 url = "2"
-# The vouching service's email check (`platform`): two HTTPS POSTs. rustls, so no OpenSSL is needed.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Opens the email page in the system browser (`email_page::open_in_browser`).
+open = "5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure Rust over zbus, so no libdbus or libsecret is needed to build.
@@ -71,8 +72,7 @@ tempfile = "3"
 # The fake executor in the service tests implements the client's `ExecutorRpc`.
 async-trait = "0.1"
 # `test-util`: a cancel the executor never answers is waited out on a paused clock.
-# `net`: the fake vouching service the email-check tests serve on a local port.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 sha2 = "0.10"
 
 [lints]
