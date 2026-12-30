@@ -11,7 +11,7 @@ use rand::{Rng, SeedableRng};
 use serde_json::json;
 
 use super::containment::HAS_CHILD;
-use super::index_path::{index_page, MAX_PRIVATE_NODES};
+use super::index_path::{index_page, MAX_UNINDEXED_NODES};
 use super::index_path_tests::{
     ids, median, newest_first, pages_served, query, random_query, time_query, World, CHANNEL,
 };
@@ -479,7 +479,7 @@ async fn bench_local_messages(mounted: bool) {
     );
 }
 
-/// More private nodes than [`MAX_PRIVATE_NODES`] go to SPARQL; as many as
+/// More private nodes than [`MAX_UNINDEXED_NODES`] go to SPARQL; as many as
 /// that does not.
 #[test]
 fn more_private_nodes_than_the_bound_go_to_sparql() {
@@ -489,7 +489,7 @@ fn more_private_nodes_than_the_bound_go_to_sparql() {
         world.add(&flag_link(&author, &format!("si://m/{i}"), T0 + i));
     }
     world.index();
-    let flags: Vec<LinkExpression> = (0..MAX_PRIVATE_NODES as u64)
+    let flags: Vec<LinkExpression> = (0..MAX_UNINDEXED_NODES as u64)
         .map(|i| local(flag_link(&author, &format!("si://m/p{i}"), T0 + 10 + i)))
         .collect();
     world
@@ -510,12 +510,12 @@ fn more_private_nodes_than_the_bound_go_to_sparql() {
     let at_bound = page().expect("the index answers at the bound");
     assert_eq!(
         at_bound.ids,
-        (MAX_PRIVATE_NODES as u64 - 3..MAX_PRIVATE_NODES as u64)
+        (MAX_UNINDEXED_NODES as u64 - 3..MAX_UNINDEXED_NODES as u64)
             .rev()
             .map(|i| format!("si://m/p{i}"))
             .collect::<Vec<_>>()
     );
-    assert_eq!(at_bound.total, Some(5 + MAX_PRIVATE_NODES));
+    assert_eq!(at_bound.total, Some(5 + MAX_UNINDEXED_NODES));
     let past = local(flag_link(&author, "si://m/past", T0));
     world.indexed.view_for(READER).add_link(&past).unwrap();
     assert_eq!(page(), None);
@@ -760,12 +760,12 @@ fn the_bound_counts_shared_unadmitted_and_private_nodes() {
         world.add(&flag_link(&author, &format!("si://m/{i}"), T0 + i));
     }
     world.index();
-    let half = MAX_PRIVATE_NODES as u64 / 2;
+    let half = MAX_UNINDEXED_NODES as u64 / 2;
     let shared: Vec<LinkExpression> = (0..half)
         .map(|i| forged(&author, &format!("si://m/u{i}"), TYPE, MESSAGE, T0 + 10 + i))
         .collect();
     world.indexed.apply_diff(&[], &shared, true).unwrap();
-    let private: Vec<LinkExpression> = (half..MAX_PRIVATE_NODES as u64)
+    let private: Vec<LinkExpression> = (half..MAX_UNINDEXED_NODES as u64)
         .map(|i| local(flag_link(&author, &format!("si://m/p{i}"), T0 + 10 + i)))
         .collect();
     let reader = world.indexed.view_for(READER);
@@ -781,12 +781,12 @@ fn the_bound_counts_shared_unadmitted_and_private_nodes() {
         .unwrap()
     };
     let at_bound = page(&reader.with_unadmitted()).expect("the index answers at the bound");
-    assert_eq!(at_bound.total, Some(5 + MAX_PRIVATE_NODES));
+    assert_eq!(at_bound.total, Some(5 + MAX_UNINDEXED_NODES));
     world
         .indexed
         .add_link(&forged(&author, "si://m/past", TYPE, MESSAGE, T0))
         .unwrap();
     assert_eq!(page(&reader.with_unadmitted()), None, "past the bound");
     let admitted = page(&reader).expect("the admitted read counts the private nodes alone");
-    assert_eq!(admitted.total, Some(5 + MAX_PRIVATE_NODES - half as usize));
+    assert_eq!(admitted.total, Some(5 + MAX_UNINDEXED_NODES - half as usize));
 }

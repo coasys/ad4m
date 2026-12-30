@@ -23,7 +23,7 @@
 //! - `limit` is set and not 0, and `offset` is at most [`MAX_INDEX_OFFSET`].
 //! - No `after` cursor: the index pages by offset only.
 //! - No `where` and no `linkStatus`.
-//! - The links the index does not list name at most [`MAX_PRIVATE_NODES`]
+//! - The links the index does not list name at most [`MAX_UNINDEXED_NODES`]
 //!   nodes, and each of their members' times is a whole millisecond (see
 //!   [Members the index does not list](#members-the-index-does-not-list)).
 //! - The class has a flag, its rule in the index is the rule of this shape,
@@ -89,7 +89,7 @@
 //! store: with 10,000 of 100,000 messages private, the newest 20 under one
 //! channel take 1.2 s on this path and 7.1 s on SPARQL
 //! (`bench_newest_20_of_100k_with_local_messages`). More than
-//! [`MAX_PRIVATE_NODES`] unindexed nodes, private and unadmitted together, go
+//! [`MAX_UNINDEXED_NODES`] unindexed nodes, private and unadmitted together, go
 //! to SPARQL.
 //!
 //! # Offset, not cursors
@@ -128,7 +128,7 @@ pub(super) const MAX_TIE_READ: usize = 10_000;
 /// The most unindexed nodes (of private links and of unadmitted links
 /// together) the index path places by a SPARQL read of their own. See the
 /// module documentation.
-pub(super) const MAX_PRIVATE_NODES: usize = 20_000;
+pub(super) const MAX_UNINDEXED_NODES: usize = 20_000;
 
 /// The unindexed nodes one SPARQL read of [`place_nodes`] places. The
 /// store's join planner estimates a `VALUES` block by its rows and a pattern
@@ -438,7 +438,7 @@ fn membership_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
 /// links from a scope's parent with the scope's relation point at. These links
 /// are the reader's private links and, in a read that includes them, the
 /// unadmitted links ([`SparqlStore::unindexed_ends`]). `None` when the nodes
-/// are more than [`MAX_PRIVATE_NODES`].
+/// are more than [`MAX_UNINDEXED_NODES`].
 fn unindexed_nodes(
     store: &SparqlStore,
     rule: &ClassRule,
@@ -449,7 +449,7 @@ fn unindexed_nodes(
         None,
         &rule.flag_predicate,
         Some(&rule.flag_value),
-        MAX_PRIVATE_NODES,
+        MAX_UNINDEXED_NODES,
         &mut nodes,
     )?;
     if !flags {
@@ -460,7 +460,7 @@ fn unindexed_nodes(
             parent, relation, ..
         } = scope
         {
-            if !store.unindexed_ends(Some(parent), relation, None, MAX_PRIVATE_NODES, &mut nodes)? {
+            if !store.unindexed_ends(Some(parent), relation, None, MAX_UNINDEXED_NODES, &mut nodes)? {
                 return Ok(None);
             }
         }
