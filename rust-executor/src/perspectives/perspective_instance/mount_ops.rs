@@ -382,7 +382,7 @@ impl PerspectiveInstance {
         // such an entry, yet its diff would remove the purpose's shapes
         // (final review P2-1): refuse before writing anything.
         if let Some(dated) = held.and_then(|p| p.entry.as_ref()).map(|e| e.timestamp) {
-            if dated > chrono::Utc::now() {
+            if dated > mount_now() {
                 return Err(anyhow!(
                     "cannot unmount purpose {purpose}: the entry in force is dated in the future \
                      ({dated}); retry after {dated}"
@@ -393,7 +393,9 @@ impl PerspectiveInstance {
             // an entry signed in this same millisecond. Not while holding
             // the shape lock.
             let after = dated + chrono::Duration::milliseconds(1);
-            if let Ok(wait) = (after - chrono::Utc::now()).to_std() {
+            if let Ok(wait) = (after - mount_now()).to_std() {
+                #[cfg(test)]
+                pause(purpose, MountPoint::SameMsWait).await;
                 tokio::time::sleep(wait).await;
             }
         }
@@ -411,7 +413,7 @@ impl PerspectiveInstance {
             }
         }
         if let Some(dated) = held.and_then(|p| p.entry.as_ref()).map(|e| e.timestamp) {
-            if dated > chrono::Utc::now() {
+            if dated > mount_now() {
                 return Err(anyhow!(
                     "cannot unmount purpose {purpose}: the entry in force is dated in the future \
                      ({dated}); retry after {dated}"

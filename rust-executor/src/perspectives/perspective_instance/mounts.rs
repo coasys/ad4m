@@ -115,6 +115,18 @@ pub(crate) fn set_mount_resync_interval_for_test(interval: Duration) {
 #[cfg(test)]
 pub(crate) static MIRROR_READS: AtomicU64 = AtomicU64::new(0);
 
+/// The wall clock the mount log rule reads: `mounts_in_force`'s `now`, the
+/// dated-in-the-future checks and the same-millisecond wait, so no two of
+/// them disagree about which millisecond it is. A test can freeze it
+/// (`gates::freeze_mount_clock`); the wait's sleep stays real.
+pub(crate) fn mount_now() -> chrono::DateTime<chrono::Utc> {
+    #[cfg(test)]
+    if let Some(fixed) = super::mount_gates::gates::mount_now_override() {
+        return fixed;
+    }
+    chrono::Utc::now()
+}
+
 /// One snapshot or delta record, expanded into the links it wants under
 /// `source` and not written yet.
 struct StagedRecord {
@@ -337,10 +349,7 @@ impl PerspectiveInstance {
     pub(crate) async fn purposes_in_force(
         &self,
     ) -> Result<BTreeMap<String, PurposeInForce>, AnyError> {
-        Ok(mounts_in_force(
-            self.mount_entries().await?,
-            chrono::Utc::now(),
-        ))
+        Ok(mounts_in_force(self.mount_entries().await?, mount_now()))
     }
 
     /// The purpose in force that mounts `lang`, if any.

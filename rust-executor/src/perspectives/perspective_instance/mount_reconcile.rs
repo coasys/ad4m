@@ -383,17 +383,41 @@ impl PerspectiveInstance {
         );
         #[cfg(test)]
         pause(lang_address, MountPoint::BeforeShapeInstall).await;
+        // An entry dated inside `future_slack` is already in force. Writing
+        // shapes for a replacement that loses to it would remove the shapes
+        // the neighbourhood still uses. Entries are signed in whole
+        // milliseconds, and a tie goes to the greater hash: wait until the
+        // new entry is dated after one signed in this same millisecond — the
+        // rule `unmount_purpose_if` applies, read before the locks and
+        // rechecked under them.
+        if let Some(dated) = self
+            .purposes_in_force()
+            .await?
+            .get(purpose)
+            .and_then(|p| p.entry.as_ref())
+            .map(|e| e.timestamp)
+        {
+            if dated > mount_now() {
+                return Err(anyhow!(
+                    "cannot mount {lang_address} in purpose {purpose}: the entry in force is dated \
+                     in the future ({dated}); retry after {dated}"
+                ));
+            }
+            let after = dated + chrono::Duration::milliseconds(1);
+            if let Ok(wait) = (after - mount_now()).to_std() {
+                #[cfg(test)]
+                pause(lang_address, MountPoint::SameMsWait).await;
+                tokio::time::sleep(wait).await;
+            }
+        }
         let lifecycles = self.mount_lifecycles.clone();
         let _installing = lifecycles.install_lock().await;
         let sdna = self.sdna_change_mutex.clone();
         let sdna_changing = sdna.lock().await;
         let in_force = self.purposes_in_force().await?;
         let current = in_force.get(purpose).and_then(|p| p.entry.as_ref());
-        // An entry dated inside `future_slack` is already in force. Writing
-        // shapes for a replacement that loses to it would remove the shapes
-        // the neighbourhood still uses.
         if let Some(dated) = current.map(|e| e.timestamp) {
-            if dated > chrono::Utc::now() {
+            if dated > mount_now() {
                 return Err(anyhow!(
                     "cannot mount {lang_address} in purpose {purpose}: the entry in force is dated \
                      in the future ({dated}); retry after {dated}"

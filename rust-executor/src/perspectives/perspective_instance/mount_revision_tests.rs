@@ -179,6 +179,46 @@ async fn unmount_refuses_while_the_entry_in_force_is_dated_in_the_future() {
     assert!(p.get_shape(&classes[0]).is_ok(), "the shapes were removed");
 }
 
+/// A mount replacing a purpose's entry in the entry's own millisecond can
+/// lose the hash tie with the shapes already written: like an unmount, it
+/// waits the millisecond out first, then rechecks. The frozen mount clock
+/// puts the entry in force in the decision's millisecond every run; the
+/// gate proves the wait ran.
+#[tokio::test]
+async fn a_replacing_mount_waits_out_the_entry_in_forces_millisecond() {
+    let old = load_mount_test_language().await;
+    let new = load_mount_test_language().await;
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.mount_purpose_by(&old, Some("tasks"), &ctx).await.unwrap();
+    let in_force = p.purposes_in_force().await.unwrap();
+    let entry = in_force["tasks"].entry.clone().unwrap();
+    let classes = in_force["tasks"].classes().to_vec();
+    // Leave the old entry's millisecond, then freeze the mount clock in
+    // the millisecond the replacement's entry is backdated into.
+    while chrono::Utc::now() < entry.timestamp + chrono::Duration::milliseconds(1) {
+        std::hint::spin_loop();
+    }
+    let this_ms =
+        chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis()).unwrap();
+    let _frozen = gates::freeze_mount_clock(this_ms);
+    p.hold_purpose_at("tasks", &old, classes, this_ms).await;
+    let gate = gates::arm(&new, MountPoint::SameMsWait);
+    let mut mounting = p.clone();
+    let (n, c) = (new.clone(), ctx.clone());
+    let run = tokio::spawn(async move { mounting.mount_purpose_by(&n, Some("tasks"), &c).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.arrived())
+        .await
+        .expect("the mount did not enter the same-millisecond wait");
+    gate.release();
+    run.await.unwrap().unwrap();
+    assert_eq!(p.purpose_of(&new).await.unwrap(), Some("tasks".to_string()));
+    assert_eq!(p.purpose_of(&old).await.unwrap(), None);
+    for lang in [&old, &new] {
+        crate::perspectives::unregister_mount(lang, &p.uuid);
+    }
+}
+
 /// An unmount right after a mount signed in the same millisecond must not
 /// tie with it (a tie goes to the greater hash).
 #[tokio::test]

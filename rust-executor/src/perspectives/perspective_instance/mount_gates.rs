@@ -32,6 +32,10 @@ pub(crate) enum MountPoint {
     /// Unmount, after the same-millisecond wait and before the shape write.
     #[cfg(test)]
     UnmountWriting,
+    /// A mount or unmount, inside the same-millisecond wait and before its
+    /// sleep.
+    #[cfg(test)]
+    SameMsWait,
 }
 
 /// Stop here if a test armed a gate for `(lang, point)`.
@@ -64,6 +68,30 @@ pub(crate) mod gates {
         /// Let the stopped run go on.
         pub(crate) fn release(&self) {
             self.release.add_permits(1);
+        }
+    }
+
+    /// The frozen mount clock (`mount_now`), while a test holds its guard.
+    static MOUNT_CLOCK: Mutex<Option<chrono::DateTime<chrono::Utc>>> = Mutex::new(None);
+
+    /// `mount_now`'s answer while a `MountClockFreeze` guard is held.
+    pub(crate) fn mount_now_override() -> Option<chrono::DateTime<chrono::Utc>> {
+        *MOUNT_CLOCK.lock().unwrap()
+    }
+
+    /// Freeze the clock the mount log rule reads at `at` until the guard
+    /// drops. The sleep in the same-millisecond wait is still real, so an
+    /// entry signed after it is dated after `at` for real.
+    pub(crate) fn freeze_mount_clock(at: chrono::DateTime<chrono::Utc>) -> MountClockFreeze {
+        *MOUNT_CLOCK.lock().unwrap() = Some(at);
+        MountClockFreeze
+    }
+
+    /// [`freeze_mount_clock`]'s guard: restores the real clock on drop.
+    pub(crate) struct MountClockFreeze;
+    impl Drop for MountClockFreeze {
+        fn drop(&mut self) {
+            *MOUNT_CLOCK.lock().unwrap() = None;
         }
     }
 
