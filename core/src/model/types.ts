@@ -449,7 +449,8 @@ export type Query = {
    * `parent` scopes and the order behind `limit`/`offset`). Class membership
    * is read from the links by the same status rule: under
    * `'shared'` an instance must be a member through Shared links only; under
-   * `'local'` and with no status it is a member through Shared or Local links.
+   * `'local'` and with no status it is a member through Shared or Local links,
+   * and under `'local'` one of those is a Local flag or required-property link.
    */
   linkStatus?: LinkStatus;
   /**

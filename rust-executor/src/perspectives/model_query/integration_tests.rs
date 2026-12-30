@@ -10560,7 +10560,7 @@ fn a_flag_class_member_pattern_matches_the_stored_term() {
             "literal:number:42",
         )],
     );
-    let pattern = super::sparql_builder::class_member(&shape, "?s", true);
+    let pattern = super::sparql_builder::class_member(&shape, "?s", true, false);
     let rows = store
         .query(
             &crate::perspectives::sparql_store::EvalStop::none(),

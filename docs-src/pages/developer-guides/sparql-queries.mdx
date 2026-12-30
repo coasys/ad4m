@@ -28,7 +28,7 @@ Match the triple to read the data. Match the reifier to read who wrote it and wh
 |---|---|
 | default graph | each link whose signature is valid, with its reifier |
 
-A query sees the shared links and the caller's own `Local` links, and no other agent's `Local` links. The default graph holds only the links whose signature is valid, so a query needs no `proofValid` pattern to leave out a forged link. The store holds links and nothing derived from them: a class or a current value is a pattern over links.
+A query sees the shared links and the caller's own `Local` links, and no other agent's `Local` links. The default graph holds only the links whose signature is valid, so a query needs no `proofValid` pattern to leave out a forged link. A query sees links and no graph derived from them: a class or a current value is a pattern over links.
 
 ### Querying with `perspective.querySparql()`
 
@@ -91,11 +91,14 @@ const titles = await perspective.querySparql(`
     FILTER NOT EXISTS {
       ?later rdf:reifies <<( ?post <app://title> ?other )>> ;
              ad4m:timestamp ?laterTimestamp .
-      FILTER(?laterTimestamp > ?timestamp)
+      FILTER(?laterTimestamp > ?timestamp
+             || (?laterTimestamp = ?timestamp && STR(?other) > STR(?title)))
     }
   }
 `);
 ```
+
+The tie-break compares the stored text. A model query compares the link's target as written (`literal:string:a%20b`), so on a tie between two strings that contain an escaped character the two can pick different values.
 
 Collections have no current value: read all their links.
 

@@ -4,7 +4,7 @@ A **subject class** is a named SHACL node shape stored in a perspective. It list
 
 **Why:** One stored definition serves every writer: the SDK, MCP tools, interpretation and apps on other executors run the same actions for the same class. The links present decide conformance, not a stored type tag, so any data with the right links is an instance. Actions declare link writes or language interactions.
 
-The store keeps no class for a subject. A query, and `perspective.subjectClassesOf`, test conformance over the links of the reader's dataset (see [Model queries](../querying/model-queries.md)): the class's flags and required properties as triple patterns, abstract classes included (from the same alias resolution). Only links with a valid proof count, and the private links of the reader. Containment and governance do not read classes.
+The store keeps no class for a subject. A query, and `perspective.subjectClassesOf`, test conformance over the links of the reader's dataset (see [Model queries](../querying/model-queries.md)): the class's flags and required properties as triple patterns, abstract classes included (from the same alias resolution). Only links with a valid proof count, and the private links of the reader. Governance does not read classes. Containment tests only the holder: an edge a class declares holds through members of that class, and the child's class does not matter.
 
 **Parent:** [Social DNA](README.md)
 

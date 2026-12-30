@@ -264,9 +264,22 @@ pub(crate) fn subject_class_iris_of_with_pending(
         .collect::<Vec<_>>()
         .join(" ");
 
+    // A handle of `linkStatus: local` reads the caller's private store alone. Its classes are
+    // the schema's, which the shapes load from too, and its membership counts `Shared` and
+    // `Local` links together, as the model query's class test does
+    // (`sparql_builder::class_member`); the private store then says which of the class's
+    // predicates the caller holds a `Local` link of.
+    let local_read = store.reads_private_only();
+    let schema = if local_read {
+        store.admitted_shared()
+    } else {
+        store.clone()
+    };
+    let view = store.membership_view();
+
     // Load every class's shape once, by its IRI. Shapes are cached per
     // perspective, so this is a map lookup after the first call.
-    let classes = concrete_subject_classes(stop, store)?;
+    let classes = concrete_subject_classes(stop, &schema)?;
     type ClassTriples = (String, Vec<(String, Option<String>)>);
     let mut shapes: Vec<ClassTriples> = Vec::new();
     for class in classes {
@@ -318,7 +331,7 @@ pub(crate) fn subject_class_iris_of_with_pending(
     }
 
     if !flag_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &flag_preds, true)?;
+        let rows = fetch(stop, &view, &values_clause, &flag_preds, true)?;
         for row in &rows {
             let (s, p, o) = match (row["s"].as_str(), row["p"].as_str(), row["target"].as_str()) {
                 (Some(s), Some(p), Some(o)) => (s, p, o),
@@ -338,7 +351,7 @@ pub(crate) fn subject_class_iris_of_with_pending(
     }
 
     if !presence_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &presence_preds, false)?;
+        let rows = fetch(stop, &view, &values_clause, &presence_preds, false)?;
         for row in &rows {
             let (s, p) = match (row["s"].as_str(), row["p"].as_str()) {
                 (Some(s), Some(p)) => (s, p),
@@ -348,6 +361,24 @@ pub(crate) fn subject_class_iris_of_with_pending(
                 .entry(s.to_string())
                 .or_default()
                 .insert(p.to_string());
+        }
+    }
+
+    // The membership predicates each URI has a `Local` link of, for a `local` read: a staged
+    // link counts, as it does above.
+    let mut held_local: HashMap<String, HashSet<String>> = HashMap::new();
+    if local_read {
+        for (s, p, _) in pending {
+            held_local.entry(s.clone()).or_default().insert(p.clone());
+        }
+        let all_preds: HashSet<&str> = flag_preds.union(&presence_preds).copied().collect();
+        for row in &fetch(stop, store, &values_clause, &all_preds, false)? {
+            if let (Some(s), Some(p)) = (row["s"].as_str(), row["p"].as_str()) {
+                held_local
+                    .entry(s.to_string())
+                    .or_default()
+                    .insert(p.to_string());
+            }
         }
     }
 
@@ -367,7 +398,11 @@ pub(crate) fn subject_class_iris_of_with_pending(
                     .unwrap_or(false),
                 None => uri_present.map(|p| p.contains(pred)).unwrap_or(false),
             });
-            if conforms {
+            let held = !local_read
+                || held_local
+                    .get(uri)
+                    .is_some_and(|held| triples.iter().any(|(pred, _)| held.contains(pred)));
+            if conforms && held {
                 matches.push((class.clone(), triples.len()));
             }
         }

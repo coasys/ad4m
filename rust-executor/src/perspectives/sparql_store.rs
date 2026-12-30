@@ -504,6 +504,12 @@ pub(crate) const UNADMITTED_GRAPH: &str = "ad4m://graph/unadmitted";
 /// pattern `GRAPH <ad4m://graph/local> { .. }` reads the links of the caller's `Local` status
 /// alone.
 pub(crate) const LOCAL_LINKS_GRAPH: &str = "ad4m://graph/local";
+/// Virtual graph of a caller's dataset: the default graph of the shared store together with the
+/// caller's private store, in a handle of `linkStatus: local` too. A class's membership test
+/// under `linkStatus: local` reads its links here, so a class whose flag and required
+/// properties are some `Shared` and some `Local` still classifies, while the values of the read
+/// come from the private store alone.
+pub(crate) const VIEW_LINKS_GRAPH: &str = "ad4m://graph/view";
 
 /// The graph the quads of a link live in: the default graph when its proof holds, else
 /// [`UNADMITTED_GRAPH`].
@@ -3544,7 +3550,8 @@ impl SparqlStore {
     }
 
     /// The handle a query's `linkStatus` selects: `shared` reads the shared store alone, `local`
-    /// the viewer's private store alone. No status: this handle.
+    /// the viewer's private store alone, whose class membership test still reads the shared
+    /// links through [`VIEW_LINKS_GRAPH`]. No status: this handle.
     pub(crate) fn for_query(&self, link_status: Option<&LinkStatus>) -> SparqlStore {
         match link_status {
             Some(LinkStatus::Shared) => self.shared_only(),
@@ -3558,6 +3565,21 @@ impl SparqlStore {
     pub(crate) fn private_only(&self) -> SparqlStore {
         SparqlStore {
             private_only: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether this handle reads the viewer's private store alone (`linkStatus: local`).
+    pub(crate) fn reads_private_only(&self) -> bool {
+        self.private_only
+    }
+
+    /// The handle a membership test of this handle's read covers: a `linkStatus: local` read
+    /// tests a class over the shared links and the viewer's private ones; every other handle is
+    /// itself.
+    pub(crate) fn membership_view(&self) -> SparqlStore {
+        SparqlStore {
+            private_only: false,
             ..self.clone()
         }
     }
@@ -4975,7 +4997,8 @@ impl SparqlStore {
         }
         prepared
             .on_queryable_dataset(overlay::Overlay {
-                shared: (!self.private_only).then(|| self.store.clone()),
+                shared: self.store.clone(),
+                private_only: self.private_only,
                 private: private.map(|p| p.store.clone()),
                 unadmitted: self.unadmitted,
             })
