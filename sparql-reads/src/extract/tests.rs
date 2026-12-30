@@ -368,3 +368,24 @@ fn a_link_the_caller_cannot_look_up_guards_nothing() {
     let found = extract_with(&q, &|p, _| *p != n("has"));
     assert!(found.templates.iter().all(|t| t.guards.is_empty()));
 }
+
+#[test]
+fn a_filter_that_ties_a_variable_to_a_term_guards_it() {
+    let data = Data(vec![("m1", "type", "post"), ("c1", "type", "comment")]);
+    let q = "SELECT ?s ?b WHERE { ?s :type ?k . FILTER(sameTerm(?k, :post)) ?s :body ?b }";
+    assert!(wakes(q, &data, ("m2", "type", "post")));
+    assert!(wakes(q, &data, ("m1", "body", "x")));
+    assert!(!wakes(q, &data, ("c2", "type", "comment")));
+    assert!(!wakes(q, &data, ("c1", "body", "x")));
+    // `&&` ties each side; `=` ties to an IRI as `sameTerm` does.
+    let q = "SELECT ?s WHERE { ?s :type ?k . ?s :a ?x FILTER(?k = :post && sameTerm(?x, :y)) }";
+    assert!(wakes(q, &data, ("m2", "type", "post")));
+    assert!(!wakes(q, &data, ("c2", "type", "comment")));
+    assert!(!wakes(q, &data, ("m1", "a", "z")));
+    // An `||` ties neither side, nor does a filter inside an `OPTIONAL` tie
+    // the group around it.
+    let q = "SELECT ?s WHERE { ?s :type ?k FILTER(sameTerm(?k, :post) || sameTerm(?k, :note)) }";
+    assert!(wakes(q, &data, ("c2", "type", "comment")));
+    let q = "SELECT ?s WHERE { ?s :type ?k OPTIONAL { ?s :a ?x FILTER(sameTerm(?k, :post)) } }";
+    assert!(wakes(q, &data, ("c2", "type", "comment")));
+}

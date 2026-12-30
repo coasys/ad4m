@@ -9,8 +9,9 @@ use futures::future::{self, BoxFuture};
 use sparql_reads::ReadSet;
 
 use super::registry::{open_reads, Due, Held, SubscribedQuery, Target};
-use super::{change, run_rechecks, Update, RECHECK_SLOTS};
+use super::{change, run_rechecks, Update, RECHECK_SLOTS, SUB_RUN_SLOTS};
 use crate::perspectives::model_query::{take_produced_by_flow, ModelQueryInput};
+use crate::perspectives::perspective_instance::runner::RunLane;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::sparql_store::reads::{read_set, Written};
 use crate::perspectives::sparql_store::{is_stop_error, query_deadline, EvalGate, EvalStop};
@@ -85,31 +86,62 @@ impl PerspectiveInstance {
         Ok(match target {
             Target::Rows(query) => (
                 Held::Text(self.sparql_query_stopped(stop, query)?),
-                self.reads_of(&[query.as_ref()]),
+                read_set(&[query.as_ref()]),
             ),
             Target::Graph(query) => (
                 Held::Triples(self.sparql_store.query_graph(stop, query)?),
-                self.reads_of(&[query.as_ref()]),
+                read_set(&[query.as_ref()]),
             ),
             // Not run: the reply reads the stores as it sends them.
-            Target::Copy { query, .. } => (Held::Copy, self.reads_of(&[query.as_ref()])),
+            Target::Copy { query, .. } => (Held::Copy, read_set(&[query.as_ref()])),
             Target::Model { classes, query } => {
                 let (rows, queries) = self
-                    .run_model_query_reading(stop, classes, query, shape_wait)
+                    .run_model_query_reading(
+                        stop,
+                        classes,
+                        query,
+                        shape_wait,
+                        RunLane::Subscription,
+                    )
                     .await?;
                 let reads = if reads_flows(query) {
                     // A flow filter asks more than the store answers.
                     open_reads()
                 } else {
-                    self.reads_of(&queries)
+                    read_set(&queries)
                 };
                 (Held::Text(rows), reads)
             }
         })
     }
 
-    pub(super) fn reads_of<S: AsRef<str>>(&self, queries: &[S]) -> ReadSet {
-        read_set(queries, &self.sparql_store.type_rules())
+    /// A new subscription's first run. A model query runs through the runner on
+    /// the subscription lane; any other query runs like a re-check: a
+    /// synchronous store read on a blocking thread holding a slot of the
+    /// subscription share and one of the run pool, not on the caller's worker.
+    /// `stop` covers the wait for both slots too, so an open whose deadline
+    /// ends while it is queued ends with the stop.
+    pub(super) async fn first_run(&self, stop: &EvalStop, target: Target) -> Result<Ran, AnyError> {
+        if target.is_model() {
+            return self
+                .evaluate(
+                    stop,
+                    &target,
+                    crate::perspectives::perspective_instance::MODEL_QUERY_SHAPE_WAIT,
+                )
+                .await;
+        }
+        let run = {
+            let perspective = self.clone();
+            let stop = stop.clone();
+            Box::pin(async move { perspective.evaluate(&stop, &target, Duration::ZERO).await })
+                as BoxFuture<'static, Result<Ran, AnyError>>
+        };
+        let eval = run_rechecks(vec![run], &SUB_RUN_SLOTS, &RECHECK_SLOTS);
+        stop.race("query", eval)
+            .await?
+            .pop()
+            .unwrap_or_else(|| Err(anyhow::anyhow!("subscription first run never ran")))
     }
 
     /// Run the live queries due at `now` and send what changed.
@@ -194,7 +226,7 @@ impl PerspectiveInstance {
         // No lock is held while the runs go. Passes run one after another, so
         // the results compared below are the newest.
         let (sparql, model) = future::join(
-            run_rechecks(sparql, &RECHECK_SLOTS),
+            run_rechecks(sparql, &SUB_RUN_SLOTS, &RECHECK_SLOTS),
             future::join_all(model),
         )
         .await;

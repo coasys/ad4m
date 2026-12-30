@@ -16,7 +16,7 @@ use super::lower::read_shapes;
 use super::read::read;
 use super::read_shape::ReadShape;
 use super::shape::parse_shape_from_json;
-use super::test_helpers::{ensure_type_rules, signed_link_by, StaticShapeResolver};
+use super::test_helpers::{signed_link_by, StaticShapeResolver};
 use super::types::ModelShape;
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
@@ -272,10 +272,8 @@ pub(super) fn model() -> Model {
     Model { roots, resolver }
 }
 
-pub(super) fn world(model: &Model, signer: TestSigner, file: &Value) -> World {
+pub(super) fn world(signer: TestSigner, file: &Value) -> World {
     let store = SparqlStore::new(None).expect("store");
-    let refs: Vec<&ModelShape> = model.roots.iter().map(|s| s.as_ref()).collect();
-    ensure_type_rules(&store, &refs, &model.resolver);
     let mut made = World {
         store,
         signer,
@@ -452,7 +450,7 @@ fn check_rows(rows: &[Value], expectation: &Value) -> Result<(), String> {
 }
 
 fn run_case(model: &Model, file: &Value, case: &Value, signer: TestSigner) -> Result<(), String> {
-    let mut world = world(model, signer, file);
+    let mut world = world(signer, file);
     let shapes = read_shapes(&model.roots, &model.resolver, None, &[]);
     let classes: Vec<Arc<ReadShape>> = case["entities"]
         .as_array()

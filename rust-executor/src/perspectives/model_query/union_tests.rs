@@ -25,7 +25,7 @@ fn add(store: &SparqlStore, source: &str, predicate: &str, target: &str, ts: &st
 }
 
 /// Registers a fixture shape under `class`, with the target class IRI that the store
-/// registers, as a loaded shape has. The type index holds a class under that IRI only.
+/// registers, as a loaded shape has. The classifier reports a class by that IRI only.
 fn register(resolver: &StaticShapeResolver, class: &str, json: &str) {
     let mut shape = parse_shape_from_json(json, class).unwrap();
     shape.target_class = format!("app://models/{class}");

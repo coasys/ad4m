@@ -10,10 +10,8 @@
 //!
 //! Apps write no `rdf:type` triple for instances. Class membership is *structural*: a URI is
 //! an instance of a class when it carries that class's required triples — its flags, and its
-//! required properties ([`membership_triples`]). The executor keeps the answer as an index of
-//! derived `rdf:type` triples (`sparql_store::type_index`), computed from this rule
-//! ([`class_rules`]). A read of committed links asks the index
-//! ([`indexed_class_iris_of`]).
+//! required properties ([`membership_triples`]). Nothing stores the answer: a read evaluates the
+//! rule over the links of the dataset it reads.
 //!
 //! **Membership is not exclusive.** A subclass carries everything its parent requires,
 //! so an `ImagePost` conforms to `Post` as well — and to any unrelated class
@@ -24,8 +22,8 @@
 //!
 //! # Staged links
 //!
-//! The index holds committed links only. A caller whose links are staged in an open batch
-//! uses [`subject_classes_of_with_pending`], which applies the rule in memory. Two queries
+//! A caller whose links are staged in an open batch passes them as `pending`
+//! ([`subject_classes_of_with_pending`]), and the rule is applied in memory. Two queries
 //! fetch the relevant triples of the whole batch of URIs:
 //!
 //! - flag predicates, with their objects, since a flag matches a fixed
@@ -40,11 +38,9 @@ use anyhow::Error;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-use super::model_query::types::{ModelShape, ShapeProperty, ShapeResolver};
+use super::model_query::types::{ModelShape, ShapeResolver};
 use super::model_query::utils::looks_like_absolute_iri;
 use super::shacl_parser::{class_name_of, ABSTRACT_PREDICATE};
-use super::sparql_store::current::SingleProperty;
-use super::sparql_store::type_index::{concrete_types_of, ClassRule, ALL_GRAPH};
 use super::sparql_store::{EvalStop, SparqlStore};
 
 /// Every subject class registered in this perspective.
@@ -81,10 +77,13 @@ pub fn all_subject_class_names(stop: &EvalStop, store: &SparqlStore) -> Result<V
 /// sorted. Two classes may share a name (`a://Task`, `b://Task`); each is its
 /// own class here.
 ///
-/// Every triple is read from the default graph, inside the `MINUS` too (the
-/// abstract index's rule): a marker that does not count makes no class
-/// abstract, and a shape link that does not count marries the class to no
-/// marked shape — neither one hides it from this list.
+/// The classes are the admitted shared schema's ([`SparqlStore::admitted_shared`]),
+/// which the shapes load from too: a caller's `Local` or unadmitted links never
+/// add, drop or mark a class, whatever handle the caller reads with. Every
+/// triple is read from that default graph, inside the `MINUS` too (the abstract
+/// index's rule): a marker that does not count makes no class abstract, and a
+/// shape link that does not count marries the class to no marked shape —
+/// neither one hides it from this list.
 pub fn concrete_subject_classes(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -100,7 +99,7 @@ pub fn concrete_subject_classes(
         }}
     "#
     );
-    let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &query)?)?;
+    let rows: Vec<Value> = serde_json::from_str(&store.admitted_shared().query(stop, &query)?)?;
     let mut classes: Vec<String> = rows
         .iter()
         .filter_map(|r| r["targetClass"].as_str())
@@ -110,63 +109,6 @@ pub fn concrete_subject_classes(
     classes.sort();
     classes.dedup();
     Ok(classes)
-}
-
-/// The type-index rule of each class in `classes`: its flags and required predicates, read
-/// with [`membership_triples`]. A class the resolver does not know gets no rule.
-pub(crate) fn class_rules(
-    resolver: &dyn ShapeResolver,
-    classes: impl IntoIterator<Item = String>,
-) -> Vec<ClassRule> {
-    let mut rules = Vec::new();
-    for class in classes {
-        let Ok(shape) = resolver.get_shape(&class) else {
-            continue;
-        };
-        let mut rule = ClassRule {
-            class,
-            flags: Vec::new(),
-            required: Vec::new(),
-            single: single_valued(&shape),
-        };
-        let Some(triples) = required_triples(&shape) else {
-            continue;
-        };
-        for (predicate, value) in triples {
-            match value {
-                Some(value) => rule.flags.push((predicate, value)),
-                None => rule.required.push(predicate),
-            }
-        }
-        rules.push(rule);
-    }
-    rules
-}
-
-/// The properties of `shape` that hold one value: not a flag, not a collection, written on
-/// the instance itself and not computed by a getter. A predicate that a collection of the
-/// class also reads has many values, so it is not one of them.
-pub(crate) fn single_valued(shape: &ModelShape) -> Vec<SingleProperty> {
-    // A to-one relation is a collection that holds one value, with a conformance getter.
-    let many = |p: &ShapeProperty| p.is_collection && !p.is_scalar_relation;
-    shape
-        .properties
-        .iter()
-        .filter(|p| !many(p) && !p.is_flag)
-        .filter(|p| p.getter.is_none() || p.is_scalar_relation)
-        .filter(|p| p.direction.as_deref() != Some("reverse"))
-        .filter(|p| looks_like_absolute_iri(&p.predicate))
-        .filter(|p| {
-            !shape
-                .properties
-                .iter()
-                .any(|other| many(other) && other.predicate == p.predicate)
-        })
-        .map(|p| SingleProperty {
-            predicate: p.predicate.clone(),
-            local: p.local,
-        })
-        .collect()
 }
 
 pub(crate) fn local_name(uri: &str) -> String {
@@ -188,9 +130,6 @@ pub(crate) fn local_name(uri: &str) -> String {
 /// `(predicate, None)` — the value is whatever the instance holds, so only the
 /// predicate's presence is checked. This mirrors what `isSubjectInstance` builds
 /// its `ASK` from, so the two agree on what membership means.
-///
-/// The type index reads these: it compares stored terms, so a part that is not an
-/// absolute IRI is matched as it is.
 pub(crate) fn membership_triples(shape: &ModelShape) -> Vec<(String, Option<String>)> {
     let mut triples = Vec::new();
     for p in &shape.properties {
@@ -282,16 +221,6 @@ pub fn subject_classes_of_with_pending(
     )?))
 }
 
-/// The class names of each URI, answered by the type index: the classes of the links now
-/// committed. A caller with staged links uses [`subject_classes_of_with_pending`].
-pub fn indexed_subject_classes_of(
-    store: &SparqlStore,
-    resolver: &dyn ShapeResolver,
-    uris: &[String],
-) -> HashMap<String, Vec<String>> {
-    class_names(indexed_class_iris_of(store, ALL_GRAPH, resolver, uris))
-}
-
 /// Class names for class IRIs, each name once, the order kept.
 fn class_names(by_iri: HashMap<String, Vec<String>>) -> HashMap<String, Vec<String>> {
     by_iri
@@ -308,54 +237,10 @@ fn class_names(by_iri: HashMap<String, Vec<String>>) -> HashMap<String, Vec<Stri
         .collect()
 }
 
-/// Each URI's classes by target class IRI, most specific first, read from a graph of the type
-/// index: one triple lookup per URI, no join. Two classes of one name are told apart here, so a
-/// reader hydrates an instance through the class it conforms to.
-pub(crate) fn indexed_class_iris_of(
-    store: &SparqlStore,
-    graph: &str,
-    resolver: &dyn ShapeResolver,
-    uris: &[String],
-) -> HashMap<String, Vec<String>> {
-    if store.types_dirty() {
-        return structural_classes(&EvalStop::none(), store, resolver, uris, &[]).unwrap_or_else(
-            |e| {
-                log::warn!("structural classification failed: {e}");
-                HashMap::new()
-            },
-        );
-    }
-    let mut out = HashMap::new();
-    for uri in uris.iter().filter(|u| looks_like_absolute_iri(u)) {
-        let mut matches: Vec<(String, usize)> = Vec::new();
-        for class in concrete_types_of(store, graph, uri) {
-            // A class the resolver cannot load has no rule, so it is not in the index.
-            let Ok(shape) = resolver.get_shape(&class) else {
-                continue;
-            };
-            let weight = membership_triples(&shape).len();
-            matches.push((class, weight));
-        }
-        if !matches.is_empty() {
-            out.insert(uri.clone(), order_by_specificity(&mut matches));
-        }
-    }
-    out
-}
-
-/// [`indexed_class_iris_of`] computed from the links and `pending`: the same rule, without
-/// the index.
+/// Each URI's classes by target class IRI, most specific first, computed from the links and
+/// `pending`. Two classes of one name are told apart here, so a reader hydrates an instance
+/// through the class it conforms to.
 pub(crate) fn subject_class_iris_of_with_pending(
-    stop: &EvalStop,
-    store: &SparqlStore,
-    resolver: &dyn ShapeResolver,
-    uris: &[String],
-    pending: &[(String, String, String)],
-) -> Result<HashMap<String, Vec<String>>, Error> {
-    structural_classes(stop, store, resolver, uris, pending)
-}
-
-fn structural_classes(
     stop: &EvalStop,
     store: &SparqlStore,
     resolver: &dyn ShapeResolver,
@@ -381,6 +266,14 @@ fn structural_classes(
         .map(|u| format!("<{u}>"))
         .collect::<Vec<_>>()
         .join(" ");
+
+    // The classes are the admitted shared schema's ([`concrete_subject_classes`]). A handle of
+    // `linkStatus: local` reads the caller's private store alone; its membership counts
+    // `Shared` and `Local` links together, as the model query's class test does
+    // (`model_query::membership::class_member`), and the private store then says which of the class's
+    // patterns the caller holds a `Local` link of.
+    let local_read = store.reads_private_only();
+    let view = store.membership_view();
 
     // Load every class's shape once, by its IRI. Shapes are cached per
     // perspective, so this is a map lookup after the first call.
@@ -421,71 +314,71 @@ fn structural_classes(
         }
     }
 
-    // What each URI actually carries, in the two shapes membership asks about.
-    let mut pairs: HashMap<String, HashSet<(String, String)>> = HashMap::new();
-    let mut present: HashMap<String, HashSet<String>> = HashMap::new();
-
-    // Staged links first. Both maps are sets, so a triple the store also
-    // returns simply lands in the same slot.
-    for (s, p, o) in pending {
-        pairs
-            .entry(s.clone())
-            .or_default()
-            .insert((p.clone(), super::sparql_store::canonical_target(o)));
-        present.entry(s.clone()).or_default().insert(p.clone());
-    }
-
-    if !flag_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &flag_preds, true)?;
-        for row in &rows {
-            let (s, p, o) = match (row["s"].as_str(), row["p"].as_str(), row["target"].as_str()) {
-                (Some(s), Some(p), Some(o)) => (s, p, o),
-                _ => continue,
-            };
-            pairs
-                .entry(s.to_string())
+    // What each URI carries in `store`, in the two shapes membership asks about: the
+    // (predicate, target) pairs of the flag predicates, and the predicates present. Staged
+    // links count too; both maps are sets, so a triple the store also returns lands in the
+    // same slot.
+    let carried = |store: &SparqlStore| -> Result<Carried, Error> {
+        let mut c = Carried::default();
+        for (s, p, o) in pending {
+            c.pairs
+                .entry(s.clone())
                 .or_default()
-                .insert((p.to_string(), o.to_string()));
-            // A flag predicate can also be some other class's required
-            // property, so it counts as present too.
-            present
-                .entry(s.to_string())
-                .or_default()
-                .insert(p.to_string());
+                .insert((p.clone(), super::sparql_store::canonical_target(o)));
+            c.present.entry(s.clone()).or_default().insert(p.clone());
         }
-    }
-
-    if !presence_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &presence_preds, false)?;
-        for row in &rows {
-            let (s, p) = match (row["s"].as_str(), row["p"].as_str()) {
-                (Some(s), Some(p)) => (s, p),
-                _ => continue,
-            };
-            present
-                .entry(s.to_string())
-                .or_default()
-                .insert(p.to_string());
+        if !flag_preds.is_empty() {
+            for row in &fetch(stop, store, &values_clause, &flag_preds, true)? {
+                let (s, p, o) = match (row["s"].as_str(), row["p"].as_str(), row["target"].as_str())
+                {
+                    (Some(s), Some(p), Some(o)) => (s, p, o),
+                    _ => continue,
+                };
+                c.pairs
+                    .entry(s.to_string())
+                    .or_default()
+                    .insert((p.to_string(), o.to_string()));
+                // A flag predicate can also be some other class's required
+                // property, so it counts as present too.
+                c.present
+                    .entry(s.to_string())
+                    .or_default()
+                    .insert(p.to_string());
+            }
         }
-    }
+        if !presence_preds.is_empty() {
+            for row in &fetch(stop, store, &values_clause, &presence_preds, false)? {
+                if let (Some(s), Some(p)) = (row["s"].as_str(), row["p"].as_str()) {
+                    c.present
+                        .entry(s.to_string())
+                        .or_default()
+                        .insert(p.to_string());
+                }
+            }
+        }
+        Ok(c)
+    };
+    let in_view = carried(&view)?;
+    // A `local` read also needs a `Local` link that matches one of the class's patterns, a
+    // flag with its value: the private store alone.
+    let in_private = if local_read {
+        Some(carried(store)?)
+    } else {
+        None
+    };
 
     // Set containment, in memory. Every class is tested against every URI —
     // which is what returning the full set requires, and is also why there was
     // nothing to gain from querying class by class.
     for uri in &valid {
         let uri = uri.as_str();
-        let uri_pairs = pairs.get(uri);
-        let uri_present = present.get(uri);
-
         let mut matches: Vec<(String, usize)> = Vec::new();
         for (class, triples) in &shapes {
-            let conforms = triples.iter().all(|(pred, value)| match value {
-                Some(v) => uri_pairs
-                    .map(|p| p.contains(&(pred.clone(), super::sparql_store::canonical_target(v))))
-                    .unwrap_or(false),
-                None => uri_present.map(|p| p.contains(pred)).unwrap_or(false),
-            });
-            if conforms {
+            let conforms = triples.iter().all(|t| in_view.has(uri, t));
+            let held = in_private
+                .as_ref()
+                .is_none_or(|c| triples.iter().any(|t| c.has(uri, t)));
+            if conforms && held {
                 matches.push((class.clone(), triples.len()));
             }
         }
@@ -496,6 +389,28 @@ fn structural_classes(
     }
 
     Ok(out)
+}
+
+/// The membership links that a batch of URIs carries in one store.
+#[derive(Default)]
+struct Carried {
+    /// The (predicate, canonical target) pairs of each URI's flag-predicate links.
+    pairs: HashMap<String, HashSet<(String, String)>>,
+    /// The predicates of each URI's links.
+    present: HashMap<String, HashSet<String>>,
+}
+
+impl Carried {
+    /// Whether `uri` carries a link of the membership triple `(predicate, value)`: with that
+    /// value for a flag, any value for a required property.
+    fn has(&self, uri: &str, (pred, value): &(String, Option<String>)) -> bool {
+        match value {
+            Some(v) => self.pairs.get(uri).is_some_and(|p| {
+                p.contains(&(pred.clone(), super::sparql_store::canonical_target(v)))
+            }),
+            None => self.present.get(uri).is_some_and(|p| p.contains(pred)),
+        }
+    }
 }
 
 /// One `VALUES`-bound query for the whole batch over one set of predicates.

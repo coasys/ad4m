@@ -26,7 +26,7 @@ pub(super) use recheck::blocking_check;
 pub(in crate::perspectives) use recheck::evaluations;
 #[cfg(test)]
 pub(super) use recheck::recheck_concurrency;
-pub(super) use recheck::{run_rechecks, RECHECK_SLOTS};
+pub(super) use recheck::{run_rechecks, RECHECK_SLOTS, SUB_RUN_SLOTS};
 
 use anyhow::Error as AnyError;
 use serde_json::{json, Map, Value};
@@ -322,7 +322,7 @@ impl PerspectiveInstance {
         match replacement {
             Some(ticket) => view.replace(stop, id, query, ticket).await,
             None => {
-                let first = view.evaluate(stop, &target, MODEL_QUERY_SHAPE_WAIT);
+                let first = view.first_run(stop, target);
                 self.open(id, query, first).await
             }
         }
@@ -840,7 +840,10 @@ mod tests {
         let first = async {
             add(&mut writer, "test://a", "test://p", "test://b").await;
             writer.check_subscribed_queries().await;
-            Ok((stale, p.reads_of(&[ROWS])))
+            Ok((
+                stale,
+                crate::perspectives::sparql_store::reads::read_set(&[ROWS]),
+            ))
         };
         let reply = p.open("s".into(), query, first).await.unwrap();
         assert_eq!(reply.revision, 1, "the reply carries the write");
@@ -896,5 +899,80 @@ mod tests {
         assert_eq!(p.registry().len(), 1, "registered while it computes");
         drop(opening);
         assert_eq!(p.registry().len(), 0);
+    }
+
+    /// A SPARQL subscription's first eval needs a pool slot as well as its
+    /// share: with every `RECHECK_SLOTS` permit held, the open stays queued
+    /// holding only its share — it does not run beside the full pool.
+    #[tokio::test]
+    async fn a_sparql_subscription_queued_for_the_pool_holds_only_its_share() {
+        let (p, _, _) = setup_perspective_no_llm(&[]).await;
+        let held = super::super::hold_all_but(0);
+        let open = super::SUB_RUN_SLOTS.available_permits();
+        let opening = tokio::spawn({
+            let p = p.clone();
+            async move {
+                p.subscribe_and_query(
+                    &crate::perspectives::sparql_store::EvalStop::none(),
+                    "SELECT ?s WHERE { ?s ?p ?o }".to_string(),
+                    "s1".into(),
+                    "c".into(),
+                    None,
+                    None,
+                )
+                .await
+            }
+        });
+        // The eval takes its share permit, then waits on the pool.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while super::SUB_RUN_SLOTS.available_permits() == open {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first eval never took its share"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !opening.is_finished(),
+            "with no pool slot free the eval must not run"
+        );
+        drop(held);
+        assert_eq!(opening.await.unwrap().unwrap().revision, 0);
+        assert_eq!(p.registry().len(), 1);
+    }
+
+    /// The subscribe deadline covers the wait for the share: an open queued
+    /// behind a full share ends with the stop, and its entry is gone.
+    #[tokio::test]
+    async fn a_subscribe_stopped_while_it_queues_for_its_share_ends() {
+        let (p, _, _) = setup_perspective_no_llm(&[]).await;
+        let held = super::SUB_RUN_SLOTS
+            .clone()
+            .acquire_many_owned(super::SUB_RUN_SLOTS.available_permits() as u32)
+            .await
+            .unwrap();
+        let gate =
+            crate::perspectives::sparql_store::EvalGate::request(Duration::from_millis(100), None);
+        let err = p
+            .subscribe_and_query(
+                &gate.stop(),
+                "SELECT ?s WHERE { ?s ?p ?o }".to_string(),
+                "s2".into(),
+                "c".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            crate::perspectives::sparql_store::is_stop_error(&err),
+            "a queued open ends with the stop, not a later result: {err}"
+        );
+        drop(held);
+        assert_eq!(
+            p.registry().len(),
+            0,
+            "a stopped open leaves no subscription registered"
+        );
     }
 }

@@ -1002,6 +1002,9 @@ jobs:
       - restore_binaries
       - run:
           name: Publish the executor on this host
+          # zstd -19 prints nothing while it packs, and on a busy host that takes longer than
+          # CircleCI's default limit of 10 minutes without output.
+          no_output_timeout: 30m
           command: |
             set -euo pipefail
             root="${EXECUTOR_PUBLISH_DIR:-/mnt/hdd/executor-artifacts}"
@@ -1687,6 +1690,62 @@ jobs:
               mkdir -p "$TEST_ARTIFACTS/$agent_id"
               cp -r "$ad4m_dir/logs" "$TEST_ARTIFACTS/$agent_id/" 2>/dev/null || true
             done
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
+      - fail_fast
+
+  # The local universe (`pnpm local`): the identity services (public coasys/identity-services,
+  # checked out beside this repository), the identity store, the mail catcher and the identity
+  # site, with an identity made through the custody service and a check that the store holds it as
+  # vouched, then `down` with the ports free. It has no hosting index: that repository is private;
+  # a job that has a read token for coasys/adam-executor-index clones it beside this one and drops
+  # --no-hosting-index. The identity services are on their `dev` branch (CAPTCHA=local is there). The e2e
+  # makes the identity with the captcha off, and checks the default captcha (`local`) through the Worker's
+  # API only (--api-only): the custody built here asks for the email in its own window, which sends no
+  # captcha token. A custody that opens the email page in the browser needs no --api-only.
+  # It also runs the sync phase: two executors share a space through the link server.
+  integration-tests-local-universe:
+    machine: true
+    resource_class: coasys/marvin-light
+    steps:
+      - setup_integration_test_environment:
+          local: true
+      - run:
+          # In this job's own folder: `..` is shared by every job slot of the runner.
+          # The commit is pinned in .circleci/identity-services.ref, so a bad push to identity-services `dev` cannot
+          # stop every ad4m workflow (`fail_fast`). To move it: write a newer `dev` commit that passes this job there.
+          name: Check out coasys/identity-services at the pinned commit
+          command: |
+            IDENTITY_SERVICES_SHA="$(tr -d '[:space:]' < .circleci/identity-services.ref)"
+            [[ "$IDENTITY_SERVICES_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo ".circleci/identity-services.ref must hold one 40-character sha"; exit 1; }
+            rm -rf .ci/identity-services
+            mkdir -p .ci/identity-services
+            cd .ci/identity-services
+            git init --quiet
+            git fetch --depth 1 https://github.com/coasys/identity-services.git "$IDENTITY_SERVICES_SHA"
+            git checkout --force FETCH_HEAD
+            pnpm install --frozen-lockfile --ignore-workspace
+      - run:
+          # ad4m-custody links ad4m-client, which takes `ad4m-client/vendored`: no system OpenSSL here.
+          name: Build ad4m-custody
+          command: |
+            bash .circleci/scripts/with-release-root.sh \
+              cargo build --release -p ad4m-custody --bin ad4m-custody --features ad4m-client/vendored
+          no_output_timeout: 30m
+      - run:
+          # link-server/dist comes from build's stash; this installs the native better-sqlite3
+          # module that the link server and the e2e's room check need.
+          name: Install link-server dependencies
+          command: pnpm --filter @coasys/link-server install
+      - run:
+          name: Local universe end to end (identity with the email check, the local captcha, spaces syncing through the link server and the gateway, down)
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            pnpm run local:e2e --captcha off,local --api-only --no-hosting-index --identity-services "$PWD/.ci/identity-services" 2>&1 | tee "$TEST_ARTIFACTS/local-universe.log"
+          no_output_timeout: 20m
       - store_artifacts:
           when: always
           path: test-artifacts
@@ -2593,6 +2652,16 @@ jobs:
           name: build-we.sh helper tests
           command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs scripts/we-build-info.test.cjs
       - run:
+          # The local universe launcher's pure parts: arguments, _headers, universes.json, the mail catcher and the site server. No network.
+          # The runner has no pnpm here; the tests import only Node built-ins.
+          name: local universe launcher tests
+          command: node --test scripts/local-universe/*.test.mjs
+      - run:
+          # The committed seeds match universes.json and their languages; the local seed's server link
+          # build matches its sources (a change to server-link-language or ad4m-ldk/js needs a rebuild). No network.
+          name: universe seed tests and check
+          command: node --test scripts/build-universe-seeds.test.mjs && node scripts/build-universe-seeds.mjs all --check
+      - run:
           # The bootstrap store gateway answers as the bootstrap languages call it. No network.
           name: bootstrap-store-gateway test
           command: node --test bootstrap-store-gateway/src/index.test.mjs
@@ -2647,6 +2716,11 @@ workflows:
       - integration-tests-identity:
           requires:
             - build
+      - integration-tests-local-universe:
+          requires:
+            - build
+          # The seed names the gateway at 127.0.0.1:8787, so two runs on one host would clash on that port.
+          serial-group: << pipeline.project.slug >>/local-universe
       - integration-tests-host-tenants:
           requires:
             - build

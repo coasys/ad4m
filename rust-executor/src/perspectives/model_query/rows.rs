@@ -1,9 +1,9 @@
 //! Reads the rows of a compiled query ([`super::compile::compile`]) back into instances.
 //!
 //! A row has a side (`?_side`): `f` a forward link of a node, `r` a reverse link, `l` a Local
-//! link, `c` the winning value of a field, `t` and `u` the classes of a forward or reverse
-//! member, `k` a class of the node, `m` the node is a member of its parent, `n` a count. A node
-//! is the id (`?_n`) under a parent (`?_u`) at an include path (`?_path`, `""` for the page).
+//! link, `t` and `u` the classes of a forward or reverse member, `k` a class of the node, `m` the
+//! node is a member of its parent, `n` a count. A node is the id (`?_n`) under a parent (`?_u`)
+//! at an include path (`?_path`, `""` for the page).
 
 use super::compile::{IncludePlan, RowPlan};
 use super::ir::IncludeSpec;
@@ -12,7 +12,6 @@ use super::utils::parse_literal_value;
 use crate::perspectives::ordering::{
     create_strategy, parse_ordering_entries, COLLECTION_ORDER_PREDICATE,
 };
-use crate::perspectives::sparql_store::current::supersedes;
 use crate::perspectives::sparql_store::target_string;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -44,8 +43,6 @@ struct Node {
     forward: Vec<Link>,
     reverse: Vec<Link>,
     local: Vec<Link>,
-    /// `(predicate, target)` of the winning values.
-    winners: Vec<(String, String)>,
     /// `(predicate, member, class)` of the members of forward and reverse relations.
     typed_forward: Vec<(String, String, String)>,
     typed_reverse: Vec<(String, String, String)>,
@@ -176,7 +173,6 @@ impl<'a> Answer<'a> {
                 ..link(String::new())
             }),
             "l" => node.local.push(link(target())),
-            "c" => node.winners.push((predicate.clone(), target())),
             "g" => node.getters.push((predicate.clone(), target())),
             "t" | "u" => {
                 let typed = (
@@ -191,7 +187,8 @@ impl<'a> Answer<'a> {
                 }
             }
             "k" => {
-                if let Some(c) = text(row, "_c") {
+                // A class with two values of a required property gives one row per value.
+                if let Some(c) = text(row, "_c").filter(|c| !node.classes.iter().any(|k| k == c)) {
                     node.classes.push(c.to_string());
                 }
             }
@@ -389,13 +386,8 @@ impl<'a> Answer<'a> {
         }
     }
 
-    /// The value of a field that holds one: its winner, else its last link.
+    /// The value of a field that holds one: the target of its latest link ([`supersedes`]).
     fn value(&self, node: &Node, field: &ReadField) -> Option<String> {
-        if field.current {
-            if let Some((_, t)) = node.winners.iter().find(|(p, _)| p == &field.predicate) {
-                return Some(t.clone());
-            }
-        }
         let links = Self::links(node, field);
         let mut best: Option<&Link> = None;
         for l in links.iter().filter(|l| l.predicate == field.predicate) {
@@ -444,19 +436,11 @@ impl<'a> Answer<'a> {
             });
         }
         if !field.collection {
-            let winner = node
-                .winners
-                .iter()
-                .find(|(p, _)| p == &field.predicate)
-                .map(|(_, t)| t.as_str())
-                .filter(|t| members.iter().any(|(m, _)| m == t))
-                .or_else(|| {
-                    if field.reverse {
-                        members.first().map(|(t, _)| *t)
-                    } else {
-                        members.last().map(|(t, _)| *t)
-                    }
-                });
+            let winner = if field.reverse {
+                members.first().map(|(t, _)| *t)
+            } else {
+                members.last().map(|(t, _)| *t)
+            };
             match winner {
                 Some(t) => {
                     obj.insert(field.name.clone(), Self::decode(field, t));
@@ -637,4 +621,25 @@ fn reorder_members(
         }
     };
     Some(strategy.reconstruct(members, &entries))
+}
+
+/// Whether the link `(timestamp, target)` replaces `held` as the value of a single-valued
+/// property: it is later, or as late and its target sorts after. A time that is no RFC 3339
+/// instant sorts before every instant, and by its text among such times. The compiler writes
+/// the same order as SPARQL (`compile::links`, `latest`), so a sort key is the value shown.
+pub(crate) fn supersedes(link: (&str, &str), held: (&str, &str)) -> bool {
+    order(link) > order(held)
+}
+
+fn order<'a>(
+    (timestamp, target): (&'a str, &'a str),
+) -> (
+    Option<chrono::DateTime<chrono::FixedOffset>>,
+    &'a str,
+    &'a str,
+) {
+    match chrono::DateTime::parse_from_rfc3339(timestamp) {
+        Ok(instant) => (Some(instant), "", target),
+        Err(_) => (None, timestamp, target),
+    }
 }

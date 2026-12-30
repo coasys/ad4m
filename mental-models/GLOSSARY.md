@@ -50,7 +50,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Billing** (`rust-executor/src/billing.rs`, `deduct_credits_and_log`, `host_rates` table, `get_free_hosting_enabled`): The charge of compute credits to a managed agent for link writes and AI calls, at the prices in `host_rates`. Free hosting is on by default and bills nothing. Example: "Billing deducts credits for each link write of a managed agent." [Billing and hosting](agents/executor/services/billing-and-hosting.md)
 
-**Bootstrap languages** (`bootstrap-languages/`, `bootstrap-languages/local/`): The language packages in this repository that bootstrap seeds point at. `bootstrap-languages/local/` holds plain JavaScript system languages that need no Holochain and no central service. Example: "The tests use the bootstrap languages in `bootstrap-languages/local/`." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
+**Bootstrap languages** (`bootstrap-languages/`, `bootstrap-languages/local/`): The language packages in this repository that bootstrap seeds point at. `bootstrap-languages/local/` holds the languages of the `local` universe: plain JavaScript system languages that need no Holochain, and builds of the real language language, neighbourhood language and file storage language for the loopback gateway. Example: "The tests use the bootstrap languages in `bootstrap-languages/local/`." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
 **Bootstrap seed** (`BootstrapSeed`, `seeds/<universe>.json`, one per universe): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
@@ -70,7 +70,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Consensus rule** (`ConsensusRule` in `shacl_parser.rs`, `ConsensusRule.from_role`): The number of different DIDs that must sign a transition proposal before the transition settles. An optional role is a model query that each voter must match at the time of the vote. Example: "The consensus rule needs two DIDs with the role `reviewer`." [Flows](perspectives/social-dna/flows/README.md)
 
-**Current value** (`current.rs`, `supersedes`, `ad4m://derived/current`): The one value of a single-valued property that the executor selects from the links: the latest timestamp (compared as instants), then the greater target. Example: "The query reads the current value of the title." [Current values](perspectives/querying/current-values.md)
+**Current value** (`supersedes`): The one value of a single-valued property that the executor selects from the links: the latest timestamp (compared as instants), then the greater target. Example: "The query reads the current value of the title." [Current values](perspectives/querying/current-values.md)
 
 **Custody epoch** (`Vault::custody_epoch`): A value in the vault that changes each time the vault stores, promotes or forgets the kept master key of an identity, and each time a removal reserves it. A flow compares it to learn whether the kept key changed, or its removal began, during its work. Example: "The removal forgets the key only at the custody epoch that it read." [Master key](agents/identity/person-identity/master-key/README.md)
 
@@ -266,7 +266,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Scribe** (`bootstrap-languages/p-diff-sync/`): In p-diff-sync, the one agent that makes merge commits: the one with the lowest DID among the peers it sees and itself. Example: "Each agent computes the scribe from the peers it sees." [Perspective diff sync](languages/link-languages/perspective-diff-sync.md)
 
-**Scope index** (`scope_index/`): The ordered lists that a store keeps in its auxiliary key space: the members of a class by time, and the links of one source and predicate by time. The type index decides who is a member. Example: "The newest page of a class is one seek in the scope index." [Ordered index](perspectives/querying/ordered-index.md)
+**Scope index** (`scope_index/`): The ordered lists that a store keeps in its auxiliary key space: the members of a class with a flag, by the time of their earliest admitted shared flag link, and those members under one parent. The flag rule of the class (`ClassRule`) decides who is a member. Example: "The newest page of a class is one seek in the scope index." [Ordered index](perspectives/querying/ordered-index.md)
 
 **Server link language** (`bootstrap-languages/server-link-language/`, `src/encryption.ts`): The link language that syncs through a link server and encrypts links end to end. Each link-server room has an AES-256-GCM room key, which the language seals to the DID of each member. Example: "The server link language seals the room key to each member's DID." [Server link language](languages/link-languages/server-link-language.md)
 
@@ -304,7 +304,6 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Trusted seq** (`KelCache::trusted`): The seq of the last key-log head that one of `identity.storeKeys` signed and the executor accepted. The executor checks device keys against the log up to this seq, not against a newer event it has not accepted. Example: "The new device key signs only after the trusted seq reaches its event." [Person identity](agents/identity/person-identity/README.md)
 
-**Type index** (`type_index.rs`, `ad4m://derived/all`): The derived `rdf:type` triples that the executor keeps for the instances of subject classes. Example: "The model query reads membership from the type index." [Type index](perspectives/querying/type-index.md)
 
 **TypeScript SDK** (`@coasys/ad4m`, `core/`, `Ad4mClient`, `ApiClient`): The TypeScript client of the RPC API, with the shared types and the model class decorators. Example: "The app uses `Ad4mClient` from the TypeScript SDK." [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
 

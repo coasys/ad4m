@@ -141,9 +141,7 @@ impl Compiler<'_> {
         let mut branches = Vec::new();
         for edge in &walk.edges {
             // An edge that cannot be written names no link of the store.
-            if !is_iri_text(&edge.predicate)
-                || edge.holder.as_deref().is_some_and(|h| !is_iri_text(h))
-            {
+            if !is_iri_text(&edge.predicate) {
                 continue;
             }
             let predicate = format!("{}{path}", iri(&edge.predicate)?);
@@ -156,7 +154,12 @@ impl Compiler<'_> {
                 None => link,
                 Some(holder) => {
                     let holder_var = if walk.inbound { "?s" } else { from };
-                    format!("{} {link}", typed(holder_var, holder))
+                    let test = super::super::membership::holder_test(
+                        holder,
+                        holder_var,
+                        self.dataset.local_only,
+                    );
+                    format!("{link}{test}")
                 }
             });
         }
@@ -209,8 +212,7 @@ impl Compiler<'_> {
                 o.by == "createdAt"
                     && o.nulls.is_none()
                     && shapes.iter().all(|s| {
-                        (s.flag.is_some() || s.probe.is_some() || s.member == Membership::Type)
-                            && s.field("createdAt").is_none()
+                        (s.flag.is_some() || s.probe.is_some()) && s.field("createdAt").is_none()
                     })
             });
         let mut selects: Vec<String> = Vec::new();

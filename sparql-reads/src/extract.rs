@@ -2,7 +2,8 @@
 //!
 //! The walk takes the query one *group* at a time: the parts that are joined
 //! and that every solution of the group must satisfy. It takes the parts of a
-//! group in one order. A part that ties a variable down (`VALUES`, a triple
+//! group in one order. A part that ties a variable down (`VALUES`, a
+//! `FILTER(sameTerm(?v, <c>))`, a triple
 //! with a constant end, a link from a variable already tied down) gives that
 //! variable a [`Guard`] for the parts after it. `OPTIONAL`, `MINUS` and
 //! `EXISTS` come last and take all guards of their group; their own guards
@@ -132,6 +133,8 @@ enum Item<'q> {
     /// The right side of an `OPTIONAL` or a `MINUS`.
     Absent(&'q GraphPattern, GraphName, Pins),
     Expr(&'q Expression, GraphName, Pins),
+    /// A `FILTER` of the group: every solution of the group satisfies it.
+    Filter(&'q Expression, GraphName, Pins),
 }
 
 struct Walk<'a> {
@@ -184,7 +187,7 @@ impl Walk<'_> {
                     pattern = inner;
                 }
                 GraphPattern::Filter { expr, inner } => {
-                    items.push(Item::Expr(
+                    items.push(Item::Filter(
                         expr,
                         GraphName::DefaultGraph,
                         all.only(&certain(inner)),
@@ -266,7 +269,11 @@ impl Walk<'_> {
                 items.push(Item::Absent(right, graph.clone(), right_pins));
             }
             GraphPattern::Filter { expr, inner } => {
-                items.push(Item::Expr(expr, graph.clone(), pins.only(&certain(inner))));
+                items.push(Item::Filter(
+                    expr,
+                    graph.clone(),
+                    pins.only(&certain(inner)),
+                ));
                 self.flatten(inner, graph, pins, items);
             }
             GraphPattern::Extend {
@@ -347,6 +354,26 @@ impl Walk<'_> {
             }
         }
 
+        // A filter that ties a variable to one term guards it as a one-row
+        // `VALUES` does; the filter is still read as an expression below.
+        for item in &items {
+            let Item::Filter(expr, _, _) = item else {
+                continue;
+            };
+            let mut tied = Vec::new();
+            ties(expr, &mut tied);
+            for (variable, term) in tied {
+                let held = Held {
+                    guards: vec![Guard::OneOf(Arc::new(BTreeSet::from([term])))],
+                    strong: true,
+                    outer: false,
+                    depth: 0,
+                    requires: BTreeSet::new(),
+                };
+                give(&mut guards, &mut added, variable_name(&variable), held);
+            }
+        }
+
         while let Some(step) = self.next_step(&items, &done, &guards) {
             done[step.item] = true;
             match &items[step.item] {
@@ -387,7 +414,9 @@ impl Walk<'_> {
                 Item::Absent(pattern, graph, pins) => {
                     self.nested(pattern, graph, pins, guards.clone());
                 }
-                Item::Expr(expr, graph, pins) => self.expr(expr, graph, pins, &guards),
+                Item::Expr(expr, graph, pins) | Item::Filter(expr, graph, pins) => {
+                    self.expr(expr, graph, pins, &guards)
+                }
                 Item::Values(..) => {}
             }
         }
@@ -459,7 +488,11 @@ impl Walk<'_> {
                     pattern = inner;
                 }
                 GraphPattern::Filter { expr, inner } => {
-                    items.push(Item::Expr(expr, graph.clone(), pins.only(&certain(inner))));
+                    items.push(Item::Filter(
+                        expr,
+                        graph.clone(),
+                        pins.only(&certain(inner)),
+                    ));
                     pattern = inner;
                 }
                 GraphPattern::Extend {
@@ -930,6 +963,35 @@ fn node_name(pattern: &TermPattern) -> Option<String> {
 
 fn ground_text(term: &GroundTerm) -> String {
     Term::from(term.clone()).to_string()
+}
+
+/// The variables that `expr`, as a filter, ties to one term each:
+/// `sameTerm(?v, c)`, `?v = <iri>`, and these joined by `&&`. `=` compares
+/// literals by value, so it ties a variable only to an IRI.
+fn ties(expr: &Expression, out: &mut Vec<(Variable, String)>) {
+    let (a, b, literal) = match expr {
+        Expression::And(a, b) => {
+            ties(a, out);
+            ties(b, out);
+            return;
+        }
+        Expression::SameTerm(a, b) => (a, b, true),
+        Expression::Equal(a, b) => (a, b, false),
+        _ => return,
+    };
+    let term = |e: &Expression| match e {
+        Expression::NamedNode(n) => Some(Term::from(n.clone()).to_string()),
+        Expression::Literal(l) if literal => Some(Term::from(l.clone()).to_string()),
+        _ => None,
+    };
+    match (a.as_ref(), b.as_ref()) {
+        (Expression::Variable(v), other) | (other, Expression::Variable(v)) => {
+            if let Some(t) = term(other) {
+                out.push((v.clone(), t));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The names that the triples and `VALUES` of a group, or a guard, bind.

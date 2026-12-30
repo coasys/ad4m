@@ -15,8 +15,7 @@ pub struct ReadField {
     pub collection: bool,
     /// Read from the other end: `value --predicate--> instance`.
     pub reverse: bool,
-    /// The class marker, which each instance has.
-    /// The store keeps the winning value of this field in the current-value graph.
+    /// The field holds one value: its current value is the target of its latest link.
     pub current: bool,
     /// The ordering strategy of a list that has a stored order (`ad4m://collection_order`).
     pub ordering: Option<String>,
@@ -57,28 +56,22 @@ impl ReadField {
 /// How an id is known to be an instance of a class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Membership {
-    /// The class has a flag or a required property: the type index holds its instances.
-    Type,
-    /// The class has an initial value and no rule: an instance has a link of this predicate.
+    /// A built-in's own rows: an instance has a link of this predicate.
     Link(String),
     /// The class has no rule: an instance has a link of one of these predicates.
     Any(Vec<String>),
-    /// The class has required triples but the type index is out of date (a bulk import or a
-    /// shape change is under way, or the class has no rule): an instance has every one of these
-    /// links, with this value when there is one.
+    /// The class has flags or required properties: an instance has every one of these links,
+    /// with this value when there is one ([`super::membership::triples_member`]).
     Structural(Vec<(String, Option<String>)>),
     /// The class has required triples that no query can write: nothing is an instance.
     Never,
 }
 
 impl Membership {
-    /// Whether a test of the class is a pattern on the class's required links, or on the type
-    /// index, rather than on one link of an instance.
+    /// Whether a test of the class is a pattern on the class's required links rather than on one
+    /// link of an instance.
     pub fn tests_class(&self) -> bool {
-        matches!(
-            self,
-            Membership::Type | Membership::Structural(_) | Membership::Never
-        )
+        matches!(self, Membership::Structural(_) | Membership::Never)
     }
 }
 
@@ -91,7 +84,8 @@ pub struct ReadShape {
     /// The number of fields an instance must have.
     pub required: usize,
     pub member: Membership,
-    /// The class marker with its constant IRI value: the ordered index orders by its link.
+    /// The class marker with its constant IRI value: the time of creation is the time of its
+    /// link, which the scope index orders by.
     pub flag: Option<(String, Option<String>)>,
     /// The first required field when the class has no flag.
     pub probe: Option<String>,
@@ -158,7 +152,7 @@ impl Shapes {
     }
 
     /// The class IRI each member of a relation must have: none when the relation declares no
-    /// class, or a class that neither the type index nor its required links identify.
+    /// class, or a class that no required links identify.
     pub fn member_class<'a>(&self, field: &'a ReadField) -> Option<&'a str> {
         let target = field.target.as_deref()?;
         let shape = self.get(target)?;

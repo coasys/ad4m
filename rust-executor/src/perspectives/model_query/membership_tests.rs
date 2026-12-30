@@ -1,18 +1,17 @@
-//! Class membership of a read is the type index, and the index is the structural rule.
+//! Class membership of a read is the structural rule over the links.
 //!
 //! A random store (valid, forged, Shared and Local links; concrete and abstract classes) is
-//! read two ways: by a model query (membership is a triple on the index) and by an oracle
-//! that applies the structural rule to the links in memory. The two must give the same ids for
-//! every class and both guards. Half way, the classes are registered again with other rules,
-//! and the two must agree again.
+//! read two ways: by a model query (membership is the class's triples over the links) and by an
+//! oracle that applies the structural rule to the links in memory. The two must give the same ids
+//! for every class and both guards: a forged link is no evidence, and `Local` evidence counts for
+//! its owner's reads only. `Textual` is a class of one required property, with no flag.
 
 use super::test_helpers::{
     flag, prop, read_fixture, shape, signed_link, signed_link_by, StaticShapeResolver,
 };
 use super::types::{ModelQueryInput, ModelShape, OrderDirection};
-use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
 use crate::perspectives::sparql_store::SparqlStore;
-use crate::perspectives::subject_classes_of::{class_rules, required_triples};
+use crate::perspectives::subject_classes_of::required_triples;
 use crate::types::{LinkExpression, LinkStatus};
 use std::collections::BTreeSet;
 
@@ -22,7 +21,7 @@ const TEXT: &str = "ns://text";
 const IMAGE: &str = "ns://image";
 
 /// A fixed-seed generator, so a failure repeats.
-pub(super) struct Rng(pub(super) u64);
+struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
@@ -30,7 +29,7 @@ impl Rng {
         self.0 ^= self.0 << 17;
         self.0
     }
-    pub(super) fn below(&mut self, n: u64) -> u64 {
+    fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
@@ -80,66 +79,26 @@ fn shapes(strict: bool) -> Vec<ModelShape> {
     ]
 }
 
-fn rules_of(shapes: &[ModelShape]) -> TypeRules {
-    let mut rules = TypeRules::default();
-    for shape in shapes {
-        let mut rule = ClassRule {
-            class: shape.target_class.clone(),
-            flags: vec![],
-            required: vec![],
-            single: crate::perspectives::subject_classes_of::single_valued(shape),
-        };
-        for (predicate, value) in required_triples(shape).unwrap() {
-            match value {
-                Some(value) => rule.flags.push((predicate, value)),
-                None => rule.required.push(predicate),
-            }
-        }
-        rules.classes.push(rule);
-    }
-    // An abstract class: what has text, whichever concrete class it is.
-    rules.abstracts.push((
-        class("Textual"),
-        vec![class("TextBlock"), class("ImagePost")],
-    ));
-    rules
-}
-
-/// The structural rule applied to the links in memory: the subjects of `class_iri` under one
+/// The structural rule applied to the links in memory: the subjects of `shape` under one
 /// guard (`shared_only` keeps `Shared` evidence only). A forged link is never evidence.
-fn oracle(
-    facts: &[Fact],
-    shapes: &[ModelShape],
-    class_iri: &str,
-    shared_only: bool,
-) -> BTreeSet<String> {
-    let members = |shape: &ModelShape| -> BTreeSet<String> {
-        let triples = required_triples(shape).unwrap();
-        let subjects: BTreeSet<&str> = facts.iter().map(|f| f.subject.as_str()).collect();
-        subjects
-            .into_iter()
-            .filter(|s| {
-                triples.iter().all(|(predicate, value)| {
-                    facts.iter().any(|f| {
-                        f.subject == *s
-                            && f.predicate == predicate
-                            && f.valid
-                            && (f.shared || !shared_only)
-                            && value.as_ref().map_or(true, |v| &f.target == v)
-                    })
+fn oracle(facts: &[Fact], shape: &ModelShape, shared_only: bool) -> BTreeSet<String> {
+    let triples = required_triples(shape).unwrap();
+    let subjects: BTreeSet<&str> = facts.iter().map(|f| f.subject.as_str()).collect();
+    subjects
+        .into_iter()
+        .filter(|s| {
+            triples.iter().all(|(predicate, value)| {
+                facts.iter().any(|f| {
+                    f.subject == *s
+                        && f.predicate == predicate
+                        && f.valid
+                        && (f.shared || !shared_only)
+                        && value.as_ref().is_none_or(|v| &f.target == v)
                 })
             })
-            .map(str::to_string)
-            .collect()
-    };
-    if class_iri == class("Textual") {
-        return shapes
-            .iter()
-            .filter(|s| s.target_class != class("Post"))
-            .flat_map(members)
-            .collect();
-    }
-    members(shapes.iter().find(|s| s.target_class == class_iri).unwrap())
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// The ids a model query of `shape` returns under `status`: read as the author of the
@@ -154,8 +113,6 @@ async fn read(
     } else {
         store.as_sole_private_owner()
     };
-    // Ordered by a value, not by creation time: an abstract class has members on the index but
-    // no `since`, which only a class with a rule of its own has.
     let query = ModelQueryInput {
         link_status: status,
         order: Some(vec![("id".to_string(), OrderDirection::ASC)]),
@@ -178,7 +135,7 @@ async fn check(store: &SparqlStore, facts: &[Fact], registered: &[ModelShape], r
     every.push(shape(&class("Textual"), vec![required("text", TEXT)]));
     for shape in &every {
         for (status, shared_only) in [(None, false), (Some(LinkStatus::Shared), true)] {
-            let want = oracle(facts, registered, &shape.target_class, shared_only);
+            let want = oracle(facts, shape, shared_only);
             let got = read(store, shape, status.clone()).await;
             assert_eq!(
                 got, want,
@@ -248,44 +205,23 @@ async fn a_read_by_class_equals_the_structural_rule_on_a_random_store() {
     let mut facts: Vec<Fact> = Vec::new();
     let mut tick = 0u64;
 
-    // The first registration, links written after it.
     let first = shapes(false);
-    store.set_type_rules(rules_of(&first)).unwrap();
     write(&store, &mut facts, &mut rng, &mut tick, 300);
-    check(&store, &facts, &first, "after the first registration").await;
+    check(&store, &facts, &first, "after the first links").await;
 
-    // The classes are registered again with another rule (Post needs text). The index
-    // reclassifies every subject; more links follow.
+    // The same classes with another rule (Post needs text): the same links, other members.
     let second = shapes(true);
-    store.set_type_rules(rules_of(&second)).unwrap();
-    check(
-        &store,
-        &facts,
-        &second,
-        "after the classes were registered again",
-    )
-    .await;
+    check(&store, &facts, &second, "after the classes changed").await;
     write(&store, &mut facts, &mut rng, &mut tick, 300);
     check(&store, &facts, &second, "after more links").await;
 }
 
 /// A flag value that is not an absolute IRI (`true` has no scheme) cannot be written as
-/// `<…>` in a query. The index compares stored terms, so such a class has a rule like any other.
+/// `<...>` in a query; membership compares the stored term.
 #[tokio::test]
-async fn a_flag_value_that_is_not_an_iri_selects_through_the_index() {
+async fn a_flag_value_that_is_not_an_iri_selects_by_its_term() {
     let todo = shape(&class("Todo"), vec![flag("done", "ns://done", "true")]);
-    let resolver = StaticShapeResolver::new();
-    resolver.register(
-        &class("Todo"),
-        shape(&class("Todo"), todo.properties.clone()),
-    );
     let store = SparqlStore::new(None).unwrap();
-    store
-        .set_type_rules(TypeRules {
-            classes: class_rules(&resolver, [class("Todo")]),
-            ..TypeRules::default()
-        })
-        .unwrap();
     for (i, (subject, target)) in [("ns://s/yes", "true"), ("ns://s/no", "false")]
         .into_iter()
         .enumerate()
@@ -298,4 +234,24 @@ async fn a_flag_value_that_is_not_an_iri_selects_through_the_index() {
         read(&store, &todo, None).await,
         BTreeSet::from(["ns://s/yes".to_string()])
     );
+}
+
+/// Removing the link that carried a required predicate removes the subject from the class.
+#[tokio::test]
+async fn removing_a_required_link_removes_membership() {
+    let post = shape(
+        &class("Post"),
+        vec![flag("kind", KIND, "ns://node"), required("text", TEXT)],
+    );
+    let store = SparqlStore::new(None).unwrap();
+    let kind = signed_link("ns://s/1", KIND, "ns://node", "1");
+    let text = signed_link("ns://s/1", TEXT, "literal:string:t", "2");
+    store.add_link(&kind).unwrap();
+    store.add_link(&text).unwrap();
+    let member = BTreeSet::from(["ns://s/1".to_string()]);
+    assert_eq!(read(&store, &post, None).await, member);
+    store.remove_link(&text).unwrap();
+    assert!(read(&store, &post, None).await.is_empty());
+    store.add_link(&text).unwrap();
+    assert_eq!(read(&store, &post, None).await, member);
 }

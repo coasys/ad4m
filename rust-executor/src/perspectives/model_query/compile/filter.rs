@@ -148,17 +148,15 @@ impl Compiler<'_> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn leaf(
+    /// The pattern that binds a value of the field `name` of `s`: a link of a property, or the
+    /// provenance of `createdAt`, `updatedAt` or `author`. `None` for the id, which needs none.
+    fn value_of<'s>(
         &mut self,
-        shape: &ReadShape,
+        shape: &'s ReadShape,
         s: &str,
         name: &str,
-        op: Op,
-        value: &Value,
-        case_sensitive: bool,
         author: Option<&AuthorTest>,
-    ) -> Result<String, Error> {
+    ) -> Result<Option<ValueOf<'s>>, Error> {
         let field = shape.field(name);
         if author.is_some_and(|a| !a.beside)
             && match field {
@@ -172,7 +170,7 @@ impl Compiler<'_> {
             ));
         }
         if name == "id" && field.is_none() {
-            return self.id_leaf(s, op, value, case_sensitive);
+            return Ok(None);
         }
         let time = field.is_none() && is_time_field(name) && name != "author";
         let v = self.fresh("v");
@@ -191,6 +189,92 @@ impl Compiler<'_> {
             self.provenance(shape, s, &v, name)?
         } else {
             "FILTER(false)".to_string()
+        };
+        Ok(Some(ValueOf {
+            field,
+            v,
+            pattern,
+            time,
+            as_text,
+        }))
+    }
+
+    /// The expression that one value of a field passes every leaf of `leaves` (a
+    /// [`Filter::OneLink`]): bounds or a `contains` on that field, with one author condition.
+    fn one_link(&mut self, shape: &ReadShape, s: &str, leaves: &[Filter]) -> Result<String, Error> {
+        let mut parts: Vec<(&str, Op, &Value, bool, Option<&AuthorTest>)> = Vec::new();
+        for f in leaves {
+            let Filter::Leaf {
+                field,
+                op,
+                value,
+                case_sensitive,
+                author,
+            } = f
+            else {
+                return refuse("a oneLink that holds something other than leaves");
+            };
+            if matches!(op, Op::Eq | Op::Ne | Op::In | Op::Nin | Op::Exists) {
+                return refuse(format!("the operator {op:?} in a oneLink"));
+            }
+            if parts
+                .first()
+                .is_some_and(|p| p.0 != field.as_str() || p.4 != author.as_ref())
+            {
+                return refuse("a oneLink over two fields or two author conditions");
+            }
+            parts.push((
+                field,
+                *op,
+                value,
+                *case_sensitive == Some(true),
+                author.as_ref(),
+            ));
+        }
+        let Some(&(name, _, _, _, author)) = parts.first() else {
+            return Ok("true".to_string());
+        };
+        if parts.iter().any(|p| p.2.is_null()) {
+            return Ok("false".to_string());
+        }
+        let Some(read) = self.value_of(shape, s, name, author)? else {
+            let tests = parts
+                .iter()
+                .map(|p| self.id_leaf(s, p.1, p.2, p.3))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(format!("({})", tests.join(" && ")));
+        };
+        let mut tests = vec![format!("STR({}) != \"\"", read.v)];
+        for &(_, op, value, case_sensitive, _) in &parts {
+            tests.push(self.test(&read.v, op, case_sensitive, value, read.time, read.as_text)?);
+        }
+        Ok(format!(
+            "EXISTS {{ {} FILTER({}) }}",
+            read.pattern,
+            tests.join(" && ")
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn leaf(
+        &mut self,
+        shape: &ReadShape,
+        s: &str,
+        name: &str,
+        op: Op,
+        value: &Value,
+        case_sensitive: bool,
+        author: Option<&AuthorTest>,
+    ) -> Result<String, Error> {
+        let ValueOf {
+            field,
+            v,
+            pattern,
+            time,
+            as_text,
+        } = match self.value_of(shape, s, name, author)? {
+            Some(read) => read,
+            None => return self.id_leaf(s, op, value, case_sensitive),
         };
         let present = format!("EXISTS {{ {pattern} FILTER(STR({v}) != \"\") }}");
         let absent = format!("(!{present})");
@@ -286,6 +370,7 @@ impl Compiler<'_> {
                 Ok(any(parts))
             }
             Filter::Not { not } => Ok(format!("(!{})", self.filter(shape, s, not)?)),
+            Filter::OneLink { one_link } => self.one_link(shape, s, one_link),
             Filter::Rel {
                 rel,
                 op,
@@ -367,7 +452,20 @@ pub(super) fn filter_fields(filter: &Filter) -> Vec<String> {
         Filter::And { and } => and.iter().flat_map(filter_fields).collect(),
         Filter::Or { or } => or.iter().flat_map(filter_fields).collect(),
         Filter::Not { not } => filter_fields(not),
+        Filter::OneLink { one_link } => one_link.iter().flat_map(filter_fields).collect(),
         Filter::Rel { rel, .. } => vec![rel.clone()],
         Filter::Leaf { field, .. } => vec![field.clone()],
     }
+}
+
+/// A value of a field, the pattern that binds it, and how to compare it.
+struct ValueOf<'s> {
+    field: Option<&'s ReadField>,
+    /// The variable that holds the value.
+    v: String,
+    pattern: String,
+    /// Whether the value is an instant (`createdAt`, `updatedAt`).
+    time: bool,
+    /// Whether the value is compared as the text of its expression.
+    as_text: bool,
 }

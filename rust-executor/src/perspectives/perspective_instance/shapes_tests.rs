@@ -1900,3 +1900,56 @@ async fn register_shapes_unchanged_benchmark() {
     }
     println!("12 concurrent identical registrations: {:?}", t.elapsed());
 }
+
+/// [`NOTE`] with `title` required: the class gains `ns://title` as a required predicate.
+fn note_requiring_title() -> SHACLShape {
+    let mut shape = note();
+    let title = shape
+        .properties
+        .iter_mut()
+        .find(|p| p.name.as_deref() == Some("title"))
+        .unwrap();
+    title.min_count = Some(1);
+    shape
+}
+
+/// A registration that adds a required predicate changes who is a member at once, with no
+/// rebuild: the next classification reads the links under the new shape.
+#[tokio::test]
+async fn registering_a_stricter_shape_changes_membership_at_once() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    // `ns://kind` alone makes the subject a member under the flag-only rule.
+    let signer = TestSigner::generate();
+    let signed = signer.sign(
+        Link {
+            source: "ns://s1".to_string(),
+            predicate: Some("ns://kind".to_string()),
+            target: "ns://note".to_string(),
+        }
+        .normalize(),
+    );
+    perspective
+        .sparql_store
+        .add_link(&LinkExpression {
+            author: signed.author,
+            timestamp: signed.timestamp,
+            data: signed.data,
+            proof: signed.proof,
+            status: Some(LinkStatus::Shared),
+        })
+        .unwrap();
+    let classes =
+        |p: &PerspectiveInstance| p.subject_class_iris_with_pending("ns://s1", &[]).unwrap();
+    assert_eq!(classes(&perspective), vec!["ns://Note"]);
+
+    let changed = perspective
+        .register_shapes(vec![note_requiring_title()], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(changed.written, vec!["ns://Note".to_string()]);
+    assert_eq!(classes(&perspective), Vec::<String>::new());
+}

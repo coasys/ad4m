@@ -105,7 +105,9 @@ impl Socket {
 }
 
 /// A perspective seeded with `n` links, registered in the global registry so
-/// the WS handlers find it by uuid.
+/// the WS handlers find it by uuid. The links are `Shared`: a `Local` link lives in
+/// the private store of the agent that stores it, outside the dataset of these
+/// queries, which would leave `SLOW` nothing to scan.
 async fn seeded_perspective(n: usize) -> (crate::api::tests::support::Registered, String) {
     let registered = registered_perspective(&[]).await;
     let uuid = registered.0.clone();
@@ -119,7 +121,7 @@ async fn seeded_perspective(n: usize) -> (crate::api::tests::support::Registered
         })
         .collect();
     perspective
-        .add_links(links, LinkStatus::Local, None, &ctx)
+        .add_links(links, LinkStatus::Shared, None, &ctx)
         .await
         .expect("seed links");
     (registered, uuid)

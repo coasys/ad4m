@@ -6,24 +6,20 @@
 //! - `?r rdf:reifies <<( s p o )>>` reads the link `s p o`. The facts about a link
 //!   (`ad4m://ontology/*` on its reifier) change only with the link, so the pattern of the link
 //!   covers them.
-//! - The type index (`GRAPH <ad4m://derived/all>`) reads the flags and required predicates of
-//!   the classes asked for ([`TypeRules`]).
-//! - The current values (`GRAPH <ad4m://derived/current>`) read the links of the property, and
-//!   the membership links of the classes that declare it single-valued.
 //! - `GRAPH <ad4m://graph/local>` reads the viewer's `Local` links alone.
+//! - `GRAPH <ad4m://graph/view>` (a class's membership test under `linkStatus: local`) reads
+//!   the shared links and the viewer's `Local` ones: the links of the default graph.
 //!
 //! A read that none of these covers is open: every write matches it.
 
-use super::type_index::{self, ClassRule, TypeRules};
 use super::{
-    current, facts::fact_term, is_link_metadata, make_direct_triple, reifier_with_key,
-    target_to_storage_term, HeldStore, SparqlStore, LOCAL_LINKS_GRAPH, ONT_AUTHOR, ONT_PREFIX,
-    RDF_REIFIES,
+    facts::fact_term, is_link_metadata, make_direct_triple, reifier_with_key, HeldStore,
+    SparqlStore, LOCAL_LINKS_GRAPH, ONT_AUTHOR, ONT_PREFIX, RDF_REIFIES, VIEW_LINKS_GRAPH,
 };
 use crate::types::{prefixes, LinkExpression, LinkStatus};
 use anyhow::Error;
 use oxigraph::model::{
-    GraphName, GraphNameRef, NamedNode, NamedNodeRef, NamedOrBlankNodeRef, Quad, Term, Triple,
+    GraphName, GraphNameRef, NamedNode, NamedOrBlankNodeRef, Quad, Term, Triple,
 };
 use sparql_reads::{
     extract_with, Facts, Guard, Position, QuotedTemplate, ReadPattern, ReadSet, ReadTemplate, Slot,
@@ -106,8 +102,8 @@ impl Written {
     }
 }
 
-/// What `queries` read under `rules`. A text that does not parse reads everything.
-pub(crate) fn read_set<S: AsRef<str>>(queries: &[S], rules: &TypeRules) -> ReadSet {
+/// What `queries` read. A text that does not parse reads everything.
+pub(crate) fn read_set<S: AsRef<str>>(queries: &[S]) -> ReadSet {
     let mut reads = ReadSet::default();
     for query in queries {
         let Ok(query) = prefixes::sparql_parser().parse_query(query.as_ref()) else {
@@ -115,7 +111,7 @@ pub(crate) fn read_set<S: AsRef<str>>(queries: &[S], rules: &TypeRules) -> ReadS
             continue;
         };
         for template in &extract_with(&query, &may_guard).templates {
-            rewrite(template, rules, &mut reads);
+            rewrite(template, &mut reads);
         }
     }
     reads
@@ -126,7 +122,7 @@ fn may_guard(predicate: &NamedNode, graph: &GraphName) -> bool {
     let known = match graph {
         GraphName::DefaultGraph => true,
         GraphName::NamedNode(g) => {
-            g.as_str() == LOCAL_LINKS_GRAPH || g.as_str() == type_index::ALL_GRAPH
+            g.as_str() == LOCAL_LINKS_GRAPH || g.as_str() == VIEW_LINKS_GRAPH
         }
         GraphName::BlankNode(_) => false,
     };
@@ -138,17 +134,15 @@ fn local_graph() -> GraphName {
 }
 
 /// Add the link patterns of one template to `reads`.
-fn rewrite(template: &ReadTemplate, rules: &TypeRules, reads: &mut ReadSet) {
+fn rewrite(template: &ReadTemplate, reads: &mut ReadSet) {
     match &template.g {
         Slot::Is(GraphName::DefaultGraph) => links(template, GraphName::DefaultGraph, reads),
         Slot::Is(GraphName::NamedNode(g)) if g.as_str() == LOCAL_LINKS_GRAPH => {
             links(template, local_graph(), reads)
         }
-        Slot::Is(GraphName::NamedNode(g)) if g.as_str() == type_index::ALL_GRAPH => {
-            types(template, rules, reads)
-        }
-        Slot::Is(GraphName::NamedNode(g)) if g.as_str() == current::ALL_GRAPH => {
-            current_values(template, rules, reads)
+        // Every write is in the default graph, a `Local` one too ([`Written`]).
+        Slot::Is(GraphName::NamedNode(g)) if g.as_str() == VIEW_LINKS_GRAPH => {
+            links(template, GraphName::DefaultGraph, reads)
         }
         _ => reads.insert(ReadPattern::open()),
     }
@@ -231,93 +225,6 @@ fn quoted_link(quoted: &QuotedTemplate, graph: GraphName) -> ReadPattern {
     .resolve(&[])
 }
 
-/// A read of `?s rdf:type ?class` in the type index.
-fn types(template: &ReadTemplate, rules: &TypeRules, reads: &mut ReadSet) {
-    let class = match &template.p {
-        Slot::Is(Term::NamedNode(p)) if p.as_str() == type_index::RDF_TYPE => match &template.o {
-            Slot::Is(Term::NamedNode(class)) => Some(class.as_str()),
-            _ => None,
-        },
-        // `rdfs:subClassOf` comes from the shapes, and new shapes wake every query that reads.
-        Slot::Is(_) => return,
-        Slot::Var(_) | Slot::Any => None,
-    };
-    let asked: Vec<&ClassRule> = match class {
-        None => rules.classes.iter().collect(),
-        Some(class) => {
-            let concrete: Vec<&str> = rules
-                .abstracts
-                .iter()
-                .filter(|(a, _)| a == class)
-                .flat_map(|(_, concrete)| concrete.iter().map(String::as_str))
-                .collect();
-            rules
-                .classes
-                .iter()
-                .filter(|r| r.class == class || concrete.contains(&r.class.as_str()))
-                .collect()
-        }
-    };
-    for rule in asked {
-        membership(template, rule, reads);
-    }
-}
-
-/// The links that decide whether the subject of `template` is an instance of `rule`.
-fn membership(template: &ReadTemplate, rule: &ClassRule, reads: &mut ReadSet) {
-    for (predicate, target) in &rule.flags {
-        reads.insert(of_subject(
-            template,
-            predicate,
-            Some(target_to_storage_term(target)),
-        ));
-    }
-    for predicate in &rule.required {
-        reads.insert(of_subject(template, predicate, None));
-    }
-}
-
-/// `subject-of-template predicate object` in the default graph, with the subject guards of the
-/// template.
-fn of_subject(template: &ReadTemplate, predicate: &str, object: Option<Term>) -> ReadPattern {
-    let resolved = template.resolve(&[]);
-    ReadPattern {
-        s: resolved.s,
-        p: Some(NamedNode::new_unchecked(predicate)),
-        o: object,
-        g: Some(GraphName::DefaultGraph),
-        guards: resolved
-            .guards
-            .into_iter()
-            .filter(|(position, _)| *position == Position::Subject)
-            .collect(),
-    }
-}
-
-/// A read of the current value of a single-valued property. A newer link with another value
-/// changes the answer, so the object of the template narrows nothing.
-fn current_values(template: &ReadTemplate, rules: &TypeRules, reads: &mut ReadSet) {
-    let predicate = match &template.p {
-        Slot::Is(Term::NamedNode(p)) => Some(p.as_str()),
-        _ => None,
-    };
-    for rule in &rules.classes {
-        let singles: Vec<&str> = rule
-            .single
-            .iter()
-            .map(|s| s.predicate.as_str())
-            .filter(|s| predicate.is_none_or(|p| p == *s))
-            .collect();
-        if singles.is_empty() {
-            continue;
-        }
-        for single in singles {
-            reads.insert(of_subject(template, single, None));
-        }
-        membership(template, rule, reads);
-    }
-}
-
 /// The links the guards of a read set ask about, as this handle reads them.
 impl Facts for SparqlStore {
     fn neighbours(
@@ -333,12 +240,9 @@ impl Facts for SparqlStore {
                 self.view_private().map(|p| p.store).into_iter().collect(),
                 self.read_graphs(),
             ),
-            GraphName::NamedNode(g) if g.as_str() == type_index::ALL_GRAPH => (
-                self.read_stores(),
-                vec![GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
-                    type_index::ALL_GRAPH,
-                ))],
-            ),
+            GraphName::NamedNode(g) if g.as_str() == VIEW_LINKS_GRAPH => {
+                (self.membership_view().read_stores(), self.read_graphs())
+            }
             _ => return None,
         };
         let subject: Option<NamedOrBlankNodeRef<'_>> = match term {
