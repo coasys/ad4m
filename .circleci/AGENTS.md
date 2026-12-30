@@ -11,6 +11,12 @@ PR that passes `heavy_gate`, except one whose changed files are all on
 push. The `full-ci` label or `[full-ci]` makes `heavy_gate` answer `force:` and
 write `CI_FULL_CI` to `$BASH_ENV`, so the path gate runs the job too.
 
+A push to `staging` or `main` runs the light jobs only: `heavy_gate` halts the heavy
+suites there (rust-tests, rust-client-tests, the integration suites, browser-live). Those
+branches carry their universe's seal in `seeds/default-universe.txt`, the suites test the
+development universe, and the same code passed them on dev. The nightly
+(`HEAVY_GATE_FORCE`) still runs them on any branch.
+
 The jobs that end with the `dev_red_report` command (parameter `workflow`).
 On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when
 it is open, with the first-parent commits since the job's last green run (from

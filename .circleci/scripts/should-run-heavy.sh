@@ -16,11 +16,14 @@
 # workflow heavy-suites.yml shows 11 as a pending status, not a green one.
 #
 # Runs:  HEAVY_GATE_FORCE=true (the nightly pipeline), a tag, a push to dev,
-#        staging or main, a head commit whose message holds [full-ci], an open
-#        PR with the `full-ci` label, an open non-draft PR whose base is dev.
-# Skips: a branch with no open PR, a draft PR, a PR whose base is another
-#        branch (a PR in a stack).
-# `light` runs the same, except that a ready PR whose base is not dev also runs.
+#        a head commit whose message holds [full-ci], an open PR with the
+#        `full-ci` label, an open non-draft PR whose base is dev.
+# Skips: a push to staging or main (their universe's seal is not the development
+#        universe the suites test, and dev ran them on the same code), a branch
+#        with no open PR, a draft PR, a PR whose base is another branch (a PR in
+#        a stack).
+# `light` runs the same, except that a ready PR whose base is not dev, and a push
+# to staging or main, also run.
 # It skips on a branch with no open PR, and when every open PR of the branch is
 # a draft (and none has the full-ci label). A push comes before its PR, so the
 # first pipeline of a new branch halts; when the PR is opened ready (or marked
@@ -106,7 +109,13 @@ branch="${CIRCLE_BRANCH:-}"
 [ -n "${CIRCLE_TAG:-}" ] && run "tag ${CIRCLE_TAG}"
 [ -z "$branch" ] && run "no CIRCLE_BRANCH"
 case "$branch" in
-  dev|staging|main) run "push to $branch" ;;
+  dev) run "push to dev" ;;
+  # staging and main carry their universe's seal (seeds/default-universe.txt), and the heavy
+  # suites test the development universe. The same code passed them on dev.
+  staging|main)
+    [ "$mode" = light ] && run "push to $branch"
+    echo "skip: push to $branch: the heavy suites test the development universe, and dev ran them on this code"
+    exit 10 ;;
 esac
 
 msg="${HEAVY_GATE_COMMIT_MSG-$(git log -1 --format=%B 2>/dev/null)}"

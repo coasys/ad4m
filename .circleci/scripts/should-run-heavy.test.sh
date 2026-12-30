@@ -52,8 +52,10 @@ light() { ARGS=light check "$@"; } # the question every other job asks: does CI 
 
 check "push to dev runs, no API call" 0 '^run: push to dev' CIRCLE_BRANCH=dev FAKE_FAIL=1
 [ -s "$TMP/curl.log" ] && { echo "  FAIL: push to dev called the API"; FAILED=1; }
-check "push to staging runs" 0 '^run: push to staging' CIRCLE_BRANCH=staging
-check "push to main runs" 0 '^run: push to main' CIRCLE_BRANCH=main
+check "push to staging skips, no API call" 10 '^skip: push to staging' CIRCLE_BRANCH=staging FAKE_FAIL=1
+[ -s "$TMP/curl.log" ] && { echo "  FAIL: push to staging called the API"; FAILED=1; }
+check "push to main skips" 10 '^skip: push to main' CIRCLE_BRANCH=main FAKE_FAIL=1
+check "nightly (forced) runs on staging" 0 '^force: HEAVY_GATE_FORCE' CIRCLE_BRANCH=staging HEAVY_GATE_FORCE=true
 check "tag runs" 0 '^run: tag v1' CIRCLE_TAG=v1 CIRCLE_BRANCH=
 check "nightly (forced) runs on any branch" 0 '^force: HEAVY_GATE_FORCE' \
   CIRCLE_BRANCH=feat/x HEAVY_GATE_FORCE=true FAKE_BODY='[]'
@@ -161,6 +163,8 @@ light "light: [full-ci] in the commit message on a draft runs, no API call" 0 '^
 light "light: two PRs from one branch, one ready: runs" 0 '^run: PR #36 is ready' \
   CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 35 true dev),$(pr 36 false feat/base)]"
 light "light: dev, nightly and tags run, no API call" 0 '^run: push to dev' CIRCLE_BRANCH=dev FAKE_FAIL=1
+light "light: push to staging runs, no API call" 0 '^run: push to staging' CIRCLE_BRANCH=staging FAKE_FAIL=1
+light "light: push to main runs" 0 '^run: push to main' CIRCLE_BRANCH=main FAKE_FAIL=1
 light "light: nightly (forced) runs" 0 '^force: HEAVY_GATE_FORCE' CIRCLE_BRANCH=feat/x HEAVY_GATE_FORCE=true FAKE_FAIL=1
 light "light: API failure runs (exit 11: unsure)" 11 '^run: GitHub API request failed' CIRCLE_BRANCH=feat/x FAKE_FAIL=1
 light "light: API garbage runs" 11 '^run: could not read' CIRCLE_BRANCH=feat/x FAKE_BODY='<html>'
