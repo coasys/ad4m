@@ -95,11 +95,13 @@ pub enum DocTopic {
     /// instances that already exist.
     Models,
     /// Writing a view, which says how the Coasys Browser draws things of one
-    /// class: its text form, its rules, and how it is put into a space. Pages
-    /// below it: `views/examples`, `views/words`, `views/class`.
+    /// class: its text form and its rules, and that an agent writes a draft.
+    /// Pages below it: `views/put` (how it is put into a space, with the class
+    /// of `views/class`), `views/cards`, `views/rows`, `views/words`.
     Views,
-    /// What a view can be made of, one sentence for each part. Each part has a
-    /// page below it, by its name in a view: `components/we:button`.
+    /// What a view can be made of: the names of all parts, in groups. Each group
+    /// has a page below it (`components/controls`) with a sentence for each
+    /// part, and each part one by its name in a view: `components/we:button`.
     Components,
 }
 
@@ -147,7 +149,7 @@ pub struct GetDocumentationParams {
 impl Ad4mMcpHandler {
     /// Return the executor's documentation for a topic, as markdown.
     #[tool(
-        description = "Read the AD4M executor's documentation as markdown. topic='overview' explains what AD4M is, the static tool surface (describe_perspective + instance_*), the workflow and the rules for writing data other agents and humans can use — call it first if you are new to AD4M. topic='usage' is the working guide: reading and writing instances, the containment tree, and the traps that cost the most time. topic='flux' is app-specific and optional: the data model of the Flux app (channels, messages, posts, tasks), worth reading only when the space you joined was created by Flux — for a space any other app created, describe_perspective is the authority on its classes. topic='models' teaches you to author your own subject classes with add_model: when to add one, how to write a shape that is writable and findable, and what changing a class does to existing instances. topic='views' teaches you to write a view: how the Coasys Browser draws things of one class, and how to put it into a space. topic='components' lists what a view can be made of; look one up with topic='components/we:button'. topic='architecture' covers perspectives, links, neighbourhoods and the SHACL class format reference in depth."
+        description = "Read the AD4M executor's documentation as markdown. topic='overview' explains what AD4M is, the static tool surface (describe_perspective + instance_*), the workflow and the rules for writing data other agents and humans can use — call it first if you are new to AD4M. topic='usage' is the working guide: reading and writing instances, the containment tree, and the traps that cost the most time. topic='flux' is app-specific and optional: the data model of the Flux app (channels, messages, posts, tasks), worth reading only when the space you joined was created by Flux — for a space any other app created, describe_perspective is the authority on its classes. topic='models' teaches you to author your own subject classes with add_model: when to add one, how to write a shape that is writable and findable, and what changing a class does to existing instances. topic='views' teaches you to write a view: how the Coasys Browser draws things of one class (topic='views/put' puts it into a space). topic='components' lists what a view can be made of; look one up with topic='components/we:button'. topic='architecture' covers perspectives, links, neighbourhoods and the SHACL class format reference in depth."
     )]
     pub async fn get_documentation(&self, params: Parameters<GetDocumentationParams>) -> String {
         let topic = params.0.topic.trim();
@@ -583,29 +585,42 @@ mod tests {
         for (topic, page) in browser_topics() {
             assert_eq!(ask(&topic).await, page);
             assert!(page.starts_with("# "), "{topic} has no title");
-            // A result a small model is fed is cut at 16 KB by default
-            // (`DEFAULT_TOOL_RESULT_MAX_BYTES`): a page stays far below it.
-            assert!(page.len() < 8_000, "{topic} has {} bytes", page.len());
+            // What is cut off a tool result can not be asked for, so every page is
+            // whole for a model with the smallest cap.
+            assert!(
+                page.len() < crate::ai_service::TOOL_RESULT_CLAMP_MIN,
+                "{topic} has {} bytes",
+                page.len()
+            );
         }
     }
 
-    /// The index of the parts names a page for every part it offers.
+    /// Every part of the groups has a page, and every group stands in the index.
     #[test]
-    fn every_part_in_the_index_has_a_page() {
-        let parts: Vec<&str> = DocTopic::Components
-            .text()
-            .lines()
-            .filter_map(|line| line.strip_prefix("- "))
-            .filter_map(|line| line.split([' ', ',']).next())
-            .map(|name| name.trim_end_matches(':'))
-            .collect();
-        assert!(parts.len() > 50, "found only {} parts", parts.len());
-        for part in parts {
-            assert!(
-                browser_page(&format!("components/{part}")).is_some(),
-                "{part} has no page"
-            );
+    fn every_part_of_the_groups_has_a_page() {
+        let index = DocTopic::Components.text();
+        let mut parts = 0usize;
+        for (topic, page) in browser_topics() {
+            let of_a_part =
+                |line: &&str| line.starts_with("- we:") || line.starts_with("- coasys:");
+            let named: Vec<&str> = page
+                .lines()
+                .filter(of_a_part)
+                .filter_map(|line| line.trim_start_matches("- ").split(' ').next())
+                .map(|name| name.trim_end_matches(':'))
+                .collect();
+            if !named.is_empty() && topic != "components" {
+                assert!(index.contains(&topic), "the index does not name {topic}");
+            }
+            for part in named {
+                parts += 1;
+                assert!(
+                    browser_page(&format!("components/{part}")).is_some(),
+                    "{part} has no page"
+                );
+            }
         }
+        assert!(parts > 50, "found only {parts} parts");
     }
 
     #[tokio::test]
@@ -619,7 +634,7 @@ mod tests {
         );
     }
 
-    /// What `views` tells an agent to do, done: the class out of `views/class`, registered with
+    /// What `views` and `views/put` tell an agent to do, done: the class out of `views/class`, registered with
     /// `add_model`, takes the record of the example with the tools and the fields the page names,
     /// and the text comes back as it was written.
     #[tokio::test]
@@ -633,21 +648,28 @@ mod tests {
             rest.split_once("\n```").expect("the end of it").0
         }
         let views = DocTopic::Views.text();
+        for needed in ["topic=\"views/put\"", "\"draft\": true"] {
+            assert!(views.contains(needed), "views must say {needed}");
+        }
+        let put = browser_page("views/put").expect("how a view is put in");
         for tool in [
-            "describe_perspective",
+            "describe_perspective(",
             "add_model(",
             "instance_create(",
             "instance_query(",
         ] {
-            assert!(views.contains(tool), "views must name {tool}");
+            assert!(
+                put.contains(&format!("{tool}perspective_id=")),
+                "views/put must say {tool} with the space"
+            );
         }
         let class = quoted(browser_page("views/class").expect("the class of a view"));
         let shape: serde_json::Value = serde_json::from_str(class).expect("the class is JSON");
-        assert!(views.contains(shape["target_class"].as_str().expect("a target class")));
+        assert!(put.contains(shape["target_class"].as_str().expect("a target class")));
         let body = quoted(views);
         assert!(body.starts_with("VIEW\n"), "{body}");
         // The properties as the page writes them, with the text in its place.
-        let (_, written) = views.split_once("properties=").expect("the properties");
+        let (_, written) = put.split_once("properties=").expect("the properties");
         let written = &written[..=written.find('}').expect("their end")];
         let mut properties: serde_json::Value =
             serde_json::from_str(written).expect("the properties are JSON");

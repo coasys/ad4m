@@ -379,7 +379,9 @@ describe("MCP static instance tools (dynamicClassTools off)", function() {
         it("serves a topic and the pages below it, and names a near one for a name nothing serves", async function() {
             const read = (topic: string) => callMcpTool(mcpBaseUrl, "get_documentation", { topic }, mcpSessionId);
             expect(await read("views")).to.match(/^# Writing a view/);
-            expect(await read("components")).to.contain("- we:button: ");
+            expect(await read("views/put")).to.contain("instance_create(perspective_id=");
+            expect(await read("components")).to.contain("components/controls");
+            expect(await read("components/controls")).to.contain("- we:button: ");
             expect(await read("components/we:button")).to.match(/^# we:button\n/);
             expect(JSON.stringify(await read("components/calendar"))).to.contain("Did you mean components/we:Calendar?");
         });

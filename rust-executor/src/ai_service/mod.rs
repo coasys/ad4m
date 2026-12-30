@@ -92,7 +92,7 @@ const DEFAULT_CONTEXT_BUDGET_BYTES: usize = 64 * 1024;
 /// The bounds [`AIService::tool_result_max_bytes`] clamps one result to: a
 /// small window cannot starve a result to uselessness and a large one
 /// cannot unbound it.
-const TOOL_RESULT_CLAMP_MIN: usize = 4 * 1024;
+pub(crate) const TOOL_RESULT_CLAMP_MIN: usize = 4 * 1024;
 const TOOL_RESULT_CLAMP_MAX: usize = 64 * 1024;
 
 /// The room a result cap leaves in the request the result joins: the

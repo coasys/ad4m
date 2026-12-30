@@ -150,5 +150,6 @@ is a second, raw-link parser slated for deletion.
   its list, so add the new one there too.
 - A page below `views` or `components` is no `DocTopic`: it is a page of `docs/browser.md` under the
   topic in its marker line. To change one, change the browser (`web/src/agent/docs.ts` and the
-  descriptions of its parts), then move `browser.ref` and run `scripts/browser-docs.sh`. Keep a page
-  small: a model with a small window is fed only the first 4 to 16 KB of a tool result.
+  descriptions of its parts), then move `browser.ref` and run `scripts/browser-docs.sh`. A page
+  has less than 4,096 bytes (`TOOL_RESULT_CLAMP_MIN`): a model with a small window is fed no more
+  of a tool result, and can not ask for the rest.

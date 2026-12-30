@@ -19,7 +19,7 @@ that keep what you write usable. Then:
 - `get_documentation(topic="models")` — authoring your own subject classes:
   when to add one, how to write a shape that is writable and findable, and
   what changing a class does to instances that already exist.
-- `get_documentation(topic="views")` — writing a view: how the Coasys Browser draws things of one class.
+- `get_documentation(topic="views")` — writing a view: how the Coasys Browser draws things of one class (`topic="views/put"` puts it into a space).
 - `get_documentation(topic="components")` — what a view can be made of, with a page for each part.
 - `get_documentation(topic="architecture")` — the data model underneath:
   perspectives, links, neighbourhoods, and the SHACL class format.
