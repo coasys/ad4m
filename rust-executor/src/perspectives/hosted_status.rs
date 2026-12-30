@@ -131,7 +131,8 @@ fn bundle(
 /// A node's status that is a bundle becomes one entry per bundled status whose
 /// signature verifies against its own author; the node's own entry is dropped
 /// (its DID is whichever agent the link language happens to name for the
-/// node). Any other status passes through, as before. The first entry for a
+/// node). Any other status passes through under its author's DID when its
+/// signature holds, else under the node's. The first entry for a
 /// DID wins.
 pub fn unpack(agents: Vec<OnlineAgent>) -> Vec<OnlineAgent> {
     let mut out: Vec<OnlineAgent> = Vec::new();
@@ -149,6 +150,12 @@ pub fn unpack(agents: Vec<OnlineAgent>) -> Vec<OnlineAgent> {
             .filter(|l| l.data.predicate.as_deref() == Some(HOSTED_STATUS_PREDICATE))
             .collect();
         if bundled.is_empty() {
+            // The link language names a node by one of the DIDs on its agent key, which on a
+            // multi-user node need not be the author of the status it publishes. A status that
+            // verifies under its author is that author's.
+            if is_shown(&agent.status) {
+                agent.did = agent.status.author.clone();
+            }
             agent.status.verify_signatures();
             push(agent, &mut out);
             continue;
@@ -374,6 +381,36 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].did, main);
         assert_eq!(seen[0].status.proof.valid, Some(true));
+    }
+
+    /// The link language names a multi-user node by one DID on its agent key (the first
+    /// `DidLink`), which may be a tenant's. The main agent's status published alone still reads
+    /// as the main agent's, not as that tenant's.
+    #[test]
+    fn a_status_published_alone_keeps_its_author_when_the_node_is_named_by_another_did() {
+        ensure_setup();
+        let nh = "neighbourhood://hosted-node-named-by-tenant";
+        let main_ctx = AgentContext::main_agent();
+        let main = did_for_context(&main_ctx).unwrap();
+        let (_alice_ctx, alice) = user("alice@hosted-named-by-tenant");
+
+        let own = status(&main_ctx, &main, "ad4m://app/mood", "literal:string:ok");
+        record(nh, &own);
+        let published = to_publish(nh, &own, &main, |_| true, &main_ctx).unwrap();
+
+        let seen = unpack(as_remote(&alice, published));
+        assert_eq!(
+            seen.iter().map(|a| a.did.clone()).collect::<Vec<_>>(),
+            vec![main.clone()]
+        );
+        assert_eq!(seen[0].status.proof.valid, Some(true));
+
+        // A status that does not verify under its author stays under the node's DID.
+        let (_bob_ctx, bob) = user("bob@hosted-named-by-tenant");
+        let mut forged = status(&main_ctx, &main, "ad4m://app/mood", "literal:string:ok");
+        forged.author = bob;
+        let seen = unpack(as_remote(&alice, forged));
+        assert_eq!(seen[0].did, alice);
     }
 
     /// The link language reports an agent that never set a status with
