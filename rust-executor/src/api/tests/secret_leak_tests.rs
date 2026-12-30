@@ -235,6 +235,7 @@ fn params(method: &str, fx: &Fixture) -> Value {
             json!({ "neighbourhoodUrl": "neighbourhood://leak" })
         }
         "sfu.servesAllMembers" => json!({ "uuid": uuid }),
+        "sfu.servesAgents" => json!({ "uuid": uuid, "dids": [] }),
         "identity.log" => {
             json!({ "did": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" })
         }
