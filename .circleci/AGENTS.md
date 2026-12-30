@@ -140,8 +140,9 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   in `Live` the way the browser's `check-write.mjs` does, and it passes when the executor has the
   record, the page shows it again after a reload, and the second executor (which joined `Live`
   by its neighbourhood URL) has it too (the write reached it over the link server). Ports: five
-  from `AD4M_PORT` (default 14180), and the gateway's 8787. The runner needs Chrome at `/usr/bin/chromium` (the browser's `scripts/lib.mjs` names that
-  path; `CHROME` overrides it) and Rust with `wasm32-unknown-unknown`.
+  from `AD4M_PORT` (default 14180), and the gateway's 8787. The smoke test launches `CHROME`, else a system Chrome, else the
+  Chromium of the browser's own Playwright, which `browser-live.sh` installs (the job installs its
+  system libraries first). The runner needs Rust with `wasm32-unknown-unknown`.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.

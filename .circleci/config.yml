@@ -1448,6 +1448,10 @@ jobs:
   browser-live:
     machine: true
     resource_class: coasys/marvin-light
+    environment:
+      # Playwright's Chromium: the debian13 builds and browsers path of integration-tests-sfu-browsers.
+      PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: debian13-x64
+      PLAYWRIGHT_BROWSERS_PATH: /home/marvin/.cache/ms-playwright-debian13
     steps:
       - fix_workdir
       - checkout
@@ -1461,6 +1465,10 @@ jobs:
           # commit. scripts/build-browser.sh clones the commit of browser.ref into the empty folder.
           name: Clear the browser checkout
           command: rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/coasys-browser"
+      - run:
+          # Usually a no-op: integration-tests-sfu-browsers installs the same libraries nightly.
+          name: Install Chromium's system libraries
+          command: ./tests/js/scripts/install-browser-deps.sh
       - run:
           name: Browser live checks
           command: AD4M_LOCAL_IDENTITY_SERVICES="$PWD/.ci/identity-services" scripts/browser-live.sh

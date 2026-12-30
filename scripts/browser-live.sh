@@ -23,8 +23,9 @@
 #   AD4M_LOCAL_IDENTITY_SERVICES  the coasys/identity-services checkout whose wrangler runs the
 #                   gateway (default ../identity-services); the gateway takes the fixed port of
 #                   universes.json (8787), which must be free
-#   CHROME          the Chrome the smoke test uses (default /usr/bin/chromium; the browser's
-#                   scripts/lib.mjs names that path itself)
+#   CHROME          the Chrome the smoke test uses. Without it, the browser's scripts/lib.mjs
+#                   takes /usr/bin/chromium or /opt/google/chrome/google-chrome, and with neither
+#                   the Chromium of the browser's own Playwright, which this script installs
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,7 +40,6 @@ fail() {
 }
 [ -f "$executor" ] || fail "no executor at $executor: build it, or set AD4M_EXECUTOR"
 [ "$(tr -d '[:space:]' <"$root/seeds/default-universe.txt")" = development ] || fail "browser-live runs on the development universe"
-[ -f /usr/bin/chromium ] || [ -n "${CHROME:-}" ] || fail "no Chrome: install chromium at /usr/bin/chromium (the browser's scripts/lib.mjs names that path), or set CHROME"
 
 echo "── browser-live: build the web app"
 "$root/scripts/build-browser.sh" web
@@ -51,6 +51,13 @@ case "$browser" in
 esac
 browser="$(cd "$browser" && pwd)"
 export BROWSER_DIR="$browser"
+
+# The browser's scripts/lib.mjs launches CHROME or a system Chrome, else Playwright's own Chromium.
+if [ -z "${CHROME:-}" ] && [ ! -f /usr/bin/chromium ] && [ ! -f /opt/google/chrome/google-chrome ]; then
+  echo "── browser-live: install the Chromium of the browser's Playwright"
+  # Playwright's host check knows no package names of a newer Ubuntu; the launch checks the libraries.
+  (cd "$browser/web" && PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 pnpm exec playwright install chromium)
+fi
 
 world="$(mktemp -d)"
 cleanup() {
