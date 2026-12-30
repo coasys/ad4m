@@ -74,5 +74,5 @@
     "url": "git+https://github.com/coasys/ad4m.git",
     "directory": "connect"
   },
-  "version": "0.13.1-staging.31"
+  "version": "0.13.1-staging.34"
 }
