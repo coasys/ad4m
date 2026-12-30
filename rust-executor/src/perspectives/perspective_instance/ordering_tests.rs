@@ -710,10 +710,10 @@ async fn a_shared_add_keeps_the_earlier_timestamp_of_a_duplicate_member() {
 }
 
 /// A link that does not count can name the same member as a counting Shared
-/// link. It is stored in the unadmitted graph, so the append's ordinary
-/// read leaves it out. A widened read lists the earlier timestamp first.
-/// That link must not move the member: B stays at its counting Shared
-/// timestamp, 2022.
+/// link. It is stored in the unadmitted graph. The append runs on the
+/// widened handle, the one a mutate with `includeUnverified` uses, so the
+/// link is in the list the append reads and `counts()` is what leaves its
+/// timestamp out. B stays at its counting Shared timestamp, 2022.
 ///
 /// A@2019 is the only member with an ordering entry, at the head. C@2021 and
 /// B@2022 are counting and Shared. B@2018 is Shared and its signature does
@@ -775,9 +775,10 @@ async fn a_shared_add_ignores_an_earlier_local_link_of_the_same_member() {
 /// after appending N.
 ///
 /// The widened read sorts by timestamp, so the earlier link is before
-/// B@2022. The append reads admitted links only, so a link whose signature
-/// does not hold is not in that list. `earlier_counts` is false when that
-/// link's signature does not hold.
+/// B@2022. When that link's signature does not hold, the append runs on
+/// the widened handle: a default `get_links` would leave the link out, and
+/// the timestamp gate would never see it. `earlier_counts` is false when
+/// that signature does not hold.
 async fn shared_chain_with_an_earlier_link_for_b(
     parent: &str,
     earlier_status: LinkStatus,
@@ -850,8 +851,9 @@ async fn shared_chain_with_an_earlier_link_for_b(
         .await
         .expect("plant A's ordering entry at the head");
 
-    // The append reads admitted links (`get_links`). A link that does not
-    // count is in the unadmitted graph, so this check uses the widened handle.
+    // A link that does not count is in the unadmitted graph. This check
+    // uses the widened handle, and so does the append below when the
+    // earlier link does not count.
     let seen = perspective
         .with_unadmitted()
         .get_links(&LinkQuery {
@@ -906,7 +908,12 @@ async fn shared_chain_with_an_earlier_link_for_b(
     let entries = ordering_entries(&perspective, parent).await;
     assert_eq!(entries.len(), 1, "only A is positioned: {entries:?}");
 
-    add_ordered_member(&mut perspective, parent, "we://n").await;
+    if earlier_counts {
+        add_ordered_member(&mut perspective, parent, "we://n").await;
+    } else {
+        let mut wide = perspective.with_unadmitted();
+        add_ordered_member(&mut wide, parent, "we://n").await;
+    }
 
     let links = ordering_links_with_status(&perspective, parent).await;
     let chain = shared_chain(&links);
