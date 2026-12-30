@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import Database from "better-sqlite3";
-import { LinkServerDB } from "../src/db.js";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as ed from "@noble/ed25519";
 import { base58 } from "@scure/base";
@@ -134,14 +130,13 @@ async function withMembrane(
   }
 }
 
-test("a room is created with a valid pass, and its owner_scid is the vouched identity", async () => {
+test("a room is created with a valid pass, and its admin is the signing device", async () => {
   await withMembrane({}, async ({ url, host, store, db }) => {
     const who = await store.identity();
     const agent = await createTestAgent();
     const reply = await signIn(url, "r-ok", agent, (body) => header(who, host, "r-ok", body));
     assert.equal(reply.status, 200, JSON.stringify(reply.body));
     assert.ok(reply.body.token);
-    assert.equal(db.getRoom("r-ok").owner_scid, who.did);
     assert.equal(db.getRoom("r-ok").admin_did, agent.did);
   });
 });
@@ -206,12 +201,13 @@ test("without auto-admit a stranger is refused by the ACL, not by the membrane",
   });
 });
 
-test("a server without membrane keys behaves as before: no header, room created, owner_scid empty", async () => {
+test("a server without membrane keys behaves as before: no header, room created", async () => {
   const server = await startTestServer({ autoAdmit: true });
   try {
-    const reply = await signIn(server.url, "r-free", await createTestAgent());
+    const agent = await createTestAgent();
+    const reply = await signIn(server.url, "r-free", agent);
     assert.equal(reply.status, 200, JSON.stringify(reply.body));
-    assert.equal(server.built.db.getRoom("r-free")!.owner_scid, null);
+    assert.equal(server.built.db.getRoom("r-free")!.admin_did, agent.did);
     assert.equal((await signIn(server.url, "r-free", await createTestAgent())).status, 200);
   } finally {
     await server.close();
@@ -229,23 +225,5 @@ test("an auth body above 16 KiB is 413", async () => {
     assert.equal(res.status, 413);
   } finally {
     await server.close();
-  }
-});
-
-test("a database made before the membrane gets the owner_scid column when it opens", async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "link-server-old-"));
-  try {
-    const file = path.join(dir, "data.sqlite");
-    const old = new Database(file);
-    old.exec("CREATE TABLE rooms (id TEXT PRIMARY KEY, admin_did TEXT NOT NULL, created_at TEXT NOT NULL)");
-    old.prepare("INSERT INTO rooms VALUES ('old', 'did:key:z6MkAdmin', 'then')").run();
-    old.close();
-    const db = new LinkServerDB(file);
-    assert.equal(db.getRoom("old")!.owner_scid, null);
-    db.createRoom("new", "did:key:z6MkAdmin", "did:scid:coasys:1:Qm");
-    assert.equal(db.getRoom("new")!.owner_scid, "did:scid:coasys:1:Qm");
-    db.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
   }
 });

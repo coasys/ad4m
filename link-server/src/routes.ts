@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest, RequestPayload } fr
 import { Readable, Transform } from "node:stream";
 import { didToPublicKey, hashMessageForVerify, verifyHex, type AuthManager, type ChallengeStore } from "./auth.js";
 import type { LinkServerDB } from "./db.js";
-import { MEMBRANE_HEADER, MembraneError, verifyMembrane, type MembranePass } from "./membrane.js";
+import { MEMBRANE_HEADER, MembraneError, verifyMembrane } from "./membrane.js";
 import type { SealedBox } from "./encryption.js";
 import type { SlidingWindowLimiter } from "./rate-limit.js";
 import type { TelepresenceManager } from "./telepresence.js";
@@ -303,10 +303,9 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       // a member the ACL lists signs in without a pass.
       const room = ctx.db.getRoom(roomId);
       const member = room !== undefined && ctx.db.isMember(roomId, body.did);
-      let pass: MembranePass | undefined;
       if (ctx.membraneStoreKeys.length > 0 && !member && (room === undefined || ctx.autoAdmit)) {
         try {
-          pass = await verifyMembrane(String(request.headers[MEMBRANE_HEADER] ?? ""), {
+          await verifyMembrane(String(request.headers[MEMBRANE_HEADER] ?? ""), {
             aud: String(request.headers.host ?? ""),
             method: request.method,
             path: request.url.split("?")[0],
@@ -321,7 +320,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
         }
       }
       if (!room) {
-        ctx.db.createRoom(roomId, body.did, pass?.did ?? null);
+        ctx.db.createRoom(roomId, body.did);
         ctx.db.addAcl(roomId, body.did);
       } else if (!member) {
         if (ctx.autoAdmit) {

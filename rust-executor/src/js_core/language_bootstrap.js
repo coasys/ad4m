@@ -7,15 +7,12 @@
 import { Buffer } from "node:buffer";
 globalThis.Buffer = Buffer;
 
-// A write that a service of the seed takes only with a membrane (every write to its
-// bootstrap store gateway and link server, and a `did:key` agent record at its
-// identity store) carries `X-Coasys-Membrane`: a pass of the identity store and a
-// signature by the device key of the agent this call runs for
-// (identity/membrane.rs). The language does not build it, so the bootstrap
-// languages stay as they are. A write whose identity store refused the pass does
-// not go out: the answer is the `401` a service gives, `membrane-required` and the
-// store's reason. A write to the link server goes out without the header instead,
-// because the server lets a member in without a pass; when it answers
+// A write to any service that the seed names (gateway, link server, identity store,
+// identity services, hosting index, relay login) carries `X-Coasys-Membrane`: a pass
+// of the identity store and a signature by the device key of the agent this call runs
+// for (identity/membrane.rs). The language does not build it, so the bootstrap
+// languages stay as they are. When the identity store gives no pass, the write goes
+// out without the header and the service decides. When it answers
 // `membrane-required`, the answer carries the store's reason in place of `missing`.
 // A write to the gateway carries the operator credential
 // (`Authorization: Bearer`, from `AD4M_GATEWAY_TOKEN`) instead when that is set.
@@ -42,13 +39,12 @@ globalThis.Buffer = Buffer;
         const bytes = await bodyBytes(request, init);
         if (bytes === null) return plainFetch(input, init);
         const url = request ? request.url : String(input);
-        const { header, authorization, refused, bare } = await globalThis.__ad4mMembrane(method, url, bytes);
+        const { header, authorization, bare } = await globalThis.__ad4mMembrane(method, url, bytes);
         const membraneRequired = (reason) =>
             new Response(JSON.stringify({ error: "membrane-required", reason }), {
                 status: 401,
                 headers: { "content-type": "application/json" },
             });
-        if (refused) return membraneRequired(refused);
         if (bare) {
             const answer = await plainFetch(input, init);
             if (answer.status !== 401) return answer;

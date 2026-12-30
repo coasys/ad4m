@@ -704,7 +704,7 @@ export function executorLaunch({ data, port, origin, holochain, multiUser, custo
 
 /**
  * The binary's own local seed with the identity services and the link server of this universe named in it. The executor
- * adds a membrane only to a write to a service its seed names, and a universe on free ports has them elsewhere than the
+ * adds a membrane to a write to a service its seed names, and a universe on free ports has them elsewhere than the
  * built-in seed's default ports. The gateway stays as the seed has it: the bundles of the seed's languages post to that
  * address, so it is the gateway's port (`startExecutor` checks it).
  */

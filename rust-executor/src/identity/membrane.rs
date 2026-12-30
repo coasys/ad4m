@@ -1,39 +1,38 @@
 //! The membrane header of a language's write to the universe's own services.
 //!
-//! A language's write that a service of the active seed takes only with a membrane
-//! ([`service_in`]: every write to the gateway, the link server and the relay-login service, and a
-//! `did:key` agent record at the identity store) carries `X-Coasys-Membrane` (`ad4m_identity_core::membrane`): a pass
-//! that the identity store signed for a vouched identity, and a request signature by the device
-//! key the pass names. Every other write goes out as it is, so a person who is not vouched yet
-//! can still attach a vouching note or revoke a device. A language does not
-//! build the header.
+//! One rule: a write (any method but `GET`, `HEAD` and `OPTIONS`) to a service that the active
+//! seed names ([`crate::runtime_service::BootstrapSeed::service_urls`]: same scheme and authority) carries
+//! `X-Coasys-Membrane` (`ad4m_identity_core::membrane`) when the agent can get a pass. The header
+//! holds a pass that the identity store signed for a vouched identity, and a request signature by
+//! the device key the pass names. Any language may write to these services, so the rule does not
+//! name one. A service that needs no pass for a route ignores the header. A language does not
+//! build the header: the fetch of every language runtime asks [`header_for`] for each write
+//! (`js_core/language_bootstrap.js`), so the bundles of the bootstrap languages stay as they are.
 //!
 //! A pass opens a door; it is never a login. It shows that a vouched identity stands behind a
 //! write, and nothing more: any language signs through this fetch, also one that came with a
-//! joined space, so no service may take a pass in place of its own proof of who may act. The fetch of every language runtime asks [`header_for`] for each write
-//! (`js_core/language_bootstrap.js`), so the bundles of the bootstrap languages stay as they
-//! are.
+//! joined space, so no service may take a pass in place of its own proof of who may act.
 //!
 //! Whose key signs:
 //!
 //! - the agent the call runs for, when it speaks for an identity through a device key;
 //! - the main agent (the host), for a guest: a managed agent that speaks for no identity;
-//! - nobody, for an agent bound to an identity whose key cannot get a pass (a sign-in key):
-//!   the write goes out without the header and the service answers `membrane-required`.
+//! - nobody, for an agent that speaks for no identity or whose key cannot be a device key: the
+//!   write goes out as it is ([`Membrane::Unsigned`]).
 //!
 //! A pass comes from `POST /v1/pass` at the identity store, kept for each signing agent and
-//! asked again [`RENEW_BEFORE_S`] before it ends. When the store refuses (`not-vouched`,
-//! `sign-in-key`, `denied`), the write does not go out: [`Membrane::Refused`] carries the
-//! store's reason and the fetch answers `401 {"error":"membrane-required","reason":...}`, the
-//! answer a service gives, so a caller matches one shape. A store that gives no answer it can
-//! read refuses the same way, with [`STORE_UNREACHABLE`], unless the agent still holds a pass
-//! that has not ended: that pass serves, and only a refusal drops it. The wait for a pass is at
-//! most [`PASS_TIMEOUT`], and a store that did not answer is not asked again for
-//! [`UNREACHABLE_FOR_S`]. A write to the link server is the
-//! exception ([`without_pass`]): the server asks for a pass only of a newcomer (a new room, an
-//! auto-admit join) and lets a member in without one, so the write goes out bare
-//! ([`Membrane::Bare`]) and the server decides; its `membrane-required` answer gets the store's
-//! reason. So a store that is away stops no member's sync.
+//! asked again [`RENEW_BEFORE_S`] before it ends. That request goes out from this module, not
+//! through [`header_for`], so it never asks for a pass. When the store refuses (`not-vouched`,
+//! `sign-in-key`, `denied`), or gives no answer it can read ([`STORE_UNREACHABLE`]), the write
+//! still goes out, without the header, as [`Membrane::Bare`] with that reason. The service
+//! decides: one that needs a pass answers `401 membrane-required`, and the fetch gives that
+//! answer the store's reason in place of `missing`
+//! (`js_core/language_bootstrap.js`). A service that needs none takes the write, so a person who
+//! is not vouched yet can still attach a vouching note or revoke a device, and a store that is
+//! away stops no write that needs no pass. An agent that still holds a pass that has not ended
+//! uses it when the store is away; only a refusal drops it. The wait for a pass is at most
+//! [`PASS_TIMEOUT`], and a store that did not answer is not asked again for
+//! [`UNREACHABLE_FOR_S`].
 //!
 //! One exception: a write to the gateway carries `Authorization: Bearer` with the gateway's
 //! operator token, in place of a membrane, when [`GATEWAY_TOKEN_ENV`] is set
@@ -82,14 +81,12 @@ pub enum Membrane {
     Header(String),
     /// Send the write with this `Authorization` value: the operator credential of the gateway.
     Authorization(String),
-    /// Send the write as it is: no service of the seed needs a membrane for it, or this agent has no key
-    /// that can get a pass.
+    /// Send the write as it is: it goes to no service of the seed, or this agent has no key that
+    /// can ask for a pass, so there is no reason to give.
     Unsigned,
-    /// Do not send the write: the identity store refused a pass for this reason.
-    Refused(String),
     /// Send the write without a header, and let the service decide: the identity store gave no
-    /// pass, for this reason, to a write that the service may take without one. When the service
-    /// answers `membrane-required`, the answer carries this reason.
+    /// pass, for this reason. When the service answers `membrane-required`, the answer carries
+    /// this reason.
     Bare(String),
 }
 
@@ -134,81 +131,9 @@ fn names(service: &str, url: &url::Url) -> bool {
     })
 }
 
-/// A service of the seed that takes some writes only with a membrane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Service {
-    /// The bootstrap-store gateway: every write needs a membrane.
-    Gateway,
-    /// The link server: only room creation and an auto-admit join need one; a member signs in
-    /// without.
-    LinkServer,
-    /// The identity store: a `did:key` agent record needs one.
-    IdentityStore,
-    /// The relay-login service: its one write, `POST /v1/login`, needs one, and a refusal is
-    /// the answer (no relay login without a pass).
-    RelayLogin,
-}
-
-/// The service of `seed` that takes a write of `method` to `url` only with a membrane, if any.
-/// Only the writes a service may take only with a membrane carry one: every write to the gateway,
-/// the link server and the relay-login service (`POST /v1/login`), and at the identity store the agent record of a `did:key`
-/// (`PUT /v1/agents/did:key:…`), its one write without a signed request of its own. Every other
-/// store write (a vouching note, a device revocation, an offer) carries its own signed request,
-/// so a person who is not vouched yet can make it; the identity services' vouch routes are for
-/// people without a pass; the hosting index checks none. A service that takes a new write behind
-/// the membrane gets a line here.
-fn service_in(
-    seed: &crate::runtime_service::BootstrapSeed,
-    method: &str,
-    url: &url::Url,
-) -> Option<Service> {
-    if names(&seed.bootstrap_store_gateway, url) {
-        return Some(Service::Gateway);
-    }
-    if names(&seed.link_server, url) {
-        return Some(Service::LinkServer);
-    }
-    if seed
-        .relay_login
-        .as_deref()
-        .is_some_and(|relay| names(relay, url))
-    {
-        return Some(Service::RelayLogin);
-    }
-    (names(&seed.identity_store.url, url)
-        && method.eq_ignore_ascii_case("PUT")
-        && is_key_agent_record(url))
-    .then_some(Service::IdentityStore)
-}
-
-/// True when `url` is the store path of a `did:key`'s agent record (`…/v1/agents/did:key:…`).
-fn is_key_agent_record(url: &url::Url) -> bool {
-    let segments: Vec<&str> = url
-        .path_segments()
-        .map(Iterator::collect)
-        .unwrap_or_default();
-    matches!(segments.as_slice(), [.., "v1", "agents", did]
-        if percent_encoding::percent_decode_str(did)
-            .decode_utf8_lossy()
-            .starts_with("did:key:"))
-}
-
-/// [`service_in`] for the active seed.
-fn service_of(method: &str, url: &url::Url) -> Option<Service> {
-    service_in(&crate::runtime_service::active_seed(), method, url)
-}
-
-/// What a write to `service` does when the identity store gives no pass, for `reason`. The link
-/// server lets a member in without a pass and asks for one only of a newcomer, so the write goes
-/// out bare and the server decides; the gateway, the agent record and the relay login never take a
-/// write without one, so it stays in.
-fn without_pass(service: Service, reason: String) -> Membrane {
-    match service {
-        Service::LinkServer => Membrane::Bare(reason),
-        Service::Gateway | Service::IdentityStore | Service::RelayLogin => {
-            Membrane::Refused(reason)
-        }
-    }
+/// True when `url` is a service that `seed` names ([`crate::runtime_service::BootstrapSeed::service_urls`]).
+fn is_seed_service(seed: &crate::runtime_service::BootstrapSeed, url: &url::Url) -> bool {
+    seed.service_urls().any(|service| names(service, url))
 }
 
 /// The operator credential of the seed's gateway: `Authorization: Bearer` with `token`, when
@@ -237,33 +162,52 @@ fn signing_agent(agent: &AgentContext) -> Result<AgentContext, String> {
     })
 }
 
-/// What a write of `agent` to `url` carries. `Unsigned` for any URL that is no service of the
-/// seed, and for a read.
+/// What a write of `agent` to `url` carries, for the active seed ([`header_in`]).
 pub async fn header_for(agent: &AgentContext, method: &str, url: &str, body: &[u8]) -> Membrane {
+    header_in(
+        &crate::runtime_service::active_seed(),
+        super::service().map_err(|e| e.message),
+        std::env::var(GATEWAY_TOKEN_ENV).ok().as_deref(),
+        agent,
+        method,
+        url,
+        body,
+    )
+    .await
+}
+
+/// What a write of `agent` to `url` carries, for `seed`, the identity module `identity` and the
+/// gateway's operator token `gateway_token`. `Unsigned` for any URL that is no service of the
+/// seed, and for a read.
+async fn header_in(
+    seed: &crate::runtime_service::BootstrapSeed,
+    identity: Result<Arc<IdentityService>, String>,
+    gateway_token: Option<&str>,
+    agent: &AgentContext,
+    method: &str,
+    url: &str,
+    body: &[u8],
+) -> Membrane {
     let Ok(url) = url::Url::parse(url) else {
         return Membrane::Unsigned;
     };
     if matches!(
         method.to_ascii_uppercase().as_str(),
         "GET" | "HEAD" | "OPTIONS"
-    ) {
+    ) || !is_seed_service(seed, &url)
+    {
         return Membrane::Unsigned;
     }
-    let Some(service) = service_of(method, &url) else {
-        return Membrane::Unsigned;
-    };
-    if let Some(credential) = operator_credential(
-        service == Service::Gateway,
-        std::env::var(GATEWAY_TOKEN_ENV).ok().as_deref(),
-    ) {
+    if let Some(credential) =
+        operator_credential(names(&seed.bootstrap_store_gateway, &url), gateway_token)
+    {
         return credential;
     }
-    let signed = match super::service() {
+    let signed = match identity {
         Ok(identity) => sign(&identity, agent, method, &url, body).await,
-        Err(e) => Err(e.message),
+        Err(why) => Err(why),
     };
     match signed {
-        Ok(Membrane::Refused(reason)) => without_pass(service, reason),
         Ok(membrane) => membrane,
         Err(why) => {
             log::warn!(
@@ -314,7 +258,7 @@ async fn sign(
                 Ok(Fetched::Pass(pass)) => holding.held = Some(pass),
                 Ok(Fetched::Refused(reason)) => {
                     holding.held = None;
-                    return Ok(Membrane::Refused(reason));
+                    return Ok(Membrane::Bare(reason));
                 }
                 Err(why) => {
                     log::warn!("membrane: no pass for {}: {why}", position.did);
@@ -324,7 +268,7 @@ async fn sign(
         }
         match holding.held.clone() {
             Some(held) => held,
-            None => return Ok(Membrane::Refused(STORE_UNREACHABLE.into())),
+            None => return Ok(Membrane::Bare(STORE_UNREACHABLE.into())),
         }
     };
     let path = ad4m_identity_core::percent_decode(url.path()).ok_or("the URL path is not UTF-8")?;
@@ -515,7 +459,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_store_refusal_is_the_answer_and_the_write_does_not_go_out() {
+    async fn a_store_refusal_gives_bare_with_its_reason() {
         let mut world = Bound::new(82).await;
         let (store, _) = mock_store(
             "403 Forbidden",
@@ -527,7 +471,7 @@ mod tests {
         let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
             .await
             .unwrap();
-        assert_eq!(answer, Membrane::Refused("not-vouched".into()));
+        assert_eq!(answer, Membrane::Bare("not-vouched".into()));
     }
 
     #[tokio::test]
@@ -539,7 +483,7 @@ mod tests {
         let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
             .await
             .unwrap();
-        assert_eq!(answer, Membrane::Refused(STORE_UNREACHABLE.into()));
+        assert_eq!(answer, Membrane::Bare(STORE_UNREACHABLE.into()));
     }
 
     /// A store on loopback that takes each connection and never answers; counts the connections.
@@ -582,15 +526,15 @@ mod tests {
         let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
             .await
             .unwrap();
-        assert_eq!(answer, Membrane::Refused(STORE_UNREACHABLE.into()));
+        assert_eq!(answer, Membrane::Bare(STORE_UNREACHABLE.into()));
         // Well inside the 10 s that `httpFetch` gives the whole write, so a bare write still
-        // has time to reach the link server.
+        // has time to reach its service.
         assert!(started.elapsed() < Duration::from_secs(5));
         let again = std::time::Instant::now();
         let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
             .await
             .unwrap();
-        assert_eq!(answer, Membrane::Refused(STORE_UNREACHABLE.into()));
+        assert_eq!(answer, Membrane::Bare(STORE_UNREACHABLE.into()));
         assert!(again.elapsed() < Duration::from_millis(500));
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -627,13 +571,13 @@ mod tests {
         let refused = sign(&world.service, &world.agent, "POST", &url, b"{}")
             .await
             .unwrap();
-        assert_eq!(refused, Membrane::Refused("denied".into()));
+        assert_eq!(refused, Membrane::Bare("denied".into()));
         let (down, _) = mock_store("500 Internal Server Error", "oops".into()).await;
         use_store(&mut world, down);
         let after = sign(&world.service, &world.agent, "POST", &url, b"{}")
             .await
             .unwrap();
-        assert_eq!(after, Membrane::Refused(STORE_UNREACHABLE.into()));
+        assert_eq!(after, Membrane::Bare(STORE_UNREACHABLE.into()));
     }
 
     #[tokio::test]
@@ -663,133 +607,179 @@ mod tests {
         seed
     }
 
-    #[test]
-    fn an_unvouched_identity_attaches_a_note_without_a_pass() {
-        let url = url::Url::parse("https://ids.example/v1/notes/EKYabc").unwrap();
-        assert_eq!(service_in(&seed_with_store(), "POST", &url), None);
-    }
+    /// Every service URL of `seed_with_store`, with a write path of each.
+    const SERVICE_WRITES: [&str; 7] = [
+        "https://gw.example/object/k",
+        "https://link.example/rooms/r/auth",
+        "https://ids.example/v1/notes/EKYabc",
+        "https://ids.example/v1/agents/did:key:z6Mkabc",
+        "https://hosting.example/hosts",
+        "https://services.example/api/vouch",
+        "https://relay.example/v1/login",
+    ];
 
     #[test]
-    fn an_unvouched_identity_revokes_a_device_without_a_pass() {
-        let url = url::Url::parse("https://ids.example/v1/logs/EKYabc/events").unwrap();
-        assert_eq!(service_in(&seed_with_store(), "POST", &url), None);
-    }
-
-    #[test]
-    fn only_a_did_key_agent_record_at_the_store_needs_a_pass() {
+    fn every_service_url_of_the_seed_is_a_service_and_no_other_url() {
         let seed = seed_with_store();
-        let of =
-            |method: &str, url: &str| service_in(&seed, method, &url::Url::parse(url).unwrap());
-        assert_eq!(
-            of("PUT", "https://ids.example/v1/agents/did:key:z6Mkabc"),
-            Some(Service::IdentityStore)
-        );
-        assert_eq!(
-            of("put", "https://ids.example/v1/agents/did%3Akey%3Az6Mkabc"),
-            Some(Service::IdentityStore)
-        );
-        assert_eq!(
-            of("PUT", "https://ids.example/v1/agents/did:scid:EKYabc"),
-            None
-        );
-        assert_eq!(
-            of("POST", "https://ids.example/v1/agents/did:key:z6Mkabc"),
-            None
-        );
-        assert_eq!(of("POST", "https://ids.example/v1/offers/EKYabc"), None);
-    }
-
-    #[test]
-    fn every_write_to_the_gateway_and_the_link_server_needs_a_pass_and_no_other_service() {
-        let seed = seed_with_store();
-        let of = |url: &str| service_in(&seed, "POST", &url::Url::parse(url).unwrap());
-        assert_eq!(of("https://gw.example/object/k"), Some(Service::Gateway));
-        assert_eq!(
-            of("https://link.example/rooms/r/auth"),
-            Some(Service::LinkServer)
-        );
-        // The identity services' vouch routes are for people without a pass; the index checks none.
-        assert_eq!(of("https://services.example/api/vouch"), None);
-        assert_eq!(of("https://hosting.example/hosts"), None);
-        // Another port or host is another service.
-        assert_eq!(of("https://link.example:8443/x"), None);
-        assert_eq!(
-            of("https://elsewhere.example/v1/agents/did:key:z6Mkabc"),
-            None
-        );
-    }
-
-    #[test]
-    fn a_write_to_the_relay_login_needs_a_pass_and_a_seed_without_one_has_no_such_service() {
-        let seed = seed_with_store();
-        let of = |seed: &crate::runtime_service::BootstrapSeed, url: &str| {
-            service_in(seed, "POST", &url::Url::parse(url).unwrap())
-        };
-        assert_eq!(
-            of(&seed, "https://relay.example/v1/login"),
-            Some(Service::RelayLogin)
-        );
+        let is = |url: &str| is_seed_service(&seed, &url::Url::parse(url).unwrap());
+        for url in SERVICE_WRITES {
+            assert!(is(url), "{url}");
+        }
         // Another host or port is another service.
-        assert_eq!(of(&seed, "https://relay.example:8443/v1/login"), None);
-        assert_eq!(of(&seed, "https://relay-other.example/v1/login"), None);
-        let mut without = seed;
-        without.relay_login = None;
-        assert_eq!(of(&without, "https://relay.example/v1/login"), None);
-    }
-
-    #[test]
-    fn a_cleartext_url_for_an_https_service_is_no_service() {
+        assert!(!is("https://link.example:8443/x"));
+        assert!(!is("https://relay-other.example/v1/login"));
+        assert!(!is("https://example.org/v1/agents/did:key:z6Mkabc"));
         // The header would travel in the clear to whoever answers port 80.
-        let seed = seed_with_store();
-        let of =
-            |method: &str, url: &str| service_in(&seed, method, &url::Url::parse(url).unwrap());
-        assert_eq!(of("POST", "http://gw.example/object/k"), None);
-        assert_eq!(of("POST", "http://link.example/rooms/r/auth"), None);
-        assert_eq!(of("POST", "http://relay.example/v1/login"), None);
-        assert_eq!(
-            of("PUT", "http://ids.example/v1/agents/did:key:z6Mkabc"),
-            None
-        );
+        assert!(!is("http://gw.example/object/k"));
+        assert!(!is("http://ids.example/v1/notes/EKYabc"));
+        assert!(!is("http://relay.example/v1/login"));
     }
 
     #[test]
-    fn a_link_server_write_without_a_pass_goes_out_and_the_server_decides() {
-        // A member signs in without a pass, so the store being away or a member who is not
-        // vouched must not stop the write.
-        for reason in [STORE_UNREACHABLE, "not-vouched"] {
-            assert_eq!(
-                without_pass(Service::LinkServer, reason.into()),
-                Membrane::Bare(reason.into())
-            );
-        }
-    }
-
-    #[test]
-    fn a_gateway_agent_record_or_relay_login_write_without_a_pass_does_not_go_out() {
-        for service in [
-            Service::Gateway,
-            Service::IdentityStore,
-            Service::RelayLogin,
-        ] {
-            assert_eq!(
-                without_pass(service, "not-vouched".into()),
-                Membrane::Refused("not-vouched".into())
-            );
-        }
-    }
-
-    #[test]
-    fn a_non_http_seed_entry_is_no_service() {
+    fn a_service_that_the_seed_does_not_name_is_no_service() {
         let mut seed = seed_with_store();
+        seed.relay_login = None;
+        seed.identity_services = None;
+        let is = |url: &str| is_seed_service(&seed, &url::Url::parse(url).unwrap());
+        assert!(!is("https://relay.example/v1/login"));
+        assert!(!is("https://services.example/api/vouch"));
+        assert!(is("https://gw.example/object/k"));
         seed.bootstrap_store_gateway = "ws://gw.example".into();
+        assert!(!is_seed_service(
+            &seed,
+            &url::Url::parse("http://gw.example/").unwrap()
+        ));
+    }
+
+    /// `header_in` of `world`'s agent for a `POST` to `url`, with `token` as the gateway token.
+    async fn post(world: &Bound, url: &str, token: Option<&str>) -> Membrane {
+        header_in(
+            &seed_with_store(),
+            Ok(world.service.clone()),
+            token,
+            &world.agent,
+            "POST",
+            url,
+            b"{}",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_write_to_any_service_of_the_seed_carries_a_header_when_the_agent_has_a_pass() {
+        let mut world = Bound::new(87).await;
+        let store = store_with_pass(&world, now() + 3300).await;
+        use_store(&mut world, store);
+        for url in SERVICE_WRITES {
+            assert!(
+                matches!(post(&world, url, None).await, Membrane::Header(_)),
+                "{url}"
+            );
+        }
+        // A `PUT` too, and a store write that carries its own signed request.
+        let put = header_in(
+            &seed_with_store(),
+            Ok(world.service.clone()),
+            None,
+            &world.agent,
+            "put",
+            "https://ids.example/v1/agents/did:key:z6Mkabc",
+            b"{}",
+        )
+        .await;
+        assert!(matches!(put, Membrane::Header(_)));
+    }
+
+    #[tokio::test]
+    async fn a_write_to_another_url_and_a_read_get_no_header() {
+        let mut world = Bound::new(88).await;
+        let store = store_with_pass(&world, now() + 3300).await;
+        use_store(&mut world, store);
+        for url in [
+            "https://example.org/object/k",
+            "http://gw.example/object/k",
+            "https://link.example:8443/rooms/r/auth",
+        ] {
+            assert_eq!(post(&world, url, None).await, Membrane::Unsigned, "{url}");
+        }
+        for method in ["GET", "head", "OPTIONS"] {
+            let answer = header_in(
+                &seed_with_store(),
+                Ok(world.service.clone()),
+                None,
+                &world.agent,
+                method,
+                "https://gw.example/object/k",
+                b"",
+            )
+            .await;
+            assert_eq!(answer, Membrane::Unsigned, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_gives_bare_with_the_reason_for_every_service() {
+        let mut world = Bound::new(89).await;
+        let (store, _) = mock_store(
+            "403 Forbidden",
+            r#"{"error":"not-vouched","detail":"no note"}"#.into(),
+        )
+        .await;
+        use_store(&mut world, store);
+        for url in SERVICE_WRITES {
+            assert_eq!(
+                post(&world, url, None).await,
+                Membrane::Bare("not-vouched".into()),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_that_is_away_gives_bare_store_unreachable_for_every_service() {
+        let mut world = Bound::new(90).await;
+        let (store, _) = mock_store("500 Internal Server Error", "oops".into()).await;
+        use_store(&mut world, store);
+        for url in SERVICE_WRITES {
+            assert_eq!(
+                post(&world, url, None).await,
+                Membrane::Bare(STORE_UNREACHABLE.into()),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_identity_module_means_no_reason_and_an_unsigned_write() {
+        let world = Bound::new(91).await;
+        let answer = header_in(
+            &seed_with_store(),
+            Err("unavailable".into()),
+            None,
+            &world.agent,
+            "POST",
+            "https://gw.example/object/k",
+            b"{}",
+        )
+        .await;
+        assert_eq!(answer, Membrane::Unsigned);
+    }
+
+    #[tokio::test]
+    async fn the_gateway_token_applies_only_to_a_write_to_the_gateway() {
+        let mut world = Bound::new(92).await;
+        let store = store_with_pass(&world, now() + 3300).await;
+        use_store(&mut world, store);
         assert_eq!(
-            service_in(
-                &seed,
-                "POST",
-                &url::Url::parse("http://gw.example/").unwrap()
-            ),
-            None
+            post(&world, "https://gw.example/object/k", Some("t0k")).await,
+            Membrane::Authorization("Bearer t0k".into())
         );
+        for url in SERVICE_WRITES.into_iter().filter(|u| !u.contains("gw.")) {
+            assert!(
+                matches!(post(&world, url, Some("t0k")).await, Membrane::Header(_)),
+                "{url}"
+            );
+        }
     }
 
     #[test]

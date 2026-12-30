@@ -12,9 +12,7 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS rooms (
   id TEXT PRIMARY KEY,
   admin_did TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  -- The vouched identity (did:scid) whose pass created the room; NULL when the server runs without a membrane.
-  owner_scid TEXT
+  created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS acl (
   room_id TEXT,
@@ -95,7 +93,6 @@ export interface RoomRow {
   id: string;
   admin_did: string;
   created_at: string;
-  owner_scid: string | null;
 }
 
 export interface AclRow {
@@ -207,10 +204,6 @@ export class LinkServerDB {
     this.raw.pragma("journal_mode = WAL");
     this.raw.pragma("foreign_keys = ON");
     this.raw.exec(SCHEMA);
-    // A database made before the membrane has no owner column.
-    if (!(this.raw.pragma("table_info(rooms)") as Array<{ name: string }>).some((c) => c.name === "owner_scid")) {
-      this.raw.exec("ALTER TABLE rooms ADD COLUMN owner_scid TEXT");
-    }
     this.stmts = this.prepareStatements();
   }
 
@@ -222,7 +215,7 @@ export class LinkServerDB {
          FROM rooms r ORDER BY r.created_at DESC`
       ),
       createRoom: this.raw.prepare(
-        "INSERT INTO rooms (id, admin_did, created_at, owner_scid) VALUES (?, ?, ?, ?)"
+        "INSERT INTO rooms (id, admin_did, created_at) VALUES (?, ?, ?)"
       ),
 
       getAcl: this.raw.prepare("SELECT * FROM acl WHERE room_id = ? ORDER BY added_at ASC"),
@@ -328,10 +321,10 @@ export class LinkServerDB {
   }
 
   /** Every room is end-to-end encrypted: the commit route refuses plaintext links from creation. */
-  createRoom(roomId: string, adminDid: string, ownerScid: string | null = null): RoomRow {
+  createRoom(roomId: string, adminDid: string): RoomRow {
     const createdAt = new Date().toISOString();
-    this.stmts.createRoom.run(roomId, adminDid, createdAt, ownerScid);
-    return { id: roomId, admin_did: adminDid, created_at: createdAt, owner_scid: ownerScid };
+    this.stmts.createRoom.run(roomId, adminDid, createdAt);
+    return { id: roomId, admin_did: adminDid, created_at: createdAt };
   }
 
   // ---- acl ----
