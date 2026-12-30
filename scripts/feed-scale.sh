@@ -135,7 +135,7 @@ guard_rm_dirs() {
 guard_rm_dirs
 
 # coasys-spaces.sh's step of the same name, in this job's work dir. The steps are the same; the
-# work dir is not, because the two jobs are in different serial groups and may run at once.
+# work dir is not, because each job keeps its own.
 coasys_spaces() {
     COASYS_SPACES_WORK="$WORK" \
         COASYS_SPACES_ARTIFACTS="$ARTIFACTS" \
@@ -207,7 +207,7 @@ use_we_pnpm() {
 
 # The executor's data directory: the suite's harness makes it under TMPDIR and removes it when the
 # executor stops. A killed run leaves one behind, of the size of the run. One run at a time uses
-# this dir (serial group nightly-feed-scale), so whatever is in it is stale.
+# this dir (serial group nightly-box), so whatever is in it is stale.
 empty_data() {
     rm -rf "$DATA"
     mkdir -p "$DATA"
