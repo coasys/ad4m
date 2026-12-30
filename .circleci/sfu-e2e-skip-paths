@@ -51,8 +51,6 @@ tests/transcription_test.m4a
 tests/transcription_test.wav
 
 # The nightly's scripts.
-scripts/coasys-spaces.sh
-scripts/coasys-spaces.test.sh
 scripts/run-llm-e2e.sh
 scripts/ci-fix-workdir.test.sh
 scripts/install-hc-toolchain.test.sh

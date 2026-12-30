@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install the system libraries for Playwright's debian13-x64 Chromium, Firefox and WebKit
-# builds on CI's Ubuntu 25.04 runner (integration-tests-sfu-browsers, coasys-spaces, feed-scale).
+# builds on CI's Ubuntu 25.04 runner (integration-tests-sfu-browsers, integration-tests-sfu-capacity, browser-live).
 # It refreshes apt's package lists first.
 #
 # Playwright has no 25.04 builds or package list. `install-deps` falls back to 24.04's list
