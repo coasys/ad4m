@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, executorLaunch, linkServerArgs, localCaptcha, readState, reservedPorts, stopFromState, universeSeed } from './stack.mjs';
+import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, executorLaunch, executorWithIdentity, freePorts, linkServerArgs, localCaptcha, readState, reservedPorts, stopFromState, universeSeed } from './stack.mjs';
 
 test('captchaMode: the default is the self-hosted captcha', () => {
   assert.equal(captchaMode(undefined), 'local');
@@ -39,6 +39,33 @@ test('createContext: a port option moves a port, the rest come from universes.js
   assert.equal(moved.ports.store, 4101);
   assert.equal(moved.ports.gateway, fixed.ports.gateway);
   rmSync(services, { recursive: true, force: true });
+});
+
+test('freePorts: a distinct free port for every service but the gateway, and one for an executor; a moved port stays', async () => {
+  const { ports, executorPort } = await freePorts({ store: 4101 });
+  assert.equal(ports.store, 4101);
+  // The gateway keeps the port of universes.json: the seed's languages name it.
+  assert.equal(ports.gateway, undefined);
+  for (const name of ['identity-services', 'mail', 'captcha-page', 'link-server', 'hosting-index', 'holochain', 'web-app']) assert.ok(Number.isInteger(ports[name]), name);
+  const all = [...Object.values(ports), executorPort];
+  assert.equal(new Set(all).size, all.length);
+  const ctx = createContext({ stateDir: tmpdir(), skip: ['hosting-index', 'identity-services-worker', 'identity-site', 'captcha-page'], ports, executorPort });
+  assert.equal(ctx.ports['link-server'], ports['link-server']);
+  assert.equal(ctx.ports.gateway, ctx.universe.gateway.port);
+  assert.equal(ctx.executorPort, executorPort);
+});
+
+test('executorWithIdentity: without an ad4m-custody it fails before it starts an executor', async () => {
+  const ctx = createContext({ stateDir: tmpdir(), skip: ['hosting-index', 'identity-services-worker', 'identity-site', 'captcha-page'] });
+  const saved = process.env.AD4M_CUSTODY;
+  process.env.AD4M_CUSTODY = path.join(tmpdir(), 'local-universe-no-such-custody');
+  try {
+    await assert.rejects(executorWithIdentity({ ctx, services: ctx.running }, { name: 'one' }), /No ad4m-custody found/);
+    assert.deepEqual(ctx.running, {});
+  } finally {
+    if (saved === undefined) delete process.env.AD4M_CUSTODY;
+    else process.env.AD4M_CUSTODY = saved;
+  }
 });
 
 test('localCaptcha binds the token request to the nonce and the did', async () => {

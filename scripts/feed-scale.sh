@@ -49,7 +49,8 @@
 #
 # Environment (all optional):
 #   AD4M_SHA                the ad4m commit (CIRCLE_SHA1, else HEAD)
-#   WE_REPO, WE_REF         WE's repository and the branch, tag or full commit (dev)
+#   WE_REPO, WE_REF         WE's repository and the branch, tag or full commit (dev; the nightly
+#                           job passes the fixed commit of its `we-ref` parameter)
 #   FEED_SCALE_WORK         work dir: WE clone, packed SDK, executor, WE's pnpm, executor data
 #                           (~/.cache/ad4m-ci/feed-scale). Not /tmp, a shared tmpfs on the CI host
 #   FEED_SCALE_ARTIFACTS    results.json, logs, failure screenshots (<work>/artifacts); preflight
