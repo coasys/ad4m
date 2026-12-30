@@ -1,8 +1,13 @@
 # Keeps one open pull request that moves the browser pin (browser.ref) to the head of the Coasys
 # browser's main branch.
 #
-# Every run starts from dev, commits the new browser.ref, with the documents for agents that the new
-# commit makes (scripts/browser-docs.sh), and force-pushes it to one branch, so there
+# Two jobs, because the documents for agents (rust-executor/src/mcp/docs/browser.md) are made by code of
+# the new browser commit, which nobody has reviewed yet. `docs` runs that code with a token that may only
+# read, kept out of the checkout and the environment, and hands on the file. `bump` may write: it runs
+# nothing of the browser, looks up the commit itself, and takes the file as data
+# (scripts/take-browser-docs.sh).
+#
+# Every run starts from dev, commits the new browser.ref with that file, and force-pushes it to one branch, so there
 # is at most one such PR and it always names the newest commit. When dev's browser.ref already is
 # the browser's head, the run does nothing, and closes a PR that is left over.
 #
@@ -16,10 +21,7 @@ on:
     - cron: '47 5 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write # push the branch
-  pull-requests: write # open and update the PR
-  actions: write # start Build browser and Browser docs on the branch
+permissions: {}
 
 concurrency:
   group: bump-browser
@@ -30,17 +32,53 @@ env:
   BROWSER_URL: https://github.com/coasys/coasys-browser.git
 
 jobs:
-  bump:
+  docs:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # No token in here: this runs the browser's scripts/agent-docs.mjs.
+      - name: Make the documents at the browser's main head
+        run: |
+          head="$(git ls-remote "$BROWSER_URL" refs/heads/main | cut -f1)"
+          [ -n "$head" ] || { echo "::error::$BROWSER_URL has no main branch"; exit 1; }
+          echo "$head" > browser.ref
+          scripts/browser-docs.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-docs
+          path: rust-executor/src/mcp/docs/browser.md
+          if-no-files-found: error
+          retention-days: 1
+
+  bump:
+    needs: docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the branch
+      pull-requests: write # open and update the PR
+      actions: write # start Build browser and Browser docs on the branch
     steps:
       - uses: actions/checkout@v4
         with:
           ref: dev
 
-      # For scripts/browser-docs.sh.
-      - uses: actions/setup-node@v4
+      - uses: actions/download-artifact@v4
         with:
-          node-version: 24
+          name: browser-docs
+          path: ${{ runner.temp }}/browser-docs
 
       - name: Move the browser pin to the browser's main head
         env:
@@ -79,7 +117,8 @@ jobs:
 
           git switch -c "$BRANCH"
           echo "$head" > browser.ref
-          scripts/browser-docs.sh
+          # Fails when main moved since the other job looked: the file is of another commit then.
+          scripts/take-browser-docs.sh "$RUNNER_TEMP/browser-docs"
           git add browser.ref rust-executor/src/mcp/docs/browser.md
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit -m "$title"

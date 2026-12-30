@@ -1,6 +1,8 @@
 # The documents for agents that write views (rust-executor/src/mcp/docs/browser.md, served by the MCP
 # tool get_documentation) are made by the Coasys browser at the commit browser.ref pins. This checks
 # that the committed file is what that commit makes: a PR that moves the pin writes it again.
+#
+# It runs code of the pinned browser commit, so its token may only read and is not left in the checkout.
 name: Browser docs
 
 on:
@@ -28,6 +30,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24

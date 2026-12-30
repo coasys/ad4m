@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Tests for scripts/browser-docs.sh: it writes the browser's documents at the pinned commit, and its
+# Tests for scripts/browser-docs.sh and scripts/take-browser-docs.sh. The first writes the browser's documents at the pinned commit, and its
 # check fails for a file of another commit, a file changed by hand, a checkout that is not the pin,
-# and a browser that makes no documents. No network: the browser is a fixture repository.
+# and a browser that makes no documents. The second takes one plain text file of the pinned commit and
+# refuses everything else. No network: the browser is a fixture repository.
 # Run: bash scripts/browser-docs.test.sh
 set -uo pipefail
 
@@ -34,7 +35,7 @@ cat >"$TMP/browser/scripts/agent-docs.mjs" <<'EOF'
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 const git = (...a) => execFileSync('git', a, { cwd: new URL('..', import.meta.url), encoding: 'utf8' }).trim()
-writeFileSync(process.argv[2], `<!-- Made by scripts/agent-docs.mjs of coasys/coasys-browser@${git('rev-parse', 'HEAD')}${git('status', '--porcelain') ? '-changed' : ''}. -->\n<!-- topic: views -->\n# Views\n`)
+writeFileSync(process.argv[2], `<!-- Made by scripts/agent-docs.mjs of coasys/coasys-browser@${git('rev-parse', 'HEAD')}${git('status', '--porcelain') ? '-changed' : ''}. Do not change it by hand. -->\n<!-- topic: views -->\n# Views\n`)
 EOF
 "${G[@]}" add -A && "${G[@]}" commit -qm "one that does"
 first="$("${G[@]}" rev-parse HEAD)"
@@ -44,7 +45,7 @@ second="$("${G[@]}" rev-parse HEAD)"
 root="$TMP/root"
 docs="$root/rust-executor/src/mcp/docs/browser.md"
 mkdir -p "$root/scripts" "$(dirname "$docs")"
-cp "$here/browser-docs.sh" "$here/fetch-browser.sh" "$root/scripts/"
+cp "$here/browser-docs.sh" "$here/take-browser-docs.sh" "$here/fetch-browser.sh" "$root/scripts/"
 export BROWSER_REPO="$TMP/browser"
 run() { bash "$root/scripts/browser-docs.sh" "$@"; }
 
@@ -69,6 +70,51 @@ expect "a checkout with changes is refused" 1 "without changes" env BROWSER_DIR=
 echo "$bare" >"$root/browser.ref"
 expect "a browser without the script says what to do" 1 "has no scripts/agent-docs.mjs: move browser.ref" run --check
 expect "an unknown argument is refused" 1 "usage" run --chek
+
+# ── what another job made
+echo "$second" >"$root/browser.ref"
+made="$TMP/made"
+line="<!-- Made by scripts/agent-docs.mjs of coasys/coasys-browser@$second. Do not change it by hand. -->"
+fresh() {
+  rm -rf "$made"
+  mkdir "$made"
+  printf '%s\n<!-- topic: views -->\n# Views … “new”\n' "${1:-$line}" >"$made/browser.md"
+}
+take() { bash "$root/scripts/take-browser-docs.sh" "$made"; }
+refused() { # <name> <message regex>: and the file that is there stays
+  echo "as it was" >"$docs"
+  expect "$1" 1 "$2" take
+  [ "$(cat "$docs")" = "as it was" ] || { echo "  FAIL: $1: the file was changed"; FAILED=1; }
+}
+fresh
+expect "takes a file of the pinned commit" 0 "browser.md is from coasys-browser@$second" take
+expect "and that is the file" 0 "" cmp "$made/browser.md" "$docs"
+fresh "${line/$second/$first}"
+refused "a file of another commit is refused" "does not name $second"
+fresh "${line/$second/$second-changed}"
+refused "a file of a changed checkout is refused" "does not name $second"
+fresh
+echo 'echo hi' >"$made/more.sh"
+refused "a second file is refused" "one file and nothing else"
+fresh
+mv "$made/browser.md" "$made/other.md"
+refused "a file of another name is refused" "no plain file browser.md"
+fresh
+mv "$made/browser.md" "$TMP/real.md"
+ln -s "$TMP/real.md" "$made/browser.md"
+refused "a link is refused" "no plain file browser.md"
+fresh
+head -c 262144 /dev/zero | tr '\0' 'a' >>"$made/browser.md"
+refused "a file that is too large is refused" "262144 is the most"
+fresh
+printf '\033[2J' >>"$made/browser.md"
+refused "control characters are refused" "control characters"
+fresh
+printf '\377\n' >>"$made/browser.md"
+refused "what is not UTF-8 is refused" "not UTF-8"
+rm -rf "$made"
+mkdir "$made"
+refused "an empty folder is refused" "one file and nothing else"
 
 [ "$FAILED" = 0 ] && echo "all passed" || echo "FAILED"
 exit "$FAILED"
