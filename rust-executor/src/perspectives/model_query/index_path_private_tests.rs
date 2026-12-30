@@ -788,5 +788,8 @@ fn the_bound_counts_shared_unadmitted_and_private_nodes() {
         .unwrap();
     assert_eq!(page(&reader.with_unadmitted()), None, "past the bound");
     let admitted = page(&reader).expect("the admitted read counts the private nodes alone");
-    assert_eq!(admitted.total, Some(5 + MAX_UNINDEXED_NODES - half as usize));
+    assert_eq!(
+        admitted.total,
+        Some(5 + MAX_UNINDEXED_NODES - half as usize)
+    );
 }

@@ -460,7 +460,13 @@ fn unindexed_nodes(
             parent, relation, ..
         } = scope
         {
-            if !store.unindexed_ends(Some(parent), relation, None, MAX_UNINDEXED_NODES, &mut nodes)? {
+            if !store.unindexed_ends(
+                Some(parent),
+                relation,
+                None,
+                MAX_UNINDEXED_NODES,
+                &mut nodes,
+            )? {
                 return Ok(None);
             }
         }
