@@ -713,6 +713,11 @@ mod tests {
                     tx.execute("INSERT INTO chain_scratch VALUES (1)", [])
                         .unwrap();
                     tx.commit().unwrap();
+                    // The other connection must not hold the write lock back to back: SQLite's busy
+                    // handler sleeps between tries, so a writer that re-takes the lock at once can
+                    // starve the waiting one on a loaded machine (#2363). A real writer works between
+                    // its transactions. The product side still has to wait for it: that is what is tested.
+                    std::thread::sleep(std::time::Duration::from_micros(200));
                 }
             })
         };
