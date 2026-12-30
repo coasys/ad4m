@@ -19,7 +19,9 @@
 
 use super::{INFERRED_PREFIX, OVERLAY_KIND_PRED};
 use crate::agent::AgentContext;
-use crate::perspectives::interpretation::replace_link;
+use crate::perspectives::interpretation::{
+    class_local_name, replace_link, require_shared_property,
+};
 use crate::perspectives::model_query::types::Scope;
 use crate::perspectives::model_query::utils::{
     emittable_iri, parse_literal_value, values_or_str_filter,
@@ -276,6 +278,9 @@ fn overlay_links_query(bases: &[String]) -> String {
 /// as the real, human-owned value(s) and delete the (targeted) overlay. With
 /// `property = None` the whole overlay is accepted; with `Some(p)` only that
 /// property's suggestion is.
+///
+/// The real value is written as a shared link, so a suggestion for a property that a
+/// class of `base` declares `Local` is refused, before anything is written.
 pub(crate) async fn accept_interpretation(
     perspective: &mut PerspectiveInstance,
     base: &str,
@@ -287,14 +292,11 @@ pub(crate) async fn accept_interpretation(
         anyhow::bail!("accept_interpretation: no overlay on `{base}`");
     }
 
+    require_shared_suggestions(perspective, base, &all, property, context)?;
+
     // Materialize each targeted `inferred/<p>` into the real value, then drop it.
     for l in inferred_links(&all, property) {
-        let real_pred = l
-            .data
-            .predicate
-            .as_deref()
-            .and_then(|p| p.strip_prefix(INFERRED_PREFIX))
-            .expect("filtered to inferred links");
+        let real_pred = real_predicate(l);
         // Copy the staged literal target verbatim onto the real predicate — same
         // encoding the interpreter writes for a literal-valued property. Accept
         // is a user-triggered single-property operation, so no caller-owned
@@ -308,6 +310,42 @@ pub(crate) async fn accept_interpretation(
     // If no staged suggestion remains, the overlay has done its job — remove its
     // `kind`/`run` so the base reads as plain human-owned data (delete = lock).
     prune_overlay_shell_if_empty(perspective, base).await
+}
+
+/// [`require_shared_property`] for every property the targeted suggestions would write.
+///
+/// The classes of `base` are read as `context` sees it with every suggestion applied: a
+/// class that requires a `Local` property is matched only with that property's value.
+fn require_shared_suggestions(
+    perspective: &PerspectiveInstance,
+    base: &str,
+    all: &[DecoratedLinkExpression],
+    property: Option<&str>,
+    context: &AgentContext,
+) -> anyhow::Result<()> {
+    let suggested: Vec<(String, String, String)> = inferred_links(all, None)
+        .into_iter()
+        .map(|l| {
+            (
+                base.to_string(),
+                real_predicate(l).to_string(),
+                l.data.target.clone(),
+            )
+        })
+        .collect();
+    let targeted: Vec<&str> = inferred_links(all, property)
+        .into_iter()
+        .map(real_predicate)
+        .collect();
+    let view = perspective.for_caller(context);
+    for class in view.subject_class_iris_with_pending(base, &suggested)? {
+        for declared in &view.get_shape(&class)?.properties {
+            if targeted.contains(&declared.predicate.as_str()) {
+                require_shared_property(class_local_name(&class), declared)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reject the overlay's suggestion(s) on `base`. `property = Some(p)` drops just
@@ -388,6 +426,15 @@ fn first_target(links: &[DecoratedLinkExpression], predicate: &str) -> Option<St
         .iter()
         .find(|l| l.data.predicate.as_deref() == Some(predicate))
         .map(|l| l.data.target.clone())
+}
+
+/// The real predicate an `inferred/<p>` link stages a value for.
+fn real_predicate(link: &DecoratedLinkExpression) -> &str {
+    link.data
+        .predicate
+        .as_deref()
+        .and_then(|p| p.strip_prefix(INFERRED_PREFIX))
+        .expect("filtered to inferred links")
 }
 
 /// The `inferred/<p>` links on the base, optionally narrowed to one real
@@ -481,7 +528,7 @@ mod tests {
                 predicate: Some(pred.into()),
                 target: target.into(),
             }],
-            LinkStatus::Local,
+            LinkStatus::Shared,
             None,
             ctx,
         )
@@ -541,6 +588,66 @@ mod tests {
                 || x == OVERLAY_RUN_PRED),
             "no overlay links remain"
         );
+    }
+
+    /// Accept writes the staged value as a shared link, so it refuses a suggestion for a
+    /// property the class declares Local, and leaves the overlay for `reject`.
+    #[tokio::test]
+    async fn accept_refuses_a_suggestion_for_a_local_property() {
+        const SDNA: &str = r#"{
+          "target_class":"ns://Task",
+          "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
+          "properties":[
+            {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
+            {"path":"ns://title","name":"title","min_count":0,"max_count":1},
+            {"path":"ns://owner","name":"owner","local":true,"min_count":1,"max_count":1}
+          ]
+        }"#;
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Task", SDNA)]).await;
+        let base = "soa://ext/Task/local";
+        add(&mut p, base, "ns://type", "ns://task", &ctx).await;
+        add(&mut p, base, OVERLAY_KIND_PRED, "update", &ctx).await;
+        add(&mut p, base, OVERLAY_RUN_PRED, "ad4m://interp/run/r1", &ctx).await;
+        for (pred, value) in [("ns://title", "Ship"), ("ns://owner", "Ada")] {
+            let staged = format!("{INFERRED_PREFIX}{pred}");
+            add(
+                &mut p,
+                base,
+                &staged,
+                &format!("literal:string:{value}"),
+                &ctx,
+            )
+            .await;
+        }
+        let before = preds_on(&p, base).await.len();
+
+        for property in [None, Some("ns://owner")] {
+            let error = accept_interpretation(&mut p, base, property, &ctx)
+                .await
+                .expect_err("a Local property cannot be accepted");
+            assert_eq!(
+                error.to_string(),
+                "interpretation refuses class `Task`: its property `owner` is Local, \
+                 and interpretation reads and writes shared links only"
+            );
+        }
+        let preds = preds_on(&p, base).await;
+        assert_eq!(
+            preds.len(),
+            before,
+            "nothing is written or removed: {preds:?}"
+        );
+        assert!(!preds.contains(&"ns://title".to_string()), "{preds:?}");
+
+        // A shared property of the same class is accepted, and reject clears the rest.
+        accept_interpretation(&mut p, base, Some("ns://title"), &ctx)
+            .await
+            .unwrap();
+        assert!(preds_on(&p, base).await.contains(&"ns://title".to_string()));
+        reject_interpretation(&mut p, base, None, &ctx)
+            .await
+            .unwrap();
+        assert!(overlay_of(&p, base).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -726,26 +833,24 @@ mod tests {
         out
     }
 
-    /// Write a link straight into the store with a chosen author and
-    /// timestamp, to force timestamp ties and out-of-order inserts.
+    /// Write a link straight into the store with a chosen timestamp, to force timestamp ties
+    /// and out-of-order inserts. `author` names a signer (one per name), so the link is signed
+    /// and the store admits it.
     fn put(p: &PerspectiveInstance, base: &str, pred: &str, target: &str, author: &str, ts: &str) {
-        p.sparql_store
-            .add_link(&LinkExpression {
-                author: author.into(),
-                timestamp: ts.into(),
-                data: Link {
-                    source: base.into(),
-                    predicate: Some(pred.into()),
-                    target: target.into(),
-                },
-                proof: crate::types::ExpressionProof {
-                    key: "k".into(),
-                    signature: "s".into(),
-                    anchor: None,
-                },
-                status: Some(LinkStatus::Shared),
-            })
-            .unwrap();
+        use crate::agent::signatures::TestSigner;
+        use std::sync::{Mutex, OnceLock};
+        static SIGNERS: OnceLock<Mutex<std::collections::HashMap<String, &'static TestSigner>>> =
+            OnceLock::new();
+        let signer = *SIGNERS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .entry(author.to_string())
+            .or_insert_with(|| Box::leak(Box::new(TestSigner::generate())));
+        let link = crate::perspectives::model_query::test_helpers::signed_link_by(
+            signer, base, pred, target, ts,
+        );
+        p.sparql_store.add_link(&link).unwrap();
     }
 
     fn json(v: &[OverlayView]) -> String {
@@ -804,7 +909,7 @@ mod tests {
         links.push(link("soa://parent", "ad4m://has_child", "soa://plain"));
         links.push(link("soa://parent", "ad4m://other_rel", "soa://orphan"));
         links.push(link("soa://parent2", "ad4m://has_child", "soa://other"));
-        p.add_links(links, LinkStatus::Local, None, &ctx)
+        p.add_links(links, LinkStatus::Shared, None, &ctx)
             .await
             .unwrap();
 
@@ -845,7 +950,7 @@ mod tests {
         links.push(link("soa://parent", "ad4m://has_child", flux));
         links.push(link("soa://parent", "ad4m://has_child", "soa://iri"));
         links.push(link(flux_parent, "ad4m://has_child", "soa://iri"));
-        p.add_links(links, LinkStatus::Local, None, &ctx)
+        p.add_links(links, LinkStatus::Shared, None, &ctx)
             .await
             .unwrap();
 
@@ -891,7 +996,7 @@ mod tests {
             "ad4m://has_child",
             "literal:string:nokind",
         ));
-        p.add_links(links, LinkStatus::Local, None, &ctx)
+        p.add_links(links, LinkStatus::Shared, None, &ctx)
             .await
             .unwrap();
 
@@ -936,7 +1041,7 @@ mod tests {
                 &format!("soa://ext/Plain/{i}"),
             ));
         }
-        p.add_links(links, LinkStatus::Local, None, &ctx)
+        p.add_links(links, LinkStatus::Shared, None, &ctx)
             .await
             .unwrap();
 
@@ -1233,7 +1338,7 @@ mod tests {
                 );
             }
         }
-        p.add_links(links, LinkStatus::Local, None, ctx)
+        p.add_links(links, LinkStatus::Shared, None, ctx)
             .await
             .unwrap();
     }
@@ -1329,7 +1434,7 @@ mod tests {
                 target: target.into(),
             });
         }
-        p.add_links(links, LinkStatus::Local, None, &ctx)
+        p.add_links(links, LinkStatus::Shared, None, &ctx)
             .await
             .unwrap();
 

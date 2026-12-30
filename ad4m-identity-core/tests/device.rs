@@ -265,6 +265,8 @@ fn the_record_opens_with_the_receipt_and_lists_the_devices_that_answer() {
             let mut r: PrivateRecord = record_fixture();
             let d1 = r.devices.get_mut("d1").unwrap();
             d1.address = Some("wss://laptop.example".into());
+            // `d3` has the bot mark in the log; an entry that says otherwise makes it no host.
+            r.devices.insert("d3".into(), r.devices["d1"].clone());
             r
         },
         None,
@@ -282,7 +284,7 @@ fn the_record_opens_with_the_receipt_and_lists_the_devices_that_answer() {
     )
     .unwrap();
     assert_eq!(seen.version, 1, "the read raised the marks to the record's");
-    let picked = device::picker_devices(&record);
+    let picked = device::picker_devices(&record, &log.chain);
     assert_eq!(picked.len(), 1);
     assert_eq!(picked[0].key_id, "d1");
     assert_eq!(picked[0].address, "wss://laptop.example");

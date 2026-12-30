@@ -29,6 +29,9 @@ use ad4m_identity_core::{
     fold_json, pow, signing_bytes, verify_signed, DeviceKey, Event, FoldError, KelChain, KelPolicy,
     KeyLife, Multikey, Op, KEL_DOMAIN,
 };
+use ad4m_identity_core::{
+    sign_pass, sign_request, verify_header, Expected, MembranePass, MembraneRequest,
+};
 use ad4m_identity_core::{x25519_multikey_of, X25519Secret};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
@@ -760,6 +763,7 @@ pub const VECTOR_NAMES: &[&str] = &[
     "commitment",
     "pow",
     "domains",
+    "membrane",
     "link",
     "document",
     "devices",
@@ -780,6 +784,7 @@ pub fn build_vectors() -> Vec<(&'static str, Value)> {
         ("commitment", build_commitment()),
         ("pow", build_pow()),
         ("domains", build_domains()),
+        ("membrane", build_membrane()),
         ("link", build_link()),
         ("document", build_document()),
         ("devices", build_devices()),
@@ -971,6 +976,7 @@ pub fn check_vector_file(name: &str, file: &Value) {
         "commitment" => check_commitment(file),
         "pow" => check_pow(file),
         "domains" => check_domains(file),
+        "membrane" => check_membrane(file),
         "link" => check_link(file),
         "document" => check_document(file),
         "devices" => check_devices(file),
@@ -2020,4 +2026,218 @@ pub fn quickly<T>(f: impl FnOnce() -> T) -> T {
     }
     #[cfg(target_arch = "wasm32")]
     f()
+}
+
+const MEMBRANE_NOW: u64 = 1_800_000_000;
+
+/// A membrane header for a write of `body` to `POST /rooms/r1/auth` at `link.example`: the pass
+/// is signed by `store`, lives until `pass_exp`, names `device`; the request lives until
+/// `req_exp` and is signed by `signer`.
+fn membrane_header(
+    store: &SigningKey,
+    device: &SigningKey,
+    signer: &SigningKey,
+    pass_exp: u64,
+    req_exp: u64,
+    req: impl FnOnce(&mut MembraneRequest),
+) -> String {
+    let pass = MembranePass {
+        did: ad4m_identity_core::did_of(&ad4m_hash_chain::hash_bytes(b"membrane identity")),
+        key: mk(device),
+        exp: pass_exp,
+    };
+    let pass_sig = sign_pass(&pass, |b| store.sign(b)).unwrap();
+    let mut request = MembraneRequest::new(
+        "link.example",
+        "POST",
+        "/rooms/r1/auth",
+        b"{\"a\":1}",
+        req_exp,
+    );
+    req(&mut request);
+    sign_request(pass, pass_sig, request, |b| signer.sign(b))
+        .unwrap()
+        .encode()
+        .unwrap()
+}
+
+fn build_membrane() -> Value {
+    let store = sk("membrane store");
+    let device = sk("membrane device");
+    let other = sk("membrane other");
+    let now = MEMBRANE_NOW;
+    let ok = |req: &dyn Fn(&mut MembraneRequest)| {
+        membrane_header(&store, &device, &device, now + 3600, now + 60, req)
+    };
+    let mut cases = vec![("a valid write", ok(&|_| {}), "/rooms/r1/auth", "POST")];
+    cases.push((
+        "a path with escapes names the decoded path",
+        ok(&|r| r.path = "/rooms/r:1/auth".into()),
+        "/rooms/r%3A1/auth",
+        "POST",
+    ));
+    cases.push((
+        "a method in another case",
+        ok(&|_| {}),
+        "/rooms/r1/auth",
+        "post",
+    ));
+    cases.push(("another method", ok(&|_| {}), "/rooms/r1/auth", "PUT"));
+    cases.push(("another path", ok(&|_| {}), "/rooms/r2/auth", "POST"));
+    cases.push((
+        "another service",
+        ok(&|r| r.aud = "bootstrap.example".into()),
+        "/rooms/r1/auth",
+        "POST",
+    ));
+    cases.push((
+        "another body",
+        ok(&|r| r.body_hash = ad4m_hash_chain::hash_bytes(b"{\"a\":2}")),
+        "/rooms/r1/auth",
+        "POST",
+    ));
+    cases.push((
+        "an expired request",
+        membrane_header(&store, &device, &device, now + 3600, now, |_| {}),
+        "/rooms/r1/auth",
+        "POST",
+    ));
+    cases.push((
+        "a request that lives too long",
+        membrane_header(&store, &device, &device, now + 3600, now + 121, |_| {}),
+        "/rooms/r1/auth",
+        "POST",
+    ));
+    cases.push((
+        "an expired pass",
+        membrane_header(&store, &device, &device, now, now + 60, |_| {}),
+        "/rooms/r1/auth",
+        "POST",
+    ));
+    cases.push((
+        "a pass that lives too long",
+        membrane_header(&store, &device, &device, now + 3601, now + 60, |_| {}),
+        "/rooms/r1/auth",
+        "POST",
+    ));
+    cases.push((
+        "a pass of another store",
+        membrane_header(&other, &device, &device, now + 3600, now + 60, |_| {}),
+        "/rooms/r1/auth",
+        "POST",
+    ));
+    cases.push((
+        "a request signed by another key than the pass's",
+        membrane_header(&store, &device, &other, now + 3600, now + 60, |_| {}),
+        "/rooms/r1/auth",
+        "POST",
+    ));
+    cases.push((
+        "text that is no header",
+        "bm90IGpzb24".to_string(),
+        "/rooms/r1/auth",
+        "POST",
+    ));
+    let mut cases: Vec<Value> = cases
+        .into_iter()
+        .map(|(name, header, path, method)| {
+            let outcome = match verify_header(
+                &header,
+                &Expected {
+                    aud: "link.example",
+                    method,
+                    path,
+                    body: b"{\"a\":1}",
+                    now,
+                    store_keys: &[mk(&store)],
+                },
+            ) {
+                Ok(pass) => json!({ "pass": pass }),
+                Err(e) => json!({ "error": e.name() }),
+            };
+            json!({
+                "name": name, "header": header, "aud": "link.example", "method": method,
+                "path": path, "body": "{\"a\":1}", "now": now,
+                "storeKeys": [mk(&store)], "result": outcome,
+            })
+        })
+        .collect();
+    // A write to the bootstrap store gateway: the body is a content-addressed value, so the
+    // gateway's tests drive its whole `POST /` with this header.
+    let gateway_body = r#"{"key":"bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e","value":"hello world"}"#;
+    let header = membrane_header(&store, &device, &device, now + 3600, now + 60, |r| {
+        r.aud = "bootstrap.example".into();
+        r.path = "/".into();
+        r.body_hash = ad4m_hash_chain::hash_bytes(gateway_body.as_bytes());
+    });
+    let pass = match verify_header(
+        &header,
+        &Expected {
+            aud: "bootstrap.example",
+            method: "POST",
+            path: "/",
+            body: gateway_body.as_bytes(),
+            now,
+            store_keys: &[mk(&store)],
+        },
+    ) {
+        Ok(pass) => pass,
+        Err(e) => panic!("the gateway write must pass: {}", e.name()),
+    };
+    cases.push(json!({
+        "name": "a write to the bootstrap store gateway", "header": header,
+        "aud": "bootstrap.example", "method": "POST", "path": "/", "body": gateway_body,
+        "now": now, "storeKeys": [mk(&store)], "result": { "pass": pass },
+    }));
+    // A login at the relay-login service: `POST /v1/login` with an empty body, so the service's
+    // tests drive its whole route with this header.
+    let header = membrane_header(&store, &device, &device, now + 3600, now + 60, |r| {
+        r.aud = "relay.example".into();
+        r.path = "/v1/login".into();
+        r.body_hash = ad4m_hash_chain::hash_bytes(b"");
+    });
+    let pass = match verify_header(
+        &header,
+        &Expected {
+            aud: "relay.example",
+            method: "POST",
+            path: "/v1/login",
+            body: b"",
+            now,
+            store_keys: &[mk(&store)],
+        },
+    ) {
+        Ok(pass) => pass,
+        Err(e) => panic!("the relay login must pass: {}", e.name()),
+    };
+    cases.push(json!({
+        "name": "a login at the relay-login service", "header": header,
+        "aud": "relay.example", "method": "POST", "path": "/v1/login", "body": "",
+        "now": now, "storeKeys": [mk(&store)], "result": { "pass": pass },
+    }));
+    json!({
+        "description": "A membrane header (section 18) checked at `now` for the write `method path` with `body` to the service `aud`, against `storeKeys`: `result.pass` for a header that passes, else the name of the failed check in `result.error`.",
+        "cases": cases,
+    })
+}
+
+fn check_membrane(file: &Value) {
+    for case in file["cases"].as_array().unwrap() {
+        let keys: Vec<Multikey> = serde_json::from_value(case["storeKeys"].clone()).unwrap();
+        let outcome = match verify_header(
+            case["header"].as_str().unwrap(),
+            &Expected {
+                aud: case["aud"].as_str().unwrap(),
+                method: case["method"].as_str().unwrap(),
+                path: case["path"].as_str().unwrap(),
+                body: case["body"].as_str().unwrap().as_bytes(),
+                now: case["now"].as_u64().unwrap(),
+                store_keys: &keys,
+            },
+        ) {
+            Ok(pass) => json!({ "pass": pass }),
+            Err(e) => json!({ "error": e.name() }),
+        };
+        assert_eq!(outcome, case["result"], "{}", case["name"]);
+    }
 }

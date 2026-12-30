@@ -40,6 +40,29 @@ function executorBase(url: string): string {
 /** The session this page holds: what a renewal and a sign-out name to the signer. */
 type Session = { grantId: string; expiresAt: number; state: string };
 
+/**
+ * The executor of the last sign-in, as the signer answered it, in `localStorage`. It is an address,
+ * not a secret: the next sign-in names it to the site, and `disconnect()` forgets it.
+ */
+const EXECUTOR_KEY = 'coasys-connect/executor';
+
+function rememberedExecutor(): string | undefined {
+  try {
+    return localStorage.getItem(EXECUTOR_KEY) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function rememberExecutor(executor?: string): void {
+  try {
+    if (executor) localStorage.setItem(EXECUTOR_KEY, executor);
+    else localStorage.removeItem(EXECUTOR_KEY);
+  } catch {
+    // Storage is blocked: the person picks the executor again after a reload.
+  }
+}
+
 /** What a top-level sign-in leaves in `sessionStorage` for the page the site sends the person back to. */
 const PENDING_KEY = 'coasys-connect/pending';
 type Pending = { state: string; verifier: string };
@@ -120,6 +143,7 @@ export default class Ad4mConnect extends EventTarget {
       // The next `connect()` starts its own sign-in, not this cancelled one.
       this.connecting = undefined;
     }
+    rememberExecutor();
     const { session, ad4mClient: client } = this;
     // Forgotten first: a sign-in made while the executor and the signer are told must not be ended here.
     this.ad4mClient = undefined;
@@ -158,12 +182,14 @@ export default class Ad4mConnect extends EventTarget {
         verifier = newVerifier();
         const codeChallenge = await challengeOf(verifier);
         if (attempt.cancelled) throw cancelled();
+        const host = rememberedExecutor();
         const request = {
           app: this.app(),
           origin: window.location.origin,
           capabilities: this.options.capabilities,
           state,
           codeChallenge,
+          ...(host ? { host } : {}),
         };
         try {
           grant = await signer.connect({ ...request, signal: attempt.abort.signal });
@@ -197,6 +223,7 @@ export default class Ad4mConnect extends EventTarget {
       this.endSession(false);
       this.session = { grantId: session.grantId, expiresAt: session.expiresAt, state };
       this.baseUrl = base;
+      rememberExecutor(grant.executor);
       this.token = session.token;
       this.adopt(new Ad4mClient(base, session.token));
       this.scheduleRenewal();

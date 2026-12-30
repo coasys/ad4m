@@ -176,14 +176,38 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
     )
     .unwrap();
 
-    let mut phone = BrowserLinkJs::open(
+    // The page reads the kind first, as the serde name. Another kind opens nothing, and a word
+    // that is not a kind is malformed.
+    assert_eq!(device_string_kind(&string).unwrap(), "sign-in");
+    let wrong_kind = DeviceLinkJs::open(
+        held.clone(),
+        js(&events),
+        &string,
+        "https://store.example",
+        "did:key:z6MkStore",
+        NOW,
+        "device",
+    );
+    assert_eq!(rust(&wrong_kind.err().unwrap())["reason"], "NotAnApp");
+    let not_a_kind = DeviceLinkJs::open(
+        held.clone(),
+        js(&events),
+        &string,
+        "https://store.example",
+        "did:key:z6MkStore",
+        NOW,
+        "browser",
+    );
+    assert_eq!(rust(&not_a_kind.err().unwrap())["code"], "malformed");
+
+    let mut phone = DeviceLinkJs::open(
         held.clone(),
         js(&events),
         &device_link(&string).unwrap(),
         "https://store.example",
         "did:key:z6MkStore",
         NOW,
-        None,
+        "sign-in",
     )
     .unwrap();
     let requests = rust(&phone.requests().unwrap());
