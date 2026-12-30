@@ -12,11 +12,11 @@ The publish and join steps are on [Publishing and joining](../../perspectives/ne
 
 | Step | Executor call | In `neighbourhood-language` |
 |---|---|---|
-| store | `create_neighbourhood_with_context` → `expression_create(<neighbourhood language>, Neighbourhood, ctx)`, signed as the caller | address = `hash(JSON.stringify(neighbourhood))`; the signed expression goes to the Cloudflare KV proxy; an existing key is refused |
+| store | `create_neighbourhood_with_context` → `expression_create(<neighbourhood language>, Neighbourhood, ctx)`, signed as the caller | address = `hash(JSON.stringify(expression.data))`, the signed data, whose keys the signer sorts; the signed expression goes to the bootstrap store gateway (R2, write once); an existing key is accepted only when the stored expression holds the same neighbourhood by the same author |
 | address | the URL is `neighbourhood://<address>` | — |
-| read | `get_neighbourhood(address)` → `get_expression` → `DecoratedNeighbourhoodExpression` | `expressionGet(address)` answers from memory when this executor wrote or read the address before; otherwise it reads the KV proxy. A miss is not kept |
+| read | `get_neighbourhood(address)` → `get_expression` → `DecoratedNeighbourhoodExpression` | `expressionGet(address)` answers from memory when this executor wrote or read the address before; otherwise it reads the bootstrap store gateway. A miss is not kept |
 
-The address hashes the unsigned content. Two agents who publish the same `Neighbourhood` JSON get the same address; the store refuses the existing key, so the second `expressionCreate` throws.
+The address hashes the signed data, not the signature or time, and the signer sorts its keys, so it does not depend on the key order the caller sent. Two agents who publish the same `Neighbourhood` get the same address; the store refuses the existing key, so the language reads the stored expression back: the same neighbourhood by the same author makes the second `expressionCreate` succeed with the same address (a publish whose first answer was lost can be retried). Another neighbourhood, or the same one by another agent, makes it throw.
 
 The local universe's seed uses this language too, built for the loopback gateway. The plain-JS variant (`local/neighbourhood-language.js`, integration tests) keeps the same shape in the `ad4m:host` key-value store or a shared directory.
 
