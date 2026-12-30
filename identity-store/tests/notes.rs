@@ -479,7 +479,7 @@ async fn a_required_token_admits_a_new_log_with_no_proof_at_any_pow_bits() {
         ..TestStore::vouch_settings(&server.url())
     });
     let alice = Person::new("alice");
-    let reply = required.append(&alice.scid(), &[&alice.events[0]]).await;
+    let reply = post_new(&required, &alice, json!({})).await;
     assert_error(&reply, StatusCode::FORBIDDEN, "vouch-required");
     server.give("t-alice", "alice@example.org");
     let reply = post_new(&required, &alice, json!({ "vouch": "t-alice" })).await;
