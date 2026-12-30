@@ -308,7 +308,7 @@ includes time queued on the one slot. It uses this commit's executor and SDK:
 - `core` and `connect` are built and packed. WE's ad4m pin (root `pnpm.overrides`)
   points at the two tarballs.
 - WE comes from the pipeline parameter `we-ref` (branch, tag or full commit;
-  default `dev`). WE installs with its own pnpm (10).
+  default the fixed WE commit `d56da5c65f…`, see above). WE installs with its own pnpm (10).
 
 The job halts green when the same ad4m commit, WE commit, tier and model already
 passed on the host (`~/.local/state/ad4m-ci/coasys-spaces/last-success`). Set
