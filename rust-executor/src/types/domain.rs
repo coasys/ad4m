@@ -533,6 +533,11 @@ pub struct OnlineAgent {
     pub status: PerspectiveExpression,
 }
 
+/// Read the list a link language's `telepresenceGetOnlineAgents` answers with.
+pub fn parse_online_agents(json: &str) -> Result<Vec<OnlineAgent>, serde_json::Error> {
+    serde_json::from_str(json)
+}
+
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1452,5 +1457,30 @@ mod signal_tests {
         signal.verify_signatures();
         assert_eq!(signal.proof.valid, Some(false));
         assert!(!signal.awaits_signer_logs());
+    }
+}
+
+#[cfg(test)]
+mod online_agent_list_tests {
+    use super::parse_online_agents;
+
+    #[test]
+    fn a_null_entry_in_the_list_does_not_hide_the_other_agents() {
+        let json = r#"[null, {"did": "did:key:zA", "status": null}, null]"#;
+        let agents = parse_online_agents(json).expect("a null entry is skipped, not an error");
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].did, "did:key:zA");
+    }
+
+    #[test]
+    fn a_list_of_only_nulls_is_an_empty_list_not_an_error() {
+        assert!(parse_online_agents("[null]").unwrap().is_empty());
+        assert!(parse_online_agents("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_agent_with_a_null_status_is_kept() {
+        let agents = parse_online_agents(r#"[{"did": "did:key:zA", "status": null}]"#).unwrap();
+        assert_eq!(agents.len(), 1);
     }
 }
