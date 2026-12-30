@@ -14,13 +14,15 @@ The executor keeps all its state under one **app data path** (default `~/.ad4m`;
 | `ad4m/agent.json.legacy` | backup of a legacy-format keystore, until the next direct unlock | `AgentService::unlock` |
 | `ad4m/agentProfile.json` | main agent profile (read first if present) | `AgentService::store_agent_profile` |
 | `ad4m/users/<email>/profile.json` | managed agent profile | `AgentService::store_managed_agent_profile` |
-| `ad4m_db.sqlite` | `Ad4mDb`: perspective handles, diffs, users, grants, settings, trusted agents, friends, entanglement proofs, notifications, AI endpoints, models, tasks and sessions, billing, email codes, identity rows; and the key-log cache | `Ad4mDb`; the cache: `identity::cache` |
+| `ad4m_db.sqlite` | `Ad4mDb`: perspective handles, diffs, users, grants, settings, trusted agents, friends, entanglement proofs, notifications, AI endpoints, models, tasks and sessions, billing, email codes, identity rows, and a host's tenants, invites and policy ([Tenants](tenants.md)); and the key-log cache | `Ad4mDb`; the cache: `identity::cache` |
 | `executor.lock` | the lock that lets one executor at a time use the folder | `exit::DataFolderLock` ([exit.rs](../../../rust-executor/src/exit.rs)) |
 | `executor-port` | the cleartext API port the process bound, including when the configured port was 0 | `api::start_server` after the listener binds ([api/mod.rs](../../../rust-executor/src/api/mod.rs)); the UI launcher writes the same file. The Rust client's discovery reads this file in the data folder of each universe |
 | `perspectives/<uuid>/` | Oxigraph (RocksDB) store of one perspective | see [Oxigraph store](../../perspectives/links/oxigraph-store.md) |
 | `ad4m/languages/` | installed language bundles and settings | see [Installing languages](../../languages/runtime/installing/README.md) |
 | `ad4m/h/c` | Holochain conductor data (its `data_root_path`) | Holochain service |
-| `mainnet_seed.seed` | bootstrap seed (system language addresses); it also stamps the folder's universe, and a build of the other universe, or a folder whose stamp cannot be read, is refused before anything in the folder is changed or opened | `ad4m-executor init` ([init.rs](../../../rust-executor/src/init.rs)) |
+| `mainnet_seed.seed` | bootstrap seed (system language addresses); it also stamps the folder's universe, and a build of the other universe, or a folder whose stamp cannot be read, is refused before anything in the folder is changed or opened | `ad4m-executor init` ([init.rs](../../../rust-executor/src/init.rs)); `run` rewrites it when the origin record proves it a stale built-in seed |
+| `mainnet_seed.origin` | the seed's provenance: `built-in <seed hash>` or `operator <seed hash>` (`init --bootstrap-seed`). `init` removes the old record before it writes the seed, and writes the new one after it. A stop in between leaves no record, or in `run`'s refresh one bound to an older seed — either proves nothing, and the stale-seed refresh keeps the seed | `ad4m-executor init`, and `run`'s refresh |
+| `mainnet_seed.lock` | empty; locked while the seed and its record are written, so `run`'s refresh and an `init` do not overwrite each other | `ad4m-executor init`, and `run`'s refresh |
 
 Some files sit under `<app_data>/ad4m/`, others directly under `<app_data>/`. Trusted agents, friends, known link languages, the outbox and entanglement proofs are executor-wide tables with no agent column ([db.rs](../../../rust-executor/src/db.rs)). They belong to the main agent; managed agents have none of these lists.
 

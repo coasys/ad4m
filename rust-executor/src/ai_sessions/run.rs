@@ -38,14 +38,7 @@ const HISTORY_MAX_BYTES: usize = 128 * 1024;
 /// or replace the session the turn acts within (`store_token_and_respond` rewrites the
 /// caller), or let it mint a session for someone else. `get_documentation` and
 /// `auth_status` stay: the session asks them without side effects.
-const SESSION_HIDDEN_TOOLS: &[&str] = &[
-    "login_email",
-    "signup",
-    "verify_email_code",
-    "request_login_verification",
-    "request_capability",
-    "generate_jwt",
-];
+const SESSION_HIDDEN_TOOLS: &[&str] = &["request_capability", "generate_jwt"];
 
 /// What `service::send` hands [`run_turn`] so a test can run a turn without a model or the
 /// MCP stack: each is the real thing unless a test names one.
@@ -88,7 +81,7 @@ pub(crate) fn system_prompt(session: &AiSession) -> String {
     }
     if let Some(uuid) = &session.library_perspective {
         prompt.push_str(&format!(
-            "\n\nYour WE template library lives in perspective {uuid}: read and update \
+            "\n\nYour template library lives in perspective {uuid}: read and update \
              templates there."
         ));
     }

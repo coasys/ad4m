@@ -12,7 +12,7 @@ pub fn friends() -> Result<Vec<String>, AnyhowWrapperError> {
 #[op2]
 #[serde]
 pub fn get_trusted_agents() -> Result<Vec<String>, AnyhowWrapperError> {
-    RuntimeService::with_global_instance(|runtime| Ok(runtime.get_trusted_agents()))
+    Ok(RuntimeService::trusted_agents())
 }
 
 #[op2]

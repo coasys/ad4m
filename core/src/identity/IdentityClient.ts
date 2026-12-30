@@ -103,10 +103,14 @@ export class IdentityClient {
 
     /**
      * Appends signed events through the agent language. For the main agent the admin
-     * credential only; a user's session for its own agent.
+     * credential only; a user's session for its own agent. `vouchToken` goes with event #0 of
+     * a new log: the one-use token the identity services' email check gave, bound to the DID.
      */
-    async publish(events: unknown[]): Promise<SignedHead> {
-        return this.#apiClient.call("identity.publish", { events: events as any[] });
+    async publish(events: unknown[], vouchToken?: string): Promise<SignedHead> {
+        return this.#apiClient.call("identity.publish", {
+            events: events as any[],
+            ...(vouchToken === undefined ? {} : { vouchToken }),
+        });
     }
 
     /**

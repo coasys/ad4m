@@ -275,6 +275,16 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         self.call("identity.status", json!({})).await
     }
 
+    /// The base URL of the identity services of the executor's universe (`runtime.info`'s
+    /// `universe.identityServices`); `None` where the universe names none (local).
+    pub async fn identity_services(&self) -> Result<Option<String>, RpcError> {
+        let info: Value = self.call("runtime.info", json!({})).await?;
+        Ok(info
+            .pointer("/universe/identityServices")
+            .and_then(Value::as_str)
+            .map(str::to_string))
+    }
+
     /// The log of `did` through the executor's cache; `fresh` refreshes it first.
     pub async fn log(&self, did: &str, from: u64, fresh: bool) -> Result<IdentityLog, RpcError> {
         self.call(
@@ -311,11 +321,23 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         })
     }
 
-    /// Appends signed events through the executor (no vouching token or proof of work:
-    /// the store has no brake yet and admits a new log without one).
+    /// Appends signed events through the executor.
     pub async fn publish(&self, events: &[Event]) -> Result<SignedHead, RpcError> {
-        self.call("identity.publish", json!({ "events": json_of(&events)? }))
-            .await
+        self.publish_vouched(events, None).await
+    }
+
+    /// [`ViaExecutor::publish`] of event #0 with the vouching token the store redeems to admit
+    /// the new log.
+    pub async fn publish_vouched(
+        &self,
+        events: &[Event],
+        vouch_token: Option<&str>,
+    ) -> Result<SignedHead, RpcError> {
+        let mut params = json!({ "events": json_of(&events)? });
+        if let Some(token) = vouch_token {
+            params["vouchToken"] = json!(token);
+        }
+        self.call("identity.publish", params).await
     }
 
     pub async fn open_offer(&self, offer: &SignedOffer) -> Result<OfferOpened, RpcError> {

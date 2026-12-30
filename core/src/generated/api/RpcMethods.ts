@@ -46,8 +46,19 @@ import type { ClaimOfferResult } from "./ClaimOfferResult";
 import type { ComputeLogEntry } from "./ComputeLogEntry";
 import type { CosignInceptParams } from "./CosignInceptParams";
 import type { CreateExpressionRequest } from "./CreateExpressionRequest";
+import type { CreateInviteParams } from "./CreateInviteParams";
+import type { CreateInviteResult } from "./CreateInviteResult";
 import type { CreatePerspectiveRequest } from "./CreatePerspectiveRequest";
-import type { CreateUserRequest } from "./CreateUserRequest";
+import type { DataChunk } from "./DataChunk";
+import type { DataExportChunkParams } from "./DataExportChunkParams";
+import type { DataExportPrepareParams } from "./DataExportPrepareParams";
+import type { DataExportPrepared } from "./DataExportPrepared";
+import type { DataImportBeginParams } from "./DataImportBeginParams";
+import type { DataImportBegun } from "./DataImportBegun";
+import type { DataImportChunkParams } from "./DataImportChunkParams";
+import type { DataImportChunked } from "./DataImportChunked";
+import type { DataImportCommitParams } from "./DataImportCommitParams";
+import type { DataImported } from "./DataImported";
 import type { DecoratedLinkExpression } from "./DecoratedLinkExpression";
 import type { DecoratedPerspective } from "./DecoratedPerspective";
 import type { DeleteRequestParams } from "./DeleteRequestParams";
@@ -78,6 +89,12 @@ import type { FriendsListRequest } from "./FriendsListRequest";
 import type { GenerateAgentRequest } from "./GenerateAgentRequest";
 import type { GenerateJwtRequest } from "./GenerateJwtRequest";
 import type { HolderFact } from "./HolderFact";
+import type { HostInfo } from "./HostInfo";
+import type { HostJoinStatus } from "./HostJoinStatus";
+import type { HostJoinStatusParams } from "./HostJoinStatusParams";
+import type { HostLeaveParams } from "./HostLeaveParams";
+import type { HostPolicyPatch } from "./HostPolicyPatch";
+import type { HostPolicyView } from "./HostPolicyView";
 import type { HostRate } from "./HostRate";
 import type { HostingInfoResult } from "./HostingInfoResult";
 import type { HostingRequestPaymentResult } from "./HostingRequestPaymentResult";
@@ -92,9 +109,12 @@ import type { InboxPutParams } from "./InboxPutParams";
 import type { InboxStored } from "./InboxStored";
 import type { InteractionMeta } from "./InteractionMeta";
 import type { InterpretationOverlaysParams } from "./InterpretationOverlaysParams";
+import type { InviteView } from "./InviteView";
 import type { JoinAccepted } from "./JoinAccepted";
 import type { JoinCancelled } from "./JoinCancelled";
 import type { JoinNeighbourhoodRequest } from "./JoinNeighbourhoodRequest";
+import type { JoinRequest } from "./JoinRequest";
+import type { JoinResult } from "./JoinResult";
 import type { JoinStatus } from "./JoinStatus";
 import type { JoinStatusParams } from "./JoinStatusParams";
 import type { JsonValue } from "./serde_json/JsonValue";
@@ -108,6 +128,7 @@ import type { LanguageLog } from "./LanguageLog";
 import type { LanguageMeta } from "./LanguageMeta";
 import type { LanguageRef } from "./LanguageRef";
 import type { LanguageWriteSettingsParams } from "./LanguageWriteSettingsParams";
+import type { LeaveResult } from "./LeaveResult";
 import type { LinkLanguageTemplatesRequest } from "./LinkLanguageTemplatesRequest";
 import type { LocalAiHardware } from "./LocalAiHardware";
 import type { LocalAiInstallParams } from "./LocalAiInstallParams";
@@ -120,6 +141,7 @@ import type { LogParams } from "./LogParams";
 import type { LogTail } from "./LogTail";
 import type { LogTailParams } from "./LogTailParams";
 import type { LoginWithKeyParams } from "./LoginWithKeyParams";
+import type { LoginWithKeyResult } from "./LoginWithKeyResult";
 import type { Model } from "./Model";
 import type { ModelStatus } from "./ModelStatus";
 import type { NeighbourhoodBroadcastParams } from "./NeighbourhoodBroadcastParams";
@@ -135,6 +157,10 @@ import type { OnlineAgent } from "./OnlineAgent";
 import type { OpenLinkRequest } from "./OpenLinkRequest";
 import type { OpenOfferParams } from "./OpenOfferParams";
 import type { OverlayView } from "./OverlayView";
+import type { PayoutConfig } from "./PayoutConfig";
+import type { PayoutLogEntry } from "./PayoutLogEntry";
+import type { PayoutLogParams } from "./PayoutLogParams";
+import type { PayoutStatus } from "./PayoutStatus";
 import type { PermitCapabilityRequest } from "./PermitCapabilityRequest";
 import type { PerspectiveAddAutoProcessorParams } from "./PerspectiveAddAutoProcessorParams";
 import type { PerspectiveAddLinkExpressionParams } from "./PerspectiveAddLinkExpressionParams";
@@ -151,6 +177,7 @@ import type { PerspectiveFlowStatesParams } from "./PerspectiveFlowStatesParams"
 import type { PerspectiveFlowValidOutputsParams } from "./PerspectiveFlowValidOutputsParams";
 import type { PerspectiveGetSubjectDataParams } from "./PerspectiveGetSubjectDataParams";
 import type { PerspectiveHandle } from "./PerspectiveHandle";
+import type { PerspectiveInclusionParams } from "./PerspectiveInclusionParams";
 import type { PerspectiveLanguageLogParams } from "./PerspectiveLanguageLogParams";
 import type { PerspectiveLinkDiff } from "./PerspectiveLinkDiff";
 import type { PerspectiveLinkMutationsParams } from "./PerspectiveLinkMutationsParams";
@@ -193,7 +220,10 @@ import type { RecordKey } from "./RecordKey";
 import type { RecordParams } from "./RecordParams";
 import type { RecordPutParams } from "./RecordPutParams";
 import type { RecordStored } from "./RecordStored";
+import type { RedeemCodeParams } from "./RedeemCodeParams";
 import type { RegisterResult } from "./RegisterResult";
+import type { RemoveTenantParams } from "./RemoveTenantParams";
+import type { RemoveTenantResult } from "./RemoveTenantResult";
 import type { RenewSessionParams } from "./RenewSessionParams";
 import type { RenewedSession } from "./RenewedSession";
 import type { RequestCapabilityRequest } from "./RequestCapabilityRequest";
@@ -202,6 +232,7 @@ import type { RequestPosted } from "./RequestPosted";
 import type { RequestsParams } from "./RequestsParams";
 import type { ResetLogParams } from "./ResetLogParams";
 import type { ResolveParams } from "./ResolveParams";
+import type { RevokeInviteParams } from "./RevokeInviteParams";
 import type { RunAgentRequest } from "./RunAgentRequest";
 import type { RunInterpretationRequest } from "./RunInterpretationRequest";
 import type { RunInterpretationWithHarnessRequest } from "./RunInterpretationWithHarnessRequest";
@@ -228,6 +259,7 @@ import type { SetHostRatesRequest } from "./SetHostRatesRequest";
 import type { SetHotWalletAddressRequest } from "./SetHotWalletAddressRequest";
 import type { SetLogFilterParams } from "./SetLogFilterParams";
 import type { SetMultiUserRequest } from "./SetMultiUserRequest";
+import type { SetPayoutConfigParams } from "./SetPayoutConfigParams";
 import type { SetStatusRequest } from "./SetStatusRequest";
 import type { SetUnytMembraneProofRequest } from "./SetUnytMembraneProofRequest";
 import type { SetUserFreeAccessRequest } from "./SetUserFreeAccessRequest";
@@ -258,6 +290,8 @@ import type { SignSessionStatementParams } from "./SignSessionStatementParams";
 import type { SignedHead } from "./SignedHead";
 import type { SignedKeyStatement } from "./SignedKeyStatement";
 import type { StoredRecord } from "./StoredRecord";
+import type { TenantUsage } from "./TenantUsage";
+import type { TenantView } from "./TenantView";
 import type { TrustedAgentsWrapper } from "./TrustedAgentsWrapper";
 import type { UnlockAgentRequest } from "./UnlockAgentRequest";
 import type { UnwrapRecordKeyParams } from "./UnwrapRecordKeyParams";
@@ -266,18 +300,11 @@ import type { UnytJoinResult } from "./UnytJoinResult";
 import type { UnytStatus } from "./UnytStatus";
 import type { UnytVersionInfo } from "./UnytVersionInfo";
 import type { UpdateProfileRequest } from "./UpdateProfileRequest";
-import type { UserCreationResult } from "./UserCreationResult";
 import type { UserStatistics } from "./UserStatistics";
 import type { UsersDidParams } from "./UsersDidParams";
-import type { UsersEmailTestParams } from "./UsersEmailTestParams";
-import type { UsersEmailTestResult } from "./UsersEmailTestResult";
-import type { UsersLoginParams } from "./UsersLoginParams";
-import type { UsersRequestVerificationParams } from "./UsersRequestVerificationParams";
 import type { UsersRevokeAllSessionsParams } from "./UsersRevokeAllSessionsParams";
 import type { UsersSetCreditsParams } from "./UsersSetCreditsParams";
-import type { UsersVerifyEmailParams } from "./UsersVerifyEmailParams";
 import type { ValidOutput } from "./ValidOutput";
-import type { VerificationRequestResult } from "./VerificationRequestResult";
 import type { VerifySignatureRequest } from "./VerifySignatureRequest";
 
 /** Every executor RPC method: its params and result. */
@@ -344,6 +371,11 @@ export interface RpcMethods {
   "ai.updateEndpoint": { params: AiUpdateEndpointParams; result: AiEndpoint };
   "ai.updateModel": { params: AiUpdateModelParams; result: boolean };
   "ai.updateTask": { params: AiUpdateTaskParams; result: AITask };
+  "data.exportChunk": { params: DataExportChunkParams; result: DataChunk };
+  "data.exportPrepare": { params: DataExportPrepareParams; result: DataExportPrepared };
+  "data.importBegin": { params: DataImportBeginParams; result: DataImportBegun };
+  "data.importChunk": { params: DataImportChunkParams; result: DataImportChunked };
+  "data.importCommit": { params: DataImportCommitParams; result: DataImported };
   "events.unwatch": { params: Record<string, never>; result: boolean };
   "events.watch": { params: Partial<Record<EventName, Array<string> | null>>; result: boolean };
   "expression.create": { params: CreateExpressionRequest; result: string };
@@ -352,9 +384,26 @@ export interface RpcMethods {
   "expression.getRaw": { params: ExpressionUrlRequest; result: string | null };
   "expression.interact": { params: ExpressionInteractRequest; result: string };
   "expression.interactions": { params: ExpressionUrlRequest; result: Array<InteractionMeta> };
+  "host.createInvite": { params: CreateInviteParams; result: CreateInviteResult };
+  "host.info": { params: Record<string, never>; result: HostInfo };
+  "host.join": { params: JoinRequest; result: JoinResult };
+  "host.joinStatus": { params: HostJoinStatusParams; result: HostJoinStatus };
+  "host.leave": { params: HostLeaveParams; result: LeaveResult };
+  "host.listInvites": { params: Record<string, never>; result: Array<InviteView> };
+  "host.policy": { params: Record<string, never>; result: HostPolicyView };
+  "host.removeTenant": { params: RemoveTenantParams; result: RemoveTenantResult };
+  "host.revokeInvite": { params: RevokeInviteParams; result: boolean };
+  "host.setPolicy": { params: HostPolicyPatch; result: HostPolicyView };
+  "host.tenants": { params: Record<string, never>; result: Array<TenantView> };
+  "host.usage": { params: Record<string, never>; result: TenantUsage };
   "hosting.info": { params: Record<string, never>; result: HostingInfoResult };
+  "hosting.payoutConfig": { params: Record<string, never>; result: PayoutConfig };
+  "hosting.payoutLog": { params: PayoutLogParams; result: Array<PayoutLogEntry> };
+  "hosting.payoutNow": { params: Record<string, never>; result: PayoutLogEntry };
+  "hosting.payoutStatus": { params: Record<string, never>; result: PayoutStatus };
   "hosting.requestPayment": { params: RequestPaymentRequest; result: HostingRequestPaymentResult };
   "hosting.setHotWallet": { params: SetHotWalletAddressRequest; result: boolean };
+  "hosting.setPayoutConfig": { params: SetPayoutConfigParams; result: PayoutConfig };
   "hosting.wallet": { params: Record<string, never>; result: HostingWalletResult };
   "hosting.walletHistory": { params: Record<string, never>; result: JsonValue };
   "identity.acceptJoin": { params: AcceptJoinParams; result: JoinAccepted };
@@ -422,6 +471,7 @@ export interface RpcMethods {
   "perspective.flowStates": { params: PerspectiveFlowStatesParams; result: Array<FlowStateEntry> };
   "perspective.flowValidOutputs": { params: PerspectiveFlowValidOutputsParams; result: Array<ValidOutput> };
   "perspective.get": { params: PerspectiveUuidParams; result: PerspectiveHandle | null };
+  "perspective.getIncludeUnverifiedByDefault": { params: PerspectiveUuidParams; result: boolean };
   "perspective.getSubjectData": { params: PerspectiveGetSubjectDataParams; result: string };
   "perspective.interpretationOverlays": { params: InterpretationOverlaysParams; result: Array<OverlayView> };
   "perspective.languageLog": { params: PerspectiveLanguageLogParams; result: LanguageLog };
@@ -445,6 +495,7 @@ export interface RpcMethods {
   "perspective.runAgent": { params: RunAgentRequest; result: AgentReply };
   "perspective.runInterpretation": { params: RunInterpretationRequest; result: Array<string> };
   "perspective.runInterpretationWithHarness": { params: RunInterpretationWithHarnessRequest; result: Array<string> };
+  "perspective.setIncludeUnverifiedByDefault": { params: PerspectiveInclusionParams; result: boolean };
   "perspective.shapes": { params: PerspectiveShapesParams; result: Array<ShapeSummary> };
   "perspective.snapshot": { params: PerspectiveUuidParams; result: DecoratedPerspective | null };
   "perspective.status": { params: PerspectiveUuidParams; result: PerspectiveStatus };
@@ -525,23 +576,19 @@ export interface RpcMethods {
   "sfu.startRoom": { params: SfuRoomParams; result: SfuRoomInfo };
   "sfu.status": { params: Record<string, never>; result: SfuStatus };
   "sfu.stopRoom": { params: SfuRoomParams; result: boolean };
-  "user.create": { params: CreateUserRequest; result: UserCreationResult };
   "user.credits": { params: UsersSetCreditsParams; result: boolean };
   "user.currentSession": { params: Record<string, never>; result: SessionInfo };
-  "user.emailTest": { params: UsersEmailTestParams; result: UsersEmailTestResult };
   "user.endAllSessions": { params: EndAllSessionsParams; result: EndedSessions };
   "user.freeAccess": { params: SetUserFreeAccessRequest; result: boolean };
   "user.list": { params: Record<string, never>; result: Array<UserStatistics> };
-  "user.login": { params: UsersLoginParams; result: string };
-  "user.loginWithKey": { params: LoginWithKeyParams; result: KeySessionResult };
+  "user.loginWithKey": { params: LoginWithKeyParams; result: LoginWithKeyResult };
   "user.logout": { params: Record<string, never>; result: boolean };
   "user.multiUserEnabled": { params: Record<string, never>; result: boolean };
+  "user.redeemCode": { params: RedeemCodeParams; result: KeySessionResult };
   "user.renewSession": { params: RenewSessionParams; result: RenewedSession };
-  "user.requestVerification": { params: UsersRequestVerificationParams; result: VerificationRequestResult };
   "user.revokeAllSessions": { params: UsersRevokeAllSessionsParams; result: boolean };
   "user.sessionChallenge": { params: Record<string, never>; result: SessionChallenge };
   "user.setMultiUserEnabled": { params: SetMultiUserRequest; result: boolean };
-  "user.verifyEmail": { params: UsersVerifyEmailParams; result: string };
   "user.wallet": { params: UsersDidParams; result: string };
 }
 
@@ -574,7 +621,16 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "expression.getMany",
   "expression.getRaw",
   "expression.interactions",
+  "host.info",
+  "host.joinStatus",
+  "host.listInvites",
+  "host.policy",
+  "host.tenants",
+  "host.usage",
   "hosting.info",
+  "hosting.payoutConfig",
+  "hosting.payoutLog",
+  "hosting.payoutStatus",
   "hosting.wallet",
   "hosting.walletHistory",
   "identity.custodyStatus",
@@ -602,6 +658,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.flowStates",
   "perspective.flowValidOutputs",
   "perspective.get",
+  "perspective.getIncludeUnverifiedByDefault",
   "perspective.getSubjectData",
   "perspective.interpretationOverlays",
   "perspective.languageLog",
@@ -663,6 +720,11 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "ai.pullModel",
   "ai.removeEndpoint",
   "ai.updateEndpoint",
+  "data.exportPrepare",
+  "data.importCommit",
+  "host.leave",
+  "host.removeTenant",
+  "hosting.payoutNow",
   "language.applyTemplate",
   "language.applyTemplateLocal",
   "language.publish",

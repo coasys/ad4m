@@ -12,7 +12,7 @@ An **agent language** is the expression language behind the `did` alias. Its exp
 |---|---|---|
 | `centralized-agent-language` (default seed) | HTTP, the identity store's `/v1/agents/{did}` at the `storeUrl` setting, which the executor writes from `identity.storeUrl` or the bootstrap seed (`install_agent_language`) | Rust ALDK → WASM |
 | `agent-language` | Holochain DNA | TypeScript `index.ts` (name `agent-expression-store`) and a Rust implementation |
-| `local/agent-language.js` | `ad4m:host` KV, or files in `storagePath` | plain JS (name `local-agent-store`) |
+| `local/agent-language.js` | Profiles: `ad4m:host` KV, or files in `storagePath`. Identity calls: the identity store at the `storeUrl` setting, by `httpFetch`, as the centralized language does | plain JS (name `local-agent-store`) |
 
 Publish (when and what: [Agent profiles](../../agents/identity/profiles.md)):
 
@@ -33,7 +33,7 @@ Universes: staging and production each run their own identity store, with its ow
 
 - [bootstrap-languages/centralized-agent-language/rust-impl/src/lib.rs](../../../bootstrap-languages/centralized-agent-language/rust-impl/src/lib.rs): default agent language; [agents.rs](../../../bootstrap-languages/centralized-agent-language/rust-impl/src/agents.rs): `create`, `get`; [store.rs](../../../bootstrap-languages/centralized-agent-language/rust-impl/src/store.rs): the identity calls, `storeUrl`.
 - [bootstrap-languages/agent-language/](../../../bootstrap-languages/agent-language): Holochain agent language (`index.ts`, `rust-impl/`, `hc-dna/`).
-- [bootstrap-languages/local/agent-language.js](../../../bootstrap-languages/local/agent-language.js): local agent language.
+- [bootstrap-languages/local/agent-language.js](../../../bootstrap-languages/local/agent-language.js): local agent language (profiles in the KV, the identity calls on the store).
 - [rust-executor/src/agent/mod.rs](../../../rust-executor/src/agent/mod.rs): `publish_agent_to_language`, `publish_profile`.
 - [rust-executor/src/languages/mod.rs](../../../rust-executor/src/languages/mod.rs): `get_agent_language`, `install_agent_language`, `agent_language_for`; the `did` special case in `expression_create` and `parse_expr_url`.
 - [.github/workflows/services.yml](../../../.github/workflows/services.yml), [deploy/services/deploy.sh](../../../deploy/services/deploy.sh), [ssh-command.sh](../../../deploy/services/ssh-command.sh): the store's deploy per universe.

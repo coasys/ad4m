@@ -1,0 +1,20 @@
+# The relay login of each universe: a Cloudflare Worker that gives a member with a pass a TURN login.
+# `npx wrangler dev` serves it on 127.0.0.1:8787 with the vars you pass (`--var`).
+# `npx wrangler deploy --env development|staging` deploys a deployed universe's service.
+# STORE_KEYS: the multikeys of the universe's identity store (`identityStore.keys` of universes.json). A login needs a pass signed by one of them. Production has no relay-login service: its seed names none.
+# TURN_URLS: the comma-separated URLs of the relay (`turn:` and `turns:`), a var. Add it to the `vars` of an environment when its relay runs; without it the service answers `404 no-relay`.
+# TURN_SECRET: the relay's shared secret (coturn `static-auth-secret`). It is a Worker secret, never a var: `npx wrangler secret put TURN_SECRET --env <universe>`. Without it the service answers `404 no-relay`.
+# Build `identity-wasm` before `wrangler dev` or `wrangler deploy`: the Worker imports its `pkg/`.
+name = "relay-login-local"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[env.development]
+name = "relay-login-development"
+routes = [{ pattern = "relay-dev.coasys.app", custom_domain = true }]
+vars = { STORE_KEYS = "z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166" }
+
+[env.staging]
+name = "relay-login-staging"
+routes = [{ pattern = "relay-staging.coasys.app", custom_domain = true }]
+vars = { STORE_KEYS = "z6MkqKssg6vN33QzZxxa2uAoFk7QCtoHgCtYk6QJDSeKobBN" }

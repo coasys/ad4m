@@ -52,6 +52,40 @@
       }
     },
     {
+      "domain": "coasys:membrane-pass",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "f52adc03f87ec3ebef5490a070c95d7a23dc1498bc83321ec08cc4e524d1cc6306dd49f8551cff03c21e04eee83bd9a7c2ba34c0e0458bb7836b9d0f723c7706",
+      "signingBytes": "{\"domain\":\"coasys:membrane-pass\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:membrane-pass\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:membrane-pass"
+      }
+    },
+    {
+      "domain": "coasys:membrane-request",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "fc9ac8e2ea4b35a7fd7ee867d3f42d6c9f3caa9c676c9b3914058bf298c5328a1463ab7a8d028b84a7d2f697aea86ba8728557aea7142bc6e29c15bc641be600",
+      "signingBytes": "{\"domain\":\"coasys:membrane-request\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:membrane-request\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:membrane-request"
+      }
+    },
+    {
       "domain": "coasys:head",
       "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
       "signature": "ae6444bb75efdc1191c60ce0f97222fe79bedd56feed3d6637a58372cadb2e7abc281fb9bfbb02c67f9227fb09c9cfc259be92868aa64dbd468b920176bc1a09",
@@ -296,6 +330,16 @@
       "scheme": "domain-field"
     },
     {
+      "name": "coasys:membrane-pass",
+      "owner": "membrane",
+      "scheme": "domain-field"
+    },
+    {
+      "name": "coasys:membrane-request",
+      "owner": "membrane",
+      "scheme": "domain-field"
+    },
+    {
       "name": "coasys:head",
       "owner": "identity",
       "scheme": "domain-field"
@@ -366,6 +410,7 @@
     "coasys:pair-id:1",
     "coasys:pair-key:1",
     "coasys:match",
+    "coasys:code-step",
     "coasys:wrap:1",
     "coasys:auth:1",
     "coasys:record",
@@ -386,6 +431,10 @@
     },
     {
       "domain": "coasys:match",
+      "error": "Label"
+    },
+    {
+      "domain": "coasys:code-step",
       "error": "Label"
     },
     {

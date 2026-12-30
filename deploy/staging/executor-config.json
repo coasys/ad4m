@@ -9,8 +9,7 @@
   "auto_permit_cap_requests": false,
   "multi_user_config": {
     "enabled": true,
-    "tls_config": null,
-    "smtp_config": null
+    "tls_config": null
   },
   "log_config": { "rust_executor": "info", "holochain": "warn" },
   "mcp_enabled": true,

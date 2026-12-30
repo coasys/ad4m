@@ -136,7 +136,7 @@ pub fn managed_user(name: &str) -> String {
     email
 }
 
-/// A user `email` with a managed agent, as `user.create` leaves one: a key in the global
+/// A user `email` with a managed agent, as a tenant that joined with a managed agent has one: a key in the global
 /// wallet named by the agent's DID, and a `users` row naming that DID. Returns the DID. Opens
 /// an in-memory database if none is open. Needs `setup_wallet()` first.
 pub fn create_test_user(email: &str) -> String {

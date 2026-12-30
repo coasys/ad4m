@@ -9,7 +9,7 @@ fi
 
 # The executor listens on 0.0.0.0 in this container. Without an admin credential,
 # a caller with no token on a network listener is anonymous (#1059), so nothing in
-# this script (agent setup, model registration, the WE frontend) could act as the
+# this script (agent setup, model registration) could act as the
 # operator. Fail here, before anything starts, instead of halfway through setup.
 if [ -z "${ADMIN_CREDENTIAL:-}" ]; then
     echo "ERROR: ADMIN_CREDENTIAL is not set." >&2
@@ -51,7 +51,7 @@ fi
 # ── Agent auto-generation + auto-unlock ─────────────────────────────────────
 # On first boot, if AGENT_PASSPHRASE is set, auto-generate the agent.
 # On subsequent boots (agent already initialised), auto-unlock with the same
-# passphrase so multi-user signup/login (which requires the wallet's `main`
+# passphrase so multi-user key login (which requires the wallet's `main`
 # secret key to sign JWTs) works without a manual `agent unlock` step.
 # If AGENT_PASSPHRASE is not set and the agent is not yet initialised, the
 # container fails fast so the operator knows they forgot to supply it.
@@ -205,98 +205,20 @@ ws_rpc() {
 # shellcheck source=docker/ai-env.sh
 . /usr/local/lib/ad4m/ai-env.sh
 
-# ── Global discovery space (create on first boot, inject URL into WE) ───
-setup_global_space() {
-    local we_dist="/opt/ad4m/we-dist"
-
-    # Skip if WE not bundled
-    if [ -f "${we_dist}/SKIPPED" ] || [ ! -f "${we_dist}/index.html" ]; then
-        return
+# ── API proxy (Caddy: the executor's /api/* and /health on one port) ─────────
+# PROXY_PORT is its port. WE_PORT, the old name, is read when PROXY_PORT is not set.
+CADDY_PID=""
+start_api_proxy() {
+    local proxy_port="${PROXY_PORT:-}"
+    if [ -z "${proxy_port}" ] && [ -n "${WE_PORT:-}" ]; then
+        echo "WE_PORT is an old name: set PROXY_PORT instead."
+        proxy_port="${WE_PORT}"
     fi
+    proxy_port="${proxy_port:-8080}"
 
-    local url_file="/data/global_space_url"
-    local neighbourhood_url
-
-    if [ -f "${url_file}" ]; then
-        neighbourhood_url=$(cat "${url_file}")
-        echo "Using existing global space: ${neighbourhood_url}"
-    else
-        echo "Creating global discovery space..."
-
-        # The local universe's link language, from the seed `init` wrote
-        local link_lang
-        link_lang=$(jq -r '.knownLinkLanguages[0] // empty' /data/mainnet_seed.seed)
-
-        if [ -z "${link_lang}" ]; then
-            echo "WARNING: could not read the link language from the data folder's seed" >&2
-            return
-        fi
-
-        # Create a perspective
-        local perspective_output perspective_uuid
-        perspective_output=$(run_ad4m_cli perspectives add "Global Space" 2>&1 || true)
-        perspective_uuid=$(printf '%s' "${perspective_output}" | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1)
-
-        if [ -z "${perspective_uuid}" ]; then
-            echo "WARNING: could not create perspective for global space. Raw output:" >&2
-            echo "${perspective_output}" >&2
-            return
-        fi
-
-        # Publish as neighbourhood using the local universe's link language
-        local neighbourhood_output
-        neighbourhood_output=$(run_ad4m_cli neighbourhoods create "${perspective_uuid}" "${link_lang}" 2>&1 || true)
-        neighbourhood_url=$(printf '%s' "${neighbourhood_output}" | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE 'neighbourhood://[A-Za-z0-9]+' | head -1)
-
-        if [ -z "${neighbourhood_url}" ]; then
-            echo "WARNING: could not publish global space. Raw output:" >&2
-            echo "${neighbourhood_output}" >&2
-            return
-        fi
-
-        # Persist for subsequent boots
-        echo "${neighbourhood_url}" > "${url_file}"
-        echo "Global space created: ${neighbourhood_url}"
-    fi
-
-    # Inject hosting config into WE index.html (idempotent)
-    if [ -n "${neighbourhood_url}" ]; then
-        sed -i '/__WE_HOSTING_CONFIG/d' "${we_dist}/index.html"
-        sed -i "s|</head>|<script>window.__WE_HOSTING_CONFIG={globalSpaceUrl:\"${neighbourhood_url}\"};</script></head>|" \
-          "${we_dist}/index.html"
-    fi
-}
-
-# ── Auto-auth: inject ad4m-connect credentials into WE so it skips interactive login ──
-inject_we_auth() {
-    local we_dist="/opt/ad4m/we-dist"
-
-    if [ -f "${we_dist}/SKIPPED" ] || [ ! -f "${we_dist}/index.html" ]; then
-        return
-    fi
-
-    # Remove previous injection (idempotent on restart — strip the tag, keep the rest of the line)
-    sed -i 's|<script id="__AD4M_AUTO_AUTH">[^<]*</script>||g' "${we_dist}/index.html"
-
-    # Two-stage escaping:
-    #   1. JavaScript string literal: \ → \\  and  ' → \'
-    #   2. sed replacement string:    \ → \\  and  & → \&  and  | → \|
-    local safe_cred
-    safe_cred=$(printf '%s' "${ADMIN_CREDENTIAL}" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g" | sed 's/[\\&|]/\\&/g')
-
-    sed -i "s|</head>|<script id=\"__AD4M_AUTO_AUTH\">localStorage.setItem('ad4m-token','${safe_cred}');localStorage.setItem('ad4m-url',window.location.origin);</script></head>|" \
-      "${we_dist}/index.html"
-    echo "Injected auto-auth credentials into WE frontend."
-}
-
-# ── WE reverse proxy (Caddy: static files + executor API on one origin) ───
-WE_PID=""
-start_we_server() {
-    local we_dist="/opt/ad4m/we-dist"
-    local we_port="${WE_PORT:-8080}"
-
-    if [ -f "${we_dist}/SKIPPED" ] || [ ! -f "${we_dist}/index.html" ]; then
-        echo "WE frontend not bundled — skipping reverse proxy."
+    # The agent-harness image (tests/agent-harness/interop/executor) has no Caddy.
+    if ! command -v caddy >/dev/null 2>&1; then
+        echo "No caddy in this image: the API is on port 12000 only."
         return
     fi
 
@@ -306,7 +228,7 @@ start_we_server() {
     admin off
 }
 
-:${we_port} {
+:${proxy_port} {
     handle /health {
         reverse_proxy localhost:12000
     }
@@ -314,36 +236,12 @@ start_we_server() {
     handle /api/* {
         reverse_proxy localhost:12000
     }
-
-    # Flux assets referenced as root-relative paths from inside the /apps/flux/ iframe
-    handle /audio-processor.js {
-        root * /opt/ad4m/flux-dist
-        file_server
-    }
-    handle /icon.png {
-        root * /opt/ad4m/flux-dist
-        file_server
-    }
-
-    handle_path /apps/flux/* {
-        root * /opt/ad4m/flux-dist
-        try_files {path} /index.html
-        file_server
-        header -X-Frame-Options
-    }
-
-    handle {
-        root * ${we_dist}
-        try_files {path} /index.html
-        file_server
-    }
 }
 CADDYEOF
 
-    echo "Starting Caddy reverse proxy on port ${we_port}..."
+    echo "Starting the API proxy (/api/*, /health) on port ${proxy_port}..."
     caddy run --config "${caddyfile}" --adapter caddyfile &
-    WE_PID=$!
-    echo "WE frontend + API proxy serving at http://0.0.0.0:${we_port}/"
+    CADDY_PID=$!
 }
 
 # ── Local AI shipped in the image (INCLUDE_MODELS=true) ──────────────────────
@@ -365,16 +263,14 @@ EXECUTOR_PID=$!
 # untrapped SIGTERM).
 cleanup() {
     kill -TERM "${EXECUTOR_PID}" 2>/dev/null
-    [ -n "${WE_PID}" ] && kill -TERM "${WE_PID}" 2>/dev/null
+    [ -n "${CADDY_PID}" ] && kill -TERM "${CADDY_PID}" 2>/dev/null
 }
 trap cleanup TERM INT
 
 wait_for_executor
 maybe_setup_agent
 setup_ai_models || true
-setup_global_space
-inject_we_auth
-start_we_server
+start_api_proxy
 
 # Wait for executor to exit; propagate its exit code.
 wait "${EXECUTOR_PID}"

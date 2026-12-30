@@ -11,8 +11,6 @@ use crate::perspectives::model_query::types::ModelShape;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-pub(crate) use shared::{ValidatedWrite, WriteMode};
-
 /// One rejected property. Serialized into the tool's error payload.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct ValidationError {
@@ -139,16 +137,6 @@ impl From<&shared::ValidationError> for ValidationError {
             received: e.received.as_ref().map(describe_value),
         }
     }
-}
-
-/// [`shared::validate_properties`], its errors worded. Nothing is written by this function.
-pub(crate) fn validate_properties(
-    shape: &ModelShape,
-    props: &Map<String, Value>,
-    mode: WriteMode,
-) -> Result<ValidatedWrite, Vec<ValidationError>> {
-    shared::validate_properties(shape, props, mode, false)
-        .map_err(|errors| errors.iter().map(ValidationError::from).collect())
 }
 
 /// Render a validation failure as the tool's JSON error payload. The

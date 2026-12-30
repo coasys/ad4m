@@ -54,7 +54,7 @@ ignored, and the error names the key by its path, e.g.
 | `sfu_udp_port` | number | a free port, new at each start | `--sfu-udp-port` / `AD4M_SFU_UDP_PORT` |
 | `sfu_public_addr` | string (IP) | the STUN probe's address | `--sfu-public-addr` / `AD4M_SFU_PUBLIC_ADDR` |
 | `sfu_stun_server` | string (`host:port`) | no probe | `--sfu-stun-server` / `AD4M_SFU_STUN_SERVER` |
-| `sfu_ice_servers` | list of `{urls, username?, credential?, secret?}` | none: callers use public STUN | `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` (a JSON array) |
+| `sfu_ice_servers` | list of `{urls, username?, credential?, secret?}` | none: the relay-login service of the universe grants vouched identities a relay, else callers use public STUN | `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` (a JSON array) |
 | `ai_endpoints` | list of endpoints | none | file only, see below |
 | `ai_models` | list of models | none | file only, see below |
 | `ai_defaults` | object: `llm`, `embedding`, `transcription` → model name | none | file only, see below |
@@ -65,12 +65,10 @@ ignored, and the error names the key by its path, e.g.
 | `log_dir` | string (folder) | stdout | `--log-dir` / `AD4M_LOG_DIR` |
 | `multi_user_config.enabled` | bool | `false` | `--enable-multi-user` / `AD4M_ENABLE_MULTI_USER` |
 | `multi_user_config.tls_config` | object or `null` | no TLS | see below |
-| `multi_user_config.smtp_config` | object or `null` | no email | see below |
 
 Inside the nested objects some keys are required: `enabled` in
 `multi_user_config`; `enabled`, `cert_file_path` and `key_file_path` in
-`tls_config`; every key but `password_file` in `smtp_config`.
-`tls_config` and `smtp_config` may be `null` or left out.
+`tls_config`. `tls_config` may be `null` or left out.
 
 A string value that is empty or only whitespace (`"app_data_path": ""`)
 stops `run` with an error that names the key
@@ -108,17 +106,6 @@ plain RPC port then stays on `127.0.0.1`.
 `AD4M_TLS_PORT`) override the file's values; giving a certificate or key
 flag turns TLS on, and TLS without both a certificate and a key stops `run`.
 
-**`smtp_config`** is the account multi-user verification emails are sent from.
-
-```json
-{ "enabled": true, "host": "smtp.example.org", "port": 465,
-  "username": "ad4m@example.org", "from_address": "ad4m@example.org",
-  "password_file": "/etc/ad4m/secrets/smtp-password" }
-```
-
-With `enabled: true`, `run` stops unless a password is set (see
-[Secrets](#secrets)).
-
 **The `sfu_*` keys** decide where callers send media. Unset, the SFU binds
 127.0.0.1 and the machine's LAN address (the default route's interface) on
 one port and offers both: browsers on this machine that skip loopback
@@ -153,7 +140,17 @@ back to when it cannot send UDP to the other end. `sfu.getConfig` returns the
 list to the members of a neighbourhood, and the SDK takes a call's ICE servers
 from there only: no neighbourhood or app sets them. The list replaces the
 SDK's public STUN, so include a STUN server if callers need one. The executor
-does not use the list for its own media. A relay entry takes one of two forms:
+does not use the list for its own media. Without this setting, the executor asks
+the relay-login service that its universe names (`relayLogin` in the seed) for
+a relay: a vouched identity that acts on this host receives the network's TURN
+URLs and a login of its own, valid for 12 hours (not as long as its membrane
+pass; the executor asks again before it ends); any other caller, a universe with no
+relay-login service, and a service that does not answer, give an empty list
+and the SDK uses public STUN. A list set here wins and the service is not
+asked: its relay logins go to every member who can call `sfu.getConfig`,
+vouched or not. Set it only for a relay of your own. An executor whose universe
+names a relay-login service and that has a `secret` entry here logs a warning
+at start. A relay entry takes one of two forms:
 a `secret`, from which the executor mints a short-lived credential for each
 member, or a fixed `username` and `credential`. An entry with both stops the
 start, and so does a URL that holds a user name and password
@@ -290,6 +287,7 @@ the seed's `identityStore`.
 { "identity": { "storeUrl": "https://store.example.org",
   "storeKeys": ["z6Mk…"] } }
 ```
+
 
 **`public_origins`** lists the origins (`scheme://host[:port]`) clients reach
 this executor at, such as `["https://ad4m.example.org"]`. A key login
@@ -474,8 +472,7 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
 ## Secrets
 
 The config file never holds one of the executor's own secrets. An
-`admin_credential` key or a `smtp_config.password` key stops `run` with an
-error that names the key. What it does hold is a TURN relay's, in
+`admin_credential` key stops `run` with an error that names the key. What it does hold is a TURN relay's, in
 `sfu_ice_servers`: a fixed `credential`, which callers receive, or a shared
 `secret`, from which callers get short-lived credentials (`runtime.config`
 returns either to the operator). The executor's secrets come from files or
@@ -484,11 +481,9 @@ environment variables:
 | Secret | From a file | From a value | In the config file |
 |---|---|---|---|
 | Admin credential | `AD4M_ADMIN_CREDENTIAL_FILE` | `AD4M_ADMIN_CREDENTIAL` | — |
-| SMTP password | `AD4M_SMTP_PASSWORD_FILE` | `AD4M_SMTP_PASSWORD` | `smtp_config.password_file` |
 | Agent passphrase | `AD4M_UNLOCK_PASSPHRASE_FILE` | — | — |
 
-- Setting both variables of one secret stops `run`. The variables win over
-  `smtp_config.password_file`.
+- Setting both variables of one secret stops `run`.
 - The custody credential (`--custody-channel`) comes from none of these: only
   from the first line of stdin (see [Running under a supervisor](#running-under-a-supervisor)).
   A `custody_credential` key in the config file stops `run`, and so does
@@ -497,7 +492,7 @@ environment variables:
   `0400`, otherwise `run` stops and names the file and its mode.
 - One trailing newline is removed, so `echo "$SECRET" > file` works.
 - An empty secret stops `run`: an empty file (or one holding only a
-  newline), an empty `AD4M_ADMIN_CREDENTIAL` or `AD4M_SMTP_PASSWORD`, or
+  newline), an empty `AD4M_ADMIN_CREDENTIAL`, or
   `--admin-credential ""`. An empty admin credential would match the empty
   token a client without credentials sends.
 - `--admin-credential <value>` still works and wins over both variables,
@@ -538,12 +533,7 @@ the next start unlocks it.
   "run_dapp_server": false,
   "multi_user_config": {
     "enabled": true,
-    "tls_config": null,
-    "smtp_config": {
-      "enabled": true, "host": "smtp.example.org", "port": 465,
-      "username": "ad4m@example.org", "from_address": "ad4m@example.org",
-      "password_file": "/etc/ad4m/secrets/smtp-password"
-    }
+    "tls_config": null
   },
   "log_config": { "rust_executor": "info", "holochain": "warn" },
   "mcp_enabled": true,

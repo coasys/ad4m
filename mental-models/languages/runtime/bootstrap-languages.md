@@ -10,7 +10,7 @@ The **bootstrap seed** (`BootstrapSeed`) is a JSON file that names the languages
 
 When the seed languages load (the executor's whole boot order is on [Executor startup](../../agents/executor/startup.md)):
 
-1. `init` writes the seed to `<data>/mainnet_seed.seed` (the built-in `seeds/<universe>.json`, or `--bootstrap-seed <file>`). `RuntimeService::init_global_instance` reads it; a seed that fails to load refuses the start (exit 78).
+1. `init` writes the seed to `<data>/mainnet_seed.seed` (the built-in `seeds/<universe>.json`, or `--bootstrap-seed <file>`), and its provenance to `<data>/mainnet_seed.origin`: `built-in <seed hash>` or `operator <seed hash>`. At every start `run` refreshes a stale seed — but only one the record proves built-in; a folder an older `init` wrote has no record and keeps its seed, which may be an operator's ([Executor startup](../../agents/executor/startup.md) for the order, [Executor data](../../agents/executor/data.md) for the files). `RuntimeService::init_global_instance` reads the seed; a seed that fails to load refuses the start (exit 78).
 2. On agent generate or unlock (`agent_ws.rs`), `load_core_system_languages` loads the language language from the inline bundle, then the agent, neighbourhood, perspective and file storage languages by address, in parallel, and registers the aliases.
 3. With `run_holochain`, `conductor_startup.rs` starts the Holochain conductor in the background and, once the system languages have loaded, runs `load_link_and_installed_languages` (not with `language_language_only`): the known link languages, then every other `languages/<addr>/bundle.js`. Without `run_holochain`, neither runs at unlock.
 
@@ -26,9 +26,9 @@ When the seed languages load (the executor's whole boot order is on [Executor st
 | file storage language | `centralized-file-storage` (Cloudflare KV; `fileStorageLanguage` in the seed, `file-storage` alias) |
 | also published | `file-storage` (Holochain, published as `holochainFileStorageLanguage`), `eas`, `embedding-vector-language` |
 
-On a deployed universe's seed, the language language and the neighbourhood language use that universe's Cloudflare Worker (`bootstrapStoreGateway`), and the agent language calls the identity store over HTTP. The link layer offers both a peer-to-peer option (p-diff-sync) and a server option (the server link language).
+On a deployed universe's seed, the language language and the neighbourhood language use that universe's Cloudflare Worker (`bootstrapStoreGateway`), and the agent language calls the identity store over HTTP. The Worker takes a write only with a membrane: the executor's `fetch` adds it to each write a language sends to a service of the seed (see [Universes](../../agents/executor/universes.md)), so the bundles do not change. The link layer offers both a peer-to-peer option (p-diff-sync) and a server option (the server link language).
 
-`seeds/local.json` holds the plain-JS languages of `bootstrap-languages/local` (written by `scripts/build-universe-seeds.mjs local`); its language language bundle carries the other local languages, so a fresh executor needs no store.
+`seeds/local.json` holds the languages of `bootstrap-languages/local` (written by `scripts/build-universe-seeds.mjs local`): its language language, neighbourhood language and file storage language are the real ones built for the local universe, so they use the local gateway like any universe's; `pnpm local up` puts the seed's languages in that gateway. Its first known link language is the `server-link-language`, built for the local link server (`bootstrap-languages/local/server-link-language.js`): a space of the local universe syncs through the link server, so two executors share it when they find each other's neighbourhoods and languages in the gateway. The plain-JS link language is the second one; it keeps links in one executor.
 
 </details>
 

@@ -1,6 +1,10 @@
 //! Agent records: today's agent profile under a
 //! `did:key` or a `did:scid`.
 //!
+//! A `did:key` record, when `MEMBRANE_AUD` is set, also needs a membrane (header
+//! `X-Coasys-Membrane`; [`Store::check_membrane`]): without one any fresh key could write
+//! unlimited records. A `did:scid` record needs no membrane: its signed request is its proof.
+//!
 //! The record signature is the `coasys:agent-record` domain over `{profile, version, anchor}`
 //! (`anchor` is `null` for a `did:key` record), by the device key `signedBy` names. A
 //! `did:key` record is signed by that key itself and needs no signed request. A `did:scid` record comes
@@ -30,7 +34,9 @@
 //! which the executor verifies on every read.
 
 use ad4m_hash_chain::{decode_ed25519_multikey, decode_proof_value};
-use ad4m_identity_core::{scid_of, verify_signed, KelChain, AGENT_RECORD_DOMAIN};
+use ad4m_identity_core::{
+    scid_of, verify_header, verify_signed, Expected, KelChain, AGENT_RECORD_DOMAIN,
+};
 use ad4m_ldk::identity::AgentRecord;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -106,7 +112,7 @@ fn check_scid_record(
         ));
     }
     let state = chain.state();
-    let valid_at = |id, seq| !state.is_bot(id) && state.key_valid_at(id, seq);
+    let valid_at = |id, seq| state.speaks_for_person(id) && state.key_valid_at(id, seq);
     // Device keys only, never a master: the master never signs for the person.
     let device_id = state.device_key_id_of(&key.to_string());
     let valid =
@@ -114,7 +120,7 @@ fn check_scid_record(
     if !valid {
         return Err(ApiError::forbidden(
             "signer",
-            "signedBy is not a non-bot device key of this log valid at the anchor and at the head",
+            "signedBy is not a device key that speaks for the person, valid at the anchor and at the head",
         ));
     }
     if !record_signed_by(record, key) {
@@ -155,7 +161,39 @@ impl Store {
             .transpose()
     }
 
-    /// `PUT /v1/agents/{did}`. The signer checks, the version check and the write run in one
+    /// The membrane of a `did:key` write, when [`crate::Settings::membrane_aud`] is set: a pass
+    /// of this store's key for a vouched identity not in `DENY_DIDS`, and a request signature by
+    /// the pass's key for this store, method, path and body. The pass's identity need not be the
+    /// record's: a guest's record goes under its host's pass.
+    fn check_membrane(
+        &self,
+        incoming: &Incoming<'_>,
+        membrane: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let Some(aud) = self.settings.membrane_aud.as_deref() else {
+            return Ok(());
+        };
+        let header = membrane.ok_or_else(|| ApiError::membrane_required("missing"))?;
+        let store_keys = [self.key.multikey()];
+        let pass = verify_header(
+            header,
+            &Expected {
+                aud,
+                method: incoming.method,
+                path: incoming.path,
+                body: incoming.body,
+                now: self.now(),
+                store_keys: &store_keys,
+            },
+        )
+        .map_err(|e| ApiError::membrane_required(e.name()))?;
+        if self.settings.deny_dids.contains(&pass.did) {
+            return Err(ApiError::membrane_required("denied"));
+        }
+        Ok(())
+    }
+
+    /// `PUT /v1/agents/{did}`; `membrane` is the `X-Coasys-Membrane` header. The signer checks, the version check and the write run in one
     /// immediate transaction, so an append that revokes the signer commits either before the
     /// check (and the record is refused) or after the write.
     pub fn put_agent(
@@ -163,6 +201,7 @@ impl Store {
         did: &str,
         record: &AgentRecord,
         incoming: &Incoming<'_>,
+        membrane: Option<&str>,
     ) -> Result<(), ApiError> {
         if record.did != did {
             return Err(ApiError::invalid(
@@ -182,6 +221,7 @@ impl Store {
         let mut conn = self.db.lock()?;
         let tx = SignedTx::begin(&mut conn)?;
         if let Some(key) = did.strip_prefix("did:key:") {
+            self.check_membrane(incoming, membrane)?;
             check_key_record(did, key, record)?;
         } else if let Some(scid) = scid_of(did) {
             let verified = self.verify_request_in(&tx, incoming, Some(did), Signer::AnyKey)?;

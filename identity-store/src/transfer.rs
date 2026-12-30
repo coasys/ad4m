@@ -10,6 +10,12 @@
 //! ([`Store::import_log`], [`Store::import_agent`], [`Store::import_record`]), each of which
 //! documents the checks of a new write that a replay cannot meet and what replaces them.
 //!
+//! A vouching note travels with its log. `import` keeps it only when it verifies for the log's
+//! DID under the keys the importing store knows without a network call (`VOUCH_KEYS`; the
+//! service key the serving store fetches is not known to the `import` command). A note that
+//! does not verify is not imported: the log is, `vouched` stays false, and `identity-store:`
+//! names the scid on stderr. Set `VOUCH_KEYS` for the `import` run to keep the notes.
+//!
 //! Not exported: inbox messages, requests, open offers and claims (short-lived: senders send
 //! again), the rate-limit buckets and nonces, and the head key file (the operator keeps it:
 //! the imported heads and the record receipts are signed by that key, so the new store must run
@@ -28,7 +34,7 @@ use std::path::Path;
 
 use ad4m_identity_core::record::{RecordReceipt, SealedRecord};
 use ad4m_identity_core::{did_of, Event, FoldError};
-use ad4m_ldk::identity::AgentRecord;
+use ad4m_ldk::identity::{AgentRecord, VouchNote};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -68,6 +74,9 @@ pub struct ExportedIdentity {
     /// The recorded fork events (rivals of a stored event), in the order they were recorded.
     pub rivals: Vec<Box<RawValue>>,
     pub admitted_by: Admission,
+    /// The log's vouching note (`notes`). Absent when the log has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<VouchNote>,
     /// When the old store took the log (`logs.created_at`).
     pub created_at: u64,
     /// The time the stored signed head carries; the new head is signed at it.
@@ -255,6 +264,8 @@ fn identity_of(
         appended_at,
         rivals,
         admitted_by,
+        note: crate::vouch::stored_note(conn, scid)
+            .map_err(|e| format!("note of {scid}: {}", e.body))?,
         created_at,
         head_time: head.time,
         agent_record,
@@ -271,6 +282,7 @@ pub(crate) struct LogImport<'a> {
     pub appended_at: &'a [u64],
     pub rivals: &'a [Event],
     pub admitted_by: Admission,
+    pub note: Option<&'a VouchNote>,
     pub created_at: u64,
     pub head_time: u64,
 }
@@ -307,6 +319,7 @@ fn import_identity(store: &Store, line: ExportedIdentity) -> Result<(), ApiError
         appended_at,
         rivals,
         admitted_by,
+        note,
         created_at,
         head_time,
         agent_record,
@@ -337,6 +350,7 @@ fn import_identity(store: &Store, line: ExportedIdentity) -> Result<(), ApiError
         appended_at: &appended_at,
         rivals: &rivals,
         admitted_by,
+        note: note.as_ref(),
         created_at,
         head_time,
     })?;

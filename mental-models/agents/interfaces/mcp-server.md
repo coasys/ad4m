@@ -10,7 +10,7 @@ The **MCP server** exposes the executor to AI agents over the Model Context Prot
 
 Authentication (per MCP session, `McpContext.caller`, a `Caller`):
 
-1. The client logs in through tools, and the MCP session keeps the `Session` the token opens. The tools are `request_capability` + `generate_jwt` (the capability-request flow of [App grants](../access/app-grants.md)), `login_email`, or `signup` / `request_login_verification` + `verify_email_code` (managed agent).
+1. The client logs in through tools, and the MCP session keeps the `Session` the token opens. The tools are `request_capability` + `generate_jwt` (the capability-request flow of [App grants](../access/app-grants.md)) and `auth_status`; a tenant signs in with a key, not through a tool.
 2. Or the client sends `Authorization: Bearer <admin credential or JWT>` with its requests, `tools/list` included. A token that opens a session is remembered. A remembered session that still works wins over a later header; a header replaces one that stopped working.
 3. With no token, `Session::open("")` runs again on every call: the operator on a loopback listener of an executor without an admin credential, anonymous otherwise. A request with a forwarding header reads as `Network`.
 4. `call_tool` resolves the caller on every call (`Caller::resolve`, which runs `Session::check`). A tool outside `AUTH_TOOLS` needs a working session that is not anonymous.
@@ -37,8 +37,6 @@ The interpretation harness calls the same tools in the process (`mcp/tools/harne
 
 An **agent session** (`perspective.runAgent`, `PerspectiveProxy.runAgent`) runs the harness over the caller's conversation with these tools, in one perspective and as the caller's `Session`. It offers only the static tools in `SESSION_READS` and the writes the caller names from `SESSION_WRITES`, and binds `perspective_id` on every call. It answers with the model's last message (`AgentReply`).
 
-`template_read` / `template_update` edit a WE template by WE's own rules. Those rules are a **tool bundle**: WE's JavaScript, downloaded from a WE release by `build.rs` (version and sha256 pinned) and compiled in. Each call runs it in a fresh sandbox isolate (`tool_bundles/`) with two ops of its own (random bytes, a log line), a time limit and a memory cap; calls run one at a time. The bundle declares the tools' descriptions and serves the `template` documentation topics. The tool reads and writes the record itself. `template_update` commits with `commit_batch_if`, so it writes only if the record's version is still the one it read ([Link write path](../../perspectives/links/write-path.md)).
-
 </details>
 
 <details><summary>Where in the code</summary>
@@ -48,7 +46,6 @@ An **agent session** (`perspective.runAgent`, `PerspectiveProxy.runAgent`) runs 
 - [rust-executor/src/mcp/tools/mod.rs](../../../rust-executor/src/mcp/tools/mod.rs): `Ad4mMcpHandler`, `AUTH_TOOLS`, `admit_tool_call`, `listed_tools`, `session`, `get_agent_context`, `call_method`, `admit_method`.
 - [rust-executor/src/mcp/tools/auth.rs](../../../rust-executor/src/mcp/tools/auth.rs): login and capability tools, `auth_status`.
 - [rust-executor/src/mcp/tools/instances/](../../../rust-executor/src/mcp/tools/instances), [dynamic.rs](../../../rust-executor/src/mcp/tools/dynamic.rs): instance tools (see [Perspectives](../../perspectives/README.md)).
-- [rust-executor/src/mcp/tools/instances/template_tools.rs](../../../rust-executor/src/mcp/tools/instances/template_tools.rs): `template_read`, `template_update`, `from_bundle`; [rust-executor/src/tool_bundles/](../../../rust-executor/src/tool_bundles): `BundleSandbox`, `builtin` (WE's bundle).
 - [rust-executor/src/mcp/tools/subscriptions.rs](../../../rust-executor/src/mcp/tools/subscriptions.rs): `get_mention_waker_config`, `build_mention_query`, `build_mentioning_query`, `generate_waker_query`; SDK side: [core/src/perspectives/WakerSubscriptionManager.ts](../../../core/src/perspectives/WakerSubscriptionManager.ts).
 - [rust-executor/src/mcp/tools/harness_bridge.rs](../../../rust-executor/src/mcp/tools/harness_bridge.rs): in-process tool calls.
 - [rust-executor/src/perspectives/agent_session.rs](../../../rust-executor/src/perspectives/agent_session.rs): `run_agent_session`, `SESSION_READS`, `SESSION_WRITES`; [rust-executor/src/api/agent_session_ws.rs](../../../rust-executor/src/api/agent_session_ws.rs): `perspective.runAgent`.

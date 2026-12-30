@@ -18,6 +18,8 @@ import { fileURLToPath } from "node:url";
 import { Ad4mClient, Perspective, type SfuMode } from "@coasys/ad4m";
 import { baseUrl, gracefulShutdown, pollUntil, spawnExecutor, startExecutor } from "../../../utils/utils.js";
 import { deregisterPorts, getFreePorts, registerPorts } from "../../ports.js";
+import { TenantFactory } from "../../tenants.js";
+import type { TurnRelay } from "../../relayLogin.js";
 
 const TESTS_JS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const REPO_ROOT = path.resolve(TESTS_JS, "..", "..");
@@ -29,7 +31,7 @@ export interface WorldSpec {
   /** A label for data directories and users, so worlds never share state. */
   id: string;
   /** `main`: the executor's main agent, called with the operator's credential, not a managed user. */
-  users: { name: string; main?: boolean }[];
+  users: { name: string; main?: boolean; vouched?: boolean }[];
   neighbourhoods: {
     name: string;
     owner: string;
@@ -37,6 +39,13 @@ export interface WorldSpec {
     /** The space's call policy, set by its owner. None stored means the SDK's own default. */
     call?: { mode: SfuMode; maxMeshParticipants?: number };
   }[];
+  /**
+   * The relay of the world's relay-login service (its `TURN_URLS` and `TURN_SECRET`); the
+   * world's identity store admits by a vouching service of its own and the executor's seed names
+   * the relay-login service. A user with `vouched` is minted with a vouching note, so the
+   * executor takes a relay login for it from the service.
+   */
+  relay?: TurnRelay;
   /** Added to the executor's environment: `AD4M_<FLAG>` settings. */
   executorEnv?: Record<string, string>;
 }
@@ -46,6 +55,8 @@ export interface WorldUser {
   port: number;
   token: string;
   did: string;
+  /** The user's identity (`did:scid:coasys:1:…`): empty for the main agent, which has none. */
+  didScid: string;
   client: Ad4mClient;
 }
 
@@ -108,22 +119,25 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
   const [port, hcAdmin, hcApp] = ports;
   const clients: Ad4mClient[] = [];
   let executor: ChildProcess | null = null;
+  // The users of the executor join it by a key of their own: it has no email sign-up.
+  const tenants = spec.users.some((u) => !u.main) ? await TenantFactory.start(spec.id, spec.relay) : null;
   const stop = async () => {
     phase("the scenario");
     for (const client of clients) client.close();
     await gracefulShutdown(executor, `${spec.id} executor`);
     phase("stop the executor");
     deregisterPorts(ports);
+    await tenants?.stop();
   };
 
   try {
     executor = await startExecutor(
-      path.join(TST_TMP, "agents", spec.id), BOOTSTRAP_SEED, port, hcAdmin, hcApp,
+      path.join(TST_TMP, "agents", spec.id), tenants?.hostSeedPath ?? BOOTSTRAP_SEED, port, hcAdmin, hcApp,
       // Multi-user mode needs an admin credential.
       false, `${spec.id}-admin`, undefined, undefined, undefined, false, undefined, undefined,
       false, // runHolochain
       true, // sharedStores
-      spec.executorEnv,
+      { ...spec.executorEnv, ...tenants?.executorEnv() },
     );
     phase("start the executor");
     const admin = new Ad4mClient(baseUrl(port), `${spec.id}-admin`);
@@ -133,19 +147,15 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
     phase("generate the main agent");
 
     const users: Record<string, WorldUser> = {};
-    for (const { name, main } of spec.users) {
+    for (const { name, main, vouched } of spec.users) {
       if (main) {
-        users[name] = { name, port, token: `${spec.id}-admin`, did: (await admin.agent.status()).did!, client: admin };
+        users[name] = { name, port, token: `${spec.id}-admin`, did: (await admin.agent.status()).did!, didScid: "", client: admin };
         continue;
       }
-      const email = `${spec.id}-${name}@example.com`;
-      const created = await admin.agent.createUser(email, "password");
-      if (!created.success) throw new Error(`creating ${name} failed: ${created.error}`);
-      await admin.runtime.setUserFreeAccess(created.did, true);
-      const token = await admin.agent.loginUser(email, "password");
-      const client = new Ad4mClient(baseUrl(port), token);
-      clients.push(client);
-      users[name] = { name, port, token, did: (await client.agent.status()).did!, client };
+      const tenant = await tenants!.mint({ admin, port }, name, vouched);
+      await admin.runtime.setUserFreeAccess(tenant.did, true);
+      clients.push(tenant.client);
+      users[name] = { name, port, token: tenant.token, did: tenant.did, didScid: tenant.didScid, client: tenant.client };
     }
     phase(`create ${spec.users.length} users`);
 
@@ -187,7 +197,9 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
         const old = executor!;
         await gracefulShutdown(old, `${spec.id} executor`);
         // The same arguments, without the init that would wipe its data.
-        executor = await spawnExecutor(old.spawnargs.slice(1), port, { env: spec.executorEnv });
+        executor = await spawnExecutor(old.spawnargs.slice(1), port, {
+          env: { ...spec.executorEnv, ...tenants?.executorEnv() },
+        });
         await admin.agent.unlock("passphrase", true);
       },
       stop,
