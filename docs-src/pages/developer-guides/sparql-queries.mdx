@@ -32,6 +32,8 @@ Match the triple to read the data. Match the reifier to read who wrote it and wh
 
 A query sees the shared links and the caller's own `Local` links, and no other agent's `Local` links, in every graph. The default graph and the derived graphs hold only the links whose signature is valid, so a query needs no `proofValid` pattern to leave out a forged link.
 
+During a rebuild — after a bulk import, or while a shape change rewrites the classes it names — the derived graphs can hold a partial set of rows. Model queries and `perspective.subjectClassesOf()` detect the rebuild's mark between planning and reading and run again, so they never answer a partial set; a `querySparql()` read on the derived graphs can cross one.
+
 ### Querying with `perspective.querySparql()`
 
 `querySparql()` runs a read-only SPARQL query on the perspective:

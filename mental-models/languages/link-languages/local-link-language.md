@@ -13,7 +13,7 @@ The **local link language** (`local-link-language`) is a link language with no n
 3. `perspectiveCommit` applies the diff to the stored link list, increments a revision counter and saves to the KV store (`link-state`). It emits nothing.
 4. The first `perspectiveSyncSync` after load emits all stored links once with `emitPerspectiveDiff`; later calls do nothing. `peersRemote` returns `[]`.
 5. Shared-directory mode is for the sibling languages, not this one:
-   - The language language, neighbourhood language and agent language in `bootstrap-languages/local/` accept a `storagePath` setting.
+   - The plain-JS language language, neighbourhood language and agent language in `bootstrap-languages/local/` accept a `storagePath` setting (the local seed uses it for the agent language only).
    - With it, they read and write files in that directory (the optional File I/O extension).
    - The directory must lie inside the language's own storage directory or the executor's working directory: only there may a system language write (`JsCore::new_for_language` in [js_core/mod.rs](../../../rust-executor/src/js_core/mod.rs)).
    - Several executors that point at one directory see each other's languages, neighbourhoods and profiles.

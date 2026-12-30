@@ -843,7 +843,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                 .get("includeUnverified")
                 .and_then(Value::as_bool)
                 .or(body.include_unverified);
-            let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+            let gate = crate::perspectives::sparql_store::subscribe_gate(&ctx, &perspective);
             let opened = perspective
                 .model_subscribe_and_query(
                     &gate.stop(),
@@ -863,7 +863,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                 return Err(WsRpcError::bad_request(PROLOG_LIVE_QUERY_UNSUPPORTED));
             }
             let perspective = guarded_perspective_as(&params, &ctx).await?;
-            let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+            let gate = crate::perspectives::sparql_store::subscribe_gate(&ctx, &perspective);
             let opened = perspective
                 .subscribe_and_query(
                     &gate.stop(),
