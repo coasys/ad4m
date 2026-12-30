@@ -36,7 +36,13 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const startOf = (pid) => (existsSync(`/proc/${pid}/stat`) ? readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1].split(' ')[19] : undefined)
 
 if (process.argv[2] === 'stop') {
-  for (const [pid, since] of JSON.parse(readFileSync(file, 'utf8')).pids) if (startOf(pid) === since) process.kill(pid, 'SIGTERM')
+  // The caller removes the folder next, so stop waits until the processes are gone: an executor
+  // takes a few seconds to shut down. One that is still there after 15 s is killed.
+  const ours = JSON.parse(readFileSync(file, 'utf8')).pids.filter(([pid, since]) => startOf(pid) === since)
+  for (const [pid] of ours) process.kill(pid, 'SIGTERM')
+  const alive = () => ours.filter(([pid, since]) => startOf(pid) === since)
+  for (const end = Date.now() + 15_000; alive().length && Date.now() < end; ) await wait(100)
+  for (const [pid] of alive()) process.kill(pid, 'SIGKILL')
   process.exit(0)
 }
 if (process.argv[2] !== 'start') throw new Error('usage: browser-live-world.mjs start | stop')

@@ -1414,6 +1414,7 @@ jobs:
       - heavy_gate
       - setup_env
       - restore_binaries
+      - test_artifacts_dir
       - run:
           # The runner persists across jobs: a checkout left by an earlier run may be at another
           # commit. scripts/build-browser.sh clones the commit of browser.ref into the empty folder.
@@ -1423,6 +1424,10 @@ jobs:
           name: Browser live checks
           command: scripts/browser-live.sh
           no_output_timeout: 30m
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
       - run:
           # The runner persists across jobs; the browser's node_modules and target/ would stay on its
           # disk.
