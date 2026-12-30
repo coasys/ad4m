@@ -502,4 +502,111 @@ mod tests {
         }
         crate::perspectives::remove_perspective(&handle.uuid).await;
     }
+
+    /// Joining an address this executor already stored returns that perspective,
+    /// also while start-up has not opened the registry yet (`open_at_start`
+    /// fills it from the database after the API can accept a join). A second
+    /// managed agent is added as an owner of that same perspective.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn joining_while_perspectives_are_still_loading_returns_the_existing_one() {
+        use futures::FutureExt;
+
+        crate::test_utils::setup_wallet();
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        AgentService::init_global_test_instance();
+
+        let url = "neighbourhood://already-on-this-executor".to_string();
+        let main_did = did_for_context(&AgentContext::main_agent()).unwrap();
+        let user_did = crate::test_utils::create_test_user("second-owner@test");
+        let mut handle = PerspectiveHandle::new_from_name("already joined".to_string());
+        handle.shared_url = Some(url.clone());
+        handle.state = PerspectiveState::Synced;
+        handle.owners = Some(vec![main_did.clone()]);
+        handle.neighbourhood = Some(DecoratedNeighbourhoodExpression {
+            author: "did:test:creator".to_string(),
+            timestamp: "0".to_string(),
+            data: crate::types::domain::Neighbourhood {
+                link_language: "already-joined-link-language".to_string(),
+                meta: crate::types::domain::Perspective::default(),
+            },
+            proof: DecoratedExpressionProof::default(),
+        });
+        // In the database only. The in-memory registry does not have it yet.
+        Ad4mDb::with_global_instance(|db| db.add_perspective(&handle)).unwrap();
+        let existing = handle.uuid.clone();
+        crate::perspectives::set_opened(false);
+
+        let main = AgentContext::main_agent();
+        let user = AgentContext::managed(user_did.clone());
+        let mut main_join = Box::pin(install_neighbourhood_with_context(url.clone(), &main));
+        let mut user_join = Box::pin(install_neighbourhood_with_context(url.clone(), &user));
+        // One poll: the lookup either misses the unopened perspective and
+        // finishes, or waits until start-up marks the registry opened.
+        let main_done = main_join.as_mut().now_or_never();
+        let user_done = user_join.as_mut().now_or_never();
+        if main_done.is_none() || user_done.is_none() {
+            for task in crate::perspectives::initialize_from_db() {
+                task.await.expect("opening the stored perspective");
+            }
+            crate::perspectives::set_opened(true);
+        }
+
+        let expect_existing =
+            |result: Result<PerspectiveHandle, AnyError>, who: &str| -> PerspectiveHandle {
+                let got = result.unwrap_or_else(|e| {
+                    panic!("{who} join of a neighbourhood this executor already has failed: {e}")
+                });
+                assert_eq!(
+                got.uuid, existing,
+                "{who} join returned a new perspective for an address this executor already has"
+            );
+                got
+            };
+        let main_handle = match main_done {
+            Some(result) => expect_existing(result, "the same agent"),
+            None => {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(5), main_join)
+                    .await
+                    .expect("the same agent's join did not return once the stored perspectives were open");
+                expect_existing(result, "the same agent")
+            }
+        };
+        let user_handle = match user_done {
+            Some(result) => expect_existing(result, "a second agent"),
+            None => {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(5), user_join)
+                    .await
+                    .expect("a second agent's join did not return once the stored perspectives were open");
+                expect_existing(result, "a second agent")
+            }
+        };
+
+        assert!(main_handle.owners.as_ref().unwrap().contains(&main_did));
+        assert!(
+            user_handle.owners.as_ref().unwrap().contains(&user_did),
+            "the second agent is an owner of the existing perspective"
+        );
+
+        let stored: Vec<_> = crate::db_backend::db_backend()
+            .get_all_perspectives()
+            .unwrap()
+            .into_iter()
+            .filter(|h| h.shared_url.as_deref() == Some(url.as_str()))
+            .collect();
+        assert_eq!(
+            stored.len(),
+            1,
+            "one perspective for the address, got {stored:?}"
+        );
+        assert_eq!(stored[0].uuid, existing);
+        let owners = stored[0].owners.clone().unwrap();
+        assert!(owners.contains(&main_did));
+        assert!(
+            owners.contains(&user_did),
+            "the second agent is an owner in the database"
+        );
+
+        crate::perspectives::set_opened(true);
+        crate::perspectives::remove_perspective(&existing).await;
+    }
 }
