@@ -182,8 +182,7 @@ release; push to `staging`: a published prerelease) calls
   pins, built against that same ad4m commit by `scripts/build-browser.sh <target>`, which runs
   the browser's `scripts/release.sh`: AppImage, signed and notarised dmg, and
   the Coasys web app's deploy to Netlify (`--prod` to the site of the universe: `main`
-  or `staging`). A push to `dev` deploys the web app too (`web.yml`). WE's own releases and deploys (its default seed, its Netlify site `coasys-we`,
-  `@we/agent-tools`) stay in coasys/we and are not built here.
+  or `staging`). A push to `dev` deploys the web app too (`web.yml`).
 
 There is no phone app: the Android job went with WE, and the browser has no phone build yet.
 The secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
@@ -234,9 +233,7 @@ to GitHub Pages without a release. A repository admin sets up once:
 Every release file gets its `.sha256` line from `scripts/release-checksum.sh`. A job whose
 signing or deploy secret is not set fails and names it (`.github/actions/require-secrets`). `build-browser.yml` runs the same builds
 unsigned, uploading nothing, on a PR that touches `browser.ref` or how it is built. `bump-browser.yml`
-keeps one PR moving the browser pin (`browser.ref`) to the head of coasys-browser's `main`. The agent tools the executor
-compiles in are WE's release (`agent-tools-v<version>` on coasys/we; `rust-executor/build.rs`
-downloads it). `services.yml` runs on a push to `staging` or `main`: it tests and pushes the `identity-store`
+keeps one PR moving the browser pin (`browser.ref`) to the head of coasys-browser's `main`. `services.yml` runs on a push to `staging` or `main`: it tests and pushes the `identity-store`
 and `link-server` images as `:<commit sha>`, then deploys their digests over SSH with a per-environment
 deploy key (`staging` branch to staging, `main` branch to production, after its reviewers approve;
 `deploy/services/README.md`). A pull request runs the tests and image builds only.

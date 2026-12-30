@@ -54,7 +54,6 @@ tests/transcription_test.wav
 scripts/coasys-spaces.sh
 scripts/coasys-spaces.test.sh
 scripts/run-llm-e2e.sh
-scripts/we-agent-tools-cache.test.sh
 scripts/ci-fix-workdir.test.sh
 scripts/install-hc-toolchain.test.sh
 
