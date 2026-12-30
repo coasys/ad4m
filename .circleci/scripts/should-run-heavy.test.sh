@@ -56,6 +56,8 @@ check "push to staging skips, no API call" 10 '^skip: push to staging' CIRCLE_BR
 [ -s "$TMP/curl.log" ] && { echo "  FAIL: push to staging called the API"; FAILED=1; }
 check "push to main skips" 10 '^skip: push to main' CIRCLE_BRANCH=main FAKE_FAIL=1
 check "nightly (forced) runs on staging" 0 '^force: HEAVY_GATE_FORCE' CIRCLE_BRANCH=staging HEAVY_GATE_FORCE=true
+check "[full-ci] in the commit message runs on staging" 0 '^force: \[full-ci\]' \
+  CIRCLE_BRANCH=staging HEAVY_GATE_COMMIT_MSG=$'release: x\n\n[full-ci]' FAKE_FAIL=1
 check "tag runs" 0 '^run: tag v1' CIRCLE_TAG=v1 CIRCLE_BRANCH=
 check "nightly (forced) runs on any branch" 0 '^force: HEAVY_GATE_FORCE' \
   CIRCLE_BRANCH=feat/x HEAVY_GATE_FORCE=true FAKE_BODY='[]'

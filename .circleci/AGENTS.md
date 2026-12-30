@@ -14,8 +14,9 @@ write `CI_FULL_CI` to `$BASH_ENV`, so the path gate runs the job too.
 A push to `staging` or `main` runs the light jobs only: `heavy_gate` halts the heavy
 suites there (rust-tests, rust-client-tests, the integration suites, browser-live). Those
 branches carry their universe's seal in `seeds/default-universe.txt`, the suites test the
-development universe, and the same code passed them on dev. The nightly
-(`HEAVY_GATE_FORCE`) still runs them on any branch.
+development universe, and the same code passed them on dev. `[full-ci]` in the head
+commit's message still runs them there. The nightly is a separate workflow with its own
+jobs: it covers none of the suites that staging and main skip.
 
 The jobs that end with the `dev_red_report` command (parameter `workflow`).
 On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when

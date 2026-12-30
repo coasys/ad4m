@@ -18,7 +18,7 @@
 # Runs:  HEAVY_GATE_FORCE=true (the nightly pipeline), a tag, a push to dev,
 #        a head commit whose message holds [full-ci], an open PR with the
 #        `full-ci` label, an open non-draft PR whose base is dev.
-# Skips: a push to staging or main (their universe's seal is not the development
+# Skips: a push to staging or main without [full-ci] (their universe's seal is not the development
 #        universe the suites test, and dev ran them on the same code), a branch
 #        with no open PR, a draft PR, a PR whose base is another branch (a PR in
 #        a stack).
@@ -108,6 +108,12 @@ branch="${CIRCLE_BRANCH:-}"
 [ "${HEAVY_GATE_FORCE:-}" = true ] && forced "HEAVY_GATE_FORCE=true"
 [ -n "${CIRCLE_TAG:-}" ] && run "tag ${CIRCLE_TAG}"
 [ -z "$branch" ] && run "no CIRCLE_BRANCH"
+
+msg="${HEAVY_GATE_COMMIT_MSG-$(git log -1 --format=%B 2>/dev/null)}"
+case "$msg" in
+  *"[full-ci]"*) forced "[full-ci] in the commit message" ;;
+esac
+
 case "$branch" in
   dev) run "push to dev" ;;
   # staging and main carry their universe's seal (seeds/default-universe.txt), and the heavy
@@ -116,11 +122,6 @@ case "$branch" in
     [ "$mode" = light ] && run "push to $branch"
     echo "skip: push to $branch: the heavy suites test the development universe, and dev ran them on this code"
     exit 10 ;;
-esac
-
-msg="${HEAVY_GATE_COMMIT_MSG-$(git log -1 --format=%B 2>/dev/null)}"
-case "$msg" in
-  *"[full-ci]"*) forced "[full-ci] in the commit message" ;;
 esac
 
 repo="${HEAVY_GATE_REPO:-}"
