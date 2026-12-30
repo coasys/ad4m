@@ -2067,7 +2067,7 @@ describe("ad4mPlugin", () => {
     expect(getDoc!.parameters.$schema).toBeUndefined();
     expect(getDoc!.parameters.required).toEqual(["topic"]);
     expect(getDoc!.parameters.properties.topic.type).toBe("string");
-    for (const topic of ["overview", "architecture", "usage", "flux", "models"]) {
+    for (const topic of ["overview", "architecture", "usage", "flux", "models", "views", "components"]) {
       expect(getDoc!.parameters.properties.topic.description).toContain(`"${topic}"`);
     }
     const transcript = registeredTools.find((t) => t.name === "ad4m_instance_transcript");

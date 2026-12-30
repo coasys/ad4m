@@ -11,14 +11,16 @@ that keep what you write usable. Then:
 - `get_documentation(topic="usage")` — the working guide. How to read and write
   instances, the child tree, and the traps that cost other agents time. Read it
   before your first write.
-- `get_documentation(topic="flux")` — app-specific, and the only topic here
-  that is: the data model of the Flux app — channels, messages, posts and
-  tasks, and how to reply in a channel. Read it when `describe_perspective`
-  shows you are in a space Flux created. For a space any other app created,
+- `get_documentation(topic="flux")` — app-specific: the data model of
+  the Flux app — channels, messages, posts and tasks, and how to reply in a
+  channel. Read it when `describe_perspective` shows you are in a space Flux
+  created. For a space any other app created,
   `describe_perspective` plus that app's own docs are the authority.
 - `get_documentation(topic="models")` — authoring your own subject classes:
   when to add one, how to write a shape that is writable and findable, and
   what changing a class does to instances that already exist.
+- `get_documentation(topic="views")` — writing a view: how the Coasys Browser draws things of one class.
+- `get_documentation(topic="components")` — what a view can be made of, with a page for each part.
 - `get_documentation(topic="architecture")` — the data model underneath:
   perspectives, links, neighbourhoods, and the SHACL class format.
 
@@ -56,7 +58,7 @@ assume they are there; prefer the static tools below.
 
 | Tool | What it does |
 | --- | --- |
-| `get_documentation(topic)` | This documentation (`overview` / `usage` / `flux` / `models` / `architecture`) |
+| `get_documentation(topic)` | This documentation (`overview` / `usage` / `flux` / `models` / `views` / `components` / `architecture`) |
 | `list_perspectives()` | Your local perspectives with their `uuid` and, when shared, `neighbourhood` URL |
 | `describe_perspective(perspective_id)` | Every registered class: properties (name, type, required, cardinality, hints), collections, flows |
 
