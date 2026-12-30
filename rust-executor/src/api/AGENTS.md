@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-278 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 57, Owns 67, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 24.
+273 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 57, Owns 62, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 24.
 
 | Method | Guard |
 |---|---|
@@ -362,24 +362,22 @@ the guard checked:
 | `perspective.acceptFlowProposal` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.acceptInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.addAutoProcessor` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.addLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.addLinkExpression` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.addLinks` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.all` | `CapAnyPointer(perspective:READ)` |
 | `perspective.commitBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.create` | `Cap(perspective:CREATE)` |
 | `perspective.createBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.discardBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.disposeQuery` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.flowActions` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowFired` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.getIncludeUnverifiedByDefault` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.getShacl` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.languageLog` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.mutate` | `Owns(Perspective uuid, perspective:UPDATE)` |
@@ -393,8 +391,6 @@ the guard checked:
 | `perspective.rejectInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.remove` | `Owns(Perspective uuid, perspective:DELETE)` |
 | `perspective.removeAutoProcessor` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.removeLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.removeLinks` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.resyncSubscription` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.runAgent` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.runInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |
@@ -406,7 +402,6 @@ the guard checked:
 | `perspective.subjectClassesOf` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subscribe` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.updateLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.verifyFlowReceipt` | `Owns(Perspective uuid, perspective:READ)` |
 | `runtime.addFriends` | `Executor(runtime.friends:CREATE)` |
 | `runtime.addHcAgentInfos` | `Executor(runtime.hc_agent_info:CREATE)` |

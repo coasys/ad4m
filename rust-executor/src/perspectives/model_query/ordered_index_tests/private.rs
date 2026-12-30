@@ -38,7 +38,7 @@ fn add_local(world: &World, viewer: &str, links: &[LinkExpression]) {
     for store in [&world.indexed, &world.plain] {
         store
             .view_for(viewer)
-            .apply_diff(&[], &links, true)
+            .apply_diff(&[], &links, &|_| true)
             .unwrap();
     }
 }
@@ -418,23 +418,23 @@ async fn bench_local_messages(mounted: bool) {
             shared.extend(links);
         }
         if shared.len() >= 5_000 {
-            world.indexed.apply_diff(&[], &shared, true).unwrap();
+            world.indexed.apply_diff(&[], &shared, &|_| true).unwrap();
             shared.clear();
         }
         if private.len() >= 5_000 {
             world
                 .indexed
                 .view_for(READER)
-                .apply_diff(&[], &private, true)
+                .apply_diff(&[], &private, &|_| true)
                 .unwrap();
             private.clear();
         }
     }
-    world.indexed.apply_diff(&[], &shared, true).unwrap();
+    world.indexed.apply_diff(&[], &shared, &|_| true).unwrap();
     world
         .indexed
         .view_for(READER)
-        .apply_diff(&[], &private, true)
+        .apply_diff(&[], &private, &|_| true)
         .unwrap();
     let q = match std::env::var("BENCH_QUERY").as_deref() {
         Ok("class") => json!({"limit": 20, "count": true, "order": [["timestamp", "DESC"]]}),
@@ -486,7 +486,7 @@ async fn more_private_nodes_than_the_bound_go_to_sparql() {
         .map(|i| local(flag_link(&author, &format!("si://m/p{i}"), T0 + 10 + i)))
         .collect();
     let reader = world.indexed.view_for(READER);
-    reader.apply_diff(&[], &flags, true).unwrap();
+    reader.apply_diff(&[], &flags, &|_| true).unwrap();
     let q = newest_three();
     let (at_bound, used) = run_counted(&world, &reader, &q, &[]).await;
     assert!(used, "the index answers at the bound");
@@ -792,12 +792,12 @@ async fn the_bound_counts_shared_unadmitted_and_private_nodes() {
     let shared: Vec<LinkExpression> = (0..half)
         .map(|i| forged(&author, &format!("si://m/u{i}"), TYPE, MESSAGE, T0 + 10 + i))
         .collect();
-    world.indexed.apply_diff(&[], &shared, true).unwrap();
+    world.indexed.apply_diff(&[], &shared, &|_| true).unwrap();
     let private: Vec<LinkExpression> = (half..MAX_UNINDEXED_NODES as u64)
         .map(|i| local(flag_link(&author, &format!("si://m/p{i}"), T0 + 10 + i)))
         .collect();
     let reader = world.indexed.view_for(READER);
-    reader.apply_diff(&[], &private, true).unwrap();
+    reader.apply_diff(&[], &private, &|_| true).unwrap();
     let q = newest_three();
     let (at_bound, used) = run_counted(&world, &reader.with_unadmitted(), &q, &[]).await;
     assert!(used, "the index answers at the bound");

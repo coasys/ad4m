@@ -148,7 +148,8 @@ function extractLocalName(uri: string): string {
 }
 
 /**
- * AD4M Action - represents a link operation
+ * One action of a flow. A shape declares only `call`, a write its language
+ * makes itself: the executor derives every link write of a class from the shape.
  */
 export interface AD4MAction {
   action: string;
@@ -215,6 +216,9 @@ export interface SHACLPropertyShape {
   /** Fixed value constraint (for Flag properties) */
   hasValue?: string;
 
+  /** `sh:defaultValue`: the link target a new instance gets when the create names none */
+  defaultValue?: string;
+
   /** AD4M-specific: Local-only property */
   local?: boolean;
 
@@ -230,13 +234,13 @@ export interface SHACLPropertyShape {
    *   - `<custom address>`  → `expression_create` on that custom language. */
   resolveLanguage?: string;
 
-  /** AD4M-specific: Setter action for this property */
+  /** AD4M-specific: the language call that sets this property */
   setter?: AD4MAction[];
 
-  /** AD4M-specific: Adder action for collection properties */
+  /** AD4M-specific: the language call that adds a member */
   adder?: AD4MAction[];
 
-  /** AD4M-specific: Remover action for collection properties */
+  /** AD4M-specific: the language call that removes a member */
   remover?: AD4MAction[];
 
   /** AD4M-specific: Pre-computed SPARQL getter expression for reading this relation/property.
@@ -415,7 +419,7 @@ export class SHACLShape {
     const obj = ({ predicate, target: t }: Link): string => {
       if (predicate === 'ad4m://identity') return 'true';
       if (predicate === 'http://www.w3.org/ns/shacl#pattern') return str(t.slice('literal:'.length));
-      if (predicate === 'http://www.w3.org/ns/shacl#hasValue' && t.startsWith('literal:')) {
+      if ((predicate === 'http://www.w3.org/ns/shacl#hasValue' || predicate === 'http://www.w3.org/ns/shacl#defaultValue') && t.startsWith('literal:')) {
         // A literal URL: numbers and booleans bare, anything else a string.
         let v: unknown; try { v = Literal.fromUrl(t).get(); } catch { v = t; }
         return typeof v === 'number' || typeof v === 'boolean' ? String(v) : str(typeof v === 'string' ? v : JSON.stringify(v));
@@ -486,16 +490,17 @@ export class SHACLShape {
       });
     }
 
-    // Constructor and destructor actions, always, as the executor writes
-    // them: an empty `[]` still tells a `create` op the class exists.
+    // The creates and removes a language makes itself, as the executor
+    // writes them.
     for (const [predicate, actions] of [
       ["ad4m://constructor", this.constructor_actions],
       ["ad4m://destructor", this.destructor_actions],
     ] as const) {
+      if (!actions?.length) continue;
       links.push({
         source: this.nodeShapeUri,
         predicate,
-        target: `literal:string:${canonicalJson(actions ?? [])}`
+        target: `literal:string:${canonicalJson(actions)}`
       });
     }
 
@@ -621,6 +626,14 @@ export class SHACLShape {
         });
       }
       
+      if (prop.defaultValue !== undefined) {
+        links.push({
+          source: propShapeId,
+          predicate: "http://www.w3.org/ns/shacl#defaultValue",
+          target: Literal.from(prop.defaultValue).toUrl()
+        });
+      }
+
       // AD4M-specific metadata
       if (prop.local !== undefined) {
         links.push({
@@ -839,6 +852,7 @@ export class SHACLShape {
 
       const relationKind = str(id, "ad4m://relationKind");
       const hasValue = target(id, "http://www.w3.org/ns/shacl#hasValue");
+      const defaultValue = str(id, "http://www.w3.org/ns/shacl#defaultValue");
       const identity = str(id, "ad4m://identity");
       const transform = str(id, "ad4m://transform");
       const alias = str(id, "ad4m://alias");
@@ -856,6 +870,7 @@ export class SHACLShape {
         minInclusive: num(id, "http://www.w3.org/ns/shacl#minInclusive", parseFloat),
         maxInclusive: num(id, "http://www.w3.org/ns/shacl#maxInclusive", parseFloat),
         hasValue: hasValue?.startsWith('literal:string:') ? decodeURIComponent(hasValue.slice(15)) : hasValue,
+        defaultValue: defaultValue === undefined ? undefined : decodeURIComponent(defaultValue),
         local: bool(id, "ad4m://local"),
         writable: bool(id, "ad4m://writable"),
         resolveLanguage: str(id, "ad4m://resolveLanguage"),
@@ -908,6 +923,7 @@ export class SHACLShape {
         max_inclusive: p.maxInclusive,
         pattern: p.pattern,
         has_value: p.hasValue,
+        default_value: p.defaultValue,
         local: p.local,
         writable: p.writable,
         resolve_language: p.resolveLanguage,
@@ -967,6 +983,7 @@ export class SHACLShape {
         maxInclusive: p.max_inclusive,
         pattern: p.pattern,
         hasValue: p.has_value,
+        defaultValue: p.default_value,
         local: p.local,
         writable: p.writable,
         resolveLanguage: p.resolve_language,

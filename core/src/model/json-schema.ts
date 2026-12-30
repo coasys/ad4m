@@ -11,7 +11,7 @@
  */
 
 import type { Ad4mModel } from "./Ad4mModel";
-import { capitalize, propertyNameToSetterName } from "./util";
+import { capitalize } from "./util";
 import type { PropertyOptions } from "./decorators";
 import { Model, setPropertyRegistryEntry, setRelationRegistryEntry } from "./decorators";
 
@@ -367,15 +367,6 @@ export function buildModelFromJSONSchema(
           writable: true,
           value: getDefaultValueForType(propertyType)
         });
-        
-        // Add setter function if writable
-        if (writable) {
-          const setterName = propertyNameToSetterName(propertyName);
-          (DynamicModelClass.prototype as any)[setterName] = function() {
-            // This is a placeholder function that the SDNA generation looks for
-            // The actual setter logic is handled by the Ad4mModel base class
-          };
-        }
       }
     }
   }

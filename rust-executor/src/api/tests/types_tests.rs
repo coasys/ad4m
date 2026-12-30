@@ -105,56 +105,6 @@ fn parse_update_perspective_request() {
 }
 
 #[test]
-fn parse_link_mutation_request_additions() {
-    let json = json!({
-        "additions": [
-            {"source": "a", "target": "b", "predicate": "links_to"}
-        ]
-    });
-    let req: LinkMutationRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.additions.as_ref().unwrap().len(), 1);
-    assert_eq!(req.additions.unwrap()[0].source, "a");
-}
-
-#[test]
-fn parse_link_mutation_request_updates() {
-    let json = json!({
-        "updates": [{
-            "oldLink": {"source": "a", "target": "b"},
-            "newLink": {"source": "a", "target": "c"}
-        }]
-    });
-    let req: LinkMutationRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.updates.as_ref().unwrap().len(), 1);
-}
-
-#[test]
-fn parse_link_mutation_request_empty() {
-    let json = json!({});
-    let req: LinkMutationRequest = serde_json::from_value(json).unwrap();
-    assert!(req.additions.is_none());
-    assert!(req.removals.is_none());
-    assert!(req.updates.is_none());
-}
-
-#[test]
-fn parse_remove_links_bulk_request() {
-    let json = json!({
-        "links": [{
-            "author": "did:test:123",
-            "timestamp": "2024-01-01T00:00:00.000Z",
-            "data": {"source": "a", "predicate": "links_to", "target": "b"},
-            "proof": {"key": "pubkey", "signature": "sig"}
-        }],
-        "batchId": "batch-123"
-    });
-    let req: RemoveLinksBulkRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.links.len(), 1);
-    assert_eq!(req.links[0].data.source, "a");
-    assert_eq!(req.batch_id, Some("batch-123".into()));
-}
-
-#[test]
 fn parse_query_request() {
     let json = json!({"engine": "prolog", "query": "triple(X, Y, Z)"});
     let req: QueryRequest = serde_json::from_value(json).unwrap();

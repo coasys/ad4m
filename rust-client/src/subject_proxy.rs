@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Result};
-use maplit::btreemap;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
+use crate::instances::MutateOp;
 use crate::perspective_proxy::PerspectiveProxy;
 
 fn prolog_list_to_array(list: &Value) -> Vec<String> {
@@ -125,47 +125,30 @@ impl<'a> SubjectProxy<'a> {
         Ok(values)
     }
 
-    pub async fn set_property(&self, property: &String, value: &String) -> Result<()> {
-        let query = format!(
-            r#"subject_class("{}", C), property_setter(C, "{}", Action)"#,
-            self.subject_class, property,
-        );
-        let result = self.perspective.infer(query).await?;
-        if let Some(result_array) = result.as_array() {
-            if let Some(Value::String(action)) = result_array[0].get("Action") {
-                self.perspective
-                    .execute_action(action, &self.base, Some(btreemap! {"value" => value}))
-                    .await?;
-            }
-        } else {
-            return Err(anyhow!(
-                r#"No property_setter found for property "{}" on class "{}""#,
-                property,
-                self.subject_class
-            ));
-        }
-        Ok(())
+    pub async fn set_property(&self, property: &str, value: &str) -> Result<()> {
+        let mut set = Map::new();
+        set.insert(property.to_string(), value.into());
+        self.update(set, BTreeMap::new()).await
     }
 
-    pub async fn add_collection(&self, collection: &String, new_element: &String) -> Result<()> {
-        let query = format!(
-            r#"subject_class("{}", C), collection_adder(C, "{}", Action)"#,
-            self.subject_class, collection,
-        );
-        let result = self.perspective.infer(query).await?;
-        if let Some(result_array) = result.as_array() {
-            if let Some(Value::String(action)) = result_array[0].get("Action") {
-                self.perspective
-                    .execute_action(action, &self.base, Some(btreemap! {"value" => new_element}))
-                    .await?;
-            }
-        } else {
-            return Err(anyhow!(
-                r#"No collection_adder found for collection "{}" on class "{}""#,
-                collection,
-                self.subject_class
-            ));
-        }
-        Ok(())
+    pub async fn add_collection(&self, collection: &str, new_element: &str) -> Result<()> {
+        let add = BTreeMap::from([(collection.to_string(), vec![new_element.to_string()])]);
+        self.update(Map::new(), add).await
+    }
+
+    async fn update(
+        &self,
+        set: Map<String, Value>,
+        add: BTreeMap<String, Vec<String>>,
+    ) -> Result<()> {
+        self.perspective
+            .mutate(MutateOp::Update {
+                class: self.subject_class.clone(),
+                id: self.base.clone(),
+                set,
+                add,
+                remove: BTreeMap::new(),
+            })
+            .await
     }
 }

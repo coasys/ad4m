@@ -29,7 +29,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
         "agent.generate",
         "agent.status",
         "perspective.create",
-        "perspective.addLink",
+        "perspective.mutate",
         "perspective.queryLinks",
         "perspective.querySparql",
     ] {

@@ -112,19 +112,10 @@ describe("Prolog + Literals", () => {
                 body?: string
             }
 
-            // This class matches the SDNA in ./sdna/subject.pl
-            // and this test proves the decorators create the exact same SDNA code
             @Model({
                 name: "Todo"
             })
             class Todo extends Ad4mModel {
-                // Setting this member "subjectConstructer" allows for adding custom
-                // actions that will be run when a subject is constructed.
-                //
-                // In this test, we don't need to use it, because the used "initial"
-                // parameter on "state" below will have the same effect as the following:
-                // subjectConstructor = [addLink("this", "todo://state", "todo://ready")]
-
                 // Setting this member "isSubjectInstance" allows for adding custom clauses
                 // to the instance check.
                 //

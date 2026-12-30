@@ -363,9 +363,9 @@ describe("Ad4mModel.fromJSONSchema", () => {
         optionalShape.properties.some((p: any) => p.path === "ad4m://type"),
       ).to.be.false;
 
-      // Constructor/destructor should exist but be empty
-      expect(optionalShape.constructor_actions).to.deep.equal([]);
-      expect(optionalShape.destructor_actions).to.deep.equal([]);
+      // A shape holds no write programs
+      expect(optionalShape.constructor_actions).to.be.undefined;
+      expect(optionalShape.destructor_actions).to.be.undefined;
     });
 
     it("should work when properties have explicit initial values even if not required", async () => {
@@ -393,20 +393,10 @@ describe("Ad4mModel.fromJSONSchema", () => {
       expect(TestClass).to.be.a("function");
       expect(TestClass.className).to.equal("WithInitials");
 
-      // Verify SHACL has constructor actions
+      // The initial values are what the shape declares as defaults
       const { shape: testShape } = TestClass.generateSHACL();
-      expect(testShape.constructor_actions).to.exist;
-      expect(testShape.constructor_actions!.length).to.be.greaterThan(0);
-      expect(
-        testShape.constructor_actions!.some(
-          (a: any) => a.target === "test://active",
-        ),
-      ).to.be.true;
-      expect(
-        testShape.constructor_actions!.some(
-          (a: any) => a.target === "literal:number:0",
-        ),
-      ).to.be.true;
+      const defaults = testShape.properties.map((p: any) => p.defaultValue);
+      expect(defaults).to.include.members(["test://active", "literal:number:0"]);
     });
 
     it("should handle complex property types with full data storage and retrieval", async () => {

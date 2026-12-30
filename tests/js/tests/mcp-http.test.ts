@@ -65,9 +65,6 @@ const CHANNEL_SHACL = JSON.stringify({
             // No resolve_language → deterministic literal storage (perf, indexed
             // WHERE; provenance carried by the reifier). Flux opts channels into
             // the fast path by omitting resolveLanguage.
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "flux://channel_name", target: "value", local: false }
-            ]
         },
         {
             path: "flux://channel_description",
@@ -77,9 +74,6 @@ const CHANNEL_SHACL = JSON.stringify({
             max_count: 1,
             writable: true,
             // deterministic (no resolve_language)
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "flux://channel_description", target: "value", local: false }
-            ]
         },
         {
             path: "flux://channel_is_conversation",
@@ -89,9 +83,6 @@ const CHANNEL_SHACL = JSON.stringify({
             max_count: 1,
             writable: true,
             // deterministic (no resolve_language)
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "flux://channel_is_conversation", target: "value", local: false }
-            ]
         },
         {
             path: "flux://channel_is_pinned",
@@ -101,28 +92,16 @@ const CHANNEL_SHACL = JSON.stringify({
             max_count: 1,
             writable: true,
             // deterministic (no resolve_language)
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "flux://channel_is_pinned", target: "value", local: false }
-            ]
         },
         {
             path: "ad4m://has_child",
             name: "messages",
             collection: true,
             writable: true,
-            adder: [
-                { action: "addLink", source: "this", predicate: "ad4m://has_child", target: "value", local: false }
-            ],
-            remover: [
-                { action: "removeLink", source: "this", predicate: "ad4m://has_child", target: "value", local: false }
-            ]
-        }
-    ],
-    constructor_actions: [
-        { action: "addLink", source: "this", predicate: "flux://entry_type", target: "flux://has_channel", local: false },
-        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "flux://Channel", local: false }
-    ],
-    destructor_actions: []
+        },
+        { path: "flux://entry_type", name: "entryType", has_value: "flux://has_channel", min_count: 1, max_count: 1 },
+        { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "rdfType", has_value: "flux://Channel", min_count: 1, max_count: 1 }
+    ]
 });
 
 const MESSAGE_SHACL = JSON.stringify({
@@ -138,16 +117,12 @@ const MESSAGE_SHACL = JSON.stringify({
             resolve_language: "literal",
             // Flux's Message conforms to TextContent by naming `body` its `text`.
             alias: { TextContent: "text" },
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "flux://body", target: "value", local: false }
-            ]
-        }
-    ],
-    constructor_actions: [
-        { action: "addLink", source: "this", predicate: "flux://entry_type", target: "flux://has_message", local: false },
-        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "flux://Message", local: false }
-    ],
-    destructor_actions: []
+        },
+        // Defaults, not flags: a create writes them, and a peer's node with a body alone still
+        // reads as a Message.
+        { path: "flux://entry_type", name: "entryType", default_value: "flux://has_message", max_count: 1 },
+        { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "rdfType", default_value: "flux://Message", max_count: 1 }
+    ]
 });
 
 // A WE post's root as WE writes it: a CollectionBlock, with no text, whose
@@ -840,9 +815,6 @@ describe("MCP HTTP Flux Chat Integration Test", function() {
                         max_count: 1,
                         writable: true,
                         resolve_language: "literal",
-                        setter: [
-                            { action: "setSingleTarget", source: "this", predicate: "ad4m://task_title", target: "value", local: false }
-                        ]
                     },
                     {
                         path: "ad4m://task_status",
@@ -852,27 +824,15 @@ describe("MCP HTTP Flux Chat Integration Test", function() {
                         max_count: 1,
                         writable: true,
                         resolve_language: "literal",
-                        setter: [
-                            { action: "setSingleTarget", source: "this", predicate: "ad4m://task_status", target: "value", local: false }
-                        ]
                     },
                     {
                         path: "ad4m://has_child",
                         name: "subtasks",
                         collection: true,
                         writable: true,
-                        adder: [
-                            { action: "addLink", source: "this", predicate: "ad4m://has_child", target: "value", local: false }
-                        ],
-                        remover: [
-                            { action: "removeLink", source: "this", predicate: "ad4m://has_child", target: "value", local: false }
-                        ]
-                    }
-                ],
-                constructor_actions: [
-                    { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "ad4m://Task", local: false }
-                ],
-                destructor_actions: []
+                    },
+                    { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "rdfType", has_value: "ad4m://Task", min_count: 1, max_count: 1 }
+                ]
             });
 
             var result = await callMcpTool(MCP_BASE_URL,'add_model', {
@@ -1966,14 +1926,8 @@ describe("MCP HTTP Flux Chat Integration Test", function() {
                         {
                             path: "we://child", name: "blocks", node_kind: "IRI", relation_kind: "hasMany", collection: true,
                             alias: { Container: "children" },
-                            adder: [{ action: "addLink", source: "this", predicate: "we://child", target: "value", local: false }],
-                            remover: [{ action: "removeLink", source: "this", predicate: "we://child", target: "value", local: false }],
                         },
                     ],
-                    constructor_actions: [
-                        { action: "addLink", source: "this", predicate: "test://block_kind", target: "test://block", local: false },
-                    ],
-                    destructor_actions: [],
                 }),
             }, mcpSessionId);
             var block = "test://block-" + Date.now();

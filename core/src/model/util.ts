@@ -2,11 +2,6 @@ export function capitalize(str: string) {
     return str.charAt(0).toUpperCase() + str.slice(1);
 }
 
-// e.g. "name" -> "setName"
-export function propertyNameToSetterName(property: string): string {
-    return `set${capitalize(property)}`
-}
-
 export function pluralToSingular(plural: string): string {
     if(plural.endsWith("ies")) {
         return plural.slice(0, -3) + "y"

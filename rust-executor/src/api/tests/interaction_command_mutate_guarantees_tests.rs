@@ -116,7 +116,6 @@ async fn fixed_endpoint_does_not_make_required_membership_fresh() {
 async fn alias_preflight_registers_the_first_hardwired_class() {
     let p = mount_thing_perspective(r#"{
         "target_class":"test://Ordinary",
-        "constructor_actions":[{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Ordinary"}],
         "properties":[{"name":"type","path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","has_value":"test://Ordinary","min_count":1,"max_count":1}]
     }"#).await;
     let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
@@ -202,9 +201,10 @@ async fn create_tool(harness: bool, args: Value) -> Value {
 async fn parent_preflight(harness: bool) {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    // The parent's adder cannot run (its target is no JSON object): the parent write
+    // would refuse, so the constructor must not run.
     shape["properties"][4]["adder"] = json!([
-        {"action": "interact","source":"this","predicate":"update","target":"{}"},
-        {"action":"addLink","source":"this","predicate":"mounttest://child","target":"value"}
+        {"action": "interact","source":"this","predicate":"update","target":"not json"}
     ]);
     let p = mount_thing_perspective(&shape.to_string()).await;
     mirror_flag(&p, &format!("{lang}://parent")).await;

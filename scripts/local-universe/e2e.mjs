@@ -137,14 +137,14 @@ async function syncPhase(universe) {
   if (!(await inGateway(`meta-${language.address}`))) throw new Error(`the gateway does not hold the meta of the language ${language.address} A made`);
   if (!(await inGateway(language.address))) throw new Error(`the gateway does not hold the bundle of the language ${language.address} A made`);
   const fromA = { source: 'e2e://sync', predicate: 'e2e://from-a', target: `e2e://a-${randomUUID()}` };
-  await call(a, 'perspective.addLink', { uuid: perspective.uuid, link: fromA, status: 'shared' });
+  await call(a, 'perspective.mutate', { uuid: perspective.uuid, ops: [{ op: 'addLink', link: fromA, status: 'shared' }] });
 
   const joined = await call(b, 'neighbourhood.join', { url });
   const usable = ['LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED', 'SYNCED'];
   await until('B to install the link language', async () => usable.includes((await call(b, 'perspective.get', { uuid: joined.uuid }))?.state), { timeout: SYNC_TIMEOUT, interval: 100 });
   await waitForLink(b, joined.uuid, fromA, 'the link of A to reach B');
   const fromB = { source: 'e2e://sync', predicate: 'e2e://from-b', target: `e2e://b-${randomUUID()}` };
-  await call(b, 'perspective.addLink', { uuid: joined.uuid, link: fromB, status: 'shared' });
+  await call(b, 'perspective.mutate', { uuid: joined.uuid, ops: [{ op: 'addLink', link: fromB, status: 'shared' }] });
   await waitForLink(a, perspective.uuid, fromB, 'the link of B to reach A');
 
   const agents = await Promise.all([a, b].map(async (executor) => (await call(executor, 'agent.status', {})).did));

@@ -129,23 +129,17 @@ async fn discard_batch_checks_the_update_capability() {
 
 pub(crate) const TODO_SDNA: &str = r#"{
   "target_class": "test://Todo",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Todo"}
-  ],
   "properties": [
-    {"path":"test://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"test://title","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"test://Todo","max_count":1,"writable":false},
+    {"path":"test://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
   ]
 }"#;
 
 pub(crate) const NOTE_SDNA: &str = r#"{
   "target_class": "test://Note",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Note"}
-  ],
   "properties": [
-    {"path":"test://body","name":"body","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"test://body","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"test://Note","max_count":1,"writable":false},
+    {"path":"test://body","name":"body","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
   ]
 }"#;
 
@@ -214,12 +208,9 @@ async fn shapes_names_filters_the_reply() {
 
 const TAG_SDNA: &str = r#"{
   "target_class": "test://Tag",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Tag"}
-  ],
   "properties": [
-    {"path":"test://label","name":"label","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"test://label","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"test://Tag","max_count":1,"writable":false},
+    {"path":"test://label","name":"label","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
   ]
 }"#;
 
@@ -259,6 +250,112 @@ async fn shapes_rejects_malformed_names() {
     }
 }
 
+// ── perspective.getShacl ────────────────────────────────────────────────
+
+/// A class whose flag value is one particular instance.
+const PINNED_SDNA: &str = r#"{
+  "target_class": "test://Pinned",
+  "properties": [
+    {"path":"test://pins","name":"pins","has_value":"test://todo1","max_count":1}
+  ]
+}"#;
+
+/// The graph holds the shapes, the flows and the lenses with their parts, and
+/// no instance data, also not the instance a shape names as a value.
+#[tokio::test]
+async fn get_shacl_returns_shapes_and_flows_as_triples() {
+    let p = registered_perspective(&[("Todo", TODO_SDNA), ("Pinned", PINNED_SDNA)]).await;
+    let add = |source: &str, predicate: &str, target: &str| {
+        call(
+            "perspective.mutate",
+            json!({ "uuid": p.0, "ops": [{ "op": "addLink", "link": { "source": source, "predicate": predicate, "target": target } }] }),
+            admin_ctx(),
+        )
+    };
+    let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    add("test://flow", rdf_type, "ad4m://Flow").await.unwrap();
+    add("test://flow", "ad4m://hasState", "test://open")
+        .await
+        .unwrap();
+    add("test://open", "ad4m://stateName", "literal:string:open")
+        .await
+        .unwrap();
+    add("test://flow", "ad4m://hasTransition", "test://close")
+        .await
+        .unwrap();
+    add("test://close", "ad4m://actionName", "literal:string:Close")
+        .await
+        .unwrap();
+    let view = "https://hexafield.github.io/ns/view#";
+    add("test://lens", rdf_type, &format!("{view}Lens"))
+        .await
+        .unwrap();
+    add("test://lens", &format!("{view}column"), "test://column")
+        .await
+        .unwrap();
+    add("test://column", &format!("{view}order"), "literal:number:1")
+        .await
+        .unwrap();
+    add("test://todo1", rdf_type, "test://Todo").await.unwrap();
+    // A part that is no IRI is named, not read: pasted into the next query it
+    // would fail the call, or widen the query to the whole perspective.
+    for bad in ["test://a b", "test://x> } ?s ?p ?o . VALUES ?z { <test://z"] {
+        add("test://lens", &format!("{view}column"), bad)
+            .await
+            .unwrap();
+    }
+    add("test://todo1", "test://title", "literal:string:secret")
+        .await
+        .unwrap();
+
+    let graph = call("perspective.getShacl", json!({ "uuid": p.0 }), admin_ctx())
+        .await
+        .unwrap();
+    let graph = graph.as_array().expect("triples");
+    let has = |s: &str, p: &str| {
+        graph
+            .iter()
+            .any(|t| t["subject"]["value"] == s && t["predicate"]["value"] == p)
+    };
+    assert!(has("test://Todo", "ad4m://shape"), "{graph:?}");
+    assert!(
+        graph.iter().any(
+            |t| t["predicate"]["value"] == "http://www.w3.org/ns/shacl#path"
+                && t["object"] == json!({ "type": "uri", "value": "test://title" })
+        ),
+        "the property shape is part of the graph: {graph:?}"
+    );
+    assert!(has("test://open", "ad4m://stateName"), "{graph:?}");
+    assert!(has("test://close", "ad4m://actionName"), "{graph:?}");
+    assert!(
+        has("test://column", &format!("{view}order")),
+        "the lens and its part: {graph:?}"
+    );
+    assert!(
+        graph.iter().any(|t| t["object"]["value"] == "test://todo1"),
+        "the flag value is named: {graph:?}"
+    );
+    assert!(
+        graph
+            .iter()
+            .all(|t| t["subject"]["value"] != "test://todo1"),
+        "instance data is not part of the graph: {graph:?}"
+    );
+
+    let err = call(
+        "perspective.getShacl",
+        json!({ "uuid": p.0, "names": [] }),
+        admin_ctx(),
+    )
+    .await
+    .expect_err("unknown params");
+    assert_eq!(err.code, 400);
+    let err = call("perspective.getShacl", json!({ "uuid": p.0 }), no_cap_ctx())
+        .await
+        .expect_err("no capability");
+    assert_eq!(err.code, 403);
+}
+
 /// Over the wire: a registered shape reads back through `perspective.shapes`
 /// as the shape `registerShapes` was given, and registering it again writes
 /// nothing.
@@ -282,13 +379,15 @@ async fn register_shapes_then_shapes_round_trips() {
     assert_eq!(shape_names(&shapes), vec!["Todo"]);
     let stored = &shapes[0]["shape"];
     assert_eq!(stored["target_class"], todo["target_class"]);
+    let rdf_type = stored["properties"]
+        .as_array()
+        .expect("properties")
+        .iter()
+        .find(|p| p["name"] == "rdfType")
+        .expect("rdfType");
     assert_eq!(
-        stored["constructor_actions"], todo["constructor_actions"],
+        rdf_type["default_value"], todo["properties"][0]["default_value"],
         "{stored}"
-    );
-    assert_eq!(
-        stored["properties"][0]["setter"],
-        todo["properties"][0]["setter"]
     );
 
     let again = call(

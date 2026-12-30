@@ -25,11 +25,11 @@ fn verdict(link: &Value) -> Value {
 /// Adds `link` as a link expression and returns the verdict the executor gave it.
 async fn add_expression(uuid: &str, link: Value) -> Value {
     let added = call(
-        "perspective.addLinkExpression",
-        json!({ "uuid": uuid, "link": link }),
+        "perspective.mutate",
+        json!({ "uuid": uuid, "ops": [{ "op": "addLinkExpression", "link": link }] }),
     )
     .await;
-    verdict(&added)
+    verdict(&added["links"][0])
 }
 
 #[wasm_bindgen_test]
@@ -43,10 +43,14 @@ async fn links_get_the_verdict_their_signature_earns() {
 
     // A link the agent signs: valid.
     let own = call(
-        "perspective.addLink",
-        json!({ "uuid": uuid, "link": { "source": "s", "predicate": "p", "target": "t-own" } }),
+        "perspective.mutate",
+        json!({ "uuid": uuid, "ops": [{
+            "op": "addLink",
+            "link": { "source": "s", "predicate": "p", "target": "t-own" },
+        }] }),
     )
-    .await;
+    .await["links"][0]
+        .clone();
     let read = call(
         "perspective.queryLinks",
         json!({ "uuid": uuid, "target": "t-own" }),

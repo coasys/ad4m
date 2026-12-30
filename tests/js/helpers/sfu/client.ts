@@ -179,20 +179,6 @@ export class InstrumentedClient {
     return this.timed(() => this.wsCall("perspective.create", { name }));
   }
 
-  async addLink(
-    perspectiveUuid: string,
-    source: string,
-    predicate: string,
-    target: string
-  ): Promise<TimedResult<any>> {
-    return this.timed(() =>
-      this.wsCall("perspective.addLink", {
-        uuid: perspectiveUuid,
-        link: { source, predicate, target },
-      })
-    );
-  }
-
   async queryLinks(
     perspectiveUuid: string,
     params?: { source?: string; predicate?: string; target?: string }

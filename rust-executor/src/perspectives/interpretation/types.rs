@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// One instance the LLM proposes writing: the target class name plus a flat
 /// map of field-name -> value. Extra/unknown fields are tolerated (kept in
-/// `props`); `create_subject` only writes those that have a declared
-/// `ad4m://setter` on the class, so unknown fields never become links.
+/// `props`); `create_subject` only writes those the class declares writable,
+/// so unknown fields never become links.
 ///
 /// `id` is the upsert marker. When present it names an instance already in the
 /// graph (one the model was shown in that class's `existing` list): the
@@ -141,7 +141,7 @@ impl TranscriptTurn {
 /// A single write the interpreter wants to make.
 ///
 /// Post-#884 the scalar write path is `create_subject` / `update_subject`, which
-/// own literal encoding (each property's `ad4m://setter` + `resolveLanguage`).
+/// own literal encoding (each property's `resolveLanguage`).
 /// So `Create` and `Update` carry the *values* to write, not pre-encoded links —
 /// they differ only in whether the class constructor runs (minting the type
 /// flag). `AddLinks` is the one op that still carries raw links: relation targets

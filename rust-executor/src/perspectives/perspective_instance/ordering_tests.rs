@@ -9,6 +9,32 @@ use crate::perspectives::instances::{self, InstanceAddToCollection, InstanceRemo
 use crate::prolog_service::init_prolog_service;
 use crate::test_utils::setup_wallet;
 
+/// A child class: its flag is its only property.
+const CHILD_SHACL: &str = r#"{
+    "target_class": "we://Child",
+    "properties": [
+        { "path": "we://flag", "name": "flag", "has_value": "we://child",
+          "min_count": 1, "max_count": 1 }
+    ]
+}"#;
+
+/// The declaration the TypeScript model emits: ordering on the relation, a conformance getter
+/// so `include` is getter-backed, and the predicate the ordering entries live under (the
+/// instance query builds its predicate filter from declared paths). The flag and the
+/// collection's writes are derived from the shape.
+const PARENT_SHACL: &str = r#"{
+    "target_class": "we://Parent",
+    "properties": [
+        { "path": "we://flag", "name": "flag", "has_value": "we://parent",
+          "min_count": 1, "max_count": 1 },
+        { "path": "we://children", "name": "children", "collection": true,
+          "relation_kind": "hasMany", "ordering": "linkedList",
+          "target_class_name": "Child",
+          "getter": "SELECT ?target WHERE { <Base> <we://children> ?target . ?target <we://flag> <we://child> . }" },
+        { "path": "ad4m://collection_order", "name": "_collectionOrder" }
+    ]
+}"#;
+
 /// The first ordered-relation write in a new perspective sometimes
 /// reads back with its first two members swapped.
 ///
@@ -27,37 +53,6 @@ async fn first_ordered_write_in_a_new_perspective_keeps_order() {
 
     const ITERATIONS: usize = 200;
     let ctx = AgentContext::main_agent();
-    let child_shacl = r#"{
-        "target_class": "we://Child",
-        "properties": [
-            { "path": "we://flag", "name": "flag", "has_value": "we://child",
-              "min_count": 1, "max_count": 1 }
-        ],
-        "constructor_actions": [
-            {"action": "addLink", "source": "this", "predicate": "we://flag", "target": "we://child"}
-        ]
-    }"#;
-    // Same declaration the TypeScript model emits: ordering on the
-    // relation, a conformance getter so `include` is getter-backed, the
-    // collection setter, and the predicate the ordering entries live under
-    // (the instance query builds its predicate filter from declared paths).
-    let parent_shacl = r#"{
-        "target_class": "we://Parent",
-        "properties": [
-            { "path": "we://flag", "name": "flag", "has_value": "we://parent",
-              "min_count": 1, "max_count": 1 },
-            { "path": "we://children", "name": "children", "collection": true,
-              "relation_kind": "hasMany", "ordering": "linkedList",
-              "target_class_name": "Child",
-              "getter": "SELECT ?target WHERE { <Base> <we://children> ?target . ?target <we://flag> <we://child> . }",
-              "setter": [{"action": "collectionSetter", "source": "this", "predicate": "we://children", "target": "value"}] },
-            { "path": "ad4m://collection_order", "name": "_collectionOrder" }
-        ],
-        "constructor_actions": [
-            {"action": "addLink", "source": "this", "predicate": "we://flag", "target": "we://parent"}
-        ]
-    }"#;
-
     let class = |name: &str| SubjectClassOption {
         class_name: Some(name.to_string()),
         query: None,
@@ -89,11 +84,11 @@ async fn first_ordered_write_in_a_new_perspective_keeps_order() {
             None,
         );
         perspective
-            .register_shape_json(child_shacl, &ctx)
+            .register_shape_json(CHILD_SHACL, &ctx)
             .await
             .expect("register Child");
         perspective
-            .register_shape_json(parent_shacl, &ctx)
+            .register_shape_json(PARENT_SHACL, &ctx)
             .await
             .expect("register Parent");
         for id in ["we://c/0", "we://c/1", "we://c/2"] {
@@ -428,38 +423,12 @@ async fn member_pairs(perspective: &PerspectiveInstance, parent: &str) -> Vec<(S
 async fn ordered_collection_perspective() -> PerspectiveInstance {
     let mut perspective = super::tests::setup().await;
     let ctx = AgentContext::main_agent();
-    let child_shacl = r#"{
-        "target_class": "we://Child",
-        "properties": [
-            { "path": "we://flag", "name": "flag", "has_value": "we://child",
-              "min_count": 1, "max_count": 1 }
-        ],
-        "constructor_actions": [
-            {"action": "addLink", "source": "this", "predicate": "we://flag", "target": "we://child"}
-        ]
-    }"#;
-    let parent_shacl = r#"{
-        "target_class": "we://Parent",
-        "properties": [
-            { "path": "we://flag", "name": "flag", "has_value": "we://parent",
-              "min_count": 1, "max_count": 1 },
-            { "path": "we://children", "name": "children", "collection": true,
-              "relation_kind": "hasMany", "ordering": "linkedList",
-              "target_class_name": "Child",
-              "getter": "SELECT ?target WHERE { <Base> <we://children> ?target . ?target <we://flag> <we://child> . }",
-              "setter": [{"action": "collectionSetter", "source": "this", "predicate": "we://children", "target": "value"}] },
-            { "path": "ad4m://collection_order", "name": "_collectionOrder" }
-        ],
-        "constructor_actions": [
-            {"action": "addLink", "source": "this", "predicate": "we://flag", "target": "we://parent"}
-        ]
-    }"#;
     perspective
-        .register_shape_json(child_shacl, &ctx)
+        .register_shape_json(CHILD_SHACL, &ctx)
         .await
         .expect("register Child");
     perspective
-        .register_shape_json(parent_shacl, &ctx)
+        .register_shape_json(PARENT_SHACL, &ctx)
         .await
         .expect("register Parent");
     for id in ["we://a", "we://b", "we://c"] {

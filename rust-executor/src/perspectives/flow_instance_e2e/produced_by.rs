@@ -579,9 +579,8 @@ async fn the_page_is_cut_after_the_filter_so_limit_counts_only_valid_outputs() {
 /// with other content, since the hydration reads through a different shape.
 const ROLE_SDNA: &str = r#"{
   "target_class":"ns://Role",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://title","target":"value"}],
   "properties":[
-    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]}
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal"}
   ]
 }"#;
 

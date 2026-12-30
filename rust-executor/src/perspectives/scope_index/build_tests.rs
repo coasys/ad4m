@@ -718,7 +718,7 @@ fn a_new_rule_of_a_running_class_runs_after_it() {
         links.push(flag_link(&s, &id, T0 + i));
         links.push(signed(&s, &id, TYPE, "si://Message2", T0 + i));
     }
-    store.apply_diff(&[], &links, true).unwrap();
+    store.apply_diff(&[], &links, &|_| true).unwrap();
     let old = store.scope_index_ensure(&message_shape()).unwrap().unwrap();
     let new = store
         .scope_index_ensure(&shape_with_flag("si://Message2"))

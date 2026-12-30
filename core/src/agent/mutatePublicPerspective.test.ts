@@ -37,8 +37,8 @@ class Executor {
       }
       case 'perspective.remove':
         return this.perspectives.delete(p.uuid);
-      case 'perspective.addLinks':
-        return p.links.map((l: any) => signed(l, this.#signed++));
+      case 'perspective.mutate':
+        return { ids: [], links: p.ops.map((op: any) => signed(op.link, this.#signed++)) };
       default:
         throw new Error(`Unknown RPC type: ${type}`);
     }
@@ -100,7 +100,7 @@ describe('AgentClient.mutatePublicPerspective (L4)', () => {
     const client = new Ad4mClient('http://localhost:12000', 'token');
     const original = executor.handle.bind(executor);
     executor.handle = (type, p) => {
-      if (type === 'perspective.addLinks') throw new Error('sign failed');
+      if (type === 'perspective.mutate') throw new Error('sign failed');
       return original(type, p);
     };
 

@@ -368,12 +368,8 @@ async fn a_same_id_link_create_keeps_the_minted_alias() {
     p.register_shape_json(
         r#"{
             "target_class": "ns://Note",
-            "constructor_actions": [
-                {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Note"}
-            ],
             "properties": [
-                {"path":"ns://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-                 "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://note_title","target":"value"}]}
+                {"path":"ns://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
             ]
         }"#,
         &ctx,
@@ -459,16 +455,15 @@ async fn a_mixed_action_list_is_refused() {
             "predicate": "mounttest://title",
             "target": "value"
         }));
-    let (mut p, ctx) = mounted("MountThing", shape.to_string()).await;
-    let base = created_thing(&lang, &ctx, &mut p).await;
+    let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
 
     let err = p
-        .update_subject_raw(class("MountThing"), base, json!({"title": "b"}), None, &ctx)
+        .register_shape_json(&shape.to_string(), &ctx)
         .await
         .unwrap_err();
     assert!(
         err.to_string()
-            .contains("mixes interaction and link actions"),
+            .contains("declares a `setSingleTarget` action"),
         "{err}"
     );
 }
@@ -795,12 +790,8 @@ async fn an_interaction_adder_on_create_runs_for_an_internal_writer() {
     .await
     .unwrap();
     let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
-    shape["constructor_actions"] = json!([{
-        "action": "addLink",
-        "source": "this",
-        "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-        "target": "mounttest://MountThing"
-    }]);
+    // No declared constructor: the executor derives a link constructor.
+    shape.as_object_mut().unwrap().remove("constructor_actions");
     shape["properties"][4]["adder"] = json!([{
         "action": "interact",
         "source": format!("{lang}://t1"),

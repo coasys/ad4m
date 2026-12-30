@@ -56,9 +56,6 @@ const CHANNEL_SHACL = JSON.stringify({
             max_count: 1,
             writable: true,
             interpretation_hint: "Short room name, e.g. general.",
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "flux://channel_name", target: "value", local: false }
-            ]
         },
         {
             path: "flux://channel_description",
@@ -67,9 +64,6 @@ const CHANNEL_SHACL = JSON.stringify({
             min_count: 0,
             max_count: 1,
             writable: true,
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "flux://channel_description", target: "value", local: false }
-            ]
         },
         {
             path: "flux://channel_is_pinned",
@@ -78,9 +72,6 @@ const CHANNEL_SHACL = JSON.stringify({
             min_count: 0,
             max_count: 1,
             writable: true,
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "flux://channel_is_pinned", target: "value", local: false }
-            ]
         },
         {
             path: "flux://channel_rank",
@@ -89,9 +80,6 @@ const CHANNEL_SHACL = JSON.stringify({
             min_count: 0,
             max_count: 1,
             writable: true,
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "flux://channel_rank", target: "value", local: false }
-            ]
         },
         {
             path: "ad4m://has_child",
@@ -99,19 +87,10 @@ const CHANNEL_SHACL = JSON.stringify({
             collection: true,
             writable: true,
             interpretation_hint: "The messages posted in this room.",
-            adder: [
-                { action: "addLink", source: "this", predicate: "ad4m://has_child", target: "value", local: false }
-            ],
-            remover: [
-                { action: "removeLink", source: "this", predicate: "ad4m://has_child", target: "value", local: false }
-            ]
-        }
-    ],
-    constructor_actions: [
-        { action: "addLink", source: "this", predicate: "flux://entry_type", target: "flux://has_channel", local: false },
-        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "flux://Channel", local: false }
-    ],
-    destructor_actions: []
+        },
+        { path: "flux://entry_type", name: "entryType", has_value: "flux://has_channel", min_count: 1, max_count: 1 },
+        { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "rdfType", has_value: "flux://Channel", min_count: 1, max_count: 1 }
+    ]
 });
 
 const MESSAGE_SHACL = JSON.stringify({
@@ -128,16 +107,10 @@ const MESSAGE_SHACL = JSON.stringify({
             // Signed envelope storage — instance_get/query must unwrap it.
             resolve_language: "literal",
             interpretation_hint: "The message text.",
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "flux://body", target: "value", local: false }
-            ]
-        }
-    ],
-    constructor_actions: [
-        { action: "addLink", source: "this", predicate: "flux://entry_type", target: "flux://has_message", local: false },
-        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "flux://Message", local: false }
-    ],
-    destructor_actions: []
+        },
+        { path: "flux://entry_type", name: "entryType", has_value: "flux://has_message", min_count: 1, max_count: 1 },
+        { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "rdfType", has_value: "flux://Message", min_count: 1, max_count: 1 }
+    ]
 });
 
 // ============================================================================
@@ -156,15 +129,9 @@ const USER_SHACL = JSON.stringify({
             min_count: 1,
             max_count: 1,
             writable: true,
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "ns://user_name", target: "value", local: false }
-            ]
-        }
-    ],
-    constructor_actions: [
-        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "ns://User", local: false }
-    ],
-    destructor_actions: []
+        },
+        { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "rdfType", has_value: "ns://User", min_count: 1, max_count: 1 }
+    ]
 });
 
 const POST_SHACL = JSON.stringify({
@@ -177,9 +144,6 @@ const POST_SHACL = JSON.stringify({
             min_count: 1,
             max_count: 1,
             writable: true,
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "ns://post_title", target: "value", local: false }
-            ]
         },
         {
             // hasOne: a single-valued reference, written through `properties`.
@@ -190,9 +154,6 @@ const POST_SHACL = JSON.stringify({
             max_count: 1,
             target_class_name: "User",
             writable: true,
-            setter: [
-                { action: "setSingleTarget", source: "this", predicate: "ns://post_author", target: "value", local: false }
-            ]
         },
         {
             // hasMany: a relation collection, written through instance_add_to_collection.
@@ -202,18 +163,9 @@ const POST_SHACL = JSON.stringify({
             relation_kind: "hasMany",
             target_class_name: "User",
             writable: true,
-            adder: [
-                { action: "addLink", source: "this", predicate: "ns://post_reviewer", target: "value", local: false }
-            ],
-            remover: [
-                { action: "removeLink", source: "this", predicate: "ns://post_reviewer", target: "value", local: false }
-            ]
-        }
-    ],
-    constructor_actions: [
-        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "ns://Post", local: false }
-    ],
-    destructor_actions: []
+        },
+        { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "rdfType", has_value: "ns://Post", min_count: 1, max_count: 1 }
+    ]
 });
 
 const STATIC_INSTANCE_TOOLS = [

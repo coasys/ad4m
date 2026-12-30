@@ -50,6 +50,8 @@ pub enum InstanceError {
     /// (two calls replacing the same single-valued property). Nothing was written; the call
     /// can be sent again.
     ConcurrentWrite,
+    /// A link op the perspective refused or could not write.
+    Link { error: String },
     /// Language interactions ran before the failure; their effects cannot be rolled back.
     /// A failed interaction may itself have written. Repeating the mutate is unsafe.
     PartialEffects {

@@ -121,34 +121,6 @@ fn round_trip_preserves_getter() {
 }
 
 #[test]
-fn round_trip_preserves_flag_property() {
-    let shacl_json = r#"{
-        "target_class": "ns://Channel",
-        "properties": [
-            {
-                "path": "ns://type",
-                "name": "type",
-                "min_count": 1,
-                "max_count": 1
-            }
-        ],
-        "constructor_actions": [
-            { "action": "addLink", "source": "this", "predicate": "ns://type", "target": "ns://Channel" }
-        ]
-    }"#;
-    // Even without sh:hasValue, the writer's constructor action carries the
-    // initial value the loader can reconstruct.  When sh:hasValue is added,
-    // it also marks the property as a flag.
-    let shape = round_trip("Channel", shacl_json);
-    let prop = shape
-        .properties
-        .iter()
-        .find(|p| p.name == "type")
-        .expect("type property");
-    assert_eq!(prop.initial_value.as_deref(), Some("ns://Channel"));
-}
-
-#[test]
 fn round_trip_preserves_hasvalue_flag() {
     let shacl_json = r#"{
         "target_class": "ns://Item",

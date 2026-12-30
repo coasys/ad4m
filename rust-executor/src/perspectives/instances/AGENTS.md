@@ -8,8 +8,8 @@ The validated instance writes: the one implementation behind the MCP `instance_*
 |---|---|
 | `language_interactions.rs` | Validates collection interaction commands and groups their complete member payloads before invoking the language |
 | `single.rs` | `create`, `update`, `remove`, `add_to_collection`, `remove_from_collection`: one-op adapters through `mutate`, retaining the tools' typed results |
-| `write.rs` | Staged writers used by mutate; single-write params (`Instance*`, camelCase) and results |
-| `mutate.rs` | `mutate`: an ordered list of `MutateOp` (create, update with `set` / `add` / `remove`, delete) run with atomic graph writes over the `write.rs` functions; `ParentRef`, `Returns`, `PerspectiveMutateResult`, `MutateError` (the failing op's index and its `InstanceError`) |
+| `write.rs` | Staged writers used by mutate; single-write params (`Instance*`, camelCase, also the RPC bodies) and results |
+| `mutate.rs` | `mutate`: an ordered list of `MutateOp` run as one all-or-nothing call with atomic graph writes: instance ops (create, update with `set` / `add` / `remove`, delete) over the `write.rs` functions, and raw link ops (`addLink`, `addLinkExpression`, `removeLink`, `updateLink`); `ParentRef`, `Returns`, `PerspectiveMutateResult`, `MutateError` (the failing op's index and its `InstanceError`) |
 | `validate.rs` | `validate_properties` / `coerce_scalar`: types, cardinality, required, `sh:in`; `ValidationError` (typed: `ValidationProblem`, `Cardinality`, `allowedValues`) |
 | `error.rs` | `InstanceError` (tagged by `kind`, the RPC error's `data`), `WriteStep`, `CascadeStep` |
 | `mod.rs` | `PropView` over a `ModelShape`, class resolution, instance ids, `fetch_instance`, `check_setters`, `property_target`, the remove cascade, `Pending` |
@@ -59,6 +59,10 @@ Invariants:
   Links are compared in full (author, timestamp, target). Another writer that changed them
   meanwhile makes a call with no language effects fail with `ConcurrentWrite` (409, retryable): two calls that set one
   single-valued property or relation cannot both commit, whether it had a value or not.
+  A call made of link ops alone expects nothing: it replaces nothing it read.
+  A call that only adds links of one status skips the batch and goes to `add_links` (`add_all`):
+  one signed diff, one credit check, one signature per link. Staged link by link it is some two
+  and a half times slower for 20 links (`write.link_batch_ms` of the agent-scale suite).
 - `mutate` applies all staged links or none. Shape interaction commands run as the writer outside graph staging;
   their language effects cannot be rolled back. Only a batch owned by the write core permits
   them (`with_owned_language_interaction_batch`); caller-owned batches refuse them. Each op
@@ -108,9 +112,9 @@ adapters):
 - `ParentRef::Relation.model` is optional: without it the class is the one of the parent
   instance that declares the relation (`ParentClassUnresolved` unless exactly one does). A
   parent created earlier in the same call is read from `Pending`, so it needs no `model`.
-- Delete: run the class's destructor if it has a non-empty one; else follow each record class
-  through an abstract class, or remove the class's own declared predicates; then remove every
-  link that targets the instance (`remove_incoming_links_of`). `links_removed` counts both.
+- Delete: remove the links on the class's own declared predicates (through an abstract class,
+  on those of each class the record is of; a class its Language writes is refused); then remove
+  every link that targets the instance (`remove_incoming_links_of`). `links_removed` counts both.
   Removing the incoming links does not respect a second class on the same node: a node of
   several classes loses the links that point at it.
 - `PerspectiveInstance::{create,update,remove}_subject_raw` are the class-side half, called

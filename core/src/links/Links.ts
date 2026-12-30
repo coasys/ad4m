@@ -2,7 +2,6 @@ import { ExpressionGeneric, ExpressionGenericInput } from '../expression/Express
 import type { DecoratedLinkExpression } from "../generated/api/DecoratedLinkExpression";
 import type { LinkExpression as WireLinkExpression } from "../generated/api/LinkExpression";
 import type { LinkExpressionInput as WireLinkExpressionInput } from "../generated/api/LinkExpressionInput";
-import type { LinkMutations as WireLinkMutations } from "../generated/api/LinkMutations";
 import type { LinkStatus as WireLinkStatus } from "../generated/api/LinkStatus";
 import type { LinkVerdict } from "../generated/api/LinkVerdict";
 import type { PerspectiveLinkDiff } from "../generated/api/PerspectiveLinkDiff";
@@ -107,13 +106,6 @@ export function linkExpressionInputToWire(link: LinkExpressionInput): WireLinkEx
             ...(link.proof.anchor !== undefined ? { anchor: link.proof.anchor } : {}),
         },
         status: link.status,
-    }
-}
-
-export function linkMutationsToWire(mutations: LinkMutations): WireLinkMutations {
-    return {
-        additions: mutations.additions,
-        removals: mutations.removals.map(linkExpressionInputToWire),
     }
 }
 
