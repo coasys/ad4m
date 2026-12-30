@@ -4189,9 +4189,10 @@ impl PerspectiveInstance {
                 limit: None,
             })
             .await?;
-        // `get_links` returns every verdict. A default model read keeps a link
-        // only when it counts; `reconstruct` and `parse_ordering_entries` do
-        // not filter. That cut applies to persisted links only, before the
+        // `get_links` returns the admitted links of this handle, unless the
+        // handle is `with_unadmitted`. A widened read can return an entry that
+        // does not count, and `reconstruct` and `parse_ordering_entries` do
+        // not filter, so persisted links are cut with `counts()` before the
         // batch is folded in. A staged addition is kept whole: `commit_batch_if`
         // signs every plain staged addition again as the committing agent, so
         // one always counts in this view, including an entry staged through
