@@ -42,9 +42,10 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   and cannot be retried in the config. Re-run the job from failed. The runner's owner fixes
   it: one agent install directory per runner instance, or the agent version pinned and
   updated while the runners are idle.
-- The PR pipeline has no serial groups, so two pipelines can run the same job on one host
-  at once (two PRs, or a PR and a dev push). Suites that bind fixed ports clash then; the
-  nightly jobs have serial groups for this reason.
+- In the PR pipeline only `browser-live` has a serial group, so two pipelines can run any other
+  job on one host at once (two PRs, or a PR and a dev push). Suites that bind fixed ports clash
+  then; the nightly jobs have serial groups for this reason. `browser-live` has one because it
+  clears and removes the shared `~/.cache/coasys-browser` and binds fixed ports.
 - `integration-tests-agent-harness` needs Docker. No workflow runs it now, because no
   runner host has Docker; to run it again, put it back in `nightly-llm-e2e`. A resource class does not provide Docker:
   every `coasys/marvin` host that can take the job must have Docker Engine, and each

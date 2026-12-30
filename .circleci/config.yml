@@ -2712,6 +2712,9 @@ workflows:
       - browser-live:
           requires:
             - build
+          # One at a time: the job clears and removes the shared ~/.cache/coasys-browser, and its
+          # page and world take fixed ports (4177, 14180 to 14184).
+          serial-group: << pipeline.project.slug >>/browser-live
       # On a PR unless every changed file is on its skip list (the job's path gate).
       - integration-tests-sfu-e2e:
           requires:
