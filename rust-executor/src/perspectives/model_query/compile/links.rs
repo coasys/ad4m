@@ -1,5 +1,5 @@
 //! The patterns over links: who wrote a link and when, the current value of a field, membership
-//! of a class, and the instance's own author and times.
+//! of a class, and the instance's own author and times. Each is computed from the links.
 
 use super::*;
 
@@ -119,8 +119,8 @@ impl Compiler<'_> {
         Ok(pattern)
     }
 
-    /// [`Self::link`] for a sort key or a count: the current value when the store holds one for
-    /// `field`, so an instance sorts and counts by what it shows.
+    /// [`Self::link`] for a sort key or a count: the current value of a single-valued `field`
+    /// ([`Self::latest`]), so an instance sorts and counts by what it shows.
     pub(super) fn current_link(
         &mut self,
         field: &ReadField,
@@ -128,22 +128,10 @@ impl Compiler<'_> {
         o: &str,
         path: &str,
     ) -> Result<String, Error> {
-        let current = field.getter.is_none()
-            && field.current
-            && !field.reverse
-            && path.is_empty()
-            && !self.dataset.local_only
-            && !self.dataset.unadmitted;
-        if !current {
+        if !(field.current && field.getter.is_none() && !field.reverse && path.is_empty()) {
             return self.link(field, s, o, path, None);
         }
-        if field.local && self.dataset.shared_only {
-            return Ok("FILTER(false)".to_string());
-        }
-        let mut pattern = format!(
-            "GRAPH derived:current {{ {s} {} {o} }}",
-            iri(&field.predicate)?
-        );
+        let mut pattern = self.latest(field, s, o)?;
         if let Some(target) = self.shapes.member_class(field) {
             let test = self.class_test(o, target);
             pattern.push_str(&format!(" {test}"));
@@ -153,8 +141,8 @@ impl Compiler<'_> {
 
     /// One step of a sort key that goes through a relation: the value `from` holds, whether or not
     /// the node reached is an instance of the class that the relation declares. So a generated
-    /// getter, which only adds that class's test, is read as its link. The current value is read
-    /// when the store holds one, else the links themselves.
+    /// getter, which only adds that class's test, is read as its link. A single-valued field
+    /// gives its current value ([`Self::latest`]).
     pub(super) fn hop_link(
         &mut self,
         field: &ReadField,
@@ -169,19 +157,33 @@ impl Compiler<'_> {
         {
             field.getter = None;
         }
-        let current = field.getter.is_none()
-            && field.current
-            && !field.reverse
-            && !field.local
-            && !self.dataset.local_only
-            && !self.dataset.unadmitted;
-        if !current {
-            return self.link_plain(&field, from, to);
+        if field.current && field.getter.is_none() && !field.reverse {
+            return self.latest(&field, from, to);
         }
-        let predicate = iri(&field.predicate)?;
-        let other = self.fresh("cur");
+        self.link_plain(&field, from, to)
+    }
+
+    /// The current value `o` of the single-valued `field` of `s`: the target of its latest link,
+    /// computed from the links, in the order of [`super::super::rows::supersedes`]. A link of
+    /// the field supersedes the one bound when its time is later (an `xsd:dateTime` is later than
+    /// a time that is not one, and such times compare by their text), or as late and its target
+    /// sorts after.
+    ///
+    /// The superseding link is an `OPTIONAL` that must stay unbound, not a `FILTER NOT EXISTS`:
+    /// Oxigraph evaluates an `EXISTS` once per row, and with a reifier pattern inside it a page
+    /// sorted by a property took seconds where the `OPTIONAL` takes milliseconds
+    /// (`test_perf_guarded_selection_paginated_query`).
+    pub(super) fn latest(&mut self, field: &ReadField, s: &str, o: &str) -> Result<String, Error> {
+        let p = iri(&field.predicate)?;
+        let (r, t) = (self.fresh("cr"), self.fresh("ct"));
+        let (r2, t2, o2) = (self.fresh("cr"), self.fresh("ct"), self.fresh("co"));
+        let dated = |t: &str| format!("DATATYPE({t}) = xsd:dateTime");
+        let (d, d2) = (dated(&t), dated(&t2));
+        let later = format!(
+            "({d2} && !({d})) || ({d2} && {d} && ({t2} > {t} || ({t2} = {t} && STR({o2}) > STR({o})))) || (!({d2}) && !({d}) && (STR({t2}) > STR({t}) || (STR({t2}) = STR({t}) && STR({o2}) > STR({o}))))"
+        );
         Ok(format!(
-            "{{ GRAPH derived:current {{ {from} {predicate} {to} }} }} UNION {{ FILTER NOT EXISTS {{ GRAPH derived:current {{ {from} {predicate} {other} }} }} {from} {predicate} {to} . }}"
+            "{s} {p} {o} . {r} rdf:reifies <<( {s} {p} {o} )>> ; ad4m:timestamp {t} . OPTIONAL {{ {s} {p} {o2} . {r2} rdf:reifies <<( {s} {p} {o2} )>> ; ad4m:timestamp {t2} . FILTER({later}) }} FILTER(!BOUND({o2}))"
         ))
     }
 
@@ -210,56 +212,27 @@ impl Compiler<'_> {
         })
     }
 
-    /// The pattern that keeps `node` to the instances of the class `class`: the type index, or
-    /// the class's required links while the index does not hold the class.
+    /// The pattern that keeps `node` to the instances of the class `class` ([`Self::member`]).
+    /// A class the read does not know holds nothing.
     pub(super) fn class_test(&mut self, node: &str, class: &str) -> String {
-        match self.shapes.get(class).map(|s| s.member.clone()) {
-            Some(Membership::Structural(triples)) => self
-                .structural(node, &triples)
-                .unwrap_or_else(|_| "FILTER(false)".to_string()),
-            Some(Membership::Never) => "FILTER(false)".to_string(),
-            _ => typed(node, class),
-        }
+        self.shapes
+            .get(class)
+            .cloned()
+            .and_then(|shape| self.member(&shape, node).ok())
+            .unwrap_or_else(|| "FILTER(false)".to_string())
     }
 
-    /// The links that make `s` an instance of a class whose type index is out of date: each
-    /// required link, with its value when the class fixes one. The dataset holds the admitted
-    /// links the index rests on, so a link here counts as it does there.
-    fn structural(
-        &mut self,
-        s: &str,
-        triples: &[(String, Option<String>)],
-    ) -> Result<String, Error> {
-        let mut body = String::new();
-        for (predicate, value) in triples {
-            let o = self.fresh("o");
-            body.push_str(&format!("{s} {} {o} . ", iri(predicate)?));
-            if let Some(value) = value {
-                let term = crate::perspectives::sparql_store::target_to_storage_term(value);
-                body.push_str(&format!("FILTER(sameTerm({o}, {term})) "));
-            }
-        }
-        Ok(body)
-    }
-
-    /// The pattern that binds `s` to each instance of the class.
+    /// The pattern that binds `s` to each instance of the class: its flags and required
+    /// properties as links ([`super::super::membership::triples_member`]), or for a class with
+    /// neither, a link of its initial value or of any of its predicates.
     pub(super) fn member(&mut self, shape: &ReadShape, s: &str) -> Result<String, Error> {
         match &shape.member {
-            Membership::Type if self.dataset.local_only => {
-                // The type index of the private store also rests on the shared links, so the
-                // class marker must be a link of the private store itself.
-                let marker = match (&shape.flag, &shape.probe) {
-                    (Some((p, Some(v))), _) => format!("{s} {} {} .", iri(p)?, iri(v)?),
-                    (Some((p, None)), _) | (None, Some(p)) => {
-                        let o = self.fresh("o");
-                        format!("{s} {} {o} .", iri(p)?)
-                    }
-                    (None, None) => String::new(),
-                };
-                Ok(format!("{} {marker}", typed(s, &shape.class_iri)))
-            }
-            Membership::Type => Ok(typed(s, &shape.class_iri)),
-            Membership::Structural(triples) => self.structural(s, triples),
+            Membership::Structural(triples) => Ok(super::super::membership::triples_member(
+                &shape.class_iri,
+                triples,
+                s,
+                self.dataset.local_only,
+            )),
             Membership::Never => Ok("FILTER(false)".to_string()),
             Membership::Link(predicate) => {
                 let o = self.fresh("o");
@@ -288,15 +261,12 @@ impl Compiler<'_> {
         creation: bool,
         author: Option<&str>,
     ) -> Result<String, Error> {
-        if let (true, Some(since)) = (creation, since_pattern(shape, s, t)) {
-            return Ok(since);
-        }
         let reifier = self.fresh("r");
         let mut object = self.fresh("o");
         let predicate;
         let mut choose = String::new();
-        // A class the type index serves is dated by its `since`, as the scope index orders it;
-        // any other by its marker link.
+        // The time of creation is the time of the class's marker link: its flag, as the scope
+        // index orders it, else its first required property.
         if let (true, Some((p, v))) = (creation, shape.flag.as_ref()) {
             predicate = iri(p)?;
             if let Some(v) = v {
@@ -312,9 +282,16 @@ impl Compiler<'_> {
             );
         }
         let by = author.map_or(String::new(), |a| format!(" ; ad4m:author {a}"));
-        Ok(format!(
+        let pattern = format!(
             "{choose}{s} {predicate} {object} . {reifier} rdf:reifies <<( {s} {predicate} {object} )>> ; ad4m:timestamp {t}{by} ."
-        ))
+        );
+        // A `linkStatus: local` read tests the class on the caller's view (the marker may be a
+        // `Shared` link), so it dates the instance there too.
+        Ok(if creation && self.dataset.local_only {
+            format!("GRAPH <{VIEW_LINKS_GRAPH}> {{ {pattern} }}")
+        } else {
+            pattern
+        })
     }
 
     /// Binds `v` to the creation time, the last change time or the creator of `s`, over every link
@@ -474,16 +451,4 @@ impl Compiler<'_> {
             _ => refuse("this condition on the timestamp of a link"),
         }
     }
-}
-
-/// The pattern that binds `t` to the `since` of the class of `shape` for `s`: the time the type
-/// index gives a member, which is also the time the scope index orders by. `None` for a class
-/// the type index does not serve, or whose `since` predicate cannot be written as an IRI.
-pub(crate) fn since_pattern(shape: &ReadShape, s: &str, t: &str) -> Option<String> {
-    if shape.member != Membership::Type {
-        return None;
-    }
-    let predicate =
-        crate::perspectives::sparql_store::type_index::since_predicate(&shape.class_iri);
-    is_iri_text(&predicate).then(|| format!("GRAPH derived:all {{ {s} <{predicate}> {t} }}"))
 }

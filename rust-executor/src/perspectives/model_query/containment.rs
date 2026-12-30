@@ -27,11 +27,10 @@
 
 use super::builtin_classes::CONTAINER_URI;
 use super::links::{decorated_link, sort_link_rows, LINKS_KEY};
+use super::membership::{has_marker, holder_test};
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, Scope, WhereCondition};
-use super::utils::{emittable_iri, escape_sparql_string, validate_iri, values_or_str_filter};
-use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
+use super::utils::{validate_iri, values_or_str_filter};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
-use crate::perspectives::subject_classes_of::membership_triples;
 use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -124,60 +123,36 @@ pub fn edges(
 }
 
 /// One edge's patterns: `holder <p> child`, and when the edge has a holder class, that class's
-/// conformance on `holder`. `holder` and `child` are terms (`<iri>` or a variable).
-pub(super) fn edge_patterns(edge: &ContainmentEdge, holder: &str, child: &str) -> String {
+/// conformance on `holder`. `holder` and `child` are terms (`<iri>` or a variable). `local_read`:
+/// the read is of `linkStatus: local` ([`super::membership::class_member`]).
+fn edge_patterns(edge: &ContainmentEdge, holder: &str, child: &str, local_read: bool) -> String {
     let pred = format!("<{}>", edge.predicate);
-    format!("{holder} {pred} {child} .{}", holder_check(edge, holder))
+    format!(
+        "{holder} {pred} {child} .{}",
+        holder_check(edge, holder, local_read)
+    )
 }
 
 /// The edge's holder class's membership of `holder`; empty for an edge any node holds through.
-///
-/// One triple on the type index (`sparql_store::type_index`), which rests on admitted links. The
-/// index has no rule for a class with no flag and no required property: such a holder is one
-/// that has a link for the class's initial value ([`edges`] admits no class with neither).
-fn holder_check(edge: &ContainmentEdge, holder: &str) -> String {
-    let Some(h) = &edge.holder else {
-        return String::new();
-    };
-    let var = holder.replace(|c: char| !c.is_alphanumeric(), "_");
-    if membership_triples(&h.shape).is_empty() {
-        return h
-            .shape
-            .properties
-            .iter()
-            .find(|p| p.initial_value.is_some() && validate_iri(&p.predicate).is_ok())
-            .map(|p| format!(" {holder} <{}> ?_cls_init_{var} .", p.predicate))
-            .unwrap_or_default();
+/// An existence test ([`holder_test`]).
+fn holder_check(edge: &ContainmentEdge, holder: &str, local_read: bool) -> String {
+    match &edge.holder {
+        Some(h) => holder_test(&h.shape, holder, local_read),
+        None => String::new(),
     }
-    match validate_iri(&h.shape.target_class) {
-        Ok(class) if emittable_iri(class) => {
-            format!(" GRAPH <{ALL_GRAPH}> {{ {holder} a <{class}> }}")
-        }
-        // A class name that is not an absolute IRI is a term of the store all the same (the
-        // index writes it unchecked), so it is matched by its text.
-        Ok(class) => format!(
-            " GRAPH <{ALL_GRAPH}> {{ {holder} a ?_cls_{var} }} FILTER(STR(?_cls_{var}) = \"{}\")",
-            escape_sparql_string(class)
-        ),
-        Err(_) => " FILTER(false)".to_string(),
-    }
-}
-
-/// Whether something marks the instances of `shape`: a required property or an initial value.
-fn has_marker(shape: &ModelShape) -> bool {
-    shape
-        .properties
-        .iter()
-        .filter(|p| validate_iri(&p.predicate).is_ok())
-        .any(|p| p.is_required || p.initial_value.is_some())
 }
 
 /// "`holder` contains `child`" over every edge of `edges`: one `UNION` branch
 /// per edge, or the one edge's patterns alone.
-fn contains_patterns(edges: &[ContainmentEdge], holder: &str, child: &str) -> String {
+fn contains_patterns(
+    edges: &[ContainmentEdge],
+    holder: &str,
+    child: &str,
+    local_read: bool,
+) -> String {
     let branches: Vec<String> = edges
         .iter()
-        .map(|e| edge_patterns(e, holder, child))
+        .map(|e| edge_patterns(e, holder, child, local_read))
         .collect();
     match branches.as_slice() {
         [one] => format!("    {one}"),
@@ -360,7 +335,7 @@ async fn holders_of(
     }
     let sparql = format!(
         "SELECT DISTINCT ?_holder WHERE {{\n{}\n    {}\n}}",
-        contains_patterns(edges, "?_holder", "?_held"),
+        contains_patterns(edges, "?_holder", "?_held", store.reads_private_only()),
         children
             .map(|c| values_or_str_filter("_held", c))
             .unwrap_or_default(),
@@ -498,7 +473,7 @@ pub async fn fill_container_rows(
             format!(
                 "VALUES ?predicate {{ <{}> }} ?source ?predicate ?target .{}",
                 edge.predicate,
-                holder_check(edge, "?source")
+                holder_check(edge, "?source", store.reads_private_only())
             )
         })
         .collect();
@@ -640,14 +615,6 @@ mod tests {
                 }),
             },
         ];
-        // The holder test reads the type index: give the bare store the Block rule.
-        let holders: Vec<&ModelShape> = edges
-            .iter()
-            .filter_map(|e| e.holder.as_ref().map(|h| h.shape.as_ref()))
-            .collect();
-        let resolver = super::super::test_helpers::StaticShapeResolver::new();
-        super::super::test_helpers::ensure_type_rules(&store, &holders, &resolver);
-
         for status in [None, Some(LinkStatus::Shared)] {
             let store = store.for_query(status.as_ref());
             let mut rows = vec![
@@ -695,5 +662,99 @@ mod tests {
                 vec![(HAS_CHILD, "we://c1"), ("we://items", "we://c2")]
             );
         }
+    }
+
+    /// A holder with two values of a required property of its class still holds each child
+    /// once: the holder check tests membership, it does not join one row per value.
+    #[tokio::test]
+    async fn a_holder_with_two_required_values_lists_each_child_link_once() {
+        use super::super::test_helpers::{flag, prop, shape, signed_link};
+        use serde_json::json;
+
+        let store = SparqlStore::new(None).unwrap();
+        for (p, t) in [
+            ("ad4m://type", "we://Block"),
+            ("we://title", "literal:string:a"),
+            ("we://title", "literal:string:b"),
+            ("we://items", "we://c1"),
+        ] {
+            store.add_link(&signed_link("we://s1", p, t, "1")).unwrap();
+        }
+        let mut title = prop("title", "we://title");
+        title.is_required = true;
+        let edges = vec![ContainmentEdge {
+            predicate: "we://items".into(),
+            holder: Some(Holder {
+                class: "Block".into(),
+                shape: Arc::new(shape(
+                    "we://Block",
+                    vec![flag("type", "ad4m://type", "we://Block"), title],
+                )),
+            }),
+        }];
+        let mut rows = vec![json!({ "id": "we://s1", LINKS_KEY: { "children": [] } })];
+        fill_container_rows(&EvalStop::none(), &store, &mut rows, &edges, true)
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["children"], json!(["we://c1"]), "{rows:?}");
+        let links = rows[0][LINKS_KEY]["children"].as_array().unwrap();
+        assert_eq!(links.len(), 1, "{links:?}");
+    }
+
+    /// Two classes whose IRIs differ in punctuation alone (`A-B`, `A_B`) are two membership
+    /// tests on one subject. An inward step with no predicate tests the holder class and the
+    /// class read, both on `?source`, so a node that is an instance of both is returned.
+    #[tokio::test]
+    async fn a_holder_class_and_the_read_class_keep_their_own_flags() {
+        use super::super::test_helpers::{flag, shape, signed_link, StaticShapeResolver};
+        use serde_json::json;
+
+        let store = SparqlStore::new(None).unwrap();
+        for (p, t) in [
+            ("ns://kind", "ns://dash"),
+            ("ns://kind", "ns://underscore"),
+            ("ns://items", "ns://child/1"),
+        ] {
+            store.add_link(&signed_link("ns://n/1", p, t, "1")).unwrap();
+        }
+        let holder = Arc::new(shape(
+            "ns://models/A-B",
+            vec![flag("kind", "ns://kind", "ns://dash")],
+        ));
+        let read = shape(
+            "ns://models/A_B",
+            vec![flag("kind", "ns://kind", "ns://underscore")],
+        );
+        let query: ModelQueryInput = serde_json::from_value(json!({
+            "parent": { "ids": ["ns://child/1"], "direction": "in" }
+        }))
+        .unwrap();
+        let edges = [
+            ContainmentEdge::has_child(),
+            ContainmentEdge {
+                predicate: "ns://items".into(),
+                holder: Some(Holder {
+                    class: "ns://models/A-B".into(),
+                    shape: holder,
+                }),
+            },
+        ];
+        let result = super::super::read::read_model(
+            &EvalStop::none(),
+            &store,
+            &[Arc::new(read)],
+            &query,
+            &StaticShapeResolver::new(),
+            None,
+            &edges,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = result
+            .instances
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["ns://n/1"], "{:?}", result.instances);
     }
 }

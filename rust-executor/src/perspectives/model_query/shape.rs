@@ -812,7 +812,7 @@ fn shown_link_join(reifier: &str, subject: &str, predicate: &str, object: &str) 
     )
 }
 
-/// The predicates whose links make a record an instance of `shape`: those of the type index rule
+/// The predicates whose links make a record an instance of `shape`: those of the membership rule
 /// ([`membership_triples`]), else that of the first property with an initial value, else every
 /// declared predicate. The compiler reads the members of a class with no rule by these, and a
 /// write that rests on an instance being absent reads them too.

@@ -160,6 +160,7 @@ export class PopupSigner implements ConnectSigner {
       return: returnUrl,
     });
     if (request.app.iconPath) query.set('iconPath', request.app.iconPath);
+    if (request.host) query.set('host', request.host);
     return `${this.origin}/connect?${query}`;
   }
 

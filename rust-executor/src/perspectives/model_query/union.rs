@@ -12,8 +12,8 @@
 //!   `__subjectClass` / `__subjectClasses`, which sort on the values below.
 //! - `limit` / `offset` apply once over the union; `totalCount` is the union after `where`.
 //! - Every row carries `__subjectClass` (the class it was read as: the key it was asked for by)
-//!   and `__subjectClasses` (every class it conforms to, by target class IRI), as polymorphic
-//!   members do.
+//!   and `__subjectClasses` (every class it conforms to, by target class IRI, read from its links
+//!   by [`subject_class_iris_of_with_pending`]), as polymorphic members do.
 
 use super::abstract_classes::AbstractIndex;
 use super::containment::ContainmentEdge;
@@ -25,9 +25,10 @@ use super::types::{
     WhereCondition,
 };
 use crate::perspectives::shacl_parser::class_name_of;
-use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
-use crate::perspectives::subject_classes_of::{indexed_class_iris_of, membership_triples};
+use crate::perspectives::subject_classes_of::{
+    membership_triples, subject_class_iris_of_with_pending,
+};
 use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::cmp::{Ordering, Reverse};
@@ -185,7 +186,8 @@ impl Union<'_> {
         .await?;
         let ids = ids_at(&result.instances, &[]);
         let dataset = self.store.for_query(input.link_status.as_ref());
-        let conforms = indexed_class_iris_of(&dataset, ALL_GRAPH, self.resolver, &ids);
+        let conforms =
+            subject_class_iris_of_with_pending(self.stop, &dataset, self.resolver, &ids, &[])?;
         for row in &mut result.instances {
             // One class alone is read without a rank, so its rows name no class yet.
             let read_as = row[SUBJECT_CLASS_KEY]

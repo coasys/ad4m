@@ -1,5 +1,5 @@
 {
-  "$comment": "The public inputs of each AD4M universe (one deployment's own set of bootstrap languages): its services (URLs), its public keys and the agents that sign its languages. scripts/build-universe-seeds.mjs writes seeds/<universe>.json from this file and from the universe's own languages (each universe has its own: bootstrap-languages are built once per universe with these URLs, see bootstrap-languages/universe-build.ts). identityServices is the base URL (no path) of the identity services (email vouching); the local universe has none. Only public URLs and public keys belong here, never a secret. A value that starts with TODO is not decided yet; see todo.",
+  "$comment": "The public inputs of each AD4M universe (one deployment's own set of bootstrap languages): its services (URLs), its public keys and the agents that sign its languages. scripts/build-universe-seeds.mjs writes seeds/<universe>.json from this file and from the universe's own languages (each universe has its own: bootstrap-languages are built once per universe with these URLs, see bootstrap-languages/universe-build.ts). identityServices is the base URL (no path) of the identity services (email vouching); the local universe's are the ones `pnpm local up` starts (scripts/local-universe/README.md). Only public URLs and public keys belong here, never a secret. A value that starts with TODO is not decided yet; see todo.",
   "todo": [
     "development.identityStore.keys: the store-dev.coasys.app key was made on the dev host under Nico's dev-only exception; Josh may ask for a human-made key, which would replace it.",
     "staging.trustedAgents: the first DID is the staging publisher (its key is in bootstrap-publish-staging). The two others are the earlier publishers, which signed the languages of staging spaces made before the move to bootstrap-staging.coasys.app; remove them when the staging gateway's read-through (FALLBACK_GATEWAY) ends."
@@ -68,6 +68,7 @@
       "linkServer": "http://127.0.0.1:3456",
       "bootstrapStoreGateway": "http://127.0.0.1:8787",
       "unytTrustedSigners": ["PLACEHOLDER-local-trusts-no-signer"],
+      "identityServices": "http://127.0.0.1:8082",
       "webApp": "http://127.0.0.1:5173"
     }
   }
