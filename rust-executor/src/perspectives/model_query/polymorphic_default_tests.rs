@@ -581,6 +581,41 @@ async fn a_local_polymorphic_include_needs_the_flag_value_in_the_local_evidence(
     );
 }
 
+/// A default polymorphic include classifies by the admitted shared schema, as shapes load: a
+/// reader's `Local` abstract marker on a shared class's shape does not drop the class.
+#[tokio::test]
+async fn a_readers_local_abstract_marker_does_not_drop_a_shared_class() {
+    let (resolver, placement) = shapes(true, true);
+    let store = world(false);
+    let signer = crate::agent::signatures::TestSigner::generate();
+    for (s, p, t) in [
+        ("we://models/TaskBlock", "ad4m://shape", "we://shape/task"),
+        (
+            "we://shape/task",
+            crate::perspectives::shacl_parser::ABSTRACT_PREDICATE,
+            "literal:boolean:true",
+        ),
+    ] {
+        let mut link =
+            crate::perspectives::model_query::test_helpers::signed_link_by(&signer, s, p, t, "4");
+        link.status = Some(LinkStatus::Local);
+        store.add_link(&link).unwrap();
+    }
+    let query = q(json!({ "include": { "node": { "polymorphic": true } } }));
+    let result = fixture_query(&store, placement.as_ref(), &query, &resolver)
+        .await
+        .unwrap();
+    let placed = result
+        .instances
+        .iter()
+        .find(|r| r["id"] == "we://p/1")
+        .unwrap_or_else(|| panic!("we://p/1 returned: {:?}", result.instances));
+    assert_eq!(
+        placed["node"]["__subjectClass"], "we://models/TaskBlock",
+        "{placed}"
+    );
+}
+
 /// A polymorphic include classifies its targets under the run's stop: a run that has stopped
 /// ends there, even when no target has a class and no group query would run.
 #[tokio::test]

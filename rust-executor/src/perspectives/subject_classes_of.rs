@@ -264,17 +264,14 @@ pub(crate) fn subject_class_iris_of_with_pending(
         .collect::<Vec<_>>()
         .join(" ");
 
-    // A handle of `linkStatus: local` reads the caller's private store alone. Its classes are
-    // the schema's, which the shapes load from too, and its membership counts `Shared` and
-    // `Local` links together, as the model query's class test does
-    // (`sparql_builder::class_member`); the private store then says which of the class's
+    // The classes are the admitted shared schema's, which the shapes load from too: a caller's
+    // `Local` or unadmitted links never add, drop or mark a class. A handle of
+    // `linkStatus: local` reads the caller's private store alone; its membership counts
+    // `Shared` and `Local` links together, as the model query's class test does
+    // (`sparql_builder::class_member`), and the private store then says which of the class's
     // patterns the caller holds a `Local` link of.
     let local_read = store.reads_private_only();
-    let schema = if local_read {
-        store.admitted_shared()
-    } else {
-        store.clone()
-    };
+    let schema = store.admitted_shared();
     let view = store.membership_view();
 
     // Load every class's shape once, by its IRI. Shapes are cached per
