@@ -21,8 +21,7 @@
 
 use serde_json::Value;
 
-use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
-use crate::perspectives::sparql_store::LOCAL_LINKS_GRAPH;
+use crate::perspectives::sparql_store::{LOCAL_LINKS_GRAPH, VIEW_LINKS_GRAPH};
 use crate::perspectives::subject_classes_of::membership_triples;
 use std::collections::BTreeMap;
 
@@ -108,28 +107,27 @@ fn typed_number_literal(n: f64) -> Option<String> {
 
 /// Build a targeted reifier timestamp probe for the pagination sub-query.
 ///
-/// The timestamp probe finds the time of each source instance so that
-/// `ORDER BY ?_first_ts` can sort by creation time. For a class the type index
-/// serves (`indexed`) it reads the class's derived `since`
-/// (`sparql_store::type_index`): the same value the scope index orders by, so
-/// the plain and the index path give one order. Any other class (an abstract one,
-/// one with no constraint, a read with no type rule) uses its first required
-/// property, else a generic `?source ?_anyP ?_anyT` pattern.
+/// The timestamp probe finds the earliest reifier timestamp for each source
+/// instance so that `ORDER BY ?_first_ts` can sort by creation time.  The
+/// probe tries to use a specific conformance predicate (flag or required
+/// property) for efficiency, falling back to a generic `?source ?_anyP ?_anyT`
+/// pattern if no specific predicate is available.
 ///
-/// It binds `?_first_ts_v`, which the caller folds to one row per source with
-/// `MIN`. The `since` has one value per store (two when a private store holds
-/// the class too: the earlier counts, as in the index). The reifier patterns
-/// match one row per link, and the fallback matches every property of the
-/// source, so a source with three properties binds three timestamps; a caller
-/// that read them as rows would count one instance three times against a limit.
-/// Aggregating is therefore not an optimisation — it is what makes a row mean an
-/// instance.
+/// It binds `?_first_ts_v`, one row per matching reifier, which the caller
+/// folds to one row per source with `MIN`. The fallback pattern matches every
+/// property of the source, so a source with three properties binds three
+/// timestamps; a caller that read them as rows would count one instance three
+/// times against a limit. Aggregating is therefore not an optimisation — it is
+/// what makes a row mean an instance.
 ///
-/// Only links the query's dataset holds give a time, so an unadmitted or
+/// Only links the query's dataset holds are probed, so an unadmitted or
 /// other-store earlier link cannot move an instance up the page. The probe is a
-/// required pattern, so its predicate is one that every member carries.
+/// required pattern, so its predicate is one that every member carries. Under
+/// `linkStatus: local` (`local_read`) a member's flag or required property may be a
+/// `Shared` link, so that probe reads the links its class test reads
+/// ([`VIEW_LINKS_GRAPH`], see [`class_member`]).
 ///
-/// The reifier branches bind the plain triple before its reifier, and the caller puts
+/// Every branch binds the plain triple before its reifier, and the caller puts
 /// the probe first in the id phase's `WHERE`. Oxigraph's join planner
 /// (`sparopt::reorder_joins`) starts from the cheapest pattern and takes the
 /// first one on a tie. A reifier pattern `?_r rdf:reifies <<( ?source <p> o )>>`
@@ -143,13 +141,30 @@ fn typed_number_literal(n: f64) -> Option<String> {
 /// reifier (`SparqlStore::write_link_quads_proof`,
 /// `SparqlStore::remove_link_quads`), so the triple is present exactly when
 /// some reifier of it is in the same graph.
-pub(super) fn build_timestamp_probe(shape: &ModelShape, indexed: bool) -> String {
+pub(super) fn build_timestamp_probe(shape: &ModelShape, local_read: bool) -> String {
     let rdf_reifies = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
     let ont_ts = "ad4m://ontology/timestamp";
-    if indexed {
-        if let Some(since) = since_triple(shape, "?source", "?_first_ts_v") {
-            return since;
-        }
+    let in_view = |probe: String| match local_read {
+        true => format!("GRAPH <{VIEW_LINKS_GRAPH}> {{ {probe} }}"),
+        false => probe,
+    };
+    if let Some(prop) = shape.properties.iter().find(|p| {
+        // `emittable_iri` on the initial: the value is inlined as `<…>`
+        // below, so an initial that is not a parseable IRI (e.g. "true")
+        // must fall through to the variable-based probes instead of
+        // emitting a term that makes the query fail to parse.
+        p.is_flag
+            && p.initial_value
+                .as_ref()
+                .map(|v| emittable_iri(v))
+                .unwrap_or(false)
+            && validate_iri(&p.predicate).is_ok()
+    }) {
+        let initial = prop.initial_value.as_ref().unwrap();
+        return in_view(format!(
+            "?source <{0}> <{initial}> . ?_r <{rdf_reifies}> <<( ?source <{0}> <{initial}> )>> . ?_r <{ont_ts}> ?_first_ts_v .",
+            prop.predicate
+        ));
     }
 
     if let Some(prop) = shape
@@ -158,10 +173,10 @@ pub(super) fn build_timestamp_probe(shape: &ModelShape, indexed: bool) -> String
         .find(|p| p.is_required && !p.predicate.is_empty() && validate_iri(&p.predicate).is_ok())
     {
         let safe_name = prop.name.replace(|c: char| !c.is_alphanumeric(), "_");
-        return format!(
+        return in_view(format!(
             "?source <{0}> ?_cf_{safe_name} . ?_r <{rdf_reifies}> <<( ?source <{0}> ?_cf_{safe_name} )>> . ?_r <{ont_ts}> ?_first_ts_v .",
             prop.predicate
-        );
+        ));
     }
 
     format!(
@@ -169,25 +184,8 @@ pub(super) fn build_timestamp_probe(shape: &ModelShape, indexed: bool) -> String
     )
 }
 
-/// The pattern that binds `time` to the `since` of the class of `shape` for `subject`: the time the
-/// type index gives a member of the class ([`type_index::since_predicate`]). `None` for a class the
-/// index writes no `since` for (no constraint, or a class name that is no IRI).
-fn since_triple(shape: &ModelShape, subject: &str, time: &str) -> Option<String> {
-    if shape.target_class == super::builtin_classes::CONTAINER_URI
-        || membership_triples(shape).is_empty()
-    {
-        return None;
-    }
-    // The predicate is the class under a fixed prefix, so it is an IRI even when a bare class
-    // name is not.
-    let class = validate_iri(&shape.target_class).ok()?;
-    let predicate = crate::perspectives::sparql_store::type_index::since_predicate(class);
-    emittable_iri(&predicate)
-        .then(|| format!("GRAPH <{ALL_GRAPH}> {{ {subject} <{predicate}> {time} }}"))
-}
-
-/// The predicates whose links make a record an instance of `shape`: those of the type index rule
-/// ([`membership_triples`]), else those [`unindexed_member`] reads. A write that rests on an
+/// The predicates whose links make a record an instance of `shape`: those of its membership
+/// rule ([`membership_triples`]), else those [`ruleless_member`] reads. A write that rests on an
 /// instance being absent reads these.
 pub(crate) fn existence_predicates(shape: &ModelShape) -> Vec<String> {
     let triples = membership_triples(shape);
@@ -211,7 +209,7 @@ pub(crate) fn existence_predicates(shape: &ModelShape) -> Vec<String> {
     }
 }
 
-/// The declared, valid predicates: what [`unindexed_member`] reads last.
+/// The declared, valid predicates: what [`ruleless_member`] reads last.
 fn structural_predicates(shape: &ModelShape) -> Vec<&str> {
     shape
         .properties
@@ -343,8 +341,7 @@ pub(super) fn build_instance_sparql(
             SortKey::Timestamp => {
                 // The probe goes first: see `build_timestamp_probe` for why the
                 // join planner needs its plain triple ahead of every other pattern.
-                let indexed = resolver.is_none_or(|r| r.has_type_rule(&shape.target_class));
-                let ts_probe = build_timestamp_probe(shape, indexed);
+                let ts_probe = build_timestamp_probe(shape, query.reads_local());
                 format!(
                     r#"SELECT DISTINCT ?source{anchor_select} (MIN(?_first_ts_v) AS ?_first_ts) WHERE {{
             {ts_probe}
@@ -631,7 +628,7 @@ pub(super) fn all_where_pushable(
 ) -> bool {
     match query.where_clause {
         None => true,
-        Some(ref wc) => compile_where_clause(wc, shape, resolver).complete,
+        Some(ref wc) => compile_where_clause(wc, shape, resolver, query.reads_local()).complete,
     }
 }
 
@@ -663,6 +660,7 @@ fn build_patterns(
     anchor_bound: bool,
 ) -> (String, String) {
     let mut conformance_patterns = Vec::new();
+    let local_read = query.reads_local();
 
     /// A scope the builder cannot express, as patterns that match nothing.
     ///
@@ -804,7 +802,8 @@ fn build_patterns(
                             ScopeDirection::Out => (anchor.as_str(), "?source"),
                             ScopeDirection::In => ("?source", anchor.as_str()),
                         };
-                        conformance_patterns.push(contains_patterns(&edges, holder, child));
+                        conformance_patterns
+                            .push(contains_patterns(&edges, holder, child, local_read));
                         if !anchor_bound {
                             conformance_patterns.push(format!(
                                 "    {}",
@@ -887,22 +886,27 @@ fn build_patterns(
                 };
                 let edges = query.containment.clone().unwrap_or_else(has_child_only);
                 let (subj, filter) = parent_subject(safe_id);
-                conformance_patterns.push(contains_patterns(&edges, &subj, "?source"));
+                conformance_patterns.push(contains_patterns(&edges, &subj, "?source", local_read));
                 conformance_patterns.extend(filter);
             }
         }
     }
 
-    // The scan of an unindexed class is a last resort, and a parent scope has already narrowed
+    // The scan of a class with no membership rule is a last resort, and a parent scope has already narrowed
     // `?source` to one node's children, so there it costs more than it excludes.
     let scoped_by_parent = !conformance_patterns.is_empty();
-    conformance_patterns.push(class_member(shape, "?source", !scoped_by_parent, resolver));
+    conformance_patterns.push(class_member(
+        shape,
+        "?source",
+        !scoped_by_parent,
+        local_read,
+    ));
 
     // WHERE clause filters that can be pushed to SPARQL.
     let where_patterns = query
         .where_clause
         .as_ref()
-        .map(|wc| compile_where_clause(wc, shape, resolver).patterns)
+        .map(|wc| compile_where_clause(wc, shape, resolver, local_read).patterns)
         .unwrap_or_default();
 
     let conformance = conformance_patterns.join("\n");
@@ -959,110 +963,111 @@ fn walked_pairs(pairs: &[(String, String)], path: &str, anchor_bound: bool) -> S
     }
 }
 
-/// The pattern that says "`subject` is an instance of this class": one triple on the type
-/// index (`sparql_store::type_index`), `GRAPH <graph> { subject a <Class> }`.
+/// The pattern that says "`subject` is an instance of this class": the class's flags and
+/// required predicates as triple patterns over the links of the dataset the read runs on
+/// ([`membership_triples`]). A `linkStatus: shared` read runs on the shared store alone
+/// (`SparqlStore::shared_only`), so its classes rest on `Shared` evidence; a default read runs
+/// on the caller's view, with the `Local` links of the caller too. A link that is not admitted
+/// is never evidence.
 ///
-/// The index holds the structural answer (the class's flags and required predicates, from admitted
-/// links), so no per-link check and no join over the shape is needed here. The graph is the one
-/// of the dataset the read runs on: a `linkStatus: shared` read runs on the shared store alone
-/// (`SparqlStore::shared_only`), so its classes rest on `Shared` evidence; any other read runs on
-/// the caller's view, with the classes of the caller's `Local` links too. A link that is not
-/// admitted is never evidence.
+/// A `linkStatus: local` read (`local_read`) runs on the caller's private store alone, so its
+/// values are `Local` ones, but its membership counts the `Shared` links too: the triples read
+/// [`VIEW_LINKS_GRAPH`], and the caller must hold a `Local` link that matches one of the
+/// class's membership patterns (a fixed flag with its value), read from the private store
+/// the read runs on.
 ///
-/// The index has no rule for a class with no flag and no required property, so such a class keeps
-/// a query-time test ([`unindexed_member`]); a class that also declares no predicate restricts
-/// nothing. A class IRI that is not an IRI matches nothing.
-/// `Container` is classless: no pattern.
+/// A class with no flag and no required property keeps a test of [`ruleless_member`]; a class
+/// that also declares no predicate restricts nothing. `Container` is classless: no pattern.
 pub(super) fn class_member(
     shape: &ModelShape,
     subject: &str,
     allow_scan: bool,
-    resolver: Option<&dyn ShapeResolver>,
-) -> String {
-    member_pattern(
-        shape,
-        subject,
-        allow_scan,
-        resolver.is_none_or(|r| r.has_type_rule(&shape.target_class)),
-    )
-}
-
-pub(super) fn member_pattern(
-    shape: &ModelShape,
-    subject: &str,
-    allow_scan: bool,
-    indexed: bool,
+    local_read: bool,
 ) -> String {
     // Container reads any node that holds children: it has no class, so no triple.
     if shape.target_class == super::builtin_classes::CONTAINER_URI {
         return String::new();
     }
     if membership_triples(shape).is_empty() {
-        return unindexed_member(shape, subject, allow_scan).unwrap_or_default();
+        return ruleless_member(shape, subject, allow_scan).unwrap_or_default();
     }
-    if !indexed {
-        log::debug!(
-            "No usable membership rule for {}; testing links directly",
-            shape.target_class
-        );
-        let Some(triples) = crate::perspectives::subject_classes_of::required_triples(shape) else {
-            return " FILTER(false)".into();
-        };
-        let var = subject.replace(|c: char| !c.is_alphanumeric(), "_");
-        let mut body = String::new();
-        for (i, (p, v)) in triples.iter().enumerate() {
-            if !emittable_iri(p) {
-                return " FILTER(false)".into();
-            }
-            let pred = format!("<{p}>");
-            let obj = format!("?_member_{var}_{i}");
-
-            body.push_str(&format!(" {subject} {pred} {obj} ."));
-            if let Some(value) = v {
-                let term = crate::perspectives::sparql_store::target_to_storage_term(value);
-                if let oxigraph::model::Term::NamedNode(n) = &term {
-                    if !emittable_iri(n.as_str()) {
-                        return " FILTER(false)".into();
-                    }
+    let Some(triples) = crate::perspectives::subject_classes_of::required_triples(shape) else {
+        return " FILTER(false)".into();
+    };
+    // One subject can be tested against two classes in one query (a holder and the class
+    // read), and their flags must not share a variable.
+    let var = member_var(&shape.target_class, subject);
+    if triples.iter().any(|(p, _)| !emittable_iri(p)) {
+        return " FILTER(false)".into();
+    }
+    // One flag or required property as a pattern: the link `subject <p> obj`, with the
+    // flag's value when the class fixes one.
+    let triple = |p: &str, v: &Option<String>, obj: &str| {
+        let mut pattern = format!(" {subject} <{p}> {obj} .");
+        if let Some(value) = v {
+            let term = crate::perspectives::sparql_store::target_to_storage_term(value);
+            match &term {
+                // A node whose text is no IRI cannot be written as `<...>`: compare its text.
+                oxigraph::model::Term::NamedNode(n) if !emittable_iri(n.as_str()) => {
+                    pattern.push_str(&format!(
+                        " FILTER(isIRI({obj}) && STR({obj}) = \"{}\") ",
+                        escape_sparql_string(n.as_str())
+                    ));
                 }
-                body.push_str(&format!(" FILTER(sameTerm({obj}, {term})) "));
+                _ => pattern.push_str(&format!(" FILTER(sameTerm({obj}, {term})) ")),
             }
         }
+        pattern
+    };
+    let body: String = triples
+        .iter()
+        .enumerate()
+        .map(|(i, (p, v))| triple(p, v, &format!("?_member_{var}_{i}")))
+        .collect();
+    if !local_read {
         return body;
     }
-    let graph = ALL_GRAPH;
-    match validate_iri(&shape.target_class) {
-        Ok(class) if emittable_iri(class) => {
-            format!("    GRAPH <{graph}> {{ {subject} a <{class}> }}")
-        }
-        // A class name that is not an absolute IRI is a term of the store all the same (the
-        // index writes it unchecked), so it is matched by its text.
-        Ok(class) => {
-            let var = format!(
-                "?_cls_{}",
-                subject.replace(|c: char| !c.is_alphanumeric(), "_")
-            );
-            format!(
-                "    GRAPH <{graph}> {{ {subject} a {var} }} FILTER(STR({var}) = \"{}\")",
-                escape_sparql_string(class)
-            )
-        }
-        Err(_) => "    FILTER(false)".to_string(),
-    }
+    // The `Local` witness: one link of the private store that matches one of the class's
+    // patterns, its fixed value included.
+    let witness = triples
+        .iter()
+        .map(|(p, v)| format!("{{{}}}", triple(p, v, &format!("?_gated_{var}"))))
+        .collect::<Vec<_>>()
+        .join(" UNION ");
+    format!(" GRAPH <{VIEW_LINKS_GRAPH}> {{{body}}} FILTER EXISTS {{ {witness} }}")
 }
 
-/// The membership test of a class the type index has no rule for (no flag, no required
-/// property): a link of the read's dataset gives `subject` the first initial value the class
+/// The stem of the helper variables of `class`'s membership test on `subject`: a different stem
+/// for every pair. An ASCII letter or digit stands for itself, `_` is `__`, any other character
+/// is `_{hex}_`, and `_s` parts the class from the subject.
+fn member_var(class: &str, subject: &str) -> String {
+    fn encode(text: &str, out: &mut String) {
+        for c in text.chars() {
+            match c {
+                c if c.is_ascii_alphanumeric() => out.push(c),
+                '_' => out.push_str("__"),
+                c => out.push_str(&format!("_{:x}_", c as u32)),
+            }
+        }
+    }
+    let mut out = String::new();
+    encode(class, &mut out);
+    out.push_str("_s");
+    encode(subject, &mut out);
+    out
+}
+
+/// The membership test of a class with no flag and no required property: a link of the read's dataset gives `subject` the first initial value the class
 /// declares, else (with `allow_scan`) holds any predicate it declares. `None` when neither
 /// applies, so the read is not restricted.
-fn unindexed_member(shape: &ModelShape, subject: &str, allow_scan: bool) -> Option<String> {
-    let var = subject.replace(|c: char| !c.is_alphanumeric(), "_");
+fn ruleless_member(shape: &ModelShape, subject: &str, allow_scan: bool) -> Option<String> {
+    let var = member_var(&shape.target_class, subject);
     let initial = shape
         .properties
         .iter()
         .filter(|p| validate_iri(&p.predicate).is_ok())
         .find(|p| p.initial_value.is_some());
-    // A flag with an initial value is a rule of the index, so this one is no flag.
+    // A flag with an initial value is a membership rule, so this one is no flag.
     if let Some(prop) = initial {
         let predicate = format!("<{}>", prop.predicate);
         let object = format!("?_cls_init_{var}");
@@ -1170,10 +1175,12 @@ pub(super) fn compile_where_clause(
     wc: &BTreeMap<String, WhereCondition>,
     shape: &ModelShape,
     resolver: Option<&dyn ShapeResolver>,
+    local_read: bool,
 ) -> CompiledWhere {
     let mut seq = 0usize;
     let mut la = LinkAuthorState::default();
-    let (patterns, complete) = compile_where_clause_seq(wc, shape, resolver, &mut seq, &mut la);
+    let (patterns, complete) =
+        compile_where_clause_seq(wc, shape, resolver, local_read, &mut seq, &mut la);
     CompiledWhere {
         patterns,
         complete,
@@ -1204,6 +1211,7 @@ fn compile_where_clause_seq(
     wc: &BTreeMap<String, WhereCondition>,
     shape: &ModelShape,
     resolver: Option<&dyn ShapeResolver>,
+    local_read: bool,
     seq: &mut usize,
     la: &mut LinkAuthorState,
 ) -> (Vec<String>, bool) {
@@ -1236,7 +1244,8 @@ fn compile_where_clause_seq(
             "AND" => match condition {
                 WhereCondition::SubClauses(branches) => {
                     for branch in branches {
-                        let (p, c) = compile_where_clause_seq(branch, shape, resolver, seq, la);
+                        let (p, c) =
+                            compile_where_clause_seq(branch, shape, resolver, local_read, seq, la);
                         patterns.extend(p);
                         complete &= c;
                     }
@@ -1252,7 +1261,8 @@ fn compile_where_clause_seq(
                     // what decides whether the declined `OR` may fall back to
                     // post-hydration at all.
                     for branch in branches {
-                        let (p, c) = compile_where_clause_seq(branch, shape, resolver, seq, la);
+                        let (p, c) =
+                            compile_where_clause_seq(branch, shape, resolver, local_read, seq, la);
                         if !c || !binds_source(&p) {
                             ok = false;
                             continue;
@@ -1269,7 +1279,8 @@ fn compile_where_clause_seq(
             },
             "NOT" => match condition.as_not_clause() {
                 Some(branch) => {
-                    let (p, c) = compile_where_clause_seq(&branch, shape, resolver, seq, la);
+                    let (p, c) =
+                        compile_where_clause_seq(&branch, shape, resolver, local_read, seq, la);
                     if c && !p.is_empty() {
                         patterns.push(format!(
                             "    FILTER NOT EXISTS {{\n{}\n    }}",
@@ -1295,6 +1306,7 @@ fn compile_where_clause_seq(
                     condition,
                     shape,
                     resolver,
+                    local_read,
                     seq,
                     &scoping,
                     la,
@@ -1327,6 +1339,7 @@ fn compile_leaf_condition(
     condition: &WhereCondition,
     shape: &ModelShape,
     resolver: Option<&dyn ShapeResolver>,
+    local_read: bool,
     seq: &mut usize,
     scoping: &[&WhereCondition],
     la: &mut LinkAuthorState,
@@ -1580,7 +1593,8 @@ fn compile_leaf_condition(
                     }
                 };
                 let quantified = compile_relation_quantifier(
-                    shape, prop, safe_pred, inner, negate, resolver, leaf_id, &authors, la,
+                    shape, prop, safe_pred, inner, negate, resolver, local_read, leaf_id, &authors,
+                    la,
                 )?;
                 out.push(quantified);
             }
@@ -2065,12 +2079,12 @@ mod tests {
             probe.contains("?_cf_done"),
             "falls through to the required-property probe: {probe}"
         );
-        // The type index reads the flag whatever its value: the class's `since` is the probe.
-        let s = shape("todo://Todo", vec![flag("done", "todo://done", "true")]);
-        let probe = build_timestamp_probe(&s, true);
+        // A parseable initial keeps the targeted reified form.
+        let s = shape("Todo", vec![flag("done", "todo://done", "todo://yes")]);
+        let probe = build_timestamp_probe(&s, false);
         assert!(
-            probe.contains("<ad4m://derived/since/todo://Todo>") && !probe.contains("<true>"),
-            "an indexed class is probed by its since: {probe}"
+            probe.contains("<todo://yes>"),
+            "a parseable initial stays targeted: {probe}"
         );
     }
 }
@@ -2122,7 +2136,7 @@ mod where_compiler_tests {
             WhereCondition::String("anything".to_string()),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(compiled.patterns.is_empty(), "nothing can be emitted");
         assert!(
@@ -2136,7 +2150,7 @@ mod where_compiler_tests {
     fn test_unknown_property_is_not_pushable() {
         let s = test_shape();
         let clause = wc(vec![("nope", WhereCondition::String("x".to_string()))]);
-        assert!(!compile_where_clause(&clause, &s, None).complete);
+        assert!(!compile_where_clause(&clause, &s, None, false).complete);
     }
 
     #[test]
@@ -2149,7 +2163,7 @@ mod where_compiler_tests {
             ("nope", WhereCondition::String("x".to_string())),
         ]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(!compiled.patterns.is_empty(), "the known key still pushes");
         assert!(!compiled.complete, "but the clause is not fully covered");
@@ -2168,7 +2182,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -2191,7 +2205,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(
             compiled.patterns.is_empty(),
@@ -2219,7 +2233,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(compiled.complete, "an id disjunction must push down");
         let sparql = compiled.patterns.join("\n");
@@ -2249,7 +2263,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
         assert!(!compiled.complete);
         assert!(compiled.patterns.is_empty());
     }
@@ -2267,7 +2281,7 @@ mod where_compiler_tests {
             )])),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -2289,7 +2303,7 @@ mod where_compiler_tests {
             )])),
         )]);
 
-        assert!(compile_where_clause(&clause, &s, None).complete);
+        assert!(compile_where_clause(&clause, &s, None, false).complete);
     }
 
     // ---- AND -------------------------------------------------------------
@@ -2307,7 +2321,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(!compiled.patterns.is_empty(), "the sound half still pushes");
         assert!(!compiled.complete);
@@ -2331,7 +2345,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -2477,6 +2491,7 @@ fn compile_relation_quantifier(
     inner: &BTreeMap<String, WhereCondition>,
     negate: bool,
     resolver: Option<&dyn ShapeResolver>,
+    local_read: bool,
     leaf_id: usize,
     authors: &[&WhereCondition],
     la: &mut LinkAuthorState,
@@ -2549,7 +2564,7 @@ fn compile_relation_quantifier(
             target_shape.as_ref(),
             &target_var,
             false,
-            resolver,
+            local_read,
         ));
     }
 
@@ -2569,7 +2584,7 @@ fn compile_relation_quantifier(
             return None;
         };
 
-        let compiled = compile_where_clause(inner, target_shape.as_ref(), resolver);
+        let compiled = compile_where_clause(inner, target_shape.as_ref(), resolver, local_read);
         // Carried up before the clause can be declined below: a per-link
         // `author` in a nested clause the store cannot answer in full must
         // reach `refuse_unanswerable_link_author`. The post-hydration filter
@@ -2683,7 +2698,7 @@ mod relation_quantifier_tests {
         let s = post_shape();
         let clause = wc(vec![("comments", ops_with(Some(vec![]), None))]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -2696,7 +2711,7 @@ mod relation_quantifier_tests {
         let s = post_shape();
         let clause = wc(vec![("comments", ops_with(None, Some(vec![])))]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(compiled.complete);
         assert!(compiled.patterns.join("\n").contains("FILTER NOT EXISTS"));
@@ -2714,7 +2729,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, Some(&r));
+        let compiled = compile_where_clause(&clause, &s, Some(&r), false);
 
         assert!(compiled.complete, "the target shape resolves, so it pushes");
         let sparql = compiled.patterns.join("\n");
@@ -2749,7 +2764,7 @@ mod relation_quantifier_tests {
                 ..Default::default()
             })),
         )]);
-        assert!(!compile_where_clause(&clause, &s, Some(&r)).complete);
+        assert!(!compile_where_clause(&clause, &s, Some(&r), false).complete);
     }
 
     #[test]
@@ -2765,7 +2780,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(compiled.patterns.is_empty());
         assert!(!compiled.complete, "must fall back rather than half-push");
@@ -2786,7 +2801,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, Some(&r));
+        let compiled = compile_where_clause(&clause, &s, Some(&r), false);
         assert!(!compiled.complete);
         assert!(compiled.patterns.is_empty());
     }
@@ -2801,7 +2816,7 @@ mod relation_quantifier_tests {
         s.properties.push(rel);
 
         let clause = wc(vec![("mentions", ops_with(Some(vec![]), None))]);
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -2824,13 +2839,13 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, Some(&r));
+        let compiled = compile_where_clause(&clause, &s, Some(&r), false);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
         let conformance = sparql
             .lines()
-            .find(|l| l.contains("= \"Comment\""))
+            .find(|l| l.contains("sameTerm("))
             .unwrap_or_else(|| panic!("the target class must be asserted: {sparql}"));
         // On the *linked* record, never the Post.
         assert!(
@@ -2862,12 +2877,15 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let sparql = compile_where_clause(&clause, &s, Some(&r))
+        let sparql = compile_where_clause(&clause, &s, Some(&r), false)
             .patterns
             .join("\n");
 
+        // `member_var` encodes the subject: `?` becomes `_3f_`, `_` becomes `__`.
+        let helper = format!("?_cls_init_{}", member_var("Comment", "?_q0commentst"));
         assert!(
-            sparql.contains("<we://title> ?_cls_init__") && !sparql.contains("?_cls_init__source"),
+            sparql.contains(&format!("<we://title> {helper}"))
+                && !sparql.contains(&format!("?_cls_init_{}", member_var("Comment", "?source"))),
             "the conformance helper must carry this quantifier's namespace: {sparql}"
         );
     }
@@ -2887,7 +2905,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let sparql = compile_where_clause(&clause, &s, Some(&r))
+        let sparql = compile_where_clause(&clause, &s, Some(&r), false)
             .patterns
             .join("\n");
 
@@ -2916,7 +2934,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, Some(&r));
+        let compiled = compile_where_clause(&clause, &s, Some(&r), false);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -3008,7 +3026,7 @@ mod relation_quantifier_tests {
         });
 
         let clause = wc(vec![("author", ops_with(None, Some(vec![])))]);
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
 
         assert!(compiled.complete, "cardinality does not gate a quantifier");
         let sparql = compiled.patterns.join("\n");
@@ -3032,7 +3050,7 @@ mod relation_quantifier_tests {
             WhereCondition::String("anything".to_string()),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
         assert!(compiled.patterns.is_empty(), "nothing can be emitted");
         assert!(
             !compiled.complete,
@@ -3054,7 +3072,7 @@ mod relation_quantifier_tests {
             WhereCondition::String("not-an-iri".to_string()),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None);
+        let compiled = compile_where_clause(&clause, &s, None, false);
         assert!(!compiled.complete);
         assert!(compiled.patterns.is_empty());
     }
@@ -3066,7 +3084,7 @@ mod relation_quantifier_tests {
         let s = post_shape();
         let clause = wc(vec![("comments", ops_with(Some(vec![]), Some(vec![])))]);
 
-        assert!(!compile_where_clause(&clause, &s, None).complete);
+        assert!(!compile_where_clause(&clause, &s, None, false).complete);
     }
 }
 
@@ -3095,7 +3113,7 @@ mod ops_completeness_tests {
                 ..Default::default()
             }),
         )]);
-        assert!(compile_where_clause(&c, &s(), None).complete);
+        assert!(compile_where_clause(&c, &s(), None, false).complete);
     }
 
     #[test]
@@ -3110,7 +3128,7 @@ mod ops_completeness_tests {
                 ..Default::default()
             }),
         )]);
-        let compiled = compile_where_clause(&c, &s(), None);
+        let compiled = compile_where_clause(&c, &s(), None, false);
         assert!(!compiled.complete);
         assert!(compiled.patterns.is_empty());
     }
@@ -3124,7 +3142,7 @@ mod ops_completeness_tests {
                 ..Default::default()
             }),
         )]);
-        assert!(!compile_where_clause(&c, &s(), None).complete);
+        assert!(!compile_where_clause(&c, &s(), None, false).complete);
     }
 
     #[test]
@@ -3140,7 +3158,7 @@ mod ops_completeness_tests {
             }),
         )]);
         assert!(
-            !compile_where_clause(&c, &s(), None).complete,
+            !compile_where_clause(&c, &s(), None, false).complete,
             "a dropped `not` must not be masked by a rendered `gt`",
         );
     }
@@ -3151,7 +3169,7 @@ mod ops_completeness_tests {
         // to "the property exists", which is not what the Rust filter does for the
         // same clause — it matches everything.
         let c = wc(vec![("title", ops(WhereOps::default()))]);
-        let compiled = compile_where_clause(&c, &s(), None);
+        let compiled = compile_where_clause(&c, &s(), None, false);
         assert!(!compiled.complete);
         assert!(compiled.patterns.is_empty());
     }

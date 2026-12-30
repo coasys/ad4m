@@ -34,34 +34,21 @@ fn position(probe: &str, needle: &str) -> usize {
         .unwrap_or_else(|| panic!("`{needle}` is not in the probe: {probe}"))
 }
 
-/// A class the type index serves is dated by its derived `since`: one plain triple, no reifier.
 #[test]
-fn the_indexed_probe_reads_the_derived_since() {
-    let s = shape("pt://Task", vec![flag("type", "pt://type", "pt://Task")]);
-    let probe = build_timestamp_probe(&s, true);
-    assert_eq!(
-        probe,
-        "GRAPH <ad4m://derived/all> { ?source <ad4m://derived/since/pt://Task> ?_first_ts_v }"
-    );
-    // A class of required properties only is dated the same way.
-    let mut title = prop("title", "pt://title");
-    title.is_required = true;
-    let s = shape("pt://Note", vec![title]);
-    assert_eq!(
-        build_timestamp_probe(&s, true),
-        "GRAPH <ad4m://derived/all> { ?source <ad4m://derived/since/pt://Note> ?_first_ts_v }"
-    );
-    // A class with no constraint has no `since`: the any-link probe.
-    let s = shape("pt://Free", vec![prop("free", "pt://free")]);
-    let probe = build_timestamp_probe(&s, true);
-    assert!(
-        probe.contains("?_anyP") && !probe.contains("derived/since"),
-        "{probe}"
-    );
+fn the_flag_probe_binds_the_plain_triple_before_the_reifier() {
+    let s = shape("Task", vec![flag("type", "pt://type", "pt://Task")]);
+    {
+        let probe = build_timestamp_probe(&s, false);
+        let plain = position(&probe, "?source <pt://type> <pt://Task> .");
+        let reifier = position(&probe, RDF_REIFIES);
+        assert!(plain < reifier, "the plain triple must come first: {probe}");
+        assert!(
+            probe.contains("<<( ?source <pt://type> <pt://Task> )>>"),
+            "the reifier still decides the timestamp: {probe}"
+        );
+    }
 }
 
-/// Without the type index (no rule for the class) the first required property dates the
-/// instance: its plain triple comes before the reifier.
 #[test]
 fn the_required_probe_binds_the_plain_triple_before_the_reifier() {
     let mut title = prop("title", "pt://title");
@@ -84,11 +71,9 @@ fn the_required_probe_binds_the_plain_triple_before_the_reifier() {
 #[test]
 fn the_probe_reifier_carries_no_verdict_or_status_condition() {
     let s = shape("Task", vec![flag("type", "pt://type", "pt://Task")]);
-    for indexed in [false, true] {
-        let probe = build_timestamp_probe(&s, indexed);
-        for name in ["proofValid", "linkVerdict", "status"] {
-            assert!(!probe.contains(name), "`{name}` in the probe: {probe}");
-        }
+    let probe = build_timestamp_probe(&s, false);
+    for name in ["proofValid", "linkVerdict", "status"] {
+        assert!(!probe.contains(name), "`{name}` in the probe: {probe}");
     }
 }
 
@@ -118,26 +103,23 @@ fn id_phase(s: &super::types::ModelShape, q: &ModelQueryInput) -> String {
 fn the_paged_id_phase_starts_with_the_probe_plain_triple() {
     let mut name = prop("name", "pt://name");
     name.is_required = true;
-    let s = shape(
-        "pt://Space",
-        vec![name, flag("type", "pt://type", "pt://Space")],
-    );
+    let s = shape("Space", vec![name, flag("type", "pt://type", "pt://Space")]);
     let sub = id_phase(&s, &ModelQueryInput::default());
     let body = sub[position(&sub, " WHERE {") + " WHERE {".len()..].trim_start();
     assert!(
-        body.starts_with("GRAPH <ad4m://derived/all> { ?source <ad4m://derived/since/pt://Space>"),
+        body.starts_with("?source <pt://type> <pt://Space> ."),
         "the probe's plain triple must open the WHERE: {sub}"
     );
     assert!(
-        position(&sub, "derived/since/pt://Space") < position(&sub, "?source a <pt://Space>"),
+        position(&sub, "<<( ?source <pt://type> <pt://Space> )>>") < position(&sub, "?_member_"),
         "the probe must come before the membership triple: {sub}"
     );
 }
 
-/// A page also counts its instances (`totalCount`). Membership is the one type-index
-/// triple, so the count joins no flag or required-property link.
+/// A page also counts its instances (`totalCount`). Membership is the class's own flag and
+/// required-property triples, as the ids ask it.
 #[test]
-fn the_count_asks_membership_with_the_type_index_alone() {
+fn the_count_asks_membership_with_the_class_triples() {
     let mut name = prop("name", "pt://name");
     name.is_required = true;
     let s = shape(
@@ -147,12 +129,12 @@ fn the_count_asks_membership_with_the_type_index_alone() {
     let count = build_count_sparql(&s, &ModelQueryInput::default(), None).unwrap();
     let body = count[position(&count, " WHERE {") + " WHERE {".len()..].trim_start();
     assert!(
-        body.starts_with("GRAPH <ad4m://derived/all> { ?source a <pt://Space> }"),
-        "membership is the index triple: {count}"
+        body.starts_with("?source <pt://name> ?_member_"),
+        "membership opens with the flag triple: {count}"
     );
     assert!(
-        !count.contains("<pt://name>") && !count.contains("<pt://type>"),
-        "no structural join: {count}"
+        count.contains("?source <pt://type> ?_member_"),
+        "and joins the required property: {count}"
     );
 }
 

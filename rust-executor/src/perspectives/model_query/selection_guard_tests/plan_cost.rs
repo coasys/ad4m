@@ -345,7 +345,7 @@ fn a_kind_read_asks_for_its_ids_apart_from_their_links() {
         .unwrap();
     let all = ModelQueryInput::default();
     let ids = ids_query(&shape, &all, None).expect("a checked kind has an id query");
-    let membership = "GRAPH <ad4m://derived/all>";
+    let membership = "?_member_";
     assert!(ids.contains(membership), "{ids}");
     assert!(!ids.contains("?predicate"), "no link in the ids: {ids}");
     assert!(ids.contains("FILTER(isIRI(?source))"), "{ids}");

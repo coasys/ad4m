@@ -1,45 +1,50 @@
-//! Plain SPARQL answered from the ordered index.
+//! Plain SPARQL answered from the scope index.
 //!
-//! [`answer`] reads the algebra of a `SELECT` query ([`spargebra`]). Three shapes have an answer
-//! from the scope index ([`crate::perspectives::scope_index`]). The model queries of
-//! [`crate::perspectives::model_query`] have the first and the third; a caller of `querySparql`
-//! can write all of them:
+//! [`answer`] reads the algebra of a `SELECT` query ([`spargebra`]). Two shapes have an answer
+//! from the scope index ([`crate::perspectives::scope_index`]). The id query and the count of a
+//! model query ([`crate::perspectives::model_query`]) have them, and a caller of `querySparql`
+//! can write them too:
 //!
-//! - **A page of members of a class**, in the order of their creation time, of the class or of
-//!   the class under one parent (or under several, as one `UNION` of `<parent> <relation> ?m`):
-//!   `SELECT ?m (MIN(?t) AS ?c) WHERE { GRAPH <ad4m://derived/all> { ?m a <C> }
-//!   [<parent> <relation> ?m .] GRAPH <ad4m://derived/all> { ?m <ad4m://derived/since/C> ?t } }
-//!   GROUP BY ?m ORDER BY DESC(?c) LIMIT n [OFFSET k]`. The `since` triple is the time the type
-//!   index gives a member of the class (`since_predicate`).
-//! - **A page of the links of one source and predicate**, in the order of the link time:
-//!   `?r rdf:reifies <<( <source> <predicate> ?target )>> ; ad4m://ontology/timestamp ?t`,
-//!   with any other join, `OPTIONAL` and `FILTER`, `ORDER BY DESC(?t) LIMIT n [OFFSET k]`.
-//! - **A count** of the members of a class (an abstract class too, under one parent or not), or
-//!   of the links of one source and predicate: `SELECT (COUNT(DISTINCT ?m) AS ?n) WHERE { ... }`
-//!   over those patterns alone.
+//! - **A page of members of a class**, in the order of their earliest flag link, of the class or
+//!   of the class under one parent (or under several, as one `UNION` of `<parent> <relation> ?m`):
+//!   `SELECT ?m (MIN(?t) AS ?c) WHERE { ?r rdf:reifies <<( ?m <flag> <value> )>> .
+//!   ?r <ad4m://ontology/timestamp> ?t . [<parent> <relation> ?m .] ... } GROUP BY ?m
+//!   ORDER BY DESC(?c) LIMIT n [OFFSET k]`. `<flag> <value>` is the flag of a class the index
+//!   holds and has ready.
+//! - **A count** of the members of such a class, under one parent or not:
+//!   `SELECT (COUNT(DISTINCT ?m) AS ?n) WHERE { ?m <flag> ?x . FILTER(sameTerm(?x, <value>))
+//!   [<parent> <relation> ?m .] [FILTER(isIRI(?m))] }`, or with `?m <flag> <value>`.
 //!
 //! **The index selects candidates, SPARQL does the rest.** For a page, the index gives the
-//! members (or reifiers) at the start of the order, with every one at the time of the last. The
-//! query then runs with them bound by `VALUES`, joined to the patterns that bind them, so its
-//! patterns, filters, order, offset and limit stay in effect. Rows of other members all sort
-//! after the candidates (the candidates end at an instant, ties included), so when the rows
-//! reach the limit they are the rows of the whole query. When the filters leave fewer rows, the
-//! read takes more candidates, up to [`MAX_SCAN`] past the page. Past that, the query runs
-//! without the index. An `OFFSET` has no bound: the read walks the keys up to it.
-//! A count is a lookup: the aggregate becomes its value.
+//! members at the start of the order, with every one in the millisecond of the last. The query
+//! then runs with them bound by `VALUES`, joined to the patterns that bind them, so its patterns,
+//! filters, order, offset and limit stay in effect. Rows of other members all sort after the
+//! candidates (the candidates end at a millisecond, ties included), so when the rows reach the
+//! limit they are the rows of the whole query. When the filters leave fewer rows, the read takes
+//! more candidates, up to [`MAX_SCAN`] past the page. Past that, the query runs without the
+//! index. A count is a lookup: the aggregate becomes its value.
+//!
+//! The members the index does not list (the caller's `Local` links, and the unadmitted links of
+//! a read that includes them) are placed by the query itself over those nodes alone, and join the
+//! candidates ([`super::candidates`]).
 //!
 //! A query that does not have one of these shapes runs without the index. So does a page with a
-//! `LIMIT` above [`MAX_SCAN`], a scope with a time that is not an instant, a dataset that reads
-//! the links that are not admitted or the private store alone, and a read during a write or a
-//! rule change. The readers of the lists are in [`super::candidates`].
+//! `LIMIT` above [`MAX_SCAN`] or an `OFFSET` above [`MAX_INDEX_OFFSET`], a pattern that restricts
+//! the flag link or its time, a class with a time that is not a whole millisecond, a read of the
+//! private store alone, a read with more than
+//! [`MAX_UNINDEXED_NODES`](super::candidates::MAX_UNINDEXED_NODES) unindexed nodes, a count of a
+//! union of parents, a read during a rule change, and a read with a write during each of its
+//! [`MAX_INDEX_READS`] tries.
 
-use super::candidates::{concrete_classes, is_indexed, Check, Guard, Reader, Target, MAX_SCAN};
-use super::type_index::{TypeRules, ALL_GRAPH, RDF_TYPE, SINCE_PREFIX};
+use super::candidates::{flag_rule, Check, Guard, Reader, MAX_INDEX_OFFSET, MAX_SCAN, PLACE_CHUNK};
 use super::{EvalStop, SparqlStore, ONT_TIMESTAMP, RDF_REIFIES, XSD_INTEGER};
+use crate::perspectives::scope_index::parse_timestamp;
+use crate::perspectives::scope_index::writer::ClassRule;
+use crate::perspectives::scope_index::Scope;
 use crate::types::prefixes;
 use anyhow::Error;
-use oxigraph::model::vocab::xsd;
 use oxigraph::model::{Literal, NamedNode};
+use serde_json::Value;
 use spargebra::algebra::{
     AggregateExpression, AggregateFunction, Expression, Function, GraphPattern, OrderExpression,
 };
@@ -55,6 +60,9 @@ pub(crate) type Hook = Box<dyn FnOnce(&SparqlStore) + Send>;
 /// The queries the index answered.
 #[cfg(test)]
 pub(crate) static ANSWERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The pages of members the index answered.
+#[cfg(test)]
+pub(crate) static PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The reads of the index that started, one per try of a query.
 #[cfg(test)]
 pub(crate) static INDEX_READS: std::sync::atomic::AtomicUsize =
@@ -114,24 +122,34 @@ pub(super) fn answer(
         base_iri: base_iri.clone(),
     };
     // The guard is opened before the index is read, and checked after the query ran: a write
-    // to the dataset that the reads or the query could see changes the generation by then, and
-    // the index is read again, up to `MAX_INDEX_READS` times. Rules installed meanwhile end the
-    // reads at once.
+    // that the reads or the query could see changes the generation by then, and the index is
+    // read again, up to `MAX_INDEX_READS` times. A rule installed meanwhile ends the reads at
+    // once.
     for _ in 0..MAX_INDEX_READS {
         #[cfg(test)]
         INDEX_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let guard = Guard::open(store);
-        let read = if let Some(page) = Page::of(guard.rules(), &pattern) {
+        let Some(guard) = Guard::open(store) else {
+            return Ok(None);
+        };
+        let page = Page::of(store, &pattern)?;
+        #[cfg(test)]
+        let is_page = page.is_some();
+        let read = if let Some(page) = page {
             read_page(store, stop, &guard, &page, &pattern, &select, &mut run)?
-        } else if let Some(count) = Count::of(guard.rules(), &pattern) {
-            read_count(store, &guard, &count, &pattern, &select, &mut run)?
+        } else if let Some(count) = Count::of(store, &pattern)? {
+            read_count(store, stop, &guard, &count, &pattern, &select, &mut run)?
         } else {
             Read::Declined
         };
         match read {
             Read::Served(json) => {
                 #[cfg(test)]
-                ANSWERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                {
+                    ANSWERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if is_page {
+                        PAGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
                 return Ok(Some(json));
             }
             Read::Declined => return Ok(None),
@@ -141,17 +159,17 @@ pub(super) fn answer(
     Ok(None)
 }
 
-/// How many times a query reads the index while writes to its dataset land during the reads;
-/// then it runs on the plain path.
+/// How many times a query reads the index while writes land during the reads; then it runs on
+/// the plain path.
 pub(crate) const MAX_INDEX_READS: usize = 3;
 
 /// The outcome of one read of the index.
 enum Read {
     /// The rows of the query.
     Served(String),
-    /// The index cannot answer the query, or the rules changed: the plain path runs.
+    /// The index cannot answer the query, or a rule changed: the plain path runs.
     Declined,
-    /// A write to the dataset landed during the read: the index may be read again.
+    /// A write landed during the read: the index may be read again.
     Written,
 }
 
@@ -162,21 +180,31 @@ fn may_match(query_string: &str) -> bool {
     lower.contains("limit") || lower.contains("count")
 }
 
-/// A query that asks for a page in time order.
+/// A query that asks for a page of members by the time of their earliest flag link.
 struct Page {
-    targets: Vec<Target>,
-    /// The variable the candidates bind.
-    candidate: Variable,
+    rule: ClassRule,
+    scopes: Vec<Scope>,
+    /// The variable the candidates bind: the member.
+    member: Variable,
+    /// The variable of the earliest time, the aggregate of the group.
+    first: Variable,
+    /// The group of the members, as the query states it.
+    group: GraphPattern,
     newest_first: bool,
     offset: usize,
     limit: usize,
 }
 
-/// A query that asks for the size of a list.
+/// A query that asks for the number of members of a class.
 struct Count {
-    targets: Vec<Target>,
+    rule: ClassRule,
+    scope: Scope,
+    /// The variable counted: the member.
+    member: Variable,
     /// The variable the aggregate binds.
     aggregate: Variable,
+    /// The patterns under the count.
+    inner: GraphPattern,
 }
 
 /// A triple pattern that every row matches, with the graph it is in (`None`: the default graph).
@@ -355,50 +383,57 @@ fn unwrap<'a>(
 }
 
 impl Page {
-    fn of(rules: &TypeRules, pattern: &GraphPattern) -> Option<Self> {
+    fn of(store: &SparqlStore, pattern: &GraphPattern) -> Result<Option<Self>, Error> {
         let GraphPattern::Slice {
             inner,
             start,
             length: Some(limit),
         } = pattern
         else {
-            return None;
+            return Ok(None);
         };
         let (offset, limit) = (*start, *limit);
-        if limit == 0 || limit > MAX_SCAN {
-            return None;
+        if limit == 0 || limit > MAX_SCAN || offset > MAX_INDEX_OFFSET {
+            return Ok(None);
         }
         let mut node = inner.as_ref();
         while let GraphPattern::Distinct { inner } | GraphPattern::Reduced { inner } = node {
             node = inner;
         }
         let GraphPattern::Project { inner, .. } = node else {
-            return None;
+            return Ok(None);
         };
         let GraphPattern::OrderBy { inner, expression } = inner.as_ref() else {
-            return None;
+            return Ok(None);
         };
-        let (newest_first, key) = match expression.first()? {
-            OrderExpression::Desc(Expression::Variable(v)) => (true, v),
-            OrderExpression::Asc(Expression::Variable(v)) => (false, v),
-            _ => return None,
+        let (newest_first, key) = match expression.first() {
+            Some(OrderExpression::Desc(Expression::Variable(v))) => (true, v),
+            Some(OrderExpression::Asc(Expression::Variable(v))) => (false, v),
+            _ => return Ok(None),
         };
         let (under, key) = unwrap(inner, key);
-        let (targets, candidate) = match under {
-            GraphPattern::Group {
-                inner,
-                variables,
-                aggregates,
-            } => members(rules, inner, variables, aggregates, key)?,
-            other => links(other, key)?,
+        let GraphPattern::Group {
+            inner,
+            variables,
+            aggregates,
+        } = under
+        else {
+            return Ok(None);
         };
-        Some(Page {
-            targets,
-            candidate,
+        let Some((rule, scopes, member)) = members(store, inner, variables, aggregates, key)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Page {
+            rule,
+            scopes,
+            member,
+            first: key.clone(),
+            group: under.clone(),
             newest_first,
             offset,
             limit,
-        })
+        }))
     }
 }
 
@@ -414,73 +449,26 @@ fn parent_of(required: &[Required], member: &Variable) -> Option<(String, String
     })
 }
 
-/// Whether `r` says `member` is an instance of some class, in the derived graph of the type index.
-fn is_class_triple(r: &Required, member: &Variable) -> bool {
-    r.graph.is_some_and(|g| g.as_str() == ALL_GRAPH)
-        && predicate(r.triple) == Some(RDF_TYPE)
-        && variable(&r.triple.subject) == Some(member)
+/// The flag link of `member` in the default graph, `<flag> <value>` with both IRIs.
+fn flag_of<'a>(triple: &'a TriplePattern, member: &Variable) -> Option<(&'a str, &'a str)> {
+    (variable(&triple.subject) == Some(member)).then_some(())?;
+    Some((predicate(triple)?, iri(&triple.object)?))
 }
 
-/// The text `STR(?variable) = "text"` compares `variable` with: how a class name that is not an
-/// IRI is matched. Only a plain string (no language tag, datatype `xsd:string`) can equal the
-/// result of `STR`.
-fn string_of(expr: &Expression, variable: &Variable) -> Option<String> {
-    let Expression::Equal(left, right) = expr else {
-        return None;
-    };
-    let (call, literal) = match (left.as_ref(), right.as_ref()) {
-        (call @ Expression::FunctionCall(..), Expression::Literal(l))
-        | (Expression::Literal(l), call @ Expression::FunctionCall(..)) => (call, l),
-        _ => return None,
-    };
-    if literal.language().is_some() || literal.datatype() != xsd::STRING {
-        return None;
-    }
-    match call {
-        Expression::FunctionCall(Function::Str, args) if matches!(args.as_slice(), [Expression::Variable(v)] if v == variable) => {
-            Some(literal.value().to_string())
-        }
-        _ => None,
-    }
-}
-
-/// The classes `member` is required to be an instance of, and how many class patterns state
-/// them. A class pattern whose class the query does not name is left out of the first, and so is
-/// one whose `STR` filters name two different classes (no row matches it then).
-fn classes_of(parts: &Parts, member: &Variable) -> (Vec<String>, usize) {
-    let triples: Vec<&Required> = parts
-        .required
-        .iter()
-        .filter(|r| is_class_triple(r, member))
-        .collect();
-    let classes = triples
-        .iter()
-        .filter_map(|r| match &r.triple.object {
-            TermPattern::NamedNode(class) => Some(class.as_str().to_string()),
-            TermPattern::Variable(v) => {
-                let mut names = parts.filters.iter().filter_map(|f| string_of(f, v));
-                let first = names.next()?;
-                names.all(|name| name == first).then_some(first)
-            }
-            _ => None,
-        })
-        .collect();
-    (classes, triples.len())
-}
-
-/// A page of members: `pattern` grouped by the member, ordered by the `MIN` of the probe's
-/// `since` values, `key`.
+/// A page of members: `pattern` grouped by the member, ordered by the `MIN` of the times of its
+/// flag links, `key`. The rule of the flag's class, the scopes the parents name (the class when
+/// the query names none), and the member.
 fn members(
-    rules: &TypeRules,
+    store: &SparqlStore,
     pattern: &GraphPattern,
     variables: &[Variable],
     aggregates: &[(Variable, AggregateExpression)],
     key: &Variable,
-) -> Option<(Vec<Target>, Variable)> {
+) -> Result<Option<(ClassRule, Vec<Scope>, Variable)>, Error> {
     let [member] = variables else {
-        return None;
+        return Ok(None);
     };
-    let time = aggregates
+    let Some(time) = aggregates
         .iter()
         .find_map(|(v, aggregate)| match aggregate {
             AggregateExpression::FunctionCall {
@@ -489,11 +477,31 @@ fn members(
                 ..
             } if v == key => Some(time),
             _ => None,
-        })?;
+        })
+    else {
+        return Ok(None);
+    };
     let mut parts = Parts::default();
     if !collect(pattern, None, &mut parts) {
-        return None;
+        return Ok(None);
     }
+    // The time: `?reifier <ad4m://ontology/timestamp> ?time`, of a reifier of the flag link,
+    // `?reifier rdf:reifies <<( ?member <flag> <value> )>>`, both in the default graph.
+    let Some((stamp_at, reifier)) = parts.required.iter().enumerate().find_map(|(i, r)| {
+        (r.graph.is_none()
+            && predicate(r.triple) == Some(ONT_TIMESTAMP)
+            && variable(&r.triple.object) == Some(time))
+        .then(|| Some((i, variable(&r.triple.subject)?)))?
+    }) else {
+        return Ok(None);
+    };
+    let Some((reifies_at, (flag, value))) = parts.required.iter().enumerate().find_map(|(i, r)| {
+        let (v, triple) = reifies(r.triple)?;
+        (r.graph.is_none() && v == reifier).then_some(())?;
+        Some((i, flag_of(triple, member)?))
+    }) else {
+        return Ok(None);
+    };
     // The parents: the one triple, or one per branch of the `UNION`. A holder check in a branch
     // only restricts the rows.
     let mut parents: Vec<(String, String)> = Vec::new();
@@ -506,31 +514,23 @@ fn members(
             for branch in all {
                 let mut inner = Parts::default();
                 if !collect(branch, None, &mut inner) || !inner.unions.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
-                parents.push(parent_of(&inner.required, member)?);
                 branch_parts.push(inner);
             }
+            // A branch without a parent: the class holds every member of the union.
+            let named: Option<Vec<_>> = branch_parts
+                .iter()
+                .map(|b| parent_of(&b.required, member))
+                .collect();
+            parents.extend(named.into_iter().flatten());
         }
-        _ => return None,
+        _ => return Ok(None),
     }
-    // The time: `GRAPH <derived/all> { ?member <derived/since/Class> ?time }`.
-    let (class, since_at) = parts.required.iter().enumerate().find_map(|(i, r)| {
-        let is_since = r.graph.is_some_and(|g| g.as_str() == ALL_GRAPH)
-            && variable(&r.triple.subject) == Some(member)
-            && variable(&r.triple.object) == Some(time);
-        is_since.then_some(())?;
-        let class = predicate(r.triple)?.strip_prefix(SINCE_PREFIX)?;
-        is_indexed(rules, class).then_some(())?;
-        classes_of(&parts, member)
-            .0
-            .iter()
-            .any(|c| c == class)
-            .then(|| (class.to_string(), i))
-    })?;
-    // No other pattern restricts the time: the earliest of them would not be the member's time
-    // in the index then. A `BIND` from the time is the same restriction under another name.
-    let mut own = vec![time.as_str()];
+    // No other pattern restricts the flag link or its time: the earliest of them would not be
+    // the member's time in the index then. A `BIND` from them is the same restriction under
+    // another name.
+    let mut own = vec![time.as_str(), reifier.as_str()];
     let extends: Vec<&(&Variable, &Expression)> = parts
         .extends
         .iter()
@@ -546,52 +546,31 @@ fn members(
         .required
         .iter()
         .enumerate()
-        .any(|(n, r)| n != since_at && triple_mentions(r.triple, &own))
+        .any(|(n, r)| n != stamp_at && n != reifies_at && triple_mentions(r.triple, &own))
         || parts.filters.iter().any(|f| filter_mentions(f, &own))
         || branch_parts.iter().any(|b| {
             b.required.iter().any(|r| triple_mentions(r.triple, &own))
                 || b.filters.iter().any(|f| filter_mentions(f, &own))
         });
     if restricted {
-        return None;
+        return Ok(None);
     }
-    let scope = |parent| Target::Members {
-        class: class.clone(),
-        parent,
+    let Some(rule) = flag_rule(store, flag, value)? else {
+        return Ok(None);
     };
-    let targets = if parents.is_empty() {
-        vec![scope(None)]
+    let scopes = if parents.is_empty() {
+        vec![rule.class_scope()]
     } else {
-        parents.into_iter().map(|p| scope(Some(p))).collect()
+        parents
+            .iter()
+            .map(|(parent, relation)| rule.under(parent, relation))
+            .collect()
     };
-    Some((targets, member.clone()))
-}
-
-/// A page of the links of one source and predicate: the reifier `?r` with its timestamp `key`.
-fn links(pattern: &GraphPattern, key: &Variable) -> Option<(Vec<Target>, Variable)> {
-    let mut parts = Parts::default();
-    if !collect(pattern, None, &mut parts) || !parts.unions.is_empty() {
-        return None;
-    }
-    let reifier = parts.required.iter().find_map(|t| {
-        (t.graph.is_none()
-            && predicate(t.triple) == Some(ONT_TIMESTAMP)
-            && variable(&t.triple.object) == Some(key))
-        .then(|| variable(&t.triple.subject))?
-    })?;
-    let target = parts.required.iter().find_map(|r| {
-        let (variable, triple) = reifies(r.triple)?;
-        (r.graph.is_none() && variable == reifier).then_some(())?;
-        Some(Target::Links {
-            source: iri(&triple.subject)?.to_string(),
-            predicate: predicate(triple)?.to_string(),
-        })
-    })?;
-    Some((vec![target], reifier.clone()))
+    Ok(Some((rule, scopes, member.clone())))
 }
 
 impl Count {
-    fn of(rules: &TypeRules, pattern: &GraphPattern) -> Option<Self> {
+    fn of(store: &SparqlStore, pattern: &GraphPattern) -> Result<Option<Self>, Error> {
         let mut node = pattern;
         let (inner, variables, aggregates) = loop {
             match node {
@@ -603,80 +582,88 @@ impl Count {
                     variables,
                     aggregates,
                 } => break (inner, variables, aggregates),
-                _ => return None,
+                _ => return Ok(None),
             }
         };
-        let [(aggregate, function)] = aggregates.as_slice() else {
-            return None;
-        };
-        if !variables.is_empty() {
-            return None;
-        }
-        let mut parts = Parts::default();
-        if !collect(inner, None, &mut parts) || !parts.unions.is_empty() {
-            return None;
-        }
-        let targets = match function {
+        let [(
+            aggregate,
             AggregateExpression::FunctionCall {
                 name: AggregateFunction::Count,
-                expr: Expression::Variable(counted),
-                distinct,
-            } => {
-                let reifier = parts
-                    .required
-                    .iter()
-                    .find_map(|r| reifies(r.triple).map(|(v, _)| v));
-                if reifier == Some(counted) {
-                    links_count(&parts)?
-                } else if *distinct {
-                    members_count(rules, &parts, counted)?
-                } else {
-                    return None;
-                }
-            }
-            AggregateExpression::CountSolutions { .. } => links_count(&parts)?,
-            _ => return None,
+                expr: Expression::Variable(member),
+                distinct: true,
+            },
+        )] = aggregates.as_slice()
+        else {
+            return Ok(None);
         };
-        Some(Count {
-            targets,
+        if !variables.is_empty() {
+            return Ok(None);
+        }
+        let mut parts = Parts::default();
+        if !collect(inner, None, &mut parts) {
+            return Ok(None);
+        }
+        let Some((rule, scope)) = members_count(store, &parts, member)? else {
+            return Ok(None);
+        };
+        Ok(Some(Count {
+            rule,
+            scope,
+            member: member.clone(),
             aggregate: aggregate.clone(),
-        })
+            inner: inner.as_ref().clone(),
+        }))
     }
 }
 
-/// The links of one source and predicate, when `parts` hold that and nothing else: one row per
-/// link.
-fn links_count(parts: &Parts) -> Option<Vec<Target>> {
-    let [only] = parts.required.as_slice() else {
-        return None;
+/// The members of one class, under one parent or not, when `parts` hold that and nothing else:
+/// the flag link `?counted <flag> <value>` (or `?counted <flag> ?x` with
+/// `FILTER(sameTerm(?x, <value>))`), the parent `<parent> <relation> ?counted`, and
+/// `FILTER(isIRI(?counted))`.
+fn members_count(
+    store: &SparqlStore,
+    parts: &Parts,
+    counted: &Variable,
+) -> Result<Option<(ClassRule, Scope)>, Error> {
+    if parts.optional || !parts.unions.is_empty() || !parts.extends.is_empty() {
+        return Ok(None);
+    }
+    if parts.required.iter().any(|r| r.graph.is_some()) {
+        return Ok(None);
+    }
+    let parent = parent_of(&parts.required, counted);
+    let is_parent = |r: &Required| {
+        variable(&r.triple.object) == Some(counted) && iri(&r.triple.subject).is_some()
     };
-    let (reifier, triple) = reifies(only.triple)?;
-    // A target that is the reifier itself restricts the links.
-    let plain_object = variable(&triple.object).is_some_and(|target| target != reifier);
-    let clean = only.graph.is_none()
-        && plain_object
-        && parts.filters.is_empty()
-        && !parts.optional
-        && !matches!(triple.predicate, NamedNodePattern::Variable(_));
-    clean.then_some(())?;
-    Some(vec![Target::Links {
-        source: iri(&triple.subject)?.to_string(),
-        predicate: predicate(triple)?.to_string(),
-    }])
-}
-
-/// The members of one class (or of its concrete classes), under one parent or not, when `parts`
-/// hold that and nothing else.
-fn members_count(rules: &TypeRules, parts: &Parts, counted: &Variable) -> Option<Vec<Target>> {
-    if parts.optional {
-        return None;
+    let flags: Vec<&Required> = parts.required.iter().filter(|r| !is_parent(r)).collect();
+    let ([flag], true) = (flags.as_slice(), parts.required.len() <= 2) else {
+        return Ok(None);
+    };
+    if parent.is_none() && parts.required.len() != 1 {
+        return Ok(None);
     }
-    let (classes, class_patterns) = classes_of(parts, counted);
-    let class = classes.first()?;
-    if classes.len() != class_patterns || classes.iter().any(|other| other != class) {
-        return None;
-    }
-    // Every filter is `isIRI(?counted)` or the match of a class name.
+    let triple = flag.triple;
+    let (Some(flag_predicate), true) = (
+        predicate(triple),
+        variable(&triple.subject) == Some(counted),
+    ) else {
+        return Ok(None);
+    };
+    // The value: in the pattern, or in the one `sameTerm` filter on the object's variable.
+    let value_of = |expr: &Expression, object: &Variable| -> Option<String> {
+        let Expression::SameTerm(left, right) = expr else {
+            return None;
+        };
+        match (left.as_ref(), right.as_ref()) {
+            (Expression::Variable(v), Expression::NamedNode(n))
+            | (Expression::NamedNode(n), Expression::Variable(v))
+                if v == object =>
+            {
+                Some(n.as_str().to_string())
+            }
+            _ => None,
+        }
+    };
     let is_iri = |expr: &Expression| {
         matches!(
             expr,
@@ -684,31 +671,37 @@ fn members_count(rules: &TypeRules, parts: &Parts, counted: &Variable) -> Option
                 if matches!(args.as_slice(), [Expression::Variable(v)] if v == counted)
         )
     };
-    let names_class = |expr: &Expression| {
-        parts
-            .required
-            .iter()
-            .filter(|r| is_class_triple(r, counted))
-            .filter_map(|r| variable(&r.triple.object))
-            .any(|v| string_of(expr, v).is_some())
+    let value = match &triple.object {
+        TermPattern::NamedNode(n) => {
+            if !parts.filters.iter().all(|f| is_iri(f)) {
+                return Ok(None);
+            }
+            n.as_str().to_string()
+        }
+        TermPattern::Variable(object) if object != counted => {
+            let values: Vec<String> = parts
+                .filters
+                .iter()
+                .filter_map(|f| value_of(f, object))
+                .collect();
+            let [value] = values.as_slice() else {
+                return Ok(None);
+            };
+            if parts.filters.len() != 1 + parts.filters.iter().filter(|f| is_iri(f)).count() {
+                return Ok(None);
+            }
+            value.clone()
+        }
+        _ => return Ok(None),
     };
-    if !parts.filters.iter().all(|f| is_iri(f) || names_class(f)) {
-        return None;
-    }
-    // Every pattern is a class pattern or the parent.
-    let parent = parent_of(&parts.required, counted);
-    if parts.required.len() != class_patterns + usize::from(parent.is_some()) {
-        return None;
-    }
-    Some(
-        concrete_classes(rules, class)?
-            .into_iter()
-            .map(|class| Target::Members {
-                class,
-                parent: parent.clone(),
-            })
-            .collect(),
-    )
+    let Some(rule) = flag_rule(store, flag_predicate, &value)? else {
+        return Ok(None);
+    };
+    let scope = match &parent {
+        None => rule.class_scope(),
+        Some((parent, relation)) => rule.under(parent, relation),
+    };
+    Ok(Some((rule, scope)))
 }
 
 /// `VALUES ?variable { names }`.
@@ -812,6 +805,75 @@ fn with_count(pattern: &GraphPattern, aggregate: &Variable, count: usize) -> Gra
     }
 }
 
+/// The rows of `query` as JSON objects.
+fn rows_of(rendered: &Rendered) -> Result<Vec<Value>, Error> {
+    Ok(serde_json::from_str(&rendered.json)?)
+}
+
+/// The unindexed nodes `page` selects, each with its earliest flag time in ms in the dataset:
+/// the page's group over these nodes alone, [`PLACE_CHUNK`] at a time. `None` when one of those
+/// times is not a whole millisecond (see [`parse_timestamp`]): the index's order would not be
+/// SPARQL's.
+fn place_page(
+    page: &Page,
+    reader: &Reader,
+    select: &dyn Fn(GraphPattern) -> Query,
+    run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
+) -> Result<Option<Vec<(String, u64)>>, Error> {
+    let mut nodes: Vec<String> = reader.unindexed().iter().cloned().collect();
+    nodes.sort();
+    let mut placed = Vec::new();
+    for chunk in nodes.chunks(PLACE_CHUNK) {
+        let query = select(GraphPattern::Project {
+            inner: Box::new(inject(&page.group, &values(&page.member, chunk))),
+            variables: vec![page.member.clone(), page.first.clone()],
+        });
+        for row in rows_of(&run(query)?)? {
+            let (Some(id), Some(ts)) = (
+                row[page.member.as_str()].as_str(),
+                row[page.first.as_str()].as_str(),
+            ) else {
+                return Ok(None);
+            };
+            let (t_ms, canonical) = parse_timestamp(ts);
+            if !canonical {
+                return Ok(None);
+            }
+            placed.push((id.to_string(), t_ms));
+        }
+    }
+    Ok(Some(placed))
+}
+
+/// The unindexed nodes `count` counts: its patterns over these nodes alone.
+fn place_count(
+    count: &Count,
+    reader: &Reader,
+    select: &dyn Fn(GraphPattern) -> Query,
+    run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
+) -> Result<Vec<String>, Error> {
+    let mut nodes: Vec<String> = reader.unindexed().iter().cloned().collect();
+    nodes.sort();
+    let mut placed = Vec::new();
+    for chunk in nodes.chunks(PLACE_CHUNK) {
+        let query = select(GraphPattern::Distinct {
+            inner: Box::new(GraphPattern::Project {
+                inner: Box::new(GraphPattern::Join {
+                    left: Box::new(values(&count.member, chunk)),
+                    right: Box::new(count.inner.clone()),
+                }),
+                variables: vec![count.member.clone()],
+            }),
+        });
+        for row in rows_of(&run(query)?)? {
+            if let Some(id) = row[count.member.as_str()].as_str() {
+                placed.push(id.to_string());
+            }
+        }
+    }
+    Ok(placed)
+}
+
 fn read_page(
     store: &SparqlStore,
     stop: &EvalStop,
@@ -821,14 +883,14 @@ fn read_page(
     select: &dyn Fn(GraphPattern) -> Query,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
 ) -> Result<Read, Error> {
-    if guard.reads_dirty(&page.targets) {
-        return Ok(Read::Declined);
-    }
-    let Some(reader) = Reader::open(store) else {
+    let Some(reader) = Reader::open(store, &page.rule, page.scopes.clone())? else {
         return Ok(Read::Declined);
     };
     #[cfg(test)]
     fire(&BEFORE_READS, store);
+    let Some(placed) = place_page(page, &reader, select, run)? else {
+        return Ok(Read::Declined);
+    };
     let first = page.offset.saturating_add(page.limit);
     let ceiling = first.saturating_add(MAX_SCAN);
     let mut need = first;
@@ -836,14 +898,14 @@ fn read_page(
         if let Some(err) = stop.stopped_err("query") {
             return Err(err);
         }
-        let Some(window) = reader.window(stop, &page.targets, page.newest_first, need)? else {
+        let Some(window) = reader.window(stop, page.newest_first, need, &placed)? else {
             return Ok(Read::Declined);
         };
-        let restricted = select(inject(pattern, &values(&page.candidate, &window.names)));
+        let restricted = select(inject(pattern, &values(&page.member, &window.names)));
         let rendered = run(restricted)?;
         #[cfg(test)]
         fire(&AFTER_READS, store);
-        // A write during the reads or the query, or rules installed (even ones replaced and
+        // A write during the reads or the query, or a rule installed (even one replaced and
         // installed again), means the candidates may not be the query's.
         match guard.check(store)? {
             Check::Holds => {}
@@ -863,21 +925,23 @@ fn read_page(
 
 fn read_count(
     store: &SparqlStore,
+    stop: &EvalStop,
     guard: &Guard,
     count: &Count,
     pattern: &GraphPattern,
     select: &dyn Fn(GraphPattern) -> Query,
     run: &mut impl FnMut(Query) -> Result<Rendered, Error>,
 ) -> Result<Read, Error> {
-    if guard.reads_dirty(&count.targets) {
-        return Ok(Read::Declined);
+    if let Some(err) = stop.stopped_err("query") {
+        return Err(err);
     }
-    let Some(reader) = Reader::open(store) else {
+    let Some(reader) = Reader::open(store, &count.rule, vec![count.scope.clone()])? else {
         return Ok(Read::Declined);
     };
     #[cfg(test)]
     fire(&BEFORE_READS, store);
-    let Some(total) = reader.count(&count.targets)? else {
+    let placed = place_count(count, &reader, select, run)?;
+    let Some(total) = reader.count(&placed)? else {
         return Ok(Read::Declined);
     };
     #[cfg(test)]

@@ -103,10 +103,6 @@ mod id_list_plan_tests;
 #[cfg(test)]
 mod include_limit_tests;
 #[cfg(test)]
-mod index_measure_tests;
-#[cfg(test)]
-mod index_membership_tests;
-#[cfg(test)]
 mod integration_tests;
 #[cfg(test)]
 mod lateral_tests;
@@ -118,6 +114,8 @@ mod link_status_relation_tests;
 #[cfg(test)]
 mod link_status_tests;
 mod links;
+#[cfg(test)]
+mod membership_tests;
 #[cfg(test)]
 mod ordered_index_tests;
 #[cfg(test)]

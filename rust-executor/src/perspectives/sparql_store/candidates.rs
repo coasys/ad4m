@@ -1,159 +1,151 @@
 //! The lists of the scope index, read as the dataset of a caller holds them.
 //!
-//! A caller's dataset is the shared store, with the caller's private store beside it when that
-//! holds a link ([`SparqlStore::view_private`]). Each store keeps its own scope index, so the
-//! members of a scope in the dataset are the shared list and a private part:
+//! The scope index ([`crate::perspectives::scope_index`]) lists the members of a class that the
+//! admitted links of the shared store make: the subjects of the class's flag link, by the time of
+//! their earliest flag link, in the class (`Scope::Class`) and under each parent
+//! (`Scope::Under`). A caller's dataset can hold more links: the caller's private store (its
+//! `Local` links, [`SparqlStore::view_private`]) and, when the read includes them, the
+//! unadmitted links of the shared store ([`SparqlStore::with_unadmitted`]).
 //!
-//! - **The shared list** is read in order, a scan of the entries a page needs.
-//! - **The private part** is small (one agent's `Local` links) and is read whole, with the time
-//!   each of its names has in the dataset: the earlier of the two stores' records of the member.
-//!   A name of the private part is left out of the shared list, so it counts once.
+//! # Members the index does not list
 //!
-//! The private part holds the names that no shared list can give. A member by a `Local`
-//! constraint link is in the dataset's class though no shared entry lists it. The link `<X> <R> <m>` may be in
-//! one store and the class of `m` in the other, and neither store's `Under` list has `m` then.
-//! So the private part of an `Under` scope is every private member of the class and every
-//! target of a private `<X> <R>` link, each checked against the links of both stores and the
-//! records of both indexes.
+//! These other links only add to the dataset, so they cannot take a member out of a scope. They
+//! can add a member (a flag link, or a link from the parent with the scope's relation) and make a
+//! member's earliest flag time earlier (a flag link). The unindexed nodes are the nodes such
+//! links name: the subjects of their flag links of the class, and the nodes their links from each
+//! scope's parent with that scope's relation point at ([`SparqlStore::unindexed_ends`]). They are
+//! read from those links alone; another agent's private store is never read. Every other member
+//! of the dataset has the place the index gives it.
 //!
-//! A read declines (`None`) when it cannot be exact: a store whose index does not agree with its
-//! quads, a class whose rows a scoped rebuild of the type index is rewriting
-//! ([`Guard::reads_dirty`]), a scope with a time that is not an instant, a private part past [`MAX_PRIVATE`], an
-//! instant that holds more than [`MAX_TIE_READ`] entries past the window, and a dataset that
-//! reads the links that are not admitted (their evidence is in no index) or the private store
-//! alone.
+//! The caller places the unindexed nodes with its own query over them alone, [`PLACE_CHUNK`]
+//! nodes per read (see [`super::ordered`]): that gives the ones the query selects, with their
+//! earliest flag times in the dataset. [`Reader::window`] then reads each scope past the
+//! unindexed nodes, drops their entries, and adds the placed members. More than
+//! [`MAX_UNINDEXED_NODES`] unindexed nodes, private and unadmitted together, go to SPARQL.
+//!
+//! # Order and ties
+//!
+//! The index orders the members of a scope by the millisecond of their time, then by a sequence
+//! number. A read takes the entries a page needs and then every entry of the last one's
+//! millisecond, so the window ends at the end of a millisecond. An instant that holds more than
+//! [`MAX_TIE_READ`] entries past the window goes to SPARQL. A class with a member whose time is
+//! not a whole millisecond (or not a time at all) goes to SPARQL: the index orders by the
+//! millisecond, SPARQL by the instant.
+//!
+//! # Guards
+//!
+//! A read is exact only when the index agrees with the quads it reads. [`Guard`] reads the rule
+//! epoch of the index and the write generation of the store before the reads, and again after
+//! the caller's query ran.
 
-use super::type_index::TypeRules;
-use super::{DirtSnapshot, EvalStop, SparqlStore};
-use crate::perspectives::scope_index::Scope;
+use super::{EvalStop, SparqlStore};
+use crate::perspectives::scope_index::writer::ClassRule;
+use crate::perspectives::scope_index::{MemberKey, Scope};
 use anyhow::Error;
-use oxigraph::model::{GraphNameRef, NamedNode, Term};
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 
 /// The most a page read takes beyond the entries it asked for (the page's `offset` and `limit`)
 /// while a filter of the query drops candidates, and the largest `limit` it serves. Past that,
 /// the query runs without the index.
 pub(crate) const MAX_SCAN: usize = 20_000;
 
-/// The most entries one instant may add past the window.
-const MAX_TIE_READ: usize = 10_000;
+/// The largest `offset` the index serves. An index read with an offset scans the skipped
+/// entries, so its cost grows with the offset. Up to this bound that scan is still far cheaper
+/// than SPARQL; past it the query goes to SPARQL, which costs the same at any offset.
+pub(crate) const MAX_INDEX_OFFSET: usize = 1000;
 
-/// The most names a private part holds.
-pub(crate) const MAX_PRIVATE: usize = 10_000;
+/// The most entries one millisecond may add past the window.
+pub(crate) const MAX_TIE_READ: usize = 10_000;
 
-/// The most names a count of several lists reads.
-const MAX_COUNT_SCAN: usize = 100_000;
+/// The most unindexed nodes (of private links and of unadmitted links together) a read places
+/// by a query of their own.
+pub(crate) const MAX_UNINDEXED_NODES: usize = 20_000;
 
-/// A list a query selects from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Target {
-    /// The members of `class`, under `(parent, relation)` when set.
-    Members {
-        class: String,
-        parent: Option<(String, String)>,
-    },
-    /// The admitted links of `source` with `predicate`; the names are reifiers.
-    Links { source: String, predicate: String },
-}
+/// The unindexed nodes one placing query binds. The store's join planner estimates a `VALUES`
+/// block by its rows and a pattern with a bound subject and predicate
+/// (`<parent> <relation> ?member`) at 10, and starts from the smallest: below 10 rows the read
+/// starts from the nodes and costs tens of microseconds per node; from 10 rows on it may start
+/// from the parent and scan its whole scope in every read.
+pub(crate) const PLACE_CHUNK: usize = 8;
 
-impl Target {
-    fn scope(&self) -> Scope {
-        match self {
-            Target::Members {
-                class,
-                parent: None,
-            } => Scope::Class {
-                class: class.clone(),
-            },
-            Target::Members {
-                class,
-                parent: Some((parent, relation)),
-            } => Scope::Under {
-                class: class.clone(),
-                parent: parent.clone(),
-                relation: relation.clone(),
-            },
-            Target::Links { source, predicate } => Scope::Links {
-                source: source.clone(),
-                predicate: predicate.clone(),
-            },
-        }
+/// The most entries a scope read reserves room for before it reads: a larger window grows the
+/// list as it reads.
+const MAX_RESERVE: usize = 1024;
+
+/// When set, a scope read cancels its query's stop after 128 entries, as a caller that gives up
+/// during a long scan does.
+#[cfg(test)]
+pub(crate) static CANCEL_SCAN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The rule of the ready class whose flag link is `<predicate> <value>`, when the index can
+/// answer a read of it on `store`'s dataset: the dataset holds the shared store (the index lists
+/// its links), and no member of the class has a time that is not a whole millisecond.
+pub(crate) fn flag_rule(
+    store: &SparqlStore,
+    predicate: &str,
+    value: &str,
+) -> Result<Option<ClassRule>, Error> {
+    if store.reads_private_only() {
+        return Ok(None);
     }
+    let Some(rule) = store
+        .scope_index
+        .ready_rules()
+        .into_iter()
+        .find(|rule| rule.flag_predicate == predicate && rule.flag_value == value)
+    else {
+        return Ok(None);
+    };
+    let noncanonical = store.scope_reader().noncanonical(&rule.class)?;
+    if noncanonical != 0 {
+        if store.scope_index_first_noncanonical(&rule) {
+            log::warn!(
+                "Scope index: class '{}' has {noncanonical} member(s) whose flag timestamp is \
+                 not in the executor's form; its queries use the SPARQL path",
+                rule.class
+            );
+        }
+        return Ok(None);
+    }
+    Ok(Some(rule))
 }
 
-/// The candidates of a page: every name of the targets that comes up to `bound` in the order
-/// asked, `bound` included. `complete` when that is every name of the targets.
-pub(crate) struct Window {
-    pub names: Vec<String>,
-    pub complete: bool,
-}
-
-/// What a read of the index checks again after it has read: no write to the dataset landed, no
-/// rules were installed, the dirt of the type index did not move, and the indexes still agree
-/// with the quads. The dataset is the one the reader reads
-/// ([`SparqlStore::dataset_generation`]): a write to the private store of another agent does not
-/// move it.
+/// What a read of the index checks again after the caller's query ran: no rule was installed
+/// and no write to the store landed.
 pub(crate) struct Guard {
+    epoch: u64,
     generation: u64,
-    rules: Arc<TypeRules>,
-    dirt: DirtSnapshot,
 }
 
 /// What [`Guard::check`] found.
 pub(crate) enum Check {
     /// What the read saw still holds.
     Holds,
-    /// A write to the dataset landed or is in flight: the read can be made again.
+    /// A write landed or is in flight: the read can be made again.
     Written,
-    /// Rules were installed (even ones replaced and installed again), or an index no longer
-    /// agrees with its store: the read is not repeated.
+    /// A rule was installed (even one replaced and installed again): the read is not repeated.
     Changed,
 }
 
 impl Guard {
-    pub(crate) fn open(store: &SparqlStore) -> Self {
-        Guard {
-            generation: store.dataset_generation(),
-            rules: store.type_rules(),
-            dirt: store.type_dirt(),
-        }
-    }
-
-    /// Whether a class of `targets` has index rows that a rebuild is rewriting. Such a read
-    /// runs without the index; a read of any other class keeps it. A scoped rebuild does not
-    /// move the generation, so the dirt is the guard's account of it.
-    pub(crate) fn reads_dirty(&self, targets: &[Target]) -> bool {
-        targets.iter().any(|target| match target {
-            Target::Members { class, .. } => self.dirt.stale(class),
-            Target::Links { .. } => false,
+    /// The guard of a read that starts now, or `None` when the index is off. Installing a rule
+    /// (and building it) raises the epoch and not the write generation. Every index write raises
+    /// the generation before the writer lock is released; a clear raises it before it empties
+    /// the index, after it marks every class not ready.
+    pub(crate) fn open(store: &SparqlStore) -> Option<Self> {
+        Some(Guard {
+            epoch: store.scope_index_epoch()?,
+            generation: store.write_generation(),
         })
     }
 
-    /// The rules the guard was opened with.
-    pub(crate) fn rules(&self) -> &TypeRules {
-        &self.rules
-    }
-
-    /// Whether what a read saw since [`Guard::open`] still holds. Every index write raises the
-    /// generation before the writer lock is released, and installing rules rebuilds under that
-    /// lock and then swaps them.
     pub(crate) fn check(&self, store: &SparqlStore) -> Result<Check, Error> {
-        if !Arc::ptr_eq(&self.rules, &store.type_rules())
-            || !store.scope_index.is_ready()
-            || store
-                .view_private()
-                .is_some_and(|private| !private.scope_index.is_ready())
-        {
+        if store.scope_index_epoch() != Some(self.epoch) {
             return Ok(Check::Changed);
         }
-        // A rebuild started or ended while the read ran: its chunks changed rows the read may
-        // have crossed. The read is made again against the dirt as it is then.
-        if store.type_dirt() != self.dirt {
-            return Ok(Check::Written);
-        }
         Ok(
-            if store.settled_dataset_generation()? == Some(self.generation) {
+            if store.settled_write_generation()? == Some(self.generation) {
                 Check::Holds
             } else {
                 Check::Written
@@ -162,60 +154,90 @@ impl Guard {
     }
 }
 
-/// The index of the dataset a handle reads.
+/// The candidates of a page: every member of the scopes that comes up to the window's last
+/// millisecond in the order asked, that millisecond included. `complete` when that is every
+/// member of the scopes.
+pub(crate) struct Window {
+    pub names: Vec<String>,
+    pub complete: bool,
+}
+
+/// The scopes of one class in a caller's dataset, with the nodes the index does not place.
 pub(crate) struct Reader<'a> {
-    shared: &'a SparqlStore,
-    private: Option<SparqlStore>,
+    store: &'a SparqlStore,
+    scopes: Vec<Scope>,
+    unindexed: HashSet<String>,
 }
 
 impl<'a> Reader<'a> {
-    /// The reader of `store`'s dataset, or `None` when the index cannot answer a read of it: the
-    /// default graph holds links that are not admitted, or the shared store is left out, or an
-    /// index does not agree with its store.
-    pub(crate) fn open(store: &'a SparqlStore) -> Option<Self> {
-        if store.reads_unadmitted() || store.private_only || !store.scope_index.is_ready() {
-            return None;
+    /// The reader of `scopes` (all of `rule`'s class) on `store`'s dataset, or `None` when the
+    /// links the index does not list name more than [`MAX_UNINDEXED_NODES`] nodes.
+    pub(crate) fn open(
+        store: &'a SparqlStore,
+        rule: &ClassRule,
+        scopes: Vec<Scope>,
+    ) -> Result<Option<Self>, Error> {
+        let mut unindexed = HashSet::new();
+        if !store.unindexed_ends(
+            None,
+            &rule.flag_predicate,
+            Some(&rule.flag_value),
+            MAX_UNINDEXED_NODES,
+            &mut unindexed,
+        )? {
+            return Ok(None);
         }
-        let private = store.view_private();
-        if private.as_ref().is_some_and(|p| !p.scope_index.is_ready()) {
-            return None;
+        for scope in &scopes {
+            if let Scope::Under {
+                parent, relation, ..
+            } = scope
+            {
+                if !store.unindexed_ends(
+                    Some(parent),
+                    relation,
+                    None,
+                    MAX_UNINDEXED_NODES,
+                    &mut unindexed,
+                )? {
+                    return Ok(None);
+                }
+            }
         }
-        Some(Reader {
-            shared: store,
-            private,
-        })
+        Ok(Some(Reader {
+            store,
+            scopes,
+            unindexed,
+        }))
     }
 
-    /// The names of the union of `targets` that come first in the order asked: at least `need`
-    /// of them (fewer when the targets hold fewer), and every name at the time of the last one.
-    /// `None` when the read cannot be exact.
+    /// The nodes whose place the index does not give (see the module documentation).
+    pub(crate) fn unindexed(&self) -> &HashSet<String> {
+        &self.unindexed
+    }
+
+    /// The members of the scopes that come first in the order asked: at least `need` of them
+    /// (fewer when the scopes hold fewer), and every one in the millisecond of the last.
+    /// `placed` are the unindexed nodes the query selects, with their times in the dataset.
+    /// `None` when a millisecond holds more than [`MAX_TIE_READ`] entries past the window.
     pub(crate) fn window(
         &self,
         stop: &EvalStop,
-        targets: &[Target],
         newest_first: bool,
         need: usize,
+        placed: &[(String, u64)],
     ) -> Result<Option<Window>, Error> {
+        // An unindexed node's entry gives way to its place in the dataset, so each scope is read
+        // past them.
+        let read_need = need.saturating_add(self.unindexed.len());
         let mut found: HashMap<String, u64> = HashMap::new();
-        // The last time every target read up to: a name past it may be missing from its list.
+        // The millisecond every scope read up to: a member past it may be missing from a list.
         let mut bound: Option<u64> = None;
-        for target in targets {
-            if !self.instants(target)? {
-                return Ok(None);
+        for scope in &self.scopes {
+            if let Some(err) = stop.stopped_err("query") {
+                return Err(err);
             }
-            let Some(private) = self.private_part(target)? else {
-                return Ok(None);
-            };
-            let skip: HashSet<&str> = private.iter().map(|(name, _)| name.as_str()).collect();
-            let entries = self
-                .shared
-                .scope_reader()
-                .entries(&target.scope(), newest_first)
-                .filter(|item| {
-                    item.as_ref()
-                        .map_or(true, |(name, _)| !skip.contains(name.as_str()))
-                });
-            let Some((list, reached)) = with_ties(stop, entries, need)? else {
+            let Some((entries, reached)) = self.read_scope(stop, scope, newest_first, read_need)?
+            else {
                 return Ok(None);
             };
             if let Some(time) = reached {
@@ -225,9 +247,14 @@ impl<'a> Reader<'a> {
                     Some(have) => have.min(time),
                 });
             }
-            found.extend(list);
-            found.extend(private);
+            found.extend(
+                entries
+                    .into_iter()
+                    .filter(|(id, _)| !self.unindexed.contains(id))
+                    .map(|(id, key)| (id, key.t_ms())),
+            );
         }
+        found.extend(placed.iter().cloned());
         let reaches = |time: u64| match bound {
             None => true,
             Some(bound) if newest_first => time >= bound,
@@ -243,250 +270,59 @@ impl<'a> Reader<'a> {
         }))
     }
 
-    /// The number of names in the union of `targets`. `None` when the read cannot be exact.
-    pub(crate) fn count(&self, targets: &[Target]) -> Result<Option<usize>, Error> {
-        if let [target] = targets {
-            if !self.instants(target)? {
-                return Ok(None);
-            }
-            let Some(private) = self.private_part(target)? else {
-                return Ok(None);
-            };
-            // The shared counter, and the private names no shared entry lists.
-            let mut total = self.shared.scope_reader().count(&target.scope())?.max(0) as usize;
-            total += private.len() - self.shared_listed(target, &private)?;
-            return Ok(Some(total));
+    /// The number of members of the one scope in the dataset: the scope's counter, and the
+    /// placed members it does not list. `placed` are the unindexed nodes the query selects.
+    /// `None` for a union of scopes.
+    pub(crate) fn count(&self, placed: &[String]) -> Result<Option<usize>, Error> {
+        let [scope] = self.scopes.as_slice() else {
+            return Ok(None);
+        };
+        let reader = self.store.scope_reader();
+        let mut total = reader.count(scope)?.max(0) as usize;
+        for id in placed {
+            total += !reader.contains(scope, id)? as usize;
         }
-        let mut names: HashSet<String> = HashSet::new();
-        for target in targets {
-            if !self.instants(target)? {
-                return Ok(None);
+        Ok(Some(total))
+    }
+
+    /// The first `need` entries of `scope` in the order asked, plus every later entry in the
+    /// last one's millisecond, and that millisecond when entries are left past it (`None`: the
+    /// scope was read whole). `None` when that millisecond holds more than [`MAX_TIE_READ`]
+    /// entries past `need`.
+    #[allow(clippy::type_complexity)]
+    fn read_scope(
+        &self,
+        stop: &EvalStop,
+        scope: &Scope,
+        newest_first: bool,
+        need: usize,
+    ) -> Result<Option<(Vec<(String, MemberKey)>, Option<u64>)>, Error> {
+        let reader = self.store.scope_reader();
+        // `need` comes from the caller's limit: reserve for a page, not for it.
+        let mut out: Vec<(String, MemberKey)> = Vec::with_capacity(need.min(MAX_RESERVE));
+        for item in reader.entries(scope.id(), None, None, newest_first) {
+            if out.len().is_multiple_of(128) {
+                #[cfg(test)]
+                if out.len() == 128 && CANCEL_SCAN.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    stop.cancel();
+                }
+                if let Some(err) = stop.stopped_err("query") {
+                    return Err(err);
+                }
             }
-            let Some(private) = self.private_part(target)? else {
-                return Ok(None);
-            };
-            names.extend(private.into_iter().map(|(name, _)| name));
-            for item in self.shared.scope_reader().entries(&target.scope(), false) {
-                names.insert(item?.0);
-                if names.len() > MAX_COUNT_SCAN {
+            let (member, key) = item?;
+            if out.len() >= need {
+                let boundary = out.last().map(|(_, k)| k.t_ms());
+                if boundary != Some(key.t_ms()) {
+                    return Ok(Some((out, boundary)));
+                }
+                if out.len() >= need.saturating_add(MAX_TIE_READ) {
                     return Ok(None);
                 }
             }
+            out.push((member, key));
         }
-        Ok(Some(names.len()))
+        Ok(Some((out, None)))
     }
-
-    /// Whether every time of `target`'s list is an instant, in both stores.
-    fn instants(&self, target: &Target) -> Result<bool, Error> {
-        let scope = target.scope();
-        for store in std::iter::once(self.shared).chain(self.private.as_ref()) {
-            if store.scope_reader().noncanonical(&scope)? != 0 {
-                log::debug!(
-                    "Scope index: a time of {scope:?} is not an instant; the query reads the store"
-                );
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// How many of `private`'s names the shared list of `target` holds. A member is a point read
-    /// of its record; the entries of a link scope are read once for all the names.
-    fn shared_listed(&self, target: &Target, private: &[(String, u64)]) -> Result<usize, Error> {
-        if private.is_empty() {
-            return Ok(0);
-        }
-        let reader = self.shared.scope_reader();
-        match target {
-            Target::Members { class, parent } => {
-                let mut listed = 0;
-                for (name, _) in private {
-                    let Some(record) = reader.record(name, class)? else {
-                        continue;
-                    };
-                    listed += match parent {
-                        None => true,
-                        Some(_) => reader.has_entry(&target.scope(), record.time_ns, name)?,
-                    } as usize;
-                }
-                Ok(listed)
-            }
-            Target::Links { .. } => {
-                let names: HashSet<&str> = private.iter().map(|(name, _)| name.as_str()).collect();
-                let mut listed = 0;
-                for item in reader.entries(&target.scope(), false) {
-                    listed += names.contains(item?.0.as_str()) as usize;
-                }
-                Ok(listed)
-            }
-        }
-    }
-
-    /// The answer of a private part past [`MAX_PRIVATE`]: the read declines, and the first
-    /// decline of each scope of a private store is logged.
-    fn over_private_limit(private: &SparqlStore, target: &Target) -> Option<Vec<(String, u64)>> {
-        let scope = target.scope();
-        if private.scope_index.first_over_private_limit(&scope) {
-            log::warn!(
-                "Scope index: the private part of {scope:?} holds more than {MAX_PRIVATE} names; queries of this scope by the viewer read the store, not the index"
-            );
-        }
-        None
-    }
-
-    /// The names of `target` that the dataset holds through its private store, each with its time
-    /// in the dataset (see the module documentation). Empty without a private store. `None` when
-    /// the part is past [`MAX_PRIVATE`].
-    fn private_part(&self, target: &Target) -> Result<Option<Vec<(String, u64)>>, Error> {
-        let Some(private) = &self.private else {
-            return Ok(Some(Vec::new()));
-        };
-        let reader = private.scope_reader();
-        match target {
-            Target::Links { .. } => {
-                let mut out = Vec::new();
-                for item in reader.entries(&target.scope(), false) {
-                    out.push(item?);
-                    if out.len() > MAX_PRIVATE {
-                        return Ok(Self::over_private_limit(private, target));
-                    }
-                }
-                Ok(Some(out))
-            }
-            Target::Members { class, parent } => {
-                let mut names: BTreeSet<String> = BTreeSet::new();
-                let class_scope = Scope::Class {
-                    class: class.clone(),
-                };
-                for item in reader.entries(&class_scope, false) {
-                    names.insert(item?.0);
-                    if names.len() > MAX_PRIVATE {
-                        return Ok(Self::over_private_limit(private, target));
-                    }
-                }
-                if let Some((x, r)) = parent {
-                    let (Ok(x), Ok(r)) = (NamedNode::new(x), NamedNode::new(r)) else {
-                        return Ok(Some(Vec::new()));
-                    };
-                    for quad in private.store.quads_for_pattern(
-                        Some(x.as_ref().into()),
-                        Some(r.as_ref()),
-                        None,
-                        Some(GraphNameRef::DefaultGraph),
-                    ) {
-                        if let Term::NamedNode(m) = quad?.object {
-                            names.insert(m.into_string());
-                            if names.len() > MAX_PRIVATE {
-                                return Ok(Self::over_private_limit(private, target));
-                            }
-                        }
-                    }
-                }
-                let mut out = Vec::with_capacity(names.len());
-                for name in names {
-                    if let Some((x, r)) = parent {
-                        if !self.links(x, r, &name)? {
-                            continue;
-                        }
-                    }
-                    let mut time: Option<u64> = None;
-                    for store in [self.shared, private] {
-                        if let Some(record) = store.scope_reader().record(&name, class)? {
-                            time = Some(time.map_or(record.time_ns, |t| t.min(record.time_ns)));
-                        }
-                    }
-                    if let Some(time) = time {
-                        out.push((name, time));
-                    }
-                }
-                Ok(Some(out))
-            }
-        }
-    }
-
-    /// Whether either store's default graph holds the link `<x> <r> <m>`.
-    fn links(&self, x: &str, r: &str, m: &str) -> Result<bool, Error> {
-        let (Ok(x), Ok(r), Ok(m)) = (NamedNode::new(x), NamedNode::new(r), NamedNode::new(m))
-        else {
-            return Ok(false);
-        };
-        for store in std::iter::once(self.shared).chain(self.private.as_ref()) {
-            let mut quads = store.store.quads_for_pattern(
-                Some(x.as_ref().into()),
-                Some(r.as_ref()),
-                Some(m.as_ref().into()),
-                Some(GraphNameRef::DefaultGraph),
-            );
-            if quads.next().transpose()?.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-}
-
-// Test seam: the next scan of a list cancels its query after 128 entries.
-#[cfg(test)]
-thread_local! {
-    pub(crate) static CANCEL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The entries a read of one list gives, and the time it stopped at when entries remain.
-type TiedRead = (Vec<(String, u64)>, Option<u64>);
-
-/// The first `need` entries of `entries`, and every later one at the time of the last one; the
-/// time the read stopped at when entries remain (`None` when `entries` ended). `None` when one
-/// instant holds more than [`MAX_TIE_READ`] entries past `need`.
-fn with_ties(
-    stop: &EvalStop,
-    entries: impl Iterator<Item = Result<(String, u64), Error>>,
-    need: usize,
-) -> Result<Option<TiedRead>, Error> {
-    let mut out: Vec<(String, u64)> = Vec::with_capacity(need.min(1024));
-    for item in entries {
-        // A scan of a large list checks the stop every 128 entries.
-        if out.len().is_multiple_of(128) {
-            #[cfg(test)]
-            if out.len() == 128 && CANCEL_SCAN.with(|c| c.replace(false)) {
-                stop.cancel();
-            }
-            if let Some(err) = stop.stopped_err("query") {
-                return Err(err);
-            }
-        }
-        let (name, time_ns) = item?;
-        if out.len() >= need {
-            let boundary = out.last().map(|(_, t)| *t);
-            if boundary != Some(time_ns) {
-                return Ok(Some((out, boundary)));
-            }
-            if out.len() >= need.saturating_add(MAX_TIE_READ) {
-                return Ok(None);
-            }
-        }
-        out.push((name, time_ns));
-    }
-    Ok(Some((out, None)))
-}
-
-/// Whether `class` has a rule with a constraint: the type index lists its members, with a `since`.
-pub(crate) fn is_indexed(rules: &TypeRules, class: &str) -> bool {
-    rules
-        .classes
-        .iter()
-        .any(|rule| rule.class == class && rule.constrains())
-}
-
-/// The concrete classes whose members are the members of `class`, when each is indexed (so the
-/// index lists all its members): `class` itself when it is a concrete class, else the classes
-/// that conform to it.
-pub(crate) fn concrete_classes(rules: &TypeRules, class: &str) -> Option<Vec<String>> {
-    let concrete = match rules.abstracts.iter().find(|(a, _)| a == class) {
-        Some((_, classes)) => classes.clone(),
-        None => vec![class.to_string()],
-    };
-    concrete
-        .iter()
-        .all(|c| is_indexed(rules, c))
-        .then_some(concrete)
 }

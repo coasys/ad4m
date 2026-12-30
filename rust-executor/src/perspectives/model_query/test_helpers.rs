@@ -159,8 +159,7 @@ impl ShapeResolver for StaticShapeResolver {
     /// The shape registered under `class_name`, else (for a target class IRI,
     /// as classification asks) the one registered under its name: the
     /// fixtures hold one class per name. A shape found by IRI answers with that
-    /// IRI as its target class, as a shape read from a store does: membership is
-    /// read from the type index under that IRI.
+    /// IRI as its target class, as a shape read from a store does.
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, Error> {
         let shapes = self.shapes.read().unwrap();
         if let Some(shape) = shapes.get(class_name) {
@@ -331,83 +330,5 @@ pub fn inst_links(source: &str, links: Vec<(&str, &str)>) -> InstanceLinks {
                 )
             })
             .collect(),
-    }
-}
-
-/// Give a bare test store type-index rules: those of the classes registered in the store, of
-/// each shape in `roots`, and of every class their relations name. A store of a perspective
-/// gets its rules when a shape is installed and is left alone; a fixture store has no
-/// perspective, so its rules grow with each class it is queried for.
-///
-/// Which links count in a real index is `index_membership_tests` and
-/// `sparql_store::type_index`.
-pub(crate) fn ensure_type_rules(
-    store: &crate::perspectives::sparql_store::SparqlStore,
-    roots: &[&ModelShape],
-    resolver: &dyn ShapeResolver,
-) {
-    use crate::perspectives::sparql_store::type_index::TypeRules;
-    use crate::perspectives::sparql_store::EvalStop;
-    use crate::perspectives::subject_classes_of::{class_rules, concrete_subject_classes};
-    let current = store.type_rules();
-    if !current.fixture && !current.classes.is_empty() {
-        return;
-    }
-    let mut rules: TypeRules = (*current).clone();
-    rules.fixture = true;
-    let mut add = |found: Vec<_>| {
-        for rule in found {
-            let rule: crate::perspectives::sparql_store::type_index::ClassRule = rule;
-            rules.classes.retain(|held| held.class != rule.class);
-            rules.classes.push(rule);
-        }
-    };
-    let registered =
-        concrete_subject_classes(&EvalStop::none(), store).expect("registered classes");
-    add(class_rules(resolver, registered));
-
-    // The roots as they are (a view is not what the resolver answers for its class), then the
-    // classes their relations name.
-    let mut targets: Vec<String> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    let names = |shape: &ModelShape| -> Vec<String> {
-        shape
-            .include_relations
-            .iter()
-            .map(|r| r.target().to_string())
-            .filter(|t| !t.is_empty())
-            .collect()
-    };
-    for root in roots {
-        targets.extend(names(root));
-    }
-    while let Some(target) = targets.pop() {
-        if seen.contains(&target) {
-            continue;
-        }
-        if let Ok(found) = resolver.get_shape(&target) {
-            targets.extend(names(&found));
-            add(class_rules(resolver, [target.clone()]));
-        }
-        seen.push(target);
-    }
-    for root in roots {
-        let triples = crate::perspectives::subject_classes_of::membership_triples(root);
-        let mut rule = crate::perspectives::sparql_store::type_index::ClassRule {
-            class: root.target_class.clone(),
-            flags: Vec::new(),
-            required: Vec::new(),
-            single: crate::perspectives::subject_classes_of::single_valued(root),
-        };
-        for (predicate, value) in triples {
-            match value {
-                Some(value) => rule.flags.push((predicate, value)),
-                None => rule.required.push(predicate),
-            }
-        }
-        add(vec![rule]);
-    }
-    if rules != *current {
-        store.set_type_rules(rules).expect("type rules");
     }
 }
