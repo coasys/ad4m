@@ -1135,13 +1135,14 @@ fn tx_holds_reifier(tx: &Transaction<'_>, reifier: &NamedNode) -> bool {
 }
 
 /// Whether `reifier` already carries `lang`'s mount mark, as `tx` reads it.
+/// The mark sits in the link's own graph, so it is read in either.
 fn reifier_marked_by(tx: &Transaction<'_>, reifier: &NamedNode, lang: &str) -> bool {
     let owner = Literal::new_simple_literal(lang);
     tx.quads_for_pattern(
         Some(reifier.as_ref().into()),
         Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
         Some(owner.as_ref().into()),
-        Some(GraphNameRef::DefaultGraph),
+        None,
     )
     .next()
     .is_some()
@@ -1519,12 +1520,16 @@ fn explicit_status(link: &LinkExpression) -> Result<&LinkStatus, Error> {
 /// ([`crate::identity::check_signed_own`]). A link that arrives already signed — a peer's,
 /// one a caller hands in (`perspective.addLinkExpression`, an import), or a stored link
 /// judged again — is not `own`, whichever key signed them.
+///
+/// Returns whether the link's quads live in the default graph (`true`) or
+/// [`UNADMITTED_GRAPH`] (`false`): where a caller's own quads of the same
+/// reifier — the mount ledger's mark — belong.
 fn write_link_quads(
     tx: &mut Transaction<'_>,
     link: &LinkExpression,
     status: &LinkStatus,
     own: bool,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     write_link_quads_proof(tx, link, status, false, own)
 }
 
@@ -1540,7 +1545,7 @@ fn write_link_quads_proof(
     status: &LinkStatus,
     repair: bool,
     own: bool,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let reifier_iri = make_reifier_iri(link);
 
     // The verdict is a read view over the signature and the signer's log: always
@@ -1646,7 +1651,7 @@ fn write_link_quads_proof(
     for quad in &quads {
         tx.insert(quad.as_ref());
     }
-    Ok(())
+    Ok(admitted)
 }
 
 /// Whether the link of `reifier` is admitted, as `tx` holds it: `Some(true)` when its quads are
@@ -4231,6 +4236,14 @@ impl SparqlStore {
         })
     }
 
+    /// The viewer's private store for the mount ledger reads. A store that
+    /// holds only unadmitted links has no quad in the default graph, so
+    /// `view_private` — which answers what a link read covers — passes it
+    /// by; the ledger still has to look inside it.
+    fn ledger_private(&self) -> Option<SparqlStore> {
+        self.private.get(self.viewer.as_deref()?)
+    }
+
     /// Whether the viewer of this handle has a private store holding a member of `class` (an
     /// `rdf:type` fact of its derived graph). Such a class does not read through the scope index,
     /// which lists shared members only.
@@ -4879,12 +4892,12 @@ impl SparqlStore {
                 .status
                 .as_ref()
                 .ok_or_else(|| anyhow!("Refusing to store a mount link without a status"))?;
-            write_link_quads(&mut tx, link, status, false)?;
+            let admitted = write_link_quads(&mut tx, link, status, false)?;
             tx.insert(QuadRef::new(
                 make_reifier_iri(link).as_ref(),
                 mounted_by,
                 owner.as_ref(),
-                GraphNameRef::DefaultGraph,
+                link_graph(admitted).as_ref(),
             ));
         }
         type_index::refresh(
@@ -4961,12 +4974,12 @@ impl SparqlStore {
                 .as_ref()
                 .ok_or_else(|| anyhow!("Refusing to store a mount link without a status"))?;
             let reifier = make_reifier_iri(&link);
-            write_link_quads(&mut tx, &link, status, false)?;
+            let admitted = write_link_quads(&mut tx, &link, status, false)?;
             tx.insert(QuadRef::new(
                 reifier.as_ref(),
                 mounted_by,
                 owner.as_ref(),
-                GraphNameRef::DefaultGraph,
+                link_graph(admitted).as_ref(),
             ));
             written.push(link.clone());
         }
@@ -4985,7 +4998,7 @@ impl SparqlStore {
     /// as [`Self::reifier_of`] names them.
     pub(crate) fn mount_written(&self, lang: &str) -> Result<HashSet<String>, Error> {
         if self.peer.is_none() {
-            let Some(private) = self.view_private() else {
+            let Some(private) = self.ledger_private() else {
                 return Ok(Default::default());
             };
             return private.mount_written(lang);
@@ -4997,7 +5010,7 @@ impl SparqlStore {
                 None,
                 Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
                 Some(owner.as_ref().into()),
-                Some(GraphNameRef::DefaultGraph),
+                None,
             )
             .map(|q| q.map(|quad| quad.subject.to_string()).map_err(Error::from))
             .collect()
@@ -5007,7 +5020,7 @@ impl SparqlStore {
     /// A language URL or an unsigned local link alone is not mount provenance.
     pub(crate) fn is_mount_link(&self, link: &DecoratedLinkExpression) -> Result<bool, Error> {
         if self.peer.is_none() {
-            let Some(private) = self.view_private() else {
+            let Some(private) = self.ledger_private() else {
                 return Ok(Default::default());
             };
             return private.is_mount_link(link);
@@ -5020,7 +5033,7 @@ impl SparqlStore {
                 Some(reifier.as_ref().into()),
                 Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
                 None,
-                Some(GraphNameRef::DefaultGraph),
+                None,
             )
             .next()
             .transpose()?
@@ -5029,12 +5042,14 @@ impl SparqlStore {
 
     /// Every link the mount ledger marks for `lang`, read through the mark
     /// (one query per store; no scan of the perspective's other links).
+    /// The mark sits in the link's own graph, so the query reads the
+    /// unadmitted links too.
     pub(crate) fn mount_marked_links(
         &self,
         lang: &str,
     ) -> Result<Vec<DecoratedLinkExpression>, Error> {
         let owner = Literal::new_simple_literal(lang);
-        self.query_decorated_links_per_store(
+        self.with_unadmitted().query_decorated_links_per_store(
             &EvalStop::none(),
             &decorated_links_query(&format!("?reifier <{ONT_MOUNTED_BY}> {owner} ."), "true"),
         )
@@ -5067,7 +5082,7 @@ impl SparqlStore {
     /// Every language whose mount ledger marks at least one link, sorted.
     pub(crate) fn mounted_languages(&self) -> Result<Vec<String>, Error> {
         if self.peer.is_none() {
-            let Some(private) = self.view_private() else {
+            let Some(private) = self.ledger_private() else {
                 return Ok(Default::default());
             };
             return private.mounted_languages();
@@ -5079,7 +5094,7 @@ impl SparqlStore {
                 None,
                 Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
                 None,
-                Some(GraphNameRef::DefaultGraph),
+                None,
             )
             .filter_map(|q| match q.ok()?.object {
                 Term::Literal(l) => Some(l.value().to_string()),
@@ -10424,6 +10439,101 @@ mod tests {
         }
         let object = "SELECT ?o WHERE { <ad4m://neg> <ad4m://pred> ?o }";
         assert_eq!(rows(&svc.with_unadmitted(), object).len(), 1);
+    }
+
+    /// A mount writes its record links unsigned (`Local`, no proof): they
+    /// are not admitted. The ledger's `mountedBy` mark must sit on the
+    /// reifier in the link's own graph: in the default graph
+    /// `stored_link_graph` reads the link as admitted, and a later rewrite
+    /// of it — a sync touching the record, or a forged copy of the
+    /// statement — puts the unverified link's quads into the default
+    /// graph, where a plain read returns it.
+    ///
+    /// Turns red on: `tx.insert` of the mark with `GraphNameRef::DefaultGraph`.
+    #[test]
+    fn mount_mark_stays_in_the_links_own_graph() {
+        let svc = new_service();
+        let lang = "mounttest://lang";
+        let link = LinkExpression {
+            author: "mounttest://user/a".to_string(),
+            timestamp: "2026-11-21T10:00:00.000Z".to_string(),
+            data: Link {
+                source: format!("{lang}/t1"),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
+                target: "mounttest://MountThing".to_string(),
+            },
+            proof: ExpressionProof::default(),
+            status: Some(LinkStatus::Local),
+        };
+        let owner = svc.view_for(&link.author);
+        owner
+            .replace_mount_links(&[], &[link.clone()], lang)
+            .unwrap();
+
+        // Every quad of the reifier — mark included — is in the
+        // unadmitted graph alone, and a plain read does not return it.
+        let private = svc.private.get(&link.author).unwrap();
+        let graphs_of = |store: &Store| -> BTreeSet<String> {
+            store
+                .quads_for_pattern(
+                    Some(make_reifier_iri(&link).as_ref().into()),
+                    None,
+                    None,
+                    None,
+                )
+                .map(|q| {
+                    q.unwrap()
+                        .graph_name
+                        .to_string()
+                        .trim_matches(|c| c == '<' || c == '>')
+                        .to_string()
+                })
+                .collect()
+        };
+        assert_eq!(
+            graphs_of(&private.store),
+            [UNADMITTED_GRAPH.to_string()].into_iter().collect(),
+            "the mount mark must sit beside the link's own quads"
+        );
+        let visible = |store: &SparqlStore| {
+            store
+                .query_links(
+                    &EvalStop::none(),
+                    Some(&format!("{lang}/t1")),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        assert!(visible(&owner).is_empty(), "an unverified mount link reads");
+        assert_eq!(visible(&owner.with_unadmitted()).len(), 1);
+
+        // Re-adding the stored marked link, as a sync rewrite does, keeps
+        // it unadmitted; a copy under another proof does not admit it.
+        owner
+            .replace_mount_links(&[], &[link.clone()], lang)
+            .unwrap();
+        let mut forged = link.clone();
+        forged.proof.signature = "deadbeef".to_string();
+        owner.replace_mount_links(&[], &[forged], lang).unwrap();
+        assert_eq!(
+            graphs_of(&private.store),
+            [UNADMITTED_GRAPH.to_string()]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+        );
+        assert!(visible(&owner).is_empty());
+        assert_eq!(visible(&owner.with_unadmitted()).len(), 1);
+
+        // A removal leaves nothing of the reifier behind in either graph.
+        owner
+            .replace_mount_links(&[link.clone()], &[], lang)
+            .unwrap();
+        assert!(graphs_of(&private.store).is_empty());
+        assert!(visible(&owner.with_unadmitted()).is_empty());
     }
 
     /// Data this store did not write — hand-seeded rows, a foreign dump — can
