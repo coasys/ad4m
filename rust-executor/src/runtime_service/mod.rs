@@ -1069,8 +1069,8 @@ mod tests {
         }
     }
 
-    /// A built universe's language-language bundle carries that universe's own store gateway,
-    /// and the local universe's carries no address outside this computer.
+    /// Every universe's language-language bundle carries that universe's own store gateway and
+    /// no other universe's (the local universe's names the loopback gateway of its seed).
     #[test]
     fn each_language_language_bundle_carries_its_own_universes_gateway() {
         let seeds: Vec<BootstrapSeed> = Universe::ALL
@@ -1087,14 +1087,11 @@ mod tests {
         for seed in &seeds {
             let bundle = &seed.language_language_bundle;
             assert!(
-                bundle.starts_with(&format!("// ad4m-universe: {}\n", seed.universe.as_str()))
-                    || seed.universe == Universe::Local,
+                bundle.starts_with(&format!("// ad4m-universe: {}\n", seed.universe.as_str())),
                 "{:?} bundle has no universe banner",
                 seed.universe
             );
-            if seed.universe != Universe::Local {
-                assert!(bundle.contains(host(&seed.bootstrap_store_gateway).as_str()));
-            }
+            assert!(bundle.contains(host(&seed.bootstrap_store_gateway).as_str()));
             for other in seeds.iter().filter(|o| o.universe != seed.universe) {
                 assert!(
                     !bundle.contains(host(&other.bootstrap_store_gateway).as_str()),

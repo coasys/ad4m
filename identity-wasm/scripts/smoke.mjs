@@ -40,6 +40,19 @@ const opened = identity.openNodeOffer(held, created.events, "https://store.examp
 assert.equal(opened.signedOffer.offer.kind, "node");
 assert.ok(opened.offerString.length > 0);
 
+const bot = identity.openBotOffer(held, created.events, "https://store.example", 1_800_000_000);
+assert.equal(bot.signedOffer.offer.kind, "bot");
+assert.ok(bot.offerLink.endsWith(`#${bot.offerString}`));
+// A claim that parses, with a co-signature of no key: a bot offer refuses the signature, a node
+// offer is refused for its kind before that.
+const botClaim = {
+  deviceKey: identity.ed25519Multikey(new Uint8Array(32).fill(7)), encKey: identity.EncKey.generate().multikey(),
+  canKeepMaster: false, hint: null, coSig: identity.proofValue(new Uint8Array(64)), claimedAt: 1_800_000_001,
+};
+assert.throws(() => identity.checkBotClaim(bot.signedOffer, botClaim), (e) => e.reason === "cosig");
+assert.throws(() => identity.checkBotClaim(opened.signedOffer, botClaim), (e) => e.reason === "NotABotOffer");
+assert.throws(() => identity.signBotAdd(held, created.events, opened.signedOffer, botClaim), (e) => e.reason === "NotABotOffer");
+
 const statement = {
   v: 1, purpose: "login", scid: created.did, key: master.publicKeyMultibase,
   executor: "did:key:z6MkExecutor", audience: "https://host.example", challenge: "c-1",

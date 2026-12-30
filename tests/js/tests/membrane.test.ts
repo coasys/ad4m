@@ -150,10 +150,15 @@ describe("The membrane of the infra services", () => {
             fs.copyFileSync(path.join(LOCAL_LANGUAGES, file), path.join(languagesDir, file));
         }
         const gateway = `http://127.0.0.1:${ctx.ports.gateway}`;
-        fs.writeFileSync(path.join(languagesDir, "neighbourhood-language.js"), buildBootstrapLanguage("neighbourhood-language", gateway));
-        fs.writeFileSync(path.join(languagesDir, "file-storage-language.js"), buildBootstrapLanguage("centralized-file-storage", gateway));
-        const { localLanguageFields } = await import(path.join(LOCAL_LANGUAGES, "languages.mjs"));
+        // The language-language too: it reads every system language from the gateway its bundle names.
+        fs.writeFileSync(path.join(languagesDir, "gateway-language-language.js"), buildBootstrapLanguage("language-language", gateway));
+        fs.writeFileSync(path.join(languagesDir, "gateway-neighbourhood-language.js"), buildBootstrapLanguage("neighbourhood-language", gateway));
+        fs.writeFileSync(path.join(languagesDir, "gateway-file-storage-language.js"), buildBootstrapLanguage("centralized-file-storage", gateway));
+        const { localLanguageFields, publishLocalLanguages } = await import(path.join(LOCAL_LANGUAGES, "languages.mjs"));
         languageFields = localLanguageFields(languagesDir);
+        // The executors find these languages only in the gateway; it takes the write with the replace token the launcher made for it.
+        const { gatewayReplaceToken } = JSON.parse(fs.readFileSync(path.join(ctx.stateDir, "secrets.json"), "utf8"));
+        await publishLocalLanguages(gateway, languagesDir, gatewayReplaceToken);
 
         const a = await startAgent("executor-a");
         const b = await startAgent("executor-b");
@@ -329,8 +334,8 @@ export async function expressionGet(address) {
     });
 
     it("refuses an unvouched agent with membrane-required and the store's reason", async () => {
-        const language = await publishGatewayLanguage(clientB, "b");
-        const refusal = await clientB.expression.create({ text: "from an unvouched agent" }, language).then(
+        // B cannot publish a language either (the language-language writes to the gateway), so it writes through a system language.
+        const refusal = await clientB.expression.create({ name: "b.txt", file_type: "text/plain", data_base64: "aGVsbG8=" }, "file-storage").then(
             () => null,
             (e: Error) => e,
         );

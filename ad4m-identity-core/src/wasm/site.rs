@@ -7,7 +7,8 @@
 //!   | { type: "host", keyId: string, name: string, address: string, operator?: string,
 //!       kind: "server" | "community-host" | "coasys-cloud" | "desktop-app" }
 //!   | { type: "browser", keyId: string, name: string }
-//!   | { type: "app", keyId: string, name: string };
+//!   | { type: "app", keyId: string, name: string }
+//!   | { type: "bot", keyId: string, name: string };
 //! type Host = { keyId: string, name: string, kind: string, url: string, loopback: boolean };
 //! type Listed = { version: number, record: object, hosts: Host[], unlisted: string[],
 //!                 stale: boolean, recoverable: boolean };
