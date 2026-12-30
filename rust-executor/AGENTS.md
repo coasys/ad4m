@@ -196,7 +196,9 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   email-named keys exists: data from before D16 is not supported.
 - **Billing** is per agent: `billing::bill_compute(agent_did, ..)`, `compute_log.agent_did`,
   `payment_requests.agent_did`. Credits stay on the user's `users` row, reached by
-  DID (`get_agent_credits`, `deduct_credits_and_log`).
+  DID (`get_agent_credits`, `deduct_credits_and_log`). An account is free on its own
+  when its flag is set or its agent speaks for the main agent's person
+  (`billing::account_is_free`); the global free-hosting switch stays with each caller.
 - **Capabilities**: every WS method declares a guard where it registers (`api/guards.rs`); the
   dispatcher checks its capability (`agent/capabilities/defs.rs`) and ownership rule before the
   handler runs. A handler calls `ctx.require(&X_CAPABILITY)` only for a check its guard does not

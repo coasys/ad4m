@@ -10,7 +10,7 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 | `languages/` | `capability`, `error`, `literal`, `report` | `LanguageController` (a call returns `LanguageError`, and `install_language` / `language_by_address` wrap it in `anyhow`; `call_stats` is an empty list, `is_language_loaded` is false, `global_instance` is the controller; `expression_create` / `get_expression` answer for `literal` — see the rule exception), `Language` (empty capability set: answers as native does for a language without the capability) |
 | `ai_service.rs` | — | `AIService` (never there), config AI keys as opaque JSON, `CreditGate`, `ProgressEvent`, `Backend`, three pure helpers |
 | `ai_sessions.rs` | `types` | `ai_session_store()` (a database lookup, as native) |
-| `identity.rs` | `types`, `verdict`; `check_signed*` verify for real (see below) | `service()` always 503, no `did:scid`, no anchor, no key map |
+| `identity.rs` | `types`, `verdict`; `check_signed*` verify for real (see below) | `service()` always 503, no `did:scid`, no anchor, no key map; `operator::is_operator_person` is false (no operator person) |
 | `runtime_service.rs` | `notification_access` | `RuntimeService` without a seed |
 | `holochain_service.rs` | — | errors |
 | `sfu.rs`, `config_rpc.rs` | `sfu/types.rs` | payload types only |

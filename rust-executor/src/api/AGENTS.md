@@ -58,7 +58,11 @@ re-derive it from the token: a token that stops decoding must not turn into the 
 parameter that names a user (`runtime.computeLog { userDid }`, the operator's `user.wallet`,
 `user.credits` and `user.freeAccess`) carries the DID, so an account with no email is
 reachable; a reply field that shows an address (`hosting.info`'s `email`, the compute log's
-`email`) is optional and reads from the `users` row.
+`email`) is optional and reads from the `users` row. `hosting.info`'s `userInfo.freeAccess`
+is the global free-hosting switch, or the account's own free access
+(`billing::account_is_free`: its flag, or its agent speaks for the person the main agent
+speaks for). The credit check, the credit flush and a tenant's usage read that same
+account decision.
 
 `RequestContext` (`types/domain.rs`) is the caller for one request: `session: Arc<Session>`
 and the per-request `cancel_token`. It carries no token: a handler acts as the session. The RPC socket opens one per connection (`RequestContext::open`); REST and the

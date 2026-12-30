@@ -13,7 +13,8 @@
 //! Stubbed: `service()` is always the native "not started" answer, so an agent speaks for
 //! no `did:scid` and its links carry no anchor ([`anchor_for`]); no log is fetched
 //! ([`prepare_link_signers`], [`read_logs_of`]); `rekey::finish_moves_at_start` and
-//! [`resume_pending_unlinks`] have nothing to do.
+//! [`resume_pending_unlinks`] have nothing to do. [`operator::is_operator_person`] is
+//! false: the web executor holds no operator person.
 //!
 //! Limit (a merge condition for the language work): revocation is not enforced here. A link
 //! from another signer never counts (`cantCheck`), and a link this executor signs counts
@@ -70,6 +71,15 @@ pub mod service {
 pub mod rekey {
     /// Nothing to move: the web executor never rekeys.
     pub fn finish_moves_at_start() {}
+}
+
+/// Native `identity::operator`. The web executor holds no operator person.
+pub mod operator {
+    /// The web executor holds no operator person: its agent is its device `did:key`, with no
+    /// `did:scid` binding (see the file header), so no identity is that person.
+    pub(crate) fn is_operator_person(_did: &str) -> Result<bool, anyhow::Error> {
+        Ok(false)
+    }
 }
 
 /// The judgement of a signed expression, as native `identity::resolver` names it.

@@ -203,7 +203,7 @@ pub fn usage_of(
     let measured = storage(&tenant.row.id, owned, now)?;
     let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let global_free = db.get_free_hosting_enabled().map_err(internal)?;
-    let free_access = global_free || db.get_agent_free_access(&device).unwrap_or(false);
+    let free_access = global_free || crate::billing::account_is_free(&device).unwrap_or(false);
     let display = policy::current()?.display;
     Ok(TenantUsage {
         tenant_id: tenant.row.id.clone(),
