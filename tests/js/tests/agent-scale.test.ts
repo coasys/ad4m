@@ -32,7 +32,7 @@ import { fileURLToPath } from "node:url";
 import * as chai from "chai";
 import { Ad4mClient, Link, Perspective, PerspectiveProxy } from "@coasys/ad4m";
 import {
-  baseUrl, executorDataPath, gracefulShutdown, pollUntil, sleep, spawnExecutor, startExecutor,
+  baseUrl, executorDataPath, executorLogPath, gracefulShutdown, pollUntil, sleep, spawnExecutor, startExecutor,
 } from "../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "../helpers/ports.js";
 import { preparedLinkLanguage } from "../helpers/sfu/e2e/world.js";
@@ -196,6 +196,9 @@ describe("Agent scale: one executor, many agents", function () {
           false, // runHolochain
           true, // sharedStores
           tenants.executorEnv(),
+          [], // initArgs
+          undefined, // stdinFirstLine
+          executorLogPath(`agent-scale-${agents}-executor.log`),
         );
         sampler.follow(executor.pid!);
         sampler.start();
@@ -336,7 +339,10 @@ describe("Agent scale: one executor, many agents", function () {
         put("restart.stop_ms", now() - stopStart, "ms", "total");
         const startStart = now();
         // The same arguments, without the init that would wipe the data.
-        executor = await spawnExecutor(executor.spawnargs.slice(1), port, { env: tenants.executorEnv() });
+        executor = await spawnExecutor(executor.spawnargs.slice(1), port, {
+          env: tenants.executorEnv(),
+          logPath: executorLogPath(`agent-scale-${agents}-executor-restart.log`),
+        });
         sampler.follow(executor.pid!);
         const adminAfter = newClient(ADMIN_CREDENTIAL);
         await adminAfter.agent.unlock("passphrase", true);

@@ -13,7 +13,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { ChildProcess } from "child_process";
 import { Ad4mClient } from "@coasys/ad4m";
-import { baseUrl, pollUntil, quitExecutor, startExecutor } from "../utils/utils";
+import { baseUrl, executorLogPath, pollUntil, quitExecutor, startExecutor } from "../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "./ports.js";
 import { buildIdentityTools, Holder, IdentityStore } from "./identity";
 
@@ -146,6 +146,9 @@ export class TenantFactory {
                 false, // runHolochain
                 true, // sharedStores
                 this.executorEnv(),
+                [], // initArgs
+                undefined, // stdinFirstLine
+                executorLogPath(`tenants-${this.name}`, `${index}-${label}.log`),
             );
             const person = new Ad4mClient(baseUrl(ports[0]));
             await person.agent.generate(PASSPHRASE);
