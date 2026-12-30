@@ -515,6 +515,8 @@ export class WakerSubscriptionManager {
    * after its wake are not what the agent was told, so a part is matched against these.
    */
   private wokenTexts = new Map<string, Map<string, string>>();
+  /** The {@link undelivered} maps with a wake on its way: one at a time for each subscription. */
+  private delivering = new WeakSet<Map<string, MentionMessage>>();
   /** Failed wake attempts in a row per subscription, for the retry backoff. */
   private wakeFailures = new Map<string, number>();
 
@@ -1089,10 +1091,29 @@ export class WakerSubscriptionManager {
   }
 
   /**
+   * {@link offerMentions}, one at a time: a mention stays undelivered until its wake returns, so a
+   * second offer meanwhile would carry it again. What arrived meanwhile is offered after.
+   */
+  private async deliverMentions(sub: WakerSubscription, result: any): Promise<void> {
+    const pending = this.undelivered.get(sub.id);
+    if (!pending || this.delivering.has(pending)) return;
+    this.delivering.add(pending);
+    try {
+      await this.offerMentions(sub, result);
+    } finally {
+      this.delivering.delete(pending);
+      const left = this.undelivered.get(sub.id) === pending && pending.size > 0;
+      if (left && this.activeSubscriptions.has(sub.id) && !this.debounceTimers.has(sub.id)) {
+        this.scheduleMentionWake(sub, result, this.debounceMs);
+      }
+    }
+  }
+
+  /**
    * Offer every undelivered mention of `sub` in one wake. On delivery they join the persisted
    * seen set; on failure they stay undelivered and are offered again with backoff.
    */
-  private async deliverMentions(sub: WakerSubscription, result: any): Promise<void> {
+  private async offerMentions(sub: WakerSubscription, result: any): Promise<void> {
     const pending = this.undelivered.get(sub.id);
     if (!pending?.size || !this.activeSubscriptions.has(sub.id)) return;
     const done = this.delivered.get(sub.id) ?? new Set<string>();

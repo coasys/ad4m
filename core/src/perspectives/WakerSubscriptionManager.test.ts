@@ -862,6 +862,34 @@ describe('WakerSubscriptionManager', () => {
     return { wakes, queries, warnings, opened };
   }
 
+  it('does not offer a mention again while the wake that carries it is still being delivered', async () => {
+    const delivers: Record<string, (result: any) => Promise<void>> = {};
+    const wakes: string[][] = [];
+    let arrive: () => void = () => {};
+    const manager = makeManager({
+      perspectiveClient: { modelQuery: () => Promise.resolve({ instances: [], totalCount: 0 }) },
+      logger: noopLogger(),
+      live: answeringLive(delivers),
+      debounceMs: 10,
+      retryPendingMs: 60_000,
+      // The first wake takes until `arrive`, as one that looks up the author first may.
+      onWake: (_sub, _result, mentions) => {
+        wakes.push(mentions!.map((m) => m.address));
+        return wakes.length === 1 ? new Promise<void>((resolve) => { arrive = resolve; }) : undefined;
+      },
+    });
+    await manager.subscribe({ ...sub, id: 'mention-slow' });
+    await delivers.text(result(named('test://a')));
+    await waitUntil(() => wakes.length === 1);
+    await delivers.text(result(named('test://a'), named('test://b')));
+    // Past the second mention's debounce.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    arrive();
+    await waitUntil(() => wakes.length === 2);
+    manager.disposeAll();
+    expect(wakes).toEqual([['test://a'], ['test://b']]);
+  });
+
   it('opens a mention subscription as two model queries, over TextContent and over Mentioning', async () => {
     const { opened } = await wakeWith(() => []);
     expect(opened).toEqual([
