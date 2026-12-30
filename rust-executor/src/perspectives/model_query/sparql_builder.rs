@@ -449,7 +449,7 @@ pub(super) fn timestamp_ids_of(
 ) -> String {
     let (conformance, where_extra) = build_query_patterns(shape, query, None);
     let selection = selection_of(&conformance, &where_extra);
-    let ts_probe = build_timestamp_probe(shape);
+    let ts_probe = build_timestamp_probe(shape, query.reads_local());
     let sources = values_or_str_filter("source", sources);
     format!(
         "SELECT ?source (MIN(?_first_ts_v) AS ?_first_ts) WHERE {{\n    {sources}\n    {ts_probe}\n{selection}\n}} GROUP BY ?source"

@@ -3726,17 +3726,18 @@ impl SparqlStore {
         })
     }
 
-    /// The IRIs at the open end of the links in the viewer's private store (the graphs this
-    /// handle reads) that match `<subject> <predicate> <object>` with one end open: the
-    /// subjects of `?s <predicate> <object>` when `subject` is `None`, else the objects of
-    /// `<subject> <predicate> ?o`. Ends that are not IRIs are left out. Added to `out`;
-    /// `false` when `out` would hold more than `max`. A handle without a private store, or
-    /// with terms that are not IRIs, adds nothing.
+    /// The IRIs at the open end of the links that this handle reads and the scope index does
+    /// not list, that match `<subject> <predicate> <object>` with one end open: the subjects
+    /// of `?s <predicate> <object>` when `subject` is `None`, else the objects of
+    /// `<subject> <predicate> ?o`. These links are the links of the viewer's private store
+    /// (the graphs this handle reads), and the shared store's unadmitted links when this
+    /// handle reads them. Ends that are not IRIs are left out. Added to `out`; `false` when
+    /// `out` would hold more than `max`. Terms that are not IRIs add nothing.
     ///
-    /// The scope index lists the members that shared links make: these are the nodes whose
-    /// membership or flag time the viewer's private links can change (see
+    /// The scope index lists the members that admitted shared links make: these are the nodes
+    /// whose membership or flag time the other links of the read can change (see
     /// `model_query::index_path`).
-    pub(crate) fn viewer_private_ends(
+    pub(crate) fn unindexed_ends(
         &self,
         subject: Option<&str>,
         predicate: &str,
@@ -3744,9 +3745,6 @@ impl SparqlStore {
         max: usize,
         out: &mut HashSet<String>,
     ) -> Result<bool, Error> {
-        let Some(private) = self.view_private() else {
-            return Ok(true);
-        };
         let iri = |s: Option<&str>| s.map(NamedNode::new).transpose();
         let (Ok(subject), Ok(predicate), Ok(object)) =
             (iri(subject), NamedNode::new(predicate), iri(object))
@@ -3754,8 +3752,25 @@ impl SparqlStore {
             // Not IRIs: no link of the store has them.
             return Ok(true);
         };
-        for graph in self.read_graphs() {
-            for quad in private.store.quads_for_pattern(
+        // The shared store's default graph is the one the index lists.
+        let mut sources: Vec<(Arc<HeldStore>, GraphNameRef<'static>)> = Vec::new();
+        if !self.private_only {
+            sources.extend(
+                self.read_graphs()
+                    .into_iter()
+                    .filter(|graph| !graph.is_default_graph())
+                    .map(|graph| (self.store.clone(), graph)),
+            );
+        }
+        if let Some(private) = self.view_private() {
+            sources.extend(
+                self.read_graphs()
+                    .into_iter()
+                    .map(|graph| (private.store.clone(), graph)),
+            );
+        }
+        for (store, graph) in sources {
+            for quad in store.quads_for_pattern(
                 subject.as_ref().map(|s| s.as_ref().into()),
                 Some(predicate.as_ref()),
                 object.as_ref().map(|o| o.as_ref().into()),

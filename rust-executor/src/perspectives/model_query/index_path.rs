@@ -22,12 +22,10 @@
 //!   window (no per-anchor limit, no walk, no filter after hydration).
 //! - `limit` is set and not 0, and `offset` is at most [`MAX_INDEX_OFFSET`].
 //! - No `after` cursor: the index pages by offset only.
-//! - No `where` and no `linkStatus`: the index holds members by verified links
-//!   of any status. A store handle that reads the unadmitted links
-//!   (`with_unadmitted`) goes to SPARQL.
-//! - The reader's private store holds at most [`MAX_PRIVATE_NODES`] private
-//!   nodes, and each private member's time is a whole millisecond (see
-//!   [Private members](#private-members)).
+//! - No `where` and no `linkStatus`.
+//! - The links the index does not list name at most [`MAX_PRIVATE_NODES`]
+//!   nodes, and each of their members' times is a whole millisecond (see
+//!   [Members the index does not list](#members-the-index-does-not-list)).
 //! - The class has a flag, its rule in the index is the rule of this shape,
 //!   and the class is ready.
 //! - The SPARQL path orders by the same flag triple (its timestamp probe), and
@@ -52,39 +50,47 @@
 //! it read by time and IRI before it cuts the window. A millisecond that holds
 //! more than [`MAX_TIE_READ`] extra entries (a bulk import) goes to SPARQL.
 //!
-//! # Private members
+//! # Members the index does not list
 //!
-//! The index lists the members that shared links make. A read runs on the
-//! reader's dataset: the shared store and the reader's private store (its
-//! `Local` links). Private links only add to the dataset, so they cannot take
-//! a member out of a scope; they can add a member (a private flag link, or a
-//! private link from the parent with the scope's relation) and make a
-//! member's earliest flag time earlier (a private flag link). The private
-//! nodes are the nodes such links name: the subjects of the private store's
-//! flag links of the class, and the nodes its links from each scope's parent
-//! with that scope's relation point at. They are read from the private store
-//! alone. Every other member has the place the index gives it. A holder check
-//! of a containment edge runs on the reader's dataset, so a private link that
-//! makes the parent a holder adds the edge's scope.
+//! The index lists the members that admitted shared links make: the default
+//! graph of the shared store. A read runs on the reader's dataset: the shared
+//! store and the reader's private store (its `Local` links), each with its
+//! admitted links, and with its unadmitted links too
+//! (`ad4m://graph/unadmitted`) when the read includes them (`includeUnverified`,
+//! or the perspective setting `includeUnverifiedByDefault`; the handle is
+//! `SparqlStore::with_unadmitted`). The links the index does not list are the
+//! private links of the read and the unadmitted shared links of the read.
+//! They only add to the dataset, so they cannot take a member out of a scope;
+//! they can add a member (a flag link, or a link from the parent with the
+//! scope's relation) and make a member's earliest flag time earlier (a flag
+//! link). The unindexed nodes are the nodes such links name: the subjects of
+//! their flag links of the class, and the nodes their links from each scope's
+//! parent with that scope's relation point at
+//! ([`SparqlStore::unindexed_ends`]). They are read from those links alone;
+//! another agent's private store is never read. Every other member has the
+//! place the index gives it. A holder check of a containment edge runs on the
+//! reader's dataset, so a private or unadmitted link that makes the parent a
+//! holder adds the edge's scope, as on the SPARQL path.
 //!
-//! The read places the private nodes with the SPARQL id phase over them alone
-//! ([`PLACE_CHUNK`] nodes per read), on the reader's dataset: it gives the ones
-//! the query selects, with their earliest flag times. A time that is not a
-//! whole millisecond goes to SPARQL, as for a shared member. Each scope's read
-//! then takes `offset + limit + p` entries, `p` the number of private nodes
-//! (and the ties of the last millisecond), drops the private nodes' entries,
-//! adds the placed private members, and sorts by time and IRI. That is the
-//! SPARQL page: an entry that is not read has at least `offset + limit + p`
-//! entries before it in its scope, of which at most `p` are private nodes, so
-//! at least `offset + limit` members of the reader's dataset come before it.
-//! The total of one scope is its count plus the private members that are not
-//! in it.
+//! The read places the unindexed nodes with the SPARQL id phase over them
+//! alone ([`PLACE_CHUNK`] nodes per read), on the reader's dataset: it gives
+//! the ones the query selects, with their earliest flag times. A time that is
+//! not a whole millisecond goes to SPARQL, as for a shared member. Each
+//! scope's read then takes `offset + limit + p` entries, `p` the number of
+//! unindexed nodes (and the ties of the last millisecond), drops the unindexed
+//! nodes' entries, adds the placed members, and sorts by time and IRI. That is
+//! the SPARQL page: an entry that is not read has at least `offset + limit + p`
+//! entries before it in its scope, of which at most `p` are unindexed nodes,
+//! so at least `offset + limit` members of the reader's dataset come before
+//! it. The total of one scope is its count plus the placed members that are
+//! not in it.
 //!
-//! Placing costs about 60 to 100 microseconds per private node on a RocksDB
+//! Placing costs about 60 to 100 microseconds per unindexed node on a RocksDB
 //! store: with 10,000 of 100,000 messages private, the newest 20 under one
 //! channel take 1.2 s on this path and 7.1 s on SPARQL
 //! (`bench_newest_20_of_100k_with_local_messages`). More than
-//! [`MAX_PRIVATE_NODES`] go to SPARQL.
+//! [`MAX_PRIVATE_NODES`] unindexed nodes, private and unadmitted together, go
+//! to SPARQL.
 //!
 //! # Offset, not cursors
 //!
@@ -119,11 +125,12 @@ pub(super) const MAX_INDEX_OFFSET: usize = 1000;
 /// documentation.
 pub(super) const MAX_TIE_READ: usize = 10_000;
 
-/// The most nodes of the reader's private store the index path places by a
-/// SPARQL read of their own. See the module documentation.
+/// The most unindexed nodes (of private links and of unadmitted links
+/// together) the index path places by a SPARQL read of their own. See the
+/// module documentation.
 pub(super) const MAX_PRIVATE_NODES: usize = 20_000;
 
-/// The private nodes one SPARQL read of [`private_members`] places. The
+/// The unindexed nodes one SPARQL read of [`place_nodes`] places. The
 /// store's join planner estimates a `VALUES` block by its rows and a pattern
 /// with a bound subject and predicate (`<parent> <relation> ?source`) at 10, and
 /// starts from the smallest: below 10 rows the read starts from the nodes and
@@ -176,11 +183,6 @@ pub(super) fn index_page(
     let Some(rule) = indexed_rule(store, shape, query, pagination) else {
         return Ok(None);
     };
-    // The index lists the members admitted links make: a read that includes the unadmitted goes
-    // through the dataset.
-    if store.reads_unadmitted() {
-        return Ok(None);
-    }
     let Some(scopes) = scopes_of(stop, store, &rule, query)? else {
         return Ok(None);
     };
@@ -208,19 +210,19 @@ pub(super) fn index_page(
     let Some(need) = offset.checked_add(limit) else {
         return Ok(None);
     };
-    let Some(private) = private_nodes(store, &rule, &scopes)? else {
+    let Some(unindexed) = unindexed_nodes(store, &rule, &scopes)? else {
         return Ok(None);
     };
     // Their places on the reader's dataset, as the SPARQL id phase gives them.
-    let Some(private_members) = private_members(stop, store, shape, query, &private)? else {
+    let Some(placed) = place_nodes(stop, store, shape, query, &unindexed)? else {
         return Ok(None);
     };
 
-    // Every scope's first `need` entries past the private nodes, and its
+    // Every scope's first `need` entries past the unindexed nodes, and its
     // boundary millisecond. The same member has the same key in every scope
-    // of its class. A private node's entry gives way to its place on the
+    // of its class. An unindexed node's entry gives way to its place on the
     // reader's dataset.
-    let read_need = need.saturating_add(private.len());
+    let read_need = need.saturating_add(unindexed.len());
     let mut read: HashMap<String, u64> = HashMap::new();
     for scope in &scopes {
         if let Some(err) = stop.stopped_err("query") {
@@ -232,12 +234,12 @@ pub(super) fn index_page(
         read.extend(
             entries
                 .into_iter()
-                .filter(|(id, _)| !private.contains(id))
+                .filter(|(id, _)| !unindexed.contains(id))
                 .map(|(id, key)| (id, key.t_ms())),
         );
     }
     let mut members: Vec<(String, u64)> = read.into_iter().collect();
-    members.extend(private_members.iter().cloned());
+    members.extend(placed.iter().cloned());
     if let Some(err) = stop.stopped_err("query") {
         return Err(err);
     }
@@ -254,9 +256,9 @@ pub(super) fn index_page(
     let total = match scopes.as_slice() {
         [] => Some(0),
         [one] => {
-            // The private members the shared links do not make members too.
+            // The placed members the index does not list in the scope.
             let mut added = 0;
-            for (id, _) in &private_members {
+            for (id, _) in &placed {
                 added += !reader.contains(one, id)? as usize;
             }
             Some(reader.count(one)?.max(0) as usize + added)
@@ -431,17 +433,19 @@ fn membership_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
     membership_triples(shape) == [(rule.flag_predicate.clone(), Some(rule.flag_value.clone()))]
 }
 
-/// The nodes whose place in `scopes` the reader's private store can change:
-/// the subjects of its flag links of the class, and the nodes its links from
-/// a scope's parent with the scope's relation point at. `None` when they are
-/// more than [`MAX_PRIVATE_NODES`].
-fn private_nodes(
+/// The nodes whose place in `scopes` the links the index does not list can
+/// change: the subjects of their flag links of the class, and the nodes their
+/// links from a scope's parent with the scope's relation point at. These links
+/// are the reader's private links and, in a read that includes them, the
+/// unadmitted links ([`SparqlStore::unindexed_ends`]). `None` when the nodes
+/// are more than [`MAX_PRIVATE_NODES`].
+fn unindexed_nodes(
     store: &SparqlStore,
     rule: &ClassRule,
     scopes: &[Scope],
 ) -> Result<Option<HashSet<String>>, Error> {
     let mut nodes = HashSet::new();
-    let flags = store.viewer_private_ends(
+    let flags = store.unindexed_ends(
         None,
         &rule.flag_predicate,
         Some(&rule.flag_value),
@@ -456,13 +460,7 @@ fn private_nodes(
             parent, relation, ..
         } = scope
         {
-            if !store.viewer_private_ends(
-                Some(parent),
-                relation,
-                None,
-                MAX_PRIVATE_NODES,
-                &mut nodes,
-            )? {
+            if !store.unindexed_ends(Some(parent), relation, None, MAX_PRIVATE_NODES, &mut nodes)? {
                 return Ok(None);
             }
         }
@@ -470,19 +468,19 @@ fn private_nodes(
     Ok(Some(nodes))
 }
 
-/// The nodes of `private` that `query` selects on the reader's dataset, each
+/// The nodes of `nodes` that `query` selects on the reader's dataset, each
 /// with its earliest flag time in ms: the SPARQL id phase over these nodes
 /// alone, [`PLACE_CHUNK`] at a time. `None` when one of those times is not
 /// canonical (see [`parse_timestamp`]): the index's order would not be
 /// SPARQL's.
-fn private_members(
+fn place_nodes(
     stop: &EvalStop,
     store: &SparqlStore,
     shape: &ModelShape,
     query: &ModelQueryInput,
-    private: &HashSet<String>,
+    nodes: &HashSet<String>,
 ) -> Result<Option<Vec<(String, u64)>>, Error> {
-    let nodes: Vec<String> = private.iter().cloned().collect();
+    let nodes: Vec<String> = nodes.iter().cloned().collect();
     let mut members = Vec::new();
     for chunk in nodes.chunks(PLACE_CHUNK) {
         let sparql = timestamp_ids_of(shape, query, chunk);

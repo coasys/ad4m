@@ -223,9 +223,29 @@ impl World {
         query: &ModelQueryInput,
         what: &str,
     ) -> bool {
-        let view = |store: &SparqlStore| match viewer {
-            Some(did) => store.view_for(did),
-            None => store.clone(),
+        self.compare_reading(viewer, false, query, what).await
+    }
+
+    /// [`Self::compare_as`], and with `unadmitted` the read includes the links
+    /// that are not admitted, as `includeUnverified` makes it
+    /// ([`SparqlStore::with_unadmitted`]).
+    pub(super) async fn compare_reading(
+        &self,
+        viewer: Option<&str>,
+        unadmitted: bool,
+        query: &ModelQueryInput,
+        what: &str,
+    ) -> bool {
+        let view = |store: &SparqlStore| {
+            let store = match viewer {
+                Some(did) => store.view_for(did),
+                None => store.clone(),
+            };
+            if unadmitted {
+                store.with_unadmitted()
+            } else {
+                store
+            }
         };
         let before = pages_served();
         let fast = self.run(&view(&self.indexed), query).await;
@@ -722,11 +742,14 @@ fn a_stopped_query_fails_on_the_index_path() {
     assert!(err.to_string().contains("query cancelled"), "{err}");
 }
 
-/// The index lists the members admitted links make, so a read that includes the
-/// links that are not admitted goes to SPARQL.
+/// The index lists the members admitted links make. A read that includes the
+/// links that are not admitted gets the index page too, with the members an
+/// unadmitted flag makes placed on it.
 #[test]
-fn a_read_that_includes_unadmitted_links_goes_to_sparql() {
+fn a_read_that_includes_unadmitted_links_gets_the_index_page() {
     let world = small_world(3);
+    let s = TestSigner::generate();
+    world.add(&forged(&s, "si://m/forged", TYPE, MESSAGE, T0 + 10));
     let page = |store: &SparqlStore| {
         index_page(
             &EvalStop::none(),
@@ -736,9 +759,14 @@ fn a_read_that_includes_unadmitted_links_goes_to_sparql() {
             &newest_first(0, 2),
         )
         .unwrap()
+        .expect("the index answers")
     };
-    assert!(page(&world.indexed).is_some(), "the index answers");
-    assert_eq!(page(&world.indexed.with_unadmitted()), None);
+    let admitted = page(&world.indexed);
+    assert_eq!(admitted.ids, ["si://m/2", "si://m/1"]);
+    assert_eq!(admitted.total, Some(3));
+    let all = page(&world.indexed.with_unadmitted());
+    assert_eq!(all.ids, ["si://m/forged", "si://m/2"]);
+    assert_eq!(all.total, Some(4));
 }
 
 /// The `Message` shape with another flag's initial value.
