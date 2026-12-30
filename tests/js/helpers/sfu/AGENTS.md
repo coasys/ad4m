@@ -5,7 +5,7 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 | Suite | Languages | CI |
 |---|---|---|
 | `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | `SFU_E2E_SET=pr\|timing\|all` (unset: `all`) picks the scenarios and whether their holds run (`e2e/sets.ts`): `pr` runs every scenario but the timed-throughout `TIMED_SCENARIOS` (E6: outages past the disconnect grace; E24: a rate over a 20 s window), and a hold (`call.holds`) there checks its condition once and logs the skip; `timing` runs, in full, `TIMED_SCENARIOS` and `HOLD_SCENARIOS` (E19, E20, E21, E23, E25–E29: timed only in their holds, E23's one past the 90 s stale bound, E27–E29's past the 30 s RPC timeout or offer resend). Nightly, `integration-tests-sfu-e2e-timing` runs the `timing` set. `integration-tests-sfu-e2e` runs the `pr` set: on every PR that passes `heavy_gate` (a draft PR, or one not targeting dev, halts there first), except one whose changed files are all on `.circleci/sfu-e2e-skip-paths` (docs, other apps, other suites; syntax in the header of `.circleci/scripts/paths-changed.sh`; the path gate runs only after `heavy_gate`), and on every dev push. The `full-ci` label or `[full-ci]` forces it through the path gate (`CI_FULL_CI`, written to `$BASH_ENV` by `heavy_gate`). A red run of either job on dev opens the GitHub issue `dev red: <job>` (`.circleci/AGENTS.md`) |
-| `test-sfu-turn`: calls through a real TURN relay with executor-minted credentials (under a minute after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-turn` does both); Docker | no CI job: run it by hand when `sfu_ice_servers`, credential minting or the SDK's ICE server handling changes |
+| `test-sfu-turn`: calls through a real TURN relay with logins from the relay-login service (under a minute after the prepare step), then W5 and F3 with a granted login | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-turn` does both); Docker | nightly, `integration-tests-sfu-turn` |
 | `test-sfu-browsers`: SFU and mesh calls in real Chromium, Firefox and WebKit, mixed (about 1 min past the world's start) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-browsers` does both) | nightly, `integration-tests-sfu-browsers` |
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
@@ -150,14 +150,22 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   candidate pair (`Snapshot.selectedRemotes`, from WebRTC stats) is the
   advertised address. Skips without passwordless `sudo -n iptables -t nat`.
 - `sfu-turn.test.ts` runs coturn (`coturn.ts`: `docker run --network host`,
-  `--use-auth-secret`, TCP only) and one executor whose `sfu_ice_servers`
-  entry holds its secret. It checks the minted pair, that the relay refuses a
+  `--use-auth-secret`, TCP only), the real relay-login Worker (`wrangler dev`
+  with `TURN_URLS` and `TURN_SECRET`; `startWorld`'s `relay`, which also starts
+  a real identity-store with a vouching service of its own, `helpers/vouch.ts`,
+  and writes a seed whose `relayLogin` names the Worker,
+  `helpers/relayLogin.ts`) and one executor with no `sfu_ice_servers`;
+  `vouched` users are minted with a vouching note. It needs the Worker's
+  wrangler (`pnpm --filter relay-login install`) and the built `identity-wasm`.
+  It checks the pair the service grants a vouched member (the username holds
+  the identity's DID, the expiry is 12 hours from the request, not the pass's), that
+  a member without a note gets none, that the relay refuses a
   pair made with another secret, and that a participant joined with
   `relayOnly` (`iceTransportPolicy: "relay"`) has media both ways through a
-  `relay`/`tcp` candidate pair (`Snapshot.selectedLocals`). It fails without
-  Docker or a LAN address. A CI job for it needs Docker, which not every
-  runner host has. TLS is not covered: libwebrtc refuses a self-signed
-  certificate.
+  `relay`/`tcp` candidate pair (`Snapshot.selectedLocals`). Then W5 and F3 of the wind tunnel run with the grant as
+  `TURN_URL`, `TURN_USERNAME` and `TURN_CREDENTIAL`; they are in no other
+  suite. It fails without Docker or a LAN address. TLS is not covered:
+  libwebrtc refuses a self-signed certificate.
 - E17 switches one participant's network: `socketPorts(pid)` reads the
   participant process's TCP and UDP sockets from `/proc`, and the lease
   drops all their traffic (netem 100 % loss, matched by protocol and port)

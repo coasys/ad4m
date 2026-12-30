@@ -6,7 +6,7 @@ log, the cloud-device link (node offer, claim check, `add`), the master-signed w
 "link this browser": a page with the master key (`DeviceLink`, `signRevoke`) gives another
 coasys.id page a device key of its own (the `device` exports), and with the same class an app.
 There is no Rust and no crypto in this directory: the code is
-`ad4m-identity-core/src/{holder,device_link,device,site_key,site_record,site_rotation,key_log_file,wasm}.rs` and `src/wasm/site.rs`.
+`ad4m-identity-core/src/{holder,device_link,device,membrane,turn,site_key,site_record,site_rotation,key_log_file,wasm}.rs` and `src/wasm/site.rs`.
 
 ## Build and test
 
@@ -21,6 +21,10 @@ pnpm --filter @coasys/identity-wasm smoke   # loads pkg/ with init() under Node 
 Node: `ad4m-identity-core/tests/{holder,device_link,device,wasm_holder,wasm_device,wasm_site}.rs`; the
 record, the rotation and the key log file against a real store and the client library:
 `ad4m-identity-client/tests/site_record.rs` and `tests/site_record/rotation.rs`.
+
+`verifyMembrane` (`wasm.rs`) is the one export that is not for the site: the Worker of
+`bootstrap-store-gateway`, `relay-login` and the link server (`link-server/src/membrane.ts`, from `pkg/` by relative path; its image builds `pkg/` in a stage) import it to check `X-Coasys-Membrane` (they hold no key). `turnCredential` (`wasm.rs`) is the other one: `relay-login` mints the TURN login with it. `smoke.mjs`
+runs it over `ad4m-identity-core/vectors/membrane.json`.
 
 ## Rules
 

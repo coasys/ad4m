@@ -111,12 +111,17 @@ export function readLocalLanguages(dir = LOCAL_DIR) {
  * Puts the local languages in the gateway at `gatewayUrl` (the universe's `bootstrapStoreGateway`), so an
  * executor that has the seed finds every system language through its language-language. A key the gateway
  * holds already is the same content (the key is its hash), so that is no failure; any other answer throws.
+ * A gateway that checks a membrane (`STORE_KEYS`) takes the write only with its `replaceToken` (its `REPLACE_TOKEN`),
+ * as the deployed bootstrap publish sends its operator token.
  */
-export async function publishLocalLanguages(gatewayUrl, dir = LOCAL_DIR) {
+export async function publishLocalLanguages(gatewayUrl, dir = LOCAL_DIR, replaceToken = undefined) {
     for (const { key, value } of readLocalLanguages(dir).entries) {
         const response = await fetch(gatewayUrl, {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: {
+                "content-type": "application/json",
+                ...(replaceToken ? { authorization: `Bearer ${replaceToken}` } : {}),
+            },
             body: JSON.stringify({ key, value }),
         });
         const answer = await response.text();

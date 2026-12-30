@@ -758,8 +758,8 @@ var language = defineLanguage({
         file_type: fileData.file_type,
         data_base64: fileData.data_base64
       };
-      const address = hash(JSON.stringify(fileMetadata));
       const expression = agentCreateSignedExpression(fileMetadata);
+      const address = hash(JSON.stringify(expression.data));
       const postData = {
         key: address,
         value: JSON.stringify(expression)
@@ -767,7 +767,7 @@ var language = defineLanguage({
       try {
         const postResult = await mod_default.post(PROXY_URL, postData);
         if (postResult.status != 200) {
-          console.error("Upload file data gets error: ", postResult);
+          throw new Error(`Upload of file ${address} failed: ${postResult.status} ${JSON.stringify(postResult.data)}`);
         }
       } catch (e) {
         if (e?.response?.status === 400 && e?.response?.data === "Key already exists") {
