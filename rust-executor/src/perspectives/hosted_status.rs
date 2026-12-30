@@ -410,4 +410,289 @@ mod tests {
             vec![bob]
         );
     }
+
+    /// A managed key, the kind `host.join` makes for a guest. No `users` row.
+    fn guest(label: &str) -> (AgentContext, String) {
+        ensure_setup();
+        let did = crate::agent::AgentService::create_managed_agent_key(Some(label))
+            .unwrap_or_else(|e| panic!("managed key {label}: {e}"));
+        (AgentContext::managed(did.clone()), did)
+    }
+
+    /// `HostEnv::make_account`: a `users` row for the device DID, no email, no password.
+    /// `last_seen` stays NULL until something writes it.
+    fn guest_account(did: &str) {
+        let db = crate::db_backend::db_backend();
+        if db.get_user_by_did(did).expect("read users").is_none() {
+            db.add_user(did, None, None).expect("users row");
+        }
+    }
+
+    fn stored_last_seen(did: &str) -> Option<i64> {
+        crate::db_backend::db_backend()
+            .get_user_by_did(did)
+            .expect("read users")
+            .and_then(|user| user.last_seen)
+    }
+
+    fn sorted(mut dids: Vec<String>) -> Vec<String> {
+        dids.sort();
+        dids
+    }
+
+    /// What a peer reads after a publish. `is_current` is the closure in
+    /// `PerspectiveInstance::set_online_status`: the main agent, or a `users` row
+    /// `presence::is_online` accepts at `now` (`recently_active_users`).
+    /// Returns the bundled link sources and the DIDs `unpack` keeps.
+    fn publish_at(
+        nh: &str,
+        latest: &PerspectiveExpression,
+        signer: &AgentContext,
+        now: i64,
+    ) -> (Vec<String>, Vec<String>) {
+        let main = did_for_context(&AgentContext::main_agent()).unwrap();
+        let active: Vec<String> = crate::db_backend::db_backend()
+            .list_users()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|user| crate::presence::is_online(user.last_seen, now))
+            .map(|user| user.did)
+            .collect();
+        let published = to_publish(
+            nh,
+            latest,
+            &main,
+            |did| did == main.as_str() || active.iter().any(|user| user.as_str() == did),
+            signer,
+        )
+        .unwrap();
+        let bundled = sorted(
+            published
+                .data
+                .links
+                .iter()
+                .map(|link| link.data.source.clone())
+                .collect(),
+        );
+        let seen = sorted(
+            unpack(as_remote(&main, published))
+                .into_iter()
+                .map(|agent| agent.did)
+                .collect(),
+        );
+        (bundled, seen)
+    }
+
+    /// Guest A records a status and has a `users` row whose `last_seen` was never
+    /// written. A few seconds later B publishes. A must still be in the bundle:
+    /// A set a status and nobody cleared it.
+    #[test]
+    fn a_guest_without_a_fresh_last_seen_is_dropped_when_another_user_publishes() {
+        let (guest_ctx, guest_did) = guest("guest-no-fresh-last-seen");
+        let (owner_ctx, owner_did) = guest("owner-publishes-over-stale-guest");
+        guest_account(&guest_did);
+        assert_eq!(stored_last_seen(&guest_did), None);
+        let nh = "neighbourhood://guest-no-fresh-last-seen";
+        let now = 1_700_000_000_i64;
+
+        let guest_status = status(&guest_ctx, &guest_did, "ad4m://session/in-call", "room-1");
+        record(nh, &guest_status);
+        let (bundled, seen) = publish_at(nh, &guest_status, &guest_ctx, now);
+        assert_eq!(
+            seen,
+            vec![guest_did.clone()],
+            "the guest's own publish includes them; bundle sources {bundled:?}"
+        );
+
+        let owner_status = status(&owner_ctx, &owner_did, "ad4m://session/in-call", "room-1");
+        record(nh, &owner_status);
+        let (bundled, seen) = publish_at(nh, &owner_status, &owner_ctx, now + 3);
+        assert_eq!(
+            seen,
+            sorted(vec![guest_did.clone(), owner_did.clone()]),
+            "guest last_seen={:?}; bundle sources {bundled:?}; B published 3s later",
+            stored_last_seen(&guest_did)
+        );
+    }
+
+    /// The RPC that sets the status writes `last_seen` first (`track_last_seen` on
+    /// dispatch). B then publishes every few seconds. The guest stays.
+    #[tokio::test]
+    async fn a_guest_who_set_status_once_stays_when_another_user_publishes_seconds_later() {
+        let (guest_ctx, guest_did) = guest("guest-set-status-once");
+        let (owner_ctx, owner_did) = guest("owner-heartbeat");
+        guest_account(&guest_did);
+        let nh = "neighbourhood://guest-set-status-once";
+        crate::agent::capabilities::track_last_seen_at(&guest_did, chrono::Utc::now().timestamp())
+            .await;
+        let seen_at = stored_last_seen(&guest_did).expect("the status request wrote last_seen");
+        record(
+            nh,
+            &status(&guest_ctx, &guest_did, "ad4m://session/in-call", "room-1"),
+        );
+        let expected = sorted(vec![guest_did.clone(), owner_did.clone()]);
+        for seconds in [3_i64, 6, 9] {
+            let owner_status = status(&owner_ctx, &owner_did, "ad4m://session/in-call", "room-1");
+            record(nh, &owner_status);
+            let (bundled, seen) = publish_at(nh, &owner_status, &owner_ctx, seen_at + seconds);
+            assert_eq!(
+                seen, expected,
+                "after {seconds}s, bundle sources {bundled:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guest_with_a_fresh_last_seen_stays_when_another_user_publishes() {
+        let (guest_ctx, guest_did) = guest("guest-fresh-last-seen");
+        let (owner_ctx, owner_did) = guest("owner-over-fresh-guest");
+        guest_account(&guest_did);
+        crate::db_backend::db_backend()
+            .update_agent_last_seen(&guest_did)
+            .unwrap();
+        let seen_at = stored_last_seen(&guest_did).expect("fresh last_seen");
+        let nh = "neighbourhood://guest-fresh-last-seen";
+        record(
+            nh,
+            &status(&guest_ctx, &guest_did, "ad4m://session/in-call", "room-1"),
+        );
+        let owner_status = status(&owner_ctx, &owner_did, "ad4m://session/in-call", "room-1");
+        record(nh, &owner_status);
+        let (bundled, seen) = publish_at(nh, &owner_status, &owner_ctx, seen_at + 5);
+        assert_eq!(
+            seen,
+            sorted(vec![guest_did, owner_did]),
+            "bundle sources {bundled:?}"
+        );
+    }
+
+    #[test]
+    fn a_guest_with_no_users_row_is_dropped_when_another_user_publishes() {
+        let (guest_ctx, guest_did) = guest("guest-no-users-row");
+        let (owner_ctx, owner_did) = guest("owner-over-guest-without-row");
+        assert!(crate::db_backend::db_backend()
+            .get_user_by_did(&guest_did)
+            .expect("read users")
+            .is_none());
+        let nh = "neighbourhood://guest-no-users-row";
+        let now = 1_700_000_000_i64;
+        record(
+            nh,
+            &status(&guest_ctx, &guest_did, "ad4m://session/in-call", "room-1"),
+        );
+        let owner_status = status(&owner_ctx, &owner_did, "ad4m://session/in-call", "room-1");
+        record(nh, &owner_status);
+        let (bundled, seen) = publish_at(nh, &owner_status, &owner_ctx, now + 3);
+        assert_eq!(
+            bundled,
+            vec![owner_did.clone()],
+            "the publish filter drops the guest before unpack"
+        );
+        assert_eq!(seen, vec![owner_did]);
+    }
+
+    /// `presence::is_online` at an injected `now`: the window boundary is inclusive,
+    /// one second past it the next publish leaves the guest out.
+    #[test]
+    fn a_guest_idle_past_the_online_window_is_dropped_when_another_user_publishes() {
+        let (guest_ctx, guest_did) = guest("guest-idle-past-window");
+        let (owner_ctx, owner_did) = guest("owner-over-idle-guest");
+        guest_account(&guest_did);
+        crate::db_backend::db_backend()
+            .update_agent_last_seen(&guest_did)
+            .unwrap();
+        let seen_at = stored_last_seen(&guest_did).expect("last_seen");
+        let window = crate::presence::MANAGED_USER_ONLINE_WINDOW_S;
+        let nh = "neighbourhood://guest-idle-past-window";
+        record(
+            nh,
+            &status(&guest_ctx, &guest_did, "ad4m://session/in-call", "room-1"),
+        );
+        let owner_status = status(&owner_ctx, &owner_did, "ad4m://session/in-call", "room-1");
+        record(nh, &owner_status);
+        let expected = sorted(vec![guest_did.clone(), owner_did.clone()]);
+        let (_bundled, at_boundary) = publish_at(nh, &owner_status, &owner_ctx, seen_at + window);
+        assert_eq!(at_boundary, expected, "the 600s boundary is inclusive");
+        let (bundled, past) = publish_at(nh, &owner_status, &owner_ctx, seen_at + window + 1);
+        assert_eq!(
+            bundled,
+            vec![owner_did.clone()],
+            "past the window the filter drops the guest"
+        );
+        assert_eq!(past, vec![owner_did]);
+    }
+
+    /// A new session calls `track_last_seen_at` on connect. At 2 and 3 minutes that
+    /// write is inside the throttle, so `last_seen` stays, and the status store is
+    /// untouched. Past the throttle a write is due; `last_seen` stays set and the
+    /// status stays. Nothing clears either.
+    #[tokio::test]
+    async fn a_reconnect_every_two_or_three_minutes_does_not_reset_status_or_last_seen() {
+        let (guest_ctx, guest_did) = guest("guest-reconnect");
+        guest_account(&guest_did);
+        crate::db_backend::db_backend()
+            .update_agent_last_seen(&guest_did)
+            .unwrap();
+        let seen_at = stored_last_seen(&guest_did).expect("last_seen");
+        let nh = "neighbourhood://guest-reconnect";
+        let guest_status = status(&guest_ctx, &guest_did, "ad4m://session/in-call", "room-1");
+        record(nh, &guest_status);
+        let signature = status_of(nh, &guest_did).unwrap().proof.signature.clone();
+
+        for gap in [120_i64, 180] {
+            crate::agent::capabilities::track_last_seen_at(&guest_did, seen_at + gap).await;
+            assert_eq!(
+                stored_last_seen(&guest_did),
+                Some(seen_at),
+                "a reconnect at {gap}s does not rewrite last_seen"
+            );
+            let still = status_of(nh, &guest_did).expect("status still recorded");
+            assert_eq!(still.proof.signature, signature);
+            assert_eq!(still.author, guest_did);
+        }
+
+        let throttle = crate::presence::LAST_SEEN_WRITE_THROTTLE_S;
+        crate::agent::capabilities::track_last_seen_at(&guest_did, seen_at + throttle + 1).await;
+        let after = stored_last_seen(&guest_did);
+        assert!(
+            after.is_some() && after.unwrap() >= seen_at,
+            "past the throttle last_seen is still set, got {after:?}"
+        );
+        assert_eq!(
+            status_of(nh, &guest_did).unwrap().proof.signature,
+            signature,
+            "the later write does not clear the status"
+        );
+    }
+
+    /// `make_account` stores no email. `track_last_seen` looks the agent up by DID.
+    #[tokio::test]
+    async fn track_last_seen_writes_a_guest_account_that_has_no_email() {
+        let (_ctx, guest_did) = guest("guest-no-email");
+        guest_account(&guest_did);
+        let user = crate::db_backend::db_backend()
+            .get_user_by_did(&guest_did)
+            .expect("read users")
+            .expect("row");
+        assert_eq!(user.email, None);
+        assert_eq!(user.last_seen, None);
+        let now = chrono::Utc::now().timestamp();
+        crate::agent::capabilities::track_last_seen_at(&guest_did, now).await;
+        let stored = stored_last_seen(&guest_did);
+        assert!(
+            stored.is_some_and(|seen| (seen - now).abs() <= 10),
+            "get_user_by_did found the guest; last_seen={stored:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn track_last_seen_writes_nothing_when_the_guest_has_no_users_row() {
+        let (_ctx, guest_did) = guest("guest-track-without-row");
+        let now = chrono::Utc::now().timestamp();
+        crate::agent::capabilities::track_last_seen_at(&guest_did, now).await;
+        assert!(crate::db_backend::db_backend()
+            .get_user_by_did(&guest_did)
+            .expect("read users")
+            .is_none());
+    }
 }
