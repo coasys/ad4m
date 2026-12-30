@@ -387,6 +387,39 @@ curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj
 
 This runs all the nightly jobs.
 
+### we-views
+
+`we-views` runs WE's view coverage suite (`pnpm e2e views` in coasys/we): every view of
+the Coasys app in every size, with screenshots compared to a baseline. It is in no nightly
+workflow yet; it runs only by hand, in the workflow `we-views`, which builds, publishes the
+executor (`publish-executor`) and then runs the job. The job runs on `coasys/marvin` and
+has the steps of `coasys-spaces` (executor, SDK, WE, Chromium libraries, we-web build). The
+suite seeds its world locally and needs no link server. It gets this commit's `ad4m-executor`,
+`identity-store` and `holder` through `AD4M_EXECUTOR`, `AD4M_IDENTITY_STORE` and
+`AD4M_HOLDER`.
+
+The `baselines` step fetches the orphan branch `we-view-baselines` of coasys/we, read-only,
+into the work dir (`WE_VIEWS_BASELINES`); without the branch the run has no baseline. Only
+failed checks fail the job; a changed screenshot never does. The artifacts (`summary.md`,
+`junit.xml`, `metrics.json`, `report.html`, `shots/`, `diffs/`, `traces/`) are stored as
+`we-views/`; `junit.xml` goes to the test results. `metrics.json` is recorded in the
+performance history as job `we-views`.
+
+Pipeline parameters: `run-we-views` (boolean, default false), `we-ref` (the WE branch, as
+for the nightly), `we-views-groups` and `we-views-sizes` (comma lists; empty runs all).
+
+```bash
+curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj/W84Q4MGGTeZwizersNwxB4/pipeline/run \
+  -H "Circle-Token: $CIRCLECI_TOKEN" -H 'content-type: application/json' \
+  -d '{"definition_id": "<definition id>",
+       "config": {"branch": "<branch>"}, "checkout": {"branch": "<branch>"},
+       "parameters": {"run-we-views": true, "we-ref": "<WE branch>"}}'
+```
+
+A run by hand skips the "already passed" check (`WE_VIEWS_FORCE`). Locally,
+`bash scripts/we-views.sh all` runs the whole job (`WE_VIEWS_GROUPS`, `WE_VIEWS_SIZES` select);
+`bash scripts/we-views.test.sh` tests the script.
+
 ### Unyt billing end to end
 
 `unyt-billing` (`tests/js/tests/unyt-billing.test.ts`, `pnpm run test-unyt-billing`) runs the
@@ -421,6 +454,7 @@ with the last lines of `nightly/<job>.jsonl` in the history repository
 | Link import and sync, model queries, the SDK's perspective and mirror code: `rust-executor/src/perspectives/`, `rust-executor/src/languages/`, `core/src/perspectives/`, `core/src/mirror/` | `feed-scale` | at the top level: `bash scripts/feed-scale.sh all` |
 | The server link language and the link server: `bootstrap-languages/server-link-language/`, `link-server/` | `link-scale` | in `link-server/`: `pnpm run bench`; then in `tests/js`: `pnpm run prepare-test-local`, `pnpm run test:link-scale` |
 | The AI service and prompts: `rust-executor/src/ai_service/` | `llm-e2e`, `coasys-spaces` | the `llm-e2e` job's commands; at the top level: `bash scripts/coasys-spaces.sh all` (both need a model server) |
+| What the Coasys app shows through the SDK and RPC (any change to the data or calls its views use): `core/src/`, `rust-executor/src/api/` | `we-views` (by hand only, request in its entry above) | at the top level: `bash scripts/we-views.sh all` |
 | MCP: `rust-executor/src/mcp/`, `tests/agent-harness/` | `integration-tests-agent-harness` (in no workflow now) | the job's commands (needs Docker) |
 | Hosting and Unyt billing: `rust-executor/src/{unyt_service,unyt_join,unyt_testnet}.rs`, the Unyt methods of `rust-executor/src/api/runtime_ws.rs`, `rust-executor/src/api/hosting_ws.rs`, `check_credits` in `api/perspectives_ws.rs`, `tests/js/tests/unyt-billing.test.ts` | `unyt-billing` | in `tests/js`: `pnpm run prepare-test-local`, then `pnpm run test-unyt-billing` (needs `kitsune2-bootstrap-srv`; to test another build, set both `AD4M_PATH` to its `ad4m` binary and `EXECUTOR_PATH` to its `ad4m-executor` binary) |
 | A test in `.config/timing-tests.txt` | `rust-tests-timing` | the job's `cargo nextest` filter |
