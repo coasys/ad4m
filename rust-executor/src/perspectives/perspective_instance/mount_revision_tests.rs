@@ -362,3 +362,49 @@ async fn a_mount_signed_across_a_stored_claim_writes_nothing() {
         "the refused mount left its class shapes behind"
     );
 }
+
+/// A peer diff commits under `persist_lock` alone, so a replacement for the
+/// purpose can land between the unmount's locked mount-log recheck and its
+/// removal write. The write must commit only where the log the classes were
+/// read from still stands: the recheck fails the call and nothing is
+/// written, so the class the replacement shares keeps its shapes.
+#[tokio::test]
+async fn a_replacement_during_the_unmounts_recheck_keeps_its_shapes() {
+    use super::super::mount_entry::SharedMount;
+    use crate::agent::signatures::TestSigner;
+    let lang = load_mount_test_language().await;
+    let (p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let purpose = p.purpose_of(&lang).await.unwrap().unwrap();
+    let classes = p.purposes_in_force().await.unwrap()[&purpose]
+        .classes()
+        .to_vec();
+    let gate = gates::arm(&purpose, MountPoint::UnmountRechecked);
+    let mut unmounting = p.clone();
+    let l = lang.clone();
+    let run = tokio::spawn(async move { unmounting.unmount(&l).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.arrived())
+        .await
+        .expect("the unmount did not reach the locked recheck");
+    // A replacement for the same purpose, dated after the empty entry the
+    // unmount signs can be (up to `future_slack` ahead), claiming the same
+    // class: its shapes are the ones the removal would strip.
+    let entry = SharedMount::mount(&purpose, &lang, None, classes)
+        .to_link()
+        .unwrap();
+    let mut link = LinkExpression::from(
+        TestSigner::generate().sign_at(entry, chrono::Utc::now() + chrono::Duration::seconds(90)),
+    );
+    link.status = Some(LinkStatus::Shared);
+    assert!(link.compute_proof_valid());
+    p.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(vec![link]))
+        .unwrap();
+    gate.release();
+    let error = run.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("no longer owns"), "{error}");
+    assert_eq!(p.purpose_of(&lang).await.unwrap(), Some(purpose));
+    assert!(
+        p.get_shape("mounttest://MountThing").is_ok(),
+        "the replacement's shapes were removed"
+    );
+}

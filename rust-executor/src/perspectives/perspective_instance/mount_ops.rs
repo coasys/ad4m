@@ -3,6 +3,7 @@
 //! Native-only: the web executor has no language runtime.
 use super::*;
 use crate::perspectives::perspective_instance::shapes::RegisterWrite;
+use crate::perspectives::perspective_instance::LinksChanged;
 
 impl PerspectiveInstance {
     /// `perspective.mount` for `caller`: refused unless `caller` is the perspective's single
@@ -415,40 +416,74 @@ impl PerspectiveInstance {
         pause(purpose, MountPoint::UnmountWriting).await;
         let sdna = self.sdna_change_mutex.clone();
         let sdna_changing = sdna.lock().await;
-        let in_force = self.purposes_in_force().await?;
-        let held = in_force.get(purpose);
-        if let Some(expected) = expected {
-            if held.and_then(|p| p.entry.as_ref()).map(|e| e.hash.as_str()) != Some(expected) {
-                return Err(anyhow!(
-                    "cannot unmount {purpose}: the entry that was in force no longer owns it"
-                ));
+        let now = mount_now();
+        let link = entry.to_link()?;
+        // A peer diff commits under `persist_lock` alone, so the log a try
+        // reads can change before its write lands. The write goes in only
+        // where the entry links the classes were read from still stand
+        // (`persist_link_diff_if` checks `expected` under that lock); on a
+        // change the log is read again — an entry that took the purpose
+        // over is refused, because removing the classes the first read
+        // named would strip the replacement's shapes — and any other
+        // change is retried a bounded number of times.
+        let mut first_held: Option<Option<String>> = None;
+        let mut language = None;
+        for attempt in 0..4 {
+            let (entries, expected_log) = self.mount_log().await?;
+            let in_force = mounts_in_force(entries, now);
+            let held = in_force.get(purpose);
+            let in_force_hash = held.and_then(|p| p.entry.as_ref()).map(|e| e.hash.as_str());
+            if let Some(expected) = expected {
+                if in_force_hash != Some(expected) {
+                    return Err(anyhow!(
+                        "cannot unmount {purpose}: the entry that was in force no longer owns it"
+                    ));
+                }
+            }
+            match &first_held {
+                None => first_held = Some(in_force_hash.map(str::to_string)),
+                Some(first) if first.as_deref() != in_force_hash => {
+                    return Err(anyhow!(
+                        "cannot unmount {purpose}: the entry that was in force no longer owns it"
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(dated) = held.and_then(|p| p.entry.as_ref()).map(|e| e.timestamp) {
+                if dated > mount_now() {
+                    return Err(anyhow!(
+                        "cannot unmount purpose {purpose}: the entry in force is dated in the future \
+                         ({dated}); retry after {dated}"
+                    ));
+                }
+            }
+            language = held.and_then(|p| p.language().map(str::to_string));
+            let classes: Vec<String> = held.map(|p| p.classes().to_vec()).unwrap_or_default();
+            #[cfg(test)]
+            pause(purpose, MountPoint::UnmountRechecked).await;
+            match self
+                .register_shapes_holding_sdna_lock(
+                    Vec::new(),
+                    LinkMutations {
+                        additions: vec![link.clone().into()],
+                        removals: Vec::new(),
+                    },
+                    RegisterWrite {
+                        presigned: Vec::new(),
+                        drop_classes: &classes,
+                        expected: std::slice::from_ref(&expected_log),
+                    },
+                    caller,
+                )
+                .await
+            {
+                Err(e) if e.is::<LinksChanged>() && attempt < 3 => continue,
+                res => {
+                    res?;
+                    break;
+                }
             }
         }
-        if let Some(dated) = held.and_then(|p| p.entry.as_ref()).map(|e| e.timestamp) {
-            if dated > mount_now() {
-                return Err(anyhow!(
-                    "cannot unmount purpose {purpose}: the entry in force is dated in the future \
-                     ({dated}); retry after {dated}"
-                ));
-            }
-        }
-        let language = held.and_then(|p| p.language().map(str::to_string));
-        let classes: Vec<String> = held.map(|p| p.classes().to_vec()).unwrap_or_default();
-        let extra = LinkMutations {
-            additions: vec![entry.to_link()?.into()],
-            removals: Vec::new(),
-        };
-        self.register_shapes_holding_sdna_lock(
-            Vec::new(),
-            extra,
-            RegisterWrite {
-                presigned: Vec::new(),
-                drop_classes: &classes,
-                expected: &[],
-            },
-            caller,
-        )
-        .await?;
         drop(sdna_changing);
         // Check that the empty entry won: an entry dated up to
         // `future_slack` ahead can arrive between the read above and the

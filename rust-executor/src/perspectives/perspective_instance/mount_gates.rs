@@ -32,6 +32,10 @@ pub(crate) enum MountPoint {
     /// Unmount, after the same-millisecond wait and before the shape write.
     #[cfg(test)]
     UnmountWriting,
+    /// Unmount, inside the shape lock: after the mount log recheck and
+    /// before the removal write.
+    #[cfg(test)]
+    UnmountRechecked,
     /// A mount or unmount, inside the same-millisecond wait and before its
     /// sleep.
     #[cfg(test)]
