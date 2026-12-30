@@ -558,7 +558,12 @@ fn holds_through(
     }
     let sparql = format!(
         "SELECT ?_held WHERE {{ {} }} LIMIT 1",
-        edge_patterns(edge, &format!("<{id}>"), "?_held")
+        edge_patterns(
+            edge,
+            &format!("<{id}>"),
+            "?_held",
+            store.reads_private_only()
+        )
     );
     let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &sparql)?)?;
     Ok(!rows.is_empty())

@@ -264,9 +264,22 @@ pub(crate) fn subject_class_iris_of_with_pending(
         .collect::<Vec<_>>()
         .join(" ");
 
+    // A handle of `linkStatus: local` reads the caller's private store alone. Its classes are
+    // the schema's, which the shapes load from too, and its membership counts `Shared` and
+    // `Local` links together, as the model query's class test does
+    // (`sparql_builder::class_member`); the private store then says which of the class's
+    // patterns the caller holds a `Local` link of.
+    let local_read = store.reads_private_only();
+    let schema = if local_read {
+        store.admitted_shared()
+    } else {
+        store.clone()
+    };
+    let view = store.membership_view();
+
     // Load every class's shape once, by its IRI. Shapes are cached per
     // perspective, so this is a map lookup after the first call.
-    let classes = concrete_subject_classes(stop, store)?;
+    let classes = concrete_subject_classes(stop, &schema)?;
     type ClassTriples = (String, Vec<(String, Option<String>)>);
     let mut shapes: Vec<ClassTriples> = Vec::new();
     for class in classes {
@@ -303,71 +316,71 @@ pub(crate) fn subject_class_iris_of_with_pending(
         }
     }
 
-    // What each URI actually carries, in the two shapes membership asks about.
-    let mut pairs: HashMap<String, HashSet<(String, String)>> = HashMap::new();
-    let mut present: HashMap<String, HashSet<String>> = HashMap::new();
-
-    // Staged links first. Both maps are sets, so a triple the store also
-    // returns simply lands in the same slot.
-    for (s, p, o) in pending {
-        pairs
-            .entry(s.clone())
-            .or_default()
-            .insert((p.clone(), super::sparql_store::canonical_target(o)));
-        present.entry(s.clone()).or_default().insert(p.clone());
-    }
-
-    if !flag_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &flag_preds, true)?;
-        for row in &rows {
-            let (s, p, o) = match (row["s"].as_str(), row["p"].as_str(), row["target"].as_str()) {
-                (Some(s), Some(p), Some(o)) => (s, p, o),
-                _ => continue,
-            };
-            pairs
-                .entry(s.to_string())
+    // What each URI carries in `store`, in the two shapes membership asks about: the
+    // (predicate, target) pairs of the flag predicates, and the predicates present. Staged
+    // links count too; both maps are sets, so a triple the store also returns lands in the
+    // same slot.
+    let carried = |store: &SparqlStore| -> Result<Carried, Error> {
+        let mut c = Carried::default();
+        for (s, p, o) in pending {
+            c.pairs
+                .entry(s.clone())
                 .or_default()
-                .insert((p.to_string(), o.to_string()));
-            // A flag predicate can also be some other class's required
-            // property, so it counts as present too.
-            present
-                .entry(s.to_string())
-                .or_default()
-                .insert(p.to_string());
+                .insert((p.clone(), super::sparql_store::canonical_target(o)));
+            c.present.entry(s.clone()).or_default().insert(p.clone());
         }
-    }
-
-    if !presence_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &presence_preds, false)?;
-        for row in &rows {
-            let (s, p) = match (row["s"].as_str(), row["p"].as_str()) {
-                (Some(s), Some(p)) => (s, p),
-                _ => continue,
-            };
-            present
-                .entry(s.to_string())
-                .or_default()
-                .insert(p.to_string());
+        if !flag_preds.is_empty() {
+            for row in &fetch(stop, store, &values_clause, &flag_preds, true)? {
+                let (s, p, o) = match (row["s"].as_str(), row["p"].as_str(), row["target"].as_str())
+                {
+                    (Some(s), Some(p), Some(o)) => (s, p, o),
+                    _ => continue,
+                };
+                c.pairs
+                    .entry(s.to_string())
+                    .or_default()
+                    .insert((p.to_string(), o.to_string()));
+                // A flag predicate can also be some other class's required
+                // property, so it counts as present too.
+                c.present
+                    .entry(s.to_string())
+                    .or_default()
+                    .insert(p.to_string());
+            }
         }
-    }
+        if !presence_preds.is_empty() {
+            for row in &fetch(stop, store, &values_clause, &presence_preds, false)? {
+                if let (Some(s), Some(p)) = (row["s"].as_str(), row["p"].as_str()) {
+                    c.present
+                        .entry(s.to_string())
+                        .or_default()
+                        .insert(p.to_string());
+                }
+            }
+        }
+        Ok(c)
+    };
+    let in_view = carried(&view)?;
+    // A `local` read also needs a `Local` link that matches one of the class's patterns, a
+    // flag with its value: the private store alone.
+    let in_private = if local_read {
+        Some(carried(store)?)
+    } else {
+        None
+    };
 
     // Set containment, in memory. Every class is tested against every URI —
     // which is what returning the full set requires, and is also why there was
     // nothing to gain from querying class by class.
     for uri in &valid {
         let uri = uri.as_str();
-        let uri_pairs = pairs.get(uri);
-        let uri_present = present.get(uri);
-
         let mut matches: Vec<(String, usize)> = Vec::new();
         for (class, triples) in &shapes {
-            let conforms = triples.iter().all(|(pred, value)| match value {
-                Some(v) => uri_pairs
-                    .map(|p| p.contains(&(pred.clone(), super::sparql_store::canonical_target(v))))
-                    .unwrap_or(false),
-                None => uri_present.map(|p| p.contains(pred)).unwrap_or(false),
-            });
-            if conforms {
+            let conforms = triples.iter().all(|t| in_view.has(uri, t));
+            let held = in_private
+                .as_ref()
+                .is_none_or(|c| triples.iter().any(|t| c.has(uri, t)));
+            if conforms && held {
                 matches.push((class.clone(), triples.len()));
             }
         }
@@ -378,6 +391,28 @@ pub(crate) fn subject_class_iris_of_with_pending(
     }
 
     Ok(out)
+}
+
+/// The membership links that a batch of URIs carries in one store.
+#[derive(Default)]
+struct Carried {
+    /// The (predicate, canonical target) pairs of each URI's flag-predicate links.
+    pairs: HashMap<String, HashSet<(String, String)>>,
+    /// The predicates of each URI's links.
+    present: HashMap<String, HashSet<String>>,
+}
+
+impl Carried {
+    /// Whether `uri` carries a link of the membership triple `(predicate, value)`: with that
+    /// value for a flag, any value for a required property.
+    fn has(&self, uri: &str, (pred, value): &(String, Option<String>)) -> bool {
+        match value {
+            Some(v) => self.pairs.get(uri).is_some_and(|p| {
+                p.contains(&(pred.clone(), super::sparql_store::canonical_target(v)))
+            }),
+            None => self.present.get(uri).is_some_and(|p| p.contains(pred)),
+        }
+    }
 }
 
 /// One `VALUES`-bound query for the whole batch over one set of predicates.

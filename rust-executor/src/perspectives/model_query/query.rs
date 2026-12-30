@@ -73,8 +73,8 @@ pub(super) fn guarded_reach(
 ) -> Result<Vec<(String, String)>, Error> {
     // `?s` is always the frontier end of the step, `?o` the node it reaches.
     let step = match direction {
-        ScopeDirection::Out => contains_patterns(edges, "?s", "?o"),
-        ScopeDirection::In => contains_patterns(edges, "?o", "?s"),
+        ScopeDirection::Out => contains_patterns(edges, "?s", "?o", store.reads_private_only()),
+        ScopeDirection::In => contains_patterns(edges, "?o", "?s", store.reads_private_only()),
     };
     let mut pairs: Vec<(String, String)> = Vec::new();
     let mut reached: HashMap<String, HashSet<String>> = HashMap::new();

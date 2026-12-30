@@ -363,7 +363,7 @@ fn candidates(matched: &[String], preferred: &[String]) -> Vec<String> {
 }
 
 #[allow(clippy::too_many_arguments)] // polymorphic hydration carries the query context plus its own inputs
-async fn hydrate_polymorphic(
+pub(super) async fn hydrate_polymorphic(
     stop: &EvalStop,
     store: &SparqlStore,
     relation_name: &str,
@@ -379,7 +379,7 @@ async fn hydrate_polymorphic(
     // By class IRI: two classes may share a name, and each target hydrates
     // through the class it conforms to.
     let classes = crate::perspectives::subject_classes_of::subject_class_iris_of_with_pending(
-        &crate::perspectives::sparql_store::EvalStop::none(),
+        stop,
         store,
         resolver,
         target_ids,

@@ -5,7 +5,8 @@
 //! across them with no change to its text: a class whose instance has links in both stores
 //! still matches, `OPTIONAL` and `FILTER NOT EXISTS` see both, and a named graph (the
 //! receipts) is the union of the graph of each store. A quad both stores hold is
-//! given once. A read of `linkStatus: local` has the private store alone (`shared` is `None`).
+//! given once. A read of `linkStatus: local` has the private store alone (`private_only`) as
+//! its default graph; its membership test reads both (**Membership** below).
 //!
 //! **Admission.** A store keeps the quads of a link whose proof does not hold in
 //! [`UNADMITTED_GRAPH`], so its default graph holds admitted links only. The overlay never
@@ -19,10 +20,15 @@
 //! status and nothing a peer gossiped. A property that must come only from `Local` links reads
 //! its values there.
 //!
+//! **Membership.** The graph [`VIEW_LINKS_GRAPH`] is the default graph of both stores, in a read
+//! of `linkStatus: local` too: a class's membership test under that status reads its links
+//! there, so the shared links count towards which instances the read returns and not towards
+//! their values.
+//!
 //! The private store of one agent is the only private store an overlay is built from, so the
 //! privacy of a `Local` link does not depend on the query.
 
-use super::{HeldStore, LOCAL_LINKS_GRAPH, RECEIPTS_GRAPH, UNADMITTED_GRAPH};
+use super::{HeldStore, LOCAL_LINKS_GRAPH, RECEIPTS_GRAPH, UNADMITTED_GRAPH, VIEW_LINKS_GRAPH};
 use oxigraph::model::*;
 use oxigraph::sparql::QueryDataset;
 use oxigraph::store::{StorageError, Store};
@@ -47,7 +53,9 @@ pub(super) fn admitted_only(dataset: &mut QueryDataset) {
     let named = match dataset.available_named_graphs() {
         Some(asked) => asked
             .iter()
-            .filter(|g| !matches!(g, NamedOrBlankNode::NamedNode(n) if n.as_str() == UNADMITTED_GRAPH))
+            .filter(
+                |g| !matches!(g, NamedOrBlankNode::NamedNode(n) if n.as_str() == UNADMITTED_GRAPH),
+            )
             .cloned()
             .collect(),
         None => vec![NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(
@@ -60,8 +68,11 @@ pub(super) fn admitted_only(dataset: &mut QueryDataset) {
 /// The stores a caller's read covers, and whether it reads the links that are not admitted.
 #[derive(Clone)]
 pub(super) struct Overlay {
-    /// The perspective's shared store; `None` for a read of the private store alone.
-    pub(super) shared: Option<Arc<HeldStore>>,
+    /// The perspective's shared store.
+    pub(super) shared: Arc<HeldStore>,
+    /// The default graph and the named graphs leave the shared store out: a read of
+    /// `linkStatus: local`. [`VIEW_LINKS_GRAPH`] still reads it.
+    pub(super) private_only: bool,
     /// The caller's private store, when it has one.
     pub(super) private: Option<Arc<HeldStore>>,
     /// The default graph includes [`UNADMITTED_GRAPH`].
@@ -195,6 +206,31 @@ impl Overlay {
             graph => Box::new(pattern.matches(store, graph.as_ref())),
         }
     }
+
+    /// The quads of `shared` (when given) and of the private store the pattern matches, a quad
+    /// both hold given once.
+    fn union_of(&self, pattern: &Pattern, shared: Option<&Arc<HeldStore>>) -> Quads {
+        let from_shared: Quads = match shared {
+            None => Box::new(std::iter::empty()),
+            Some(shared) => self.quads_of(pattern, shared),
+        };
+        let from_private: Quads = match &self.private {
+            None => Box::new(std::iter::empty()),
+            Some(private) => {
+                let shared_for_private = shared.cloned();
+                Box::new(self.quads_of(pattern, private).filter(move |quad| {
+                    match quad {
+                        // A quad the shared store holds too is already given.
+                        Ok(quad) => !shared_for_private
+                            .as_ref()
+                            .is_some_and(|shared| shared.contains(quad).unwrap_or(false)),
+                        Err(_) => true,
+                    }
+                }))
+            }
+        };
+        Box::new(from_shared.chain(from_private))
+    }
 }
 
 impl QueryableDataset<'static> for Overlay {
@@ -232,29 +268,24 @@ impl QueryableDataset<'static> for Overlay {
             }));
         }
 
-        let from_shared: Quads = match &self.shared {
-            None => Box::new(std::iter::empty()),
-            Some(shared) => self.quads_of(&pattern, shared),
-        };
+        let view = GraphName::NamedNode(NamedNode::new_unchecked(VIEW_LINKS_GRAPH));
+        if pattern.graph.as_ref() == Some(&view) {
+            // The default graph of both stores, under this name, whatever the read's status.
+            pattern.graph = Some(GraphName::DefaultGraph);
+            return Box::new(
+                self.union_of(&pattern, Some(&self.shared))
+                    .map(move |quad| {
+                        quad.map(|mut quad| {
+                            quad.graph_name = view.clone();
+                            internal(quad)
+                        })
+                    }),
+            );
+        }
 
-        let from_private: Quads = match &self.private {
-            None => Box::new(std::iter::empty()),
-            Some(private) => {
-                let shared_for_private = self.shared.clone();
-                Box::new(self.quads_of(&pattern, private).filter(move |quad| {
-                    match quad {
-                        // A quad the shared store holds too is already given.
-                        Ok(quad) => !shared_for_private
-                            .as_ref()
-                            .is_some_and(|shared| shared.contains(quad).unwrap_or(false)),
-                        Err(_) => true,
-                    }
-                }))
-            }
-        };
+        let shared = (!self.private_only).then_some(&self.shared);
         Box::new(
-            from_shared
-                .chain(from_private)
+            self.union_of(&pattern, shared)
                 .map(|quad| quad.map(internal)),
         )
     }
@@ -263,7 +294,8 @@ impl QueryableDataset<'static> for Overlay {
         let unadmitted = GraphName::NamedNode(NamedNode::new_unchecked(UNADMITTED_GRAPH));
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for store in [&self.shared, &self.private].into_iter().flatten() {
+        let shared = (!self.private_only).then_some(&self.shared);
+        for store in [shared, self.private.as_ref()].into_iter().flatten() {
             for graph in store.named_graphs() {
                 match graph {
                     Ok(graph) => {

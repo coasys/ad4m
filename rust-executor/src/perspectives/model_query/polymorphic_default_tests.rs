@@ -456,3 +456,153 @@ async fn polymorphic_target_admitted_by_the_read_keeps_its_specific_class() {
         expected
     );
 }
+
+/// A `linkStatus: local` read with a polymorphic include. The classes are registered in
+/// Shared links, which a `local` read's own dataset leaves out; a `Local` abstract marker on
+/// `NoteBlock` does not make the schema's class abstract; and `n/1` is a `NoteBlock` by a
+/// Shared flag and a Local required `body`, so its membership counts both statuses while its
+/// value is the Local one.
+#[tokio::test]
+async fn a_local_polymorphic_include_classifies_by_the_shared_schema() {
+    let (resolver, placement) = shapes(true, true);
+    resolver.register(
+        "NoteBlock",
+        parse_shape_from_json(
+            r#"{"className":"NoteBlock","properties":{
+                 "flag":{"predicate":"we://flag","required":true,"flag":true,"initial":"we://note_block"},
+                 "body":{"predicate":"we://body","required":true}
+               },"relations":{}}"#,
+            "NoteBlock",
+        )
+        .unwrap(),
+    );
+    let store = world(false);
+    for (s, p, t) in [
+        (
+            "we://models/NoteBlock",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://SubjectClass",
+        ),
+        ("we://n/1", "we://flag", "we://note_block"),
+    ] {
+        store.add_link(&make_link(s, p, t, "3")).unwrap();
+    }
+    let signer = crate::agent::signatures::TestSigner::generate();
+    for (s, p, t) in [
+        ("we://p/1", "we://flag", "we://placement"),
+        ("we://p/1", "we://placed_node", "we://task/1"),
+        ("we://task/1", "we://flag", "we://task_block"),
+        ("we://p/2", "we://flag", "we://placement"),
+        ("we://p/2", "we://placed_node", "we://n/1"),
+        ("we://n/1", "we://body", "literal:string:local"),
+        ("we://models/NoteBlock", "ad4m://shape", "we://shape/note"),
+        (
+            "we://shape/note",
+            crate::perspectives::shacl_parser::ABSTRACT_PREDICATE,
+            "literal:boolean:true",
+        ),
+    ] {
+        let mut link =
+            crate::perspectives::model_query::test_helpers::signed_link_by(&signer, s, p, t, "4");
+        link.status = Some(LinkStatus::Local);
+        store.add_link(&link).unwrap();
+    }
+    let query = q(json!({ "linkStatus": "LOCAL", "include": { "node": { "polymorphic": true } } }));
+    let result = fixture_query(&store, placement.as_ref(), &query, &resolver)
+        .await
+        .unwrap();
+    let node_of = |id: &str| {
+        result
+            .instances
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("{id} returned: {:?}", result.instances))["node"]
+            .clone()
+    };
+    let task = node_of("we://p/1");
+    assert_eq!(task["id"], "we://task/1", "{task}");
+    assert_eq!(task["__subjectClass"], "we://models/TaskBlock");
+    let note = node_of("we://p/2");
+    assert_eq!(note["id"], "we://n/1", "{note}");
+    assert_eq!(note["__subjectClass"], "we://models/NoteBlock");
+    assert_eq!(note["body"], "local", "{note}");
+}
+
+/// A `local` polymorphic include needs `Local` evidence of the class: a `Local` link with the
+/// class's flag predicate but another value is no such evidence, even though the `Shared`
+/// links prove the class.
+#[tokio::test]
+async fn a_local_polymorphic_include_needs_the_flag_value_in_the_local_evidence() {
+    let (resolver, placement) = shapes(true, true);
+    resolver.register(
+        "NoteBlock",
+        parse_shape_from_json(
+            r#"{"className":"NoteBlock","properties":{
+                 "flag":{"predicate":"we://flag","required":true,"flag":true,"initial":"we://note_block"}
+               },"relations":{}}"#,
+            "NoteBlock",
+        )
+        .unwrap(),
+    );
+    let store = world(false);
+    for (s, p, t) in [
+        (
+            "we://models/NoteBlock",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://SubjectClass",
+        ),
+        ("we://n/1", "we://flag", "we://note_block"),
+    ] {
+        store.add_link(&make_link(s, p, t, "3")).unwrap();
+    }
+    let signer = crate::agent::signatures::TestSigner::generate();
+    for (s, p, t) in [
+        ("we://p/2", "we://flag", "we://placement"),
+        ("we://p/2", "we://placed_node", "we://n/1"),
+        ("we://n/1", "we://flag", "we://other_block"),
+    ] {
+        let mut link =
+            crate::perspectives::model_query::test_helpers::signed_link_by(&signer, s, p, t, "4");
+        link.status = Some(LinkStatus::Local);
+        store.add_link(&link).unwrap();
+    }
+    let query = q(json!({ "linkStatus": "LOCAL", "include": { "node": { "polymorphic": true } } }));
+    let result = fixture_query(&store, placement.as_ref(), &query, &resolver)
+        .await
+        .unwrap();
+    let placed = result
+        .instances
+        .iter()
+        .find(|r| r["id"] == "we://p/2")
+        .unwrap_or_else(|| panic!("we://p/2 returned: {:?}", result.instances));
+    assert_ne!(
+        placed["node"]["__subjectClass"], "we://models/NoteBlock",
+        "{placed}"
+    );
+}
+
+/// A polymorphic include classifies its targets under the run's stop: a run that has stopped
+/// ends there, even when no target has a class and no group query would run.
+#[tokio::test]
+async fn polymorphic_classification_runs_under_the_runs_stop() {
+    let (resolver, _) = shapes(true, true);
+    let store = world(false);
+    let (mut hydrated, mut ordered) = (std::collections::HashMap::new(), Vec::new());
+    let err = super::relations::hydrate_polymorphic(
+        &crate::perspectives::sparql_store::EvalStop::cancelled(),
+        &store,
+        "node",
+        &["we://unclassed/1".to_string()],
+        &ModelQueryInput::default(),
+        &resolver,
+        0,
+        &mut hydrated,
+        &mut ordered,
+    )
+    .await
+    .expect_err("a stopped run classifies nothing");
+    assert!(
+        crate::perspectives::sparql_store::is_stop_error(&err),
+        "{err:#}"
+    );
+}
