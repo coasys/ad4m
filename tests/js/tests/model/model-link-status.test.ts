@@ -253,9 +253,10 @@ describe("Ad4mModel — linkStatus reads", function () {
     // Under 'local' the card is no instance: its flag is Shared only.
     const local = { ...byNote, linkStatus: "local" as const };
     expect(await LinkStatusCard.findAll(perspective, local)).to.deep.equal([]);
-    const { results, totalCount } = await LinkStatusCard.findAllAndCount(perspective, {
+    const { results, totalCount } = await LinkStatusCard.findPage(perspective, {
       ...local,
       limit: 10,
+      count: true,
     });
     expect(results).to.deep.equal([]);
     expect(totalCount).to.equal(0);

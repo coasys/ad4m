@@ -3,15 +3,13 @@ import {
   PerspectiveProxy,
   Ad4mModel,
   Query,
-  TypedQuery,
   Scope,
   LiveQuery,
+  ModelClass,
+  ModelSet,
   Page,
   Snapshot,
 } from "@coasys/ad4m";
-
-type ModelCtor<T extends Ad4mModel> = (new (...args: any[]) => T) &
-  typeof Ad4mModel;
 
 /**
  * Options for `useLiveQuery`.
@@ -77,7 +75,7 @@ const EMPTY = fixed({ status: "ready", data: { results: [] }, reopening: false, 
  * Returns `{ data: T | null, loading, error }`.
  */
 export function useLiveQuery<T extends Ad4mModel>(
-  model: ModelCtor<T>,
+  model: ModelClass<T>,
   perspective: PerspectiveProxy,
   options: LiveOptions<T> & { id: string },
 ): LiveInstanceResult<T>;
@@ -87,7 +85,7 @@ export function useLiveQuery<T extends Ad4mModel>(
  * Returns `{ data: T[], loading, error, totalCount, loadMore }`.
  */
 export function useLiveQuery<T extends Ad4mModel>(
-  model: ModelCtor<T>,
+  model: ModelClass<T>,
   perspective: PerspectiveProxy,
   options?: LiveOptions<T>,
 ): LiveCollectionResult<T>;
@@ -105,7 +103,7 @@ export function useLiveQuery(
 // ── Implementation ─────────────────────────────────────────────────────────
 
 export function useLiveQuery<T extends Ad4mModel>(
-  model: ModelCtor<T> | string,
+  model: ModelClass<T> | string,
   perspective: PerspectiveProxy,
   options: LiveOptions<T> & { id?: string } = {},
 ): LiveCollectionResult<T> | LiveInstanceResult<T> {
@@ -156,17 +154,11 @@ export function useLiveQuery<T extends Ad4mModel>(
     return q;
   }
 
-  /** Open the live query for either a class constructor or a string class name.
-   *  The casts are the documented escape hatch for generic meta-utilities that
-   *  build queries dynamically: TypeScript cannot resolve whether `T` has typed
-   *  fields, so the deferred `TypedQuery<T>` does not accept the raw `Query`
-   *  shape built at runtime. End-user callers of the static API keep strict
-   *  typing. */
+  /** Open the live query for either a class constructor or a string class
+   *  name. The class set takes the raw `Query` built at runtime. */
   function open(q: Query): LiveQuery<Page<Ad4mModel>> {
-    if (typeof model === "string") {
-      return Ad4mModel.query(perspective, q as TypedQuery<Ad4mModel>, { className: model }) as unknown as LiveQuery<Page<Ad4mModel>>;
-    }
-    return (model as ModelCtor<T>).query(perspective, q as TypedQuery<T>) as unknown as LiveQuery<Page<Ad4mModel>>;
+    const set: ModelSet<Ad4mModel> = typeof model === "string" ? Ad4mModel.of(model) : Ad4mModel.of(model);
+    return set.query(perspective, q);
   }
 
   useEffect(() => {
@@ -188,7 +180,7 @@ export function useLiveQuery<T extends Ad4mModel>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     perspective?.uuid,
-    typeof model === "string" ? model : (model as ModelCtor<T>).name,
+    typeof model === "string" ? model : (model as ModelClass<T>).name,
     pageNumber,
     JSON.stringify(userQuery),
     parentKey,

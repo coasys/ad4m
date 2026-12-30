@@ -459,38 +459,50 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     expect(results[0].name).toBe("Pasta");
   });
 
-  it("should use SPARQL when engine is 'sparql' in findAllAndCount()", async () => {
+  it("routes findPage() through modelQuery with its limit, offset and count", async () => {
     mockPerspective.modelQuery.mockResolvedValue({
       instances: [
         { id: "literal:recipe1", name: "Pasta", rating: 5, ingredients: ["pasta"] }
       ],
-      totalCount: 1
+      totalCount: 11
     });
 
-    const { results, totalCount } = await Recipe.findAllAndCount(mockPerspective, {});
+    const page = await Recipe.findPage(mockPerspective, { limit: 10, offset: 10, count: true });
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
-    expect(results).toHaveLength(1);
-    expect(totalCount).toBe(1);
-  });
-
-  it("should use SPARQL when engine is 'sparql' in paginate()", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [
-        { id: "literal:recipe1", name: "Pasta", rating: 5, ingredients: ["pasta"] }
-      ],
-      totalCount: 1
-    });
-
-    const page = await Recipe.paginate(mockPerspective, 10, 1, {});
-
-    expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
+    const [className, sent] = mockPerspective.modelQuery.mock.calls[0];
+    expect(className).toBe(Recipe.queriedAs());
+    expect(sent).toMatchObject({ limit: 10, offset: 10, count: true });
     expect(mockPerspective.infer).not.toHaveBeenCalled();
     expect(page.results).toHaveLength(1);
-    expect(page.pageSize).toBe(10);
-    expect(page.pageNumber).toBe(1);
-    expect(page.totalCount).toBe(1);
+    expect(page.results[0]).toBeInstanceOf(Recipe);
+    expect(page.results[0].name).toBe("Pasta");
+    expect(page.totalCount).toBe(11);
+  });
+
+  it("findPage() without count sends no count and returns no totalCount", async () => {
+    mockPerspective.modelQuery.mockResolvedValue({
+      instances: [{ id: "literal:recipe1", name: "Pasta" }],
+    });
+
+    const page = await Recipe.findPage(mockPerspective, { limit: 10 });
+
+    expect(mockPerspective.modelQuery.mock.calls[0][1]).not.toHaveProperty("count");
+    expect(page.results).toHaveLength(1);
+    expect(page).not.toHaveProperty("totalCount");
+  });
+
+  it("count() sends the query findPage({ count: true, limit: 0 }) sends, and returns its totalCount", async () => {
+    mockPerspective.modelQuery.mockResolvedValue({ instances: [], totalCount: 6 });
+    const where = { rating: { gt: 3 } };
+
+    const count = await Recipe.count(mockPerspective, { where });
+    const page = await Recipe.findPage(mockPerspective, { where, count: true, limit: 0 });
+
+    expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(2);
+    expect(mockPerspective.modelQuery.mock.calls[0]).toEqual(mockPerspective.modelQuery.mock.calls[1]);
+    expect(count).toBe(6);
+    expect(count).toBe(page.totalCount);
   });
 
   it("should use SPARQL in count()", async () => {
@@ -548,7 +560,7 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     expect(count).toBe(3);
   });
 
-  it("routes paginate() with a where through modelQuery", async () => {
+  it("routes findPage() with a where through modelQuery", async () => {
     mockPerspective.modelQuery.mockResolvedValue({
       instances: [
         { id: "literal:recipe1", name: "Pasta", rating: 5, ingredients: ["pasta"] }
@@ -556,13 +568,12 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
       totalCount: 1
     });
 
-    const page = await Recipe.paginate(mockPerspective, 10, 1, { where: { rating: { gt: 3 } } });
+    const page = await Recipe.findPage(mockPerspective, { where: { rating: { gt: 3 } }, limit: 10 });
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
+    expect(mockPerspective.modelQuery.mock.calls[0][1].where).toEqual({ rating: { gt: 3 } });
     expect(mockPerspective.infer).not.toHaveBeenCalled();
     expect(page.results).toHaveLength(1);
-    expect(page.pageSize).toBe(10);
-    expect(page.pageNumber).toBe(1);
   });
 });
 
@@ -1033,9 +1044,9 @@ describe("totalCount is asked for only by the readers of it (P3)", () => {
     expect(sentQuery(p.modelQuery)).not.toHaveProperty("count");
   });
 
-  it("findAllAndCount() and count() send count: true", async () => {
+  it("findPage() with count and count() send count: true", async () => {
     for (const run of [
-      (p: any) => CountedThing.findAllAndCount(p, { limit: 5 }),
+      (p: any) => CountedThing.findPage(p, { limit: 5, count: true }),
       (p: any) => CountedThing.count(p),
     ]) {
       const p = perspective();
@@ -2734,7 +2745,7 @@ describe("Model.query ownership", () => {
   });
 });
 
-describe("Ad4mModel.findAllOf / queryOf (one query over several classes, #1238)", () => {
+describe("Ad4mModel.of(A, B) (one query over several classes, #1238)", () => {
   @Model({ name: "UnionTaskU" })
   class UnionTaskU extends Ad4mModel {
     @Flag({ through: "u://kind", value: "u://task" })
@@ -2762,7 +2773,7 @@ describe("Ad4mModel.findAllOf / queryOf (one query over several classes, #1238)"
 
   it("sends every class's target class IRI and builds each row as its own class", async () => {
     const perspective = { modelQuery: jest.fn().mockResolvedValue(rows), uuid: "p" } as any;
-    const results = await Ad4mModel.findAllOf(perspective, [UnionTaskU, UnionNoteU], {
+    const results = await Ad4mModel.of(UnionTaskU, UnionNoteU).findAll(perspective, {
       where: { status: "open" },
       order: { status: "DESC" },
       limit: 2,
@@ -2781,6 +2792,43 @@ describe("Ad4mModel.findAllOf / queryOf (one query over several classes, #1238)"
     expect(results[1]).toBeInstanceOf(UnionNoteU);
     // A class the caller did not list stays plain JSON.
     expect(results[2]).not.toBeInstanceOf(Ad4mModel);
+  });
+
+  it("findPage, findOne and count read the union with one query each", async () => {
+    const perspective = { modelQuery: jest.fn().mockResolvedValue(rows), uuid: "p" } as any;
+    const set = Ad4mModel.of(UnionTaskU, UnionNoteU);
+
+    const page = await set.findPage(perspective, { limit: 2, offset: 4, count: true });
+    expect(perspective.modelQuery.mock.calls[0][0]).toEqual(["u://UnionTaskU", "u://UnionNoteU"]);
+    expect(perspective.modelQuery.mock.calls[0][1]).toMatchObject({ limit: 2, offset: 4, count: true });
+    expect(page.totalCount).toBe(7);
+    expect(page.results[0]).toBeInstanceOf(UnionTaskU);
+    expect(page.results[1]).toBeInstanceOf(UnionNoteU);
+
+    const one = await set.findOne(perspective);
+    expect(perspective.modelQuery.mock.calls[1][1].limit).toBe(1);
+    expect(one).toBeInstanceOf(UnionTaskU);
+
+    expect(await set.count(perspective)).toBe(7);
+    expect(perspective.modelQuery.mock.calls[2][1]).toMatchObject({ limit: 0, count: true });
+    expect(perspective.modelQuery).toHaveBeenCalledTimes(3);
+  });
+
+  it("a set of one class sends that class alone and builds every row as it", async () => {
+    const perspective = {
+      modelQuery: jest.fn().mockResolvedValue({ instances: [{ id: "u://t1", status: "open" }] }),
+      uuid: "p",
+    } as any;
+    const [task] = await Ad4mModel.of(UnionTaskU).findAll(perspective);
+    expect(perspective.modelQuery.mock.calls[0][0]).toBe("u://UnionTaskU");
+    expect(task).toBeInstanceOf(UnionTaskU);
+    expect(task.status).toBe("open");
+  });
+
+  it("refuses no class, an empty name, and classes mixed with names", () => {
+    expect(() => Ad4mModel.of()).toThrow(/at least one/);
+    expect(() => Ad4mModel.of("")).toThrow(/must not be empty/);
+    expect(() => (Ad4mModel.of as any)(UnionTaskU, "UnionNoteU")).toThrow(/not both/);
   });
 
   it("refuses a projection key the classes tag with different target classes", () => {
@@ -2890,10 +2938,10 @@ describe("save() on an instance pushed by a subscription", () => {
     ]);
   });
 
-  it("updates an instance pushed to a queryOf() live query", async () => {
+  it("updates an instance pushed to the live query of a class set", async () => {
     const { perspective, push } = makePerspective([]);
     let pushed: Ad4mModel[] = [];
-    const live = Ad4mModel.queryOf(perspective, [PushedTask, PushedNote]);
+    const live = Ad4mModel.of(PushedTask, PushedNote).query(perspective);
     live.subscribe((s) => { pushed = s.data!.results; });
     await live.first;
 
@@ -2989,9 +3037,9 @@ describe("includeAll", () => {
     expect(list.owner).toBe("inc://parent");
   });
 
-  it("applies to each class of a findAllOf() union", async () => {
+  it("applies to each class of a class set", async () => {
     const perspective = perspectiveReturning([row, { id: "inc://o1", other: "x", __subjectClass: "inc://IncAllOther" }]);
-    const [list, other] = await Ad4mModel.findAllOf(perspective, [IncAllList, IncAllOther], { includeAll: true });
+    const [list, other] = await Ad4mModel.of(IncAllList, IncAllOther).findAll(perspective, { includeAll: true });
 
     expect(Object.keys(sentInclude(perspective)).sort()).toEqual(["items", "pinned"]);
     expect((list as IncAllList).items[0]).toBeInstanceOf(IncAllItem);
@@ -3243,9 +3291,7 @@ describe("Ad4mModel.transaction()", () => {
     const { perspective } = makePerspective();
     const note = new TxNote(perspective, "tx://n9");
     // The store still holds title "A" when the outside save reads back.
-    jest.spyOn(TxNote as any, "executeModelQuery").mockResolvedValue({
-      results: [{ id: "tx://n9", title: "A", body: "Y" }],
-    });
+    jest.spyOn(TxNote, "findAll").mockResolvedValue([{ id: "tx://n9", title: "A", body: "Y" }] as any);
     note.title = "A";
     note.body = "X";
     await note.save();
@@ -3274,7 +3320,7 @@ describe("Ad4mModel.transaction()", () => {
       }
     }
     const { perspective } = makePerspective();
-    const read = jest.spyOn(TxOverride as any, "executeModelQuery").mockResolvedValue({ results: [] });
+    const read = jest.spyOn(TxOverride, "findAll").mockResolvedValue([]);
     await TxOverride.create(perspective, { title: "x" });
     expect(perspective.mutate).toHaveBeenCalledTimes(1);
     expect(read).not.toHaveBeenCalled();
@@ -4042,7 +4088,7 @@ describe("get() and update() on a missing instance", () => {
   });
 });
 
-describe("live query by class name", () => {
+describe("reads by class name (Ad4mModel.of(name))", () => {
   @Model({ name: "ByNameCard" })
   class ByNameCard extends Ad4mModel {
     @Flag({ through: "byname://kind", value: "byname://card" })
@@ -4063,7 +4109,7 @@ describe("live query by class name", () => {
     const byClass = makeHarness();
     const byName = makeHarness();
     const liveClass = ByNameCard.query(byClass.perspective, query);
-    const liveName = Ad4mModel.query(byName.perspective, query, { className: "ByNameCard" });
+    const liveName = Ad4mModel.of("ByNameCard").query(byName.perspective, query);
     const viaClass = (await liveClass.first).results;
     const viaName = (await liveName.first).results;
     liveClass.dispose();
@@ -4080,7 +4126,7 @@ describe("live query by class name", () => {
 
   it("opens a subscription named by the class name", async () => {
     const perspective = makeHarness().perspective;
-    const live = Ad4mModel.query(perspective, undefined, { className: "ByNameCard" });
+    const live = Ad4mModel.of("ByNameCard").query(perspective);
     const { results } = await live.first;
     live.dispose();
 
@@ -4088,10 +4134,39 @@ describe("live query by class name", () => {
     expect(data(results)).toEqual(data(rows));
   });
 
+  it("findAll, findPage and count send the class name and build plain Ad4mModel rows", async () => {
+    const perspective = {
+      modelQuery: jest.fn().mockResolvedValue({ instances: rows, totalCount: rows.length }),
+      uuid: "p",
+    } as any;
+    const set = Ad4mModel.of("ByNameCard");
+
+    const all = await set.findAll(perspective, query);
+    expect(perspective.modelQuery.mock.calls[0][0]).toBe("ByNameCard");
+    expect(perspective.modelQuery.mock.calls[0][1]).toEqual(ByNameCard.prepareModelQueryParams(query).query);
+    expect(all[0]).toBeInstanceOf(Ad4mModel);
+    expect(all[0]).not.toBeInstanceOf(ByNameCard);
+    expect(data(all)).toEqual(data(rows));
+
+    const page = await set.findPage(perspective, { limit: 1, count: true });
+    expect(page.totalCount).toBe(2);
+    expect(await set.count(perspective)).toBe(2);
+    expect(perspective.modelQuery.mock.calls[2][1]).toMatchObject({ limit: 0, count: true });
+  });
+
+  it("several names read their union, with preferClasses", async () => {
+    const perspective = { modelQuery: jest.fn().mockResolvedValue({ instances: rows }), uuid: "p" } as any;
+    const results = await Ad4mModel.of("ByNameCard", "ByNameNote").findAll(perspective, { preferClasses: ["ByNameNote"] });
+    const [className, sent] = perspective.modelQuery.mock.calls[0];
+    expect(className).toEqual(["ByNameCard", "ByNameNote"]);
+    expect(sent.preferClasses).toEqual(["ByNameNote"]);
+    expect(results.every((r) => r instanceof Ad4mModel)).toBe(true);
+  });
+
   it("rejects includeAll with a clear error (the client does not know the named model's relations)", () => {
     const perspective = makeHarness().perspective;
     expect(() =>
-      Ad4mModel.query(perspective, { includeAll: true }, { className: "ByNameCard" }),
+      Ad4mModel.of("ByNameCard").query(perspective, { includeAll: true }),
     ).toThrow(/includeAll needs a decorated model class/);
     expect(perspective.client.subscribe).not.toHaveBeenCalled();
   });

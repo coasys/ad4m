@@ -1,10 +1,11 @@
 import {
   Ad4mModel,
   LiveQuery,
+  ModelClass,
+  ModelSet,
   Page,
   PerspectiveProxy,
   Query,
-  TypedQuery,
   Scope,
 } from "@coasys/ad4m";
 import {
@@ -16,9 +17,6 @@ import {
   shallowRef,
   watch,
 } from "vue";
-
-type ModelCtor<T extends Ad4mModel> = (new (...args: any[]) => T) &
-  typeof Ad4mModel;
 
 /**
  * Options for `useLiveQuery`.
@@ -75,7 +73,7 @@ export type LiveInstanceResult<T> = {
  * Returns `{ data: Ref<T | null>, loading, error }`.
  */
 export function useLiveQuery<T extends Ad4mModel>(
-  model: ModelCtor<T>,
+  model: ModelClass<T>,
   perspective: PerspectiveProxy | ComputedRef<PerspectiveProxy | null>,
   options: LiveOptions<T> & { id: string },
 ): LiveInstanceResult<T>;
@@ -85,7 +83,7 @@ export function useLiveQuery<T extends Ad4mModel>(
  * Returns `{ data: Ref<T[]>, loading, error, totalCount, loadMore }`.
  */
 export function useLiveQuery<T extends Ad4mModel>(
-  model: ModelCtor<T>,
+  model: ModelClass<T>,
   perspective: PerspectiveProxy | ComputedRef<PerspectiveProxy | null>,
   options?: LiveOptions<T>,
 ): LiveCollectionResult<T>;
@@ -103,7 +101,7 @@ export function useLiveQuery(
 // ── Implementation ─────────────────────────────────────────────────────────
 
 export function useLiveQuery<T extends Ad4mModel>(
-  model: ModelCtor<T> | string,
+  model: ModelClass<T> | string,
   perspective: PerspectiveProxy | ComputedRef<PerspectiveProxy | null>,
   options: LiveOptions<T> & { id?: string } = {},
 ): LiveCollectionResult<T> | LiveInstanceResult<T> {
@@ -163,17 +161,11 @@ export function useLiveQuery<T extends Ad4mModel>(
     return q;
   }
 
-  /** Open the live query for either a class constructor or a string class name.
-   *  The casts are the documented escape hatch for generic meta-utilities that
-   *  build queries dynamically: TypeScript cannot resolve whether `T` has typed
-   *  fields, so the deferred `TypedQuery<T>` does not accept the raw `Query`
-   *  shape built at runtime. End-user callers of the static API keep strict
-   *  typing. */
+  /** Open the live query for either a class constructor or a string class
+   *  name. The class set takes the raw `Query` built at runtime. */
   function open(q: Query, p: PerspectiveProxy): LiveQuery<Page<Ad4mModel>> {
-    if (typeof model === "string") {
-      return Ad4mModel.query(p, q as TypedQuery<Ad4mModel>, { className: model }) as unknown as LiveQuery<Page<Ad4mModel>>;
-    }
-    return (model as ModelCtor<T>).query(p, q as TypedQuery<T>) as unknown as LiveQuery<Page<Ad4mModel>>;
+    const set: ModelSet<Ad4mModel> = typeof model === "string" ? Ad4mModel.of(model) : Ad4mModel.of(model);
+    return set.query(p, q);
   }
 
   function mergeEntries(oldEntries: T[], newEntries: T[]): T[] {

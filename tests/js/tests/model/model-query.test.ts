@@ -2,7 +2,7 @@
  * Ad4mModel — query API integration tests
  *
  * Covers: findAll() with where / order / limit / offset, findOne(), count(),
- * paginate(), findAllAndCount(), IncludeMap eager
+ * findPage(), IncludeMap eager
  * loading, properties field projection, Query<T> composability, and
  * instance.get().
  *
@@ -15,8 +15,8 @@
  *   6.  limit / offset
  *   7.  findOne
  *   8.  count
- *   9.  findAllAndCount
- *   10. paginate
+ *   9.  findPage — totalCount
+ *   10. findPage — limit / offset
  *   11. instance.get()
  *   12. Query objects
  *   13. IncludeMap — @HasMany / @HasOne / @BelongsToOne / @BelongsToMany
@@ -582,58 +582,73 @@ describe("Ad4mModel — Query API", function () {
     expect(n).to.equal(1);
   });
 
-  // ── 9. findAllAndCount ─────────────────────────────────────────────────────
+  // ── 9. findPage — totalCount ─────────────────────────────────────────
 
-  it("findAllAndCount() returns both the instances and the total", async () => {
-    const { results, totalCount } = await TestPost.findAllAndCount(
-      perspective,
-      {},
-    );
+  it("findPage() with count returns both the instances and the total", async () => {
+    const { results, totalCount } = await TestPost.findPage(perspective, {
+      limit: 10,
+      count: true,
+    });
     expect(results).to.have.length(3);
     expect(totalCount).to.equal(3);
   });
 
-  it("findAllAndCount() with limit returns a page but totalCount reflects all rows", async () => {
-    const { results, totalCount } = await TestPost.findAllAndCount(
-      perspective,
-      { limit: 2 },
-    );
-    expect(results.length).to.be.at.most(2);
+  it("findPage() with a smaller limit returns a page but totalCount reflects all rows", async () => {
+    const { results, totalCount } = await TestPost.findPage(perspective, {
+      limit: 2,
+      count: true,
+    });
+    expect(results).to.have.length(2);
     expect(totalCount).to.equal(3);
   });
 
-  it("findAllAndCount() with where returns filtered results and the matching totalCount", async () => {
-    const { results, totalCount } = await TestPost.findAllAndCount(
-      perspective,
-      {
-        where: { title: "Alpha" },
-      },
-    );
+  it("findPage() with where returns filtered results and the matching totalCount", async () => {
+    const { results, totalCount } = await TestPost.findPage(perspective, {
+      where: { title: "Alpha" },
+      limit: 10,
+      count: true,
+    });
     expect(results).to.have.length(1);
     expect(results[0].id).to.equal(p1.id);
     expect(totalCount).to.equal(1);
   });
 
-  // ── 10. paginate ───────────────────────────────────────────────────────────
-
-  it("paginate() returns the correct page with metadata", async () => {
-    const page = await TestPost.paginate(perspective, 2, 1);
-    expect(page.results.length).to.be.at.most(2);
-    expect(page.totalCount).to.equal(3);
-    expect(page.pageNumber).to.equal(1);
-    expect(page.pageSize).to.equal(2);
+  it("findPage() without count returns no totalCount", async () => {
+    const page = await TestPost.findPage(perspective, { limit: 2 });
+    expect(page.results).to.have.length(2);
+    expect(page).to.not.have.property("totalCount");
   });
 
-  it("paginate() with where filters before paginating and totalCount reflects matching rows only", async () => {
-    // Add a 4th 'Alpha' so we have 2 Alphas to paginate
+  it("count() equals the totalCount of findPage({ count: true, limit: 0 })", async () => {
+    const where = { title: { not: "Alpha" } };
+    const page = await TestPost.findPage(perspective, { where, count: true, limit: 0 });
+    expect(page.results).to.have.length(0);
+    expect(await TestPost.count(perspective, { where })).to.equal(page.totalCount);
+  });
+
+  // ── 10. findPage — limit / offset ────────────────────────────────────
+
+  it("findPage() pages by offset: the pages hold every row once", async () => {
+    const order = { title: "ASC" as const };
+    const first = await TestPost.findPage(perspective, { order, limit: 2, offset: 0 });
+    const second = await TestPost.findPage(perspective, { order, limit: 2, offset: 2 });
+    expect(first.results).to.have.length(2);
+    expect(second.results).to.have.length(1);
+    const all = await TestPost.findAll(perspective, { order });
+    expect([...first.results, ...second.results].map((p) => p.id)).to.deep.equal(all.map((p) => p.id));
+  });
+
+  it("findPage() with where filters before paging and totalCount reflects matching rows only", async () => {
+    // Add a 4th 'Alpha' so we have 2 Alphas to page through
     await TestPost.create(perspective, { title: "Alpha", body: "duplicate" });
-    const page = await TestPost.paginate(perspective, 1, 1, {
+    const page = await TestPost.findPage(perspective, {
       where: { title: "Alpha" },
+      limit: 1,
+      offset: 1,
+      count: true,
     });
     expect(page.results).to.have.length(1);
     expect(page.totalCount).to.equal(2); // not all 4 rows
-    expect(page.pageSize).to.equal(1);
-    expect(page.pageNumber).to.equal(1);
   });
 
   // ── 11. instance.get() ─────────────────────────────────────────────────────

@@ -14,9 +14,9 @@ A **model class** is a TypeScript class that extends `Ad4mModel` and carries dec
 | `new Message(perspective); m.save()` (new), `Message.create(..)` | one `create` op with the initial values and relations (and `parent` when given); adopts the returned id, including an interaction constructor's minted URL | `perspective.mutate` |
 | `m.save()` (fetched), `Message.update(..)` | one `update` op with only the fields changed since the snapshot; a value of `null` or `''` clears the property (the executor refuses it on a required one) | `perspective.mutate` |
 | `m.delete()`, `Message.delete(..)` | one `delete` op: the executor removes the links of the class's own predicates, then every incoming link | `perspective.mutate` |
-| `Message.findAll(perspective, query)`, `findOne`, `count`, `paginate` | `prepareModelQueryParams` → class name + the typed query (`ModelQueryInput`) | `perspective.modelQuery` |
-| `Ad4mModel.findAllOf(perspective, [A, B], query)` | one query over several classes (a union) | `perspective.modelQuery` |
-| `Message.query(perspective, query).subscribe(cb)`, `Ad4mModel.queryOf(perspective, [A, B], query)`, `useLiveQuery` | a `LiveQuery` (`first` for the first page; applies deltas, resyncs on a gap or a lag, subscribes again after a reconnect) | `perspective.subscribe` (with `model`), `resyncSubscription` ([Live queries](../../../perspectives/querying/live-queries.md)) |
+| `Message.findAll(perspective, query)`, `findOne`, `findPage`, `count` | `Ad4mModel.of(Message)` → class name + the typed query (`ModelQueryInput`) | `perspective.modelQuery` |
+| `Ad4mModel.of(A, B).findAll(perspective, query)` (also `findOne`, `findPage`, `count`); `Ad4mModel.of("Name", …)` by class name | a `ModelSet`: one query over several classes (a union) | `perspective.modelQuery` |
+| `Message.query(perspective, query).subscribe(cb)`, `Ad4mModel.of(A, B).query(perspective, query)`, `useLiveQuery` | a `LiveQuery` (`first` for the first page; applies deltas, resyncs on a gap or a lag, subscribes again after a reconnect) | `perspective.subscribe` (with `model`), `resyncSubscription` ([Live queries](../../../perspectives/querying/live-queries.md)) |
 | `Ad4mModel.transaction(perspective, fn)` | one batch for every call that passes `tx.batchId`; the model writes queue and go out as one `perspective.mutate` call at the end, so a refused op fails them all | `createBatch`, `perspective.mutate` with `batch`, `commitBatch` ([Link write path](../../../perspectives/links/write-path.md)) |
 
 1. `@Model({ name })` names the class. `@Property`, `@Optional`, `@ReadOnly` and `@Flag` declare properties (predicate, resolve language, `local`). `@HasMany`, `@HasOne`, `@BelongsToOne` and `@BelongsToMany` declare relations.
@@ -29,7 +29,8 @@ A **model class** is a TypeScript class that extends `Ad4mModel` and carries dec
 
 <details><summary>Where in the code</summary>
 
-- [core/src/model/Ad4mModel.ts](../../../../core/src/model/Ad4mModel.ts): `Ad4mModel` (`register`, `registerAll`, `save`, `delete`, `findAll`, `findOne`, `count`, `paginate`, `query`, `transaction`, `fromJSONSchema`, `fromSHACL`).
+- [core/src/model/Ad4mModel.ts](../../../../core/src/model/Ad4mModel.ts): `Ad4mModel` (`register`, `registerAll`, `save`, `delete`, `findAll`, `findOne`, `findPage`, `count`, `query`, `of`, `transaction`, `fromJSONSchema`, `fromSHACL`).
+- [core/src/model/ModelSet.ts](../../../../core/src/model/ModelSet.ts): `ModelSet`, the reads of one class or several (`findAll`, `findOne`, `findPage`, `count`, `query`); every static read goes through it.
 - [core/src/model/decorators.ts](../../../../core/src/model/decorators.ts): the decorators and their metadata registries.
 - [core/src/model/shacl-gen.ts](../../../../core/src/model/shacl-gen.ts): decorators to `SHACLShape`.
 - Model queries are compiled to SPARQL in the executor only ([model_query/compile/](../../../../rust-executor/src/perspectives/model_query/compile)); the SDK sends the typed query ([query-common.ts](../../../../core/src/model/query-common.ts)).

@@ -1,7 +1,7 @@
 /**
  * Ad4mModel — one query over several classes (#1238), end to end
  *
- * `Ad4mModel.findAllOf` / `queryOf` send `class_names` to the executor, which
+ * `Ad4mModel.of(A, B)` reads send `class_names` to the executor, which
  * answers the union in one query: `where`, `order`, `limit` and `offset` apply
  * once over the union, each row comes back as the class it was hydrated as,
  * and a live subscription re-runs on an edit to any of the classes.
@@ -114,7 +114,7 @@ describe("Ad4mModel — one query over several classes", function () {
 
   it("pages once over the union with interleaved sort keys", async () => {
     const { n2, t3, n4 } = await interleaved();
-    const page = await Ad4mModel.findAllOf(perspective, [UnionTask, UnionNote], {
+    const page = await Ad4mModel.of(UnionTask, UnionNote).findAll(perspective, {
       order: { position: "ASC" } as any,
       limit: 3,
       offset: 1,
@@ -127,15 +127,46 @@ describe("Ad4mModel — one query over several classes", function () {
     expect((page[1] as UnionTask).status).to.equal("open");
 
     // The total over the union comes with a live query that asks for a count.
-    const counted = Ad4mModel.queryOf(perspective, [UnionTask, UnionNote], { limit: 0, count: true });
+    const counted = Ad4mModel.of(UnionTask, UnionNote).query(perspective, { limit: 0, count: true });
     const total = (await counted.first).totalCount;
     counted.dispose();
     expect(total).to.equal(5);
   });
 
+  it("findPage and count read the union with its total", async () => {
+    const { n2, t3 } = await interleaved();
+    const set = Ad4mModel.of(UnionTask, UnionNote);
+    const page = await set.findPage(perspective, {
+      order: { position: "ASC" },
+      limit: 2,
+      offset: 1,
+      count: true,
+    });
+    expect(page.results.map((r) => r.id)).to.deep.equal([n2.id, t3.id]);
+    expect(page.results[0]).to.be.instanceOf(UnionNote);
+    expect(page.results[1]).to.be.instanceOf(UnionTask);
+    expect(page.totalCount).to.equal(5);
+    expect(await set.count(perspective)).to.equal(5);
+    expect(await set.count(perspective, { where: { status: "open" } })).to.equal(2);
+  });
+
+  it("reads by class name: one name, and the union of several", async () => {
+    const { t1, n2, t3 } = await interleaved();
+    const tasks = await Ad4mModel.of("UnionTask").findAll(perspective, { order: { position: "ASC" }, limit: 2 });
+    expect(tasks.map((r) => r.id)).to.deep.equal([t1.id, t3.id]);
+    expect(tasks[0]).to.be.instanceOf(Ad4mModel);
+    expect((tasks[0] as any).status).to.equal("open");
+
+    const both = Ad4mModel.of("UnionTask", "UnionNote");
+    const first = await both.findOne(perspective, { order: { position: "ASC" }, offset: 1 });
+    expect(first?.id).to.equal(n2.id);
+    expect((first as any).body).to.equal("two");
+    expect(await both.count(perspective)).to.equal(5);
+  });
+
   it("where on a property one class declares excludes the other class", async () => {
     const { t1, t3 } = await interleaved();
-    const open = await Ad4mModel.findAllOf(perspective, [UnionTask, UnionNote], {
+    const open = await Ad4mModel.of(UnionTask, UnionNote).findAll(perspective, {
       where: { status: "open" },
       order: { position: "ASC" },
     });
@@ -146,7 +177,7 @@ describe("Ad4mModel — one query over several classes", function () {
     const { t1, n2, t3, n4, t5 } = await interleaved();
     const notesLast = [n2.id, n4.id].sort();
     for (const dir of ["ASC", "DESC"] as const) {
-      const rows = await Ad4mModel.findAllOf(perspective, [UnionTask, UnionNote], {
+      const rows = await Ad4mModel.of(UnionTask, UnionNote).findAll(perspective, {
         order: { status: dir },
       });
       const ids = rows.map((r) => r.id);
@@ -162,7 +193,7 @@ describe("Ad4mModel — one query over several classes", function () {
       new Link({ source: both.id, predicate: "test://union/kind", target: "test://union/note" }),
     );
 
-    const rows = await Ad4mModel.findAllOf(perspective, [UnionTask, UnionNote], {
+    const rows = await Ad4mModel.of(UnionTask, UnionNote).findAll(perspective, {
       preferClasses: ["UnionTask"],
     });
     expect(rows.length).to.equal(1);
@@ -171,7 +202,7 @@ describe("Ad4mModel — one query over several classes", function () {
       [UnionNote.getTargetClass(), UnionTask.getTargetClass()].sort(),
     );
 
-    const asNote = await Ad4mModel.findAllOf(perspective, [UnionTask, UnionNote], {
+    const asNote = await Ad4mModel.of(UnionTask, UnionNote).findAll(perspective, {
       preferClasses: ["UnionNote"],
     });
     expect(asNote.length).to.equal(1);
@@ -188,7 +219,7 @@ describe("Ad4mModel — one query over several classes", function () {
     // `status` is the task's alone, so only the task reading passes; even a
     // preference for the note reading must not drop the record.
     for (const preferClasses of [undefined, ["UnionNote"]]) {
-      const rows = await Ad4mModel.findAllOf(perspective, [UnionTask, UnionNote], {
+      const rows = await Ad4mModel.of(UnionTask, UnionNote).findAll(perspective, {
         where: { status: "open" },
         ...(preferClasses && { preferClasses }),
       });
@@ -200,7 +231,7 @@ describe("Ad4mModel — one query over several classes", function () {
   it("one live subscription fires on an edit to each class", async () => {
     const { t1, n2 } = await interleaved();
     const batches: Ad4mModel[][] = [];
-    const live = Ad4mModel.queryOf(perspective, [UnionTask, UnionNote]);
+    const live = Ad4mModel.of(UnionTask, UnionNote).query(perspective);
     const initial = (await live.first).results;
     live.subscribe((s) => {
       if (s.status === "ready" && !s.initial) batches.push(s.data!.results);

@@ -1423,7 +1423,7 @@ describe("Prolog + Literals", () => {
                     expect(recipes3.length).to.equal(0);
                 })
 
-                it("findAllAndCount() returns both the retrived instances and the total count", async () => {
+                it("findPage() with count returns both the retrieved instances and the total count", async () => {
                     // Create 6 recipe instances with sequential names
                     for (let i = 1; i <= 6; i++) {
                         const recipe = new Recipe(perspective!);
@@ -1437,47 +1437,47 @@ describe("Prolog + Literals", () => {
                     expect(allRecipes.length).to.equal(6);
 
                     // Test count with limit
-                    const { results: recipes1, totalCount: count1 } = await Recipe.findAllAndCount(perspective!, { limit: 2, count: true });
+                    const { results: recipes1, totalCount: count1 } = await Recipe.findPage(perspective!, { limit: 2, count: true });
                     expect(recipes1.length).to.equal(2);
                     expect(count1).to.equal(6);
 
                     // Test count with offset & limit
-                    const { results: recipes3, totalCount: count3 } = await Recipe.findAllAndCount(perspective!, { offset: 3, limit: 3, count: true });
+                    const { results: recipes3, totalCount: count3 } = await Recipe.findPage(perspective!, { offset: 3, limit: 3, count: true });
                     expect(recipes3.length).to.equal(3);
                     expect(count3).to.equal(6);
 
                     // Test count with where constraints & limit
-                    const { results: recipes2, totalCount: count2 } = await Recipe.findAllAndCount(perspective!, { where: { name: ["Recipe 1", "Recipe 2", "Recipe 3"] }, limit: 2, count: true });
+                    const { results: recipes2, totalCount: count2 } = await Recipe.findPage(perspective!, { where: { name: ["Recipe 1", "Recipe 2", "Recipe 3"] }, limit: 2, count: true });
                     expect(recipes2.length).to.equal(2);
                     expect(count2).to.equal(3);
 
                     // Test count with where equality constraint (exists), offset, & limit
-                    const { results: recipes4, totalCount: count4 } = await Recipe.findAllAndCount(perspective!, { where: { number: 5 }, offset: 3, limit: 3, count: true });
+                    const { results: recipes4, totalCount: count4 } = await Recipe.findPage(perspective!, { where: { number: 5 }, offset: 3, limit: 3, count: true });
                     expect(recipes4.length).to.equal(3);
                     expect(count4).to.equal(6);
 
                     // Test count with where equality constraint (does not exist), offset, & limit
-                    const { results: recipes5, totalCount: count5 } = await Recipe.findAllAndCount(perspective!, { where: { number: 3 }, offset: 3, limit: 3, count: true });
+                    const { results: recipes5, totalCount: count5 } = await Recipe.findPage(perspective!, { where: { number: 3 }, offset: 3, limit: 3, count: true });
                     expect(recipes5.length).to.equal(0);
                     expect(count5).to.equal(0);
 
                     // Test count with where not constraint & limit
-                    const { results: recipes6, totalCount: count6 } = await Recipe.findAllAndCount(perspective!, { where: { name: { not: "Recipe 1" } }, limit: 3, count: true });
+                    const { results: recipes6, totalCount: count6 } = await Recipe.findPage(perspective!, { where: { name: { not: "Recipe 1" } }, limit: 3, count: true });
                     expect(recipes6.length).to.equal(3);
                     expect(count6).to.equal(5);
 
                     // Test count with where not constraint, offset, & limit
-                    const { results: recipes7, totalCount: count7 } = await Recipe.findAllAndCount(perspective!, { where: { name: { not: "Recipe 2" } }, offset: 1, limit: 3, count: true });
+                    const { results: recipes7, totalCount: count7 } = await Recipe.findPage(perspective!, { where: { name: { not: "Recipe 2" } }, offset: 1, limit: 3, count: true });
                     expect(recipes7.length).to.equal(3);
                     expect(count7).to.equal(5);
 
                     // Test count with where not constraint, offset, & limit greater than remaining results
-                    const { results: recipes8, totalCount: count8 } = await Recipe.findAllAndCount(perspective!, { where: { name: { not: "Recipe 4" } }, offset: 3, limit: 3, count: true });
+                    const { results: recipes8, totalCount: count8 } = await Recipe.findPage(perspective!, { where: { name: { not: "Recipe 4" } }, offset: 3, limit: 3, count: true });
                     expect(recipes8.length).to.equal(2);
                     expect(count8).to.equal(5);
                 })
 
-                it("paginate() helper function works with pageNumber & pageSize props", async () => {
+                it("findPage() pages with limit & offset", async () => {
                     // Create 6 recipe instances with sequential names
                     for (let i = 1; i <= 6; i++) {
                         const recipe = new Recipe(perspective!);
@@ -1489,15 +1489,15 @@ describe("Prolog + Literals", () => {
                     const allRecipes = await Recipe.findAll(perspective!);
                     expect(allRecipes.length).to.equal(6);
 
-                    // Test basic pagination (pageSize: 2, pageNumber: 1)
-                    const { results: recipes1, totalCount: count1 } = await Recipe.paginate(perspective!, 2, 1);
+                    // The first page of 2
+                    const { results: recipes1, totalCount: count1 } = await Recipe.findPage(perspective!, { limit: 2, offset: 0, count: true });
                     expect(recipes1.length).to.equal(2);
                     expect(count1).to.equal(6);
                     expect(recipes1[0].name).to.equal("Recipe 1");
                     expect(recipes1[1].name).to.equal("Recipe 2");
 
-                    // Test pagination with where constraints (pageSize: 3, pageNumber: 2)
-                    const { results: recipes2, totalCount: count2 } = await Recipe.paginate(perspective!, 3, 2, { where: { name: { not: "Recipe 4" } } });
+                    // The second page of 3, with a where constraint
+                    const { results: recipes2, totalCount: count2 } = await Recipe.findPage(perspective!, { where: { name: { not: "Recipe 4" } }, limit: 3, offset: 3, count: true });
                     expect(recipes2.length).to.equal(2);
                     expect(count2).to.equal(5);
                     expect(recipes2[0].name).to.equal("Recipe 5");
@@ -1648,7 +1648,7 @@ describe("Prolog + Literals", () => {
                     expect(countAfterRecipe3).to.be.at.least(2); // At least recipes 4 and 5
                 })
 
-                it("paginate() and a live page", async () => {
+                it("findPage() and a live page", async () => {
                     // Create test recipes
                     for (let i = 1; i <= 10; i++) {
                         const recipe = new Recipe(perspective!);
@@ -1656,18 +1656,18 @@ describe("Prolog + Literals", () => {
                         await recipe.save();
                     }
 
-                    // Test paginate()
-                    const page1 = await Recipe.paginate(perspective!, 3, 1);
+                    // Pages of 3
+                    const page1 = await Recipe.findPage(perspective!, { limit: 3, offset: 0, count: true });
                     expect(page1.results.length).to.equal(3);
                     expect(page1.totalCount).to.equal(10);
                     expect(page1.results[0].name).to.equal("Recipe 1");
                     expect(page1.results[2].name).to.equal("Recipe 3");
 
-                    const page2 = await Recipe.paginate(perspective!, 3, 2);
+                    const page2 = await Recipe.findPage(perspective!, { limit: 3, offset: 3 });
                     expect(page2.results.length).to.equal(3);
                     expect(page2.results[0].name).to.equal("Recipe 4");
 
-                    const lastPage = await Recipe.paginate(perspective!, 3, 4);
+                    const lastPage = await Recipe.findPage(perspective!, { limit: 3, offset: 9 });
                     expect(lastPage.results.length).to.equal(1);
                     expect(lastPage.results[0].name).to.equal("Recipe 10");
 

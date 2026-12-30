@@ -3,7 +3,8 @@ import { CallOptions } from "../apiClient";
 import { makeRandomId } from "./util";
 import { getPropertiesMetadata, getRelationsMetadata, setPropertyRegistryEntry, setRelationRegistryEntry, Model } from "./decorators";
 import type { PropertyOptions, RelationMetadataEntry } from "./decorators";
-import { classKey, requireSingleParent, requireTotalCount, resolveParentRelation, toWireQuery } from "./query-common";
+import { classKey, requireSingleParent, resolveParentRelation, toWireQuery } from "./query-common";
+import { ModelSet, type ModelClass } from "./ModelSet";
 import { isArrayType, determinePredicate, determineNamespace, buildModelFromJSONSchema } from "./json-schema";
 import type { SHACLShape } from "../shacl/SHACLShape";
 import type { RegisterResult } from "../generated/api/RegisterResult";
@@ -17,8 +18,7 @@ import {
 } from "./hydration";
 import type {
   Scope, IncludeMap, Query,
-  GetOptions, Page, ResultsWithTotalCount,
-  PaginationResult, PropertyMetadata, RelationMetadata, ModelMetadata,
+  GetOptions, Page, PropertyMetadata, RelationMetadata, ModelMetadata,
   TypedQuery, IncludeExtras, IncludeOf, LinksMap,
 } from "./types";
 import { isContainedScope } from "./types";
@@ -413,9 +413,12 @@ function parentRef(scope: Scope, childCtor: Function): ParentRef {
  *   if (data) console.log("Currently being cooked:", data.results);
  * });
  * 
- * // Paginate results
- * const { results, totalCount, pageNumber } = await Recipe.paginate(perspective, 10, 1, {
- *   where: { status: "recipe://published" }
+ * // One page of results, with the number of all matches
+ * const { results, totalCount } = await Recipe.findPage(perspective, {
+ *   where: { status: "recipe://published" },
+ *   limit: 10,
+ *   offset: 0,
+ *   count: true,
  * });
  * ```
  */
@@ -816,9 +819,7 @@ export class Ad4mModel {
     if (opts?.properties) query.properties = opts.properties;
     if (opts?.include) query.include = opts.include;
 
-    const { results } = await (ctor as any).executeModelQuery(
-      this._perspective, query, null
-    );
+    const results = await ctor.findAll(this._perspective, query);
     if (results.length === 0) return null;
 
     // A field with a write not settled yet (queued in a transaction, or in flight)
@@ -857,9 +858,9 @@ export class Ad4mModel {
     if (!query.includeAll) return query;
     const { includeAll, ...rest } = query;
     if (classes.some((c) => c === Ad4mModel)) {
-      // A query by class name runs on the undecorated base class: the client
+      // A read by class name runs on the undecorated base class: the client
       // does not know the named model's relations, so it cannot expand them.
-      throw new Error("includeAll needs a decorated model class; for a query by class name, list the relations in `include`");
+      throw new Error("includeAll needs a decorated model class; for a read by class name (Ad4mModel.of(name)), list the relations in `include`");
     }
     const expanded: IncludeMap = {};
     for (const c of classes) {
@@ -882,17 +883,11 @@ export class Ad4mModel {
   }
 
   /**
-   * The class and the query that the model query and live query methods send.
+   * The class and the query that a read of this class sends.
    * @internal
    */
-  static prepareModelQueryParams(
-    query: Query = {},
-    classNameOverride?: string | null,
-  ): { className: string; query: ModelQueryInput } {
-    // A query by class name runs on the undecorated base class: no metadata,
-    // so queriedAs() (which may read it) only runs without an override.
-    const className = classNameOverride || this.queriedAs();
-    return { className, query: toWireQuery(Ad4mModel.withIncludeAll([this], query), this) };
+  static prepareModelQueryParams(query: Query = {}): { className: string; query: ModelQueryInput } {
+    return { className: this.queriedAs(), query: toWireQuery(Ad4mModel.withIncludeAll([this], query), this) };
   }
 
   /**
@@ -930,8 +925,10 @@ export class Ad4mModel {
   static prepareUnionQueryParams(
     classes: (typeof Ad4mModel)[],
     query: Query = {},
-  ): { classNames: string[]; query: ModelQueryInput } {
+  ): { className: string | string[]; query: ModelQueryInput } {
     if (!classes.length) throw new Error('A query over several classes needs at least one class');
+    // One class is a query of that class: the executor reads no union.
+    if (classes.length === 1) return classes[0].prepareModelQueryParams(query);
     const { parent, preferClasses, ...rest } = query;
     const inputs = classes.map((c) => c.prepareModelQueryParams(rest).query);
     // A projection is tagged with its relation's target class, at every depth,
@@ -990,7 +987,7 @@ export class Ad4mModel {
       merged.parent = JSON.parse(scopes[0]);
     }
     return {
-      classNames: classes.map((c) => c.queriedAs()),
+      className: classes.map((c) => c.queriedAs()),
       query: merged,
     };
   }
@@ -998,7 +995,8 @@ export class Ad4mModel {
   /**
    * Build each row of a union result as the class the executor hydrated it as
    * (`__subjectClass`, the key it was asked for: {@link queriedAs}). A row of
-   * a class not in `classes` stays plain JSON.
+   * a class not in `classes` stays plain JSON. With one class every row is
+   * built as that class.
    * @internal
    */
   static parseUnionResult(
@@ -1008,6 +1006,7 @@ export class Ad4mModel {
     include?: IncludeMap,
     properties?: string[],
   ): Ad4mModel[] {
+    if (classes.length === 1) return classes[0].parseModelResult(perspective, raw, include, properties);
     const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
     const arr = data.instances || data;
     if (!Array.isArray(arr)) return [];
@@ -1018,65 +1017,13 @@ export class Ad4mModel {
     });
   }
 
-  /** @internal */
-  static async executeUnionQuery(
-    perspective: PerspectiveProxy,
-    classes: (typeof Ad4mModel)[],
-    query: Query = {},
-    options?: CallOptions,
-  ): Promise<Page<Ad4mModel>> {
-    query = Ad4mModel.withIncludeAll(classes, query);
-    const { classNames, query: wire } = Ad4mModel.prepareUnionQueryParams(classes, query);
-    const result = await perspective.modelQuery(classNames, wire, options);
-    const results = Ad4mModel.parseUnionResult(classes, perspective, result, query.include, query.properties);
-    return { results, totalCount: result.totalCount };
-  }
-
-  /**
-   * One query over several model classes (#1238).
-   *
-   * `where`, `order`, `limit` and `offset` apply once, over the union. Each
-   * result is an instance of the class the executor hydrated it as: the first
-   * `preferClasses` entry it conforms to, otherwise the most specific of
-   * `classes` it conforms to. A record that is several of them is returned
-   * once; `__subjectClasses` on it names every class it conforms to.
-   *
-   * - `where` on a property a class does not declare excludes that class's rows.
-   * - `order` on such a property sorts those rows last, in both directions,
-   *   then by id.
-   *
-   * @example
-   * ```typescript
-   * const items = await Ad4mModel.findAllOf(perspective, [Placement, EdgeRoute], {
-   *   parent: { id: canvas.id, predicate: "canvas://item" },
-   *   order: { zIndex: "ASC" },
-   *   limit: 50,
-   * });
-   * for (const item of items) {
-   *   if (item instanceof Placement) { ... }
-   * }
-   * ```
-   */
-  static async findAllOf<C extends (typeof Ad4mModel)[]>(
-    perspective: PerspectiveProxy,
-    classes: [...C],
-    query?: Query,
-    options?: CallOptions,
-  ): Promise<InstanceType<C[number]>[]> {
-    const { results } = await Ad4mModel.executeUnionQuery(perspective, classes, query ?? {}, options);
-    return results as InstanceType<C[number]>[];
-  }
-
   /**
    * A live page of the query: one {@link LiveQuery} that opens at once, holds
    * the current {@link Page} and moves to the next one whenever the result
    * changes. The snapshot's `initial` is true for the opening page only.
    *
-   * `Page.totalCount` is set when the query asks for `count`.
-   * `options.className` queries the class registered under that name
-   * instead of this class (rows of an undecorated `Ad4mModel` hydrate as plain
-   * `Ad4mModel`s, and `includeAll` is not available: list the relations in
-   * `include`). Call `dispose()` when done.
+   * `Page.totalCount` is set when the query asks for `count`. Call
+   * `dispose()` when done.
    *
    * @example
    * ```typescript
@@ -1089,70 +1036,17 @@ export class Ad4mModel {
    * ```
    */
   static query<T extends Ad4mModel, Q extends TypedQuery<T> = {}>(
-    this: typeof Ad4mModel & (new (...args: any[]) => T),
+    this: ModelClass<T>,
     perspective: PerspectiveProxy,
     query?: Q,
-    options: LiveOptions & { className?: string } = {},
+    options?: LiveOptions,
   ): LiveQuery<Page<T & IncludeExtras<T, IncludeOf<Q>>>> {
-    const withAll = Ad4mModel.withIncludeAll([this], (query ?? {}) as Query);
-    const { className, query: wire } = this.prepareModelQueryParams(withAll, options.className);
-    return perspective.client.liveQuery<Page<T & IncludeExtras<T, IncludeOf<Q>>>>(
-      perspective.uuid, { className, query: wire },
-      (raw) => ({
-        // A copy: LiveQuery keeps the raw result to apply later diffs to.
-        results: this.parseModelResult(perspective, structuredClone(raw), withAll.include, withAll.properties) as (T & IncludeExtras<T, IncludeOf<Q>>)[],
-        ...(raw?.totalCount !== undefined ? { totalCount: raw.totalCount } : {}),
-      }),
-      options,
-    );
-  }
-
-  /** {@link query} over several model classes: one live query that re-runs when any of them changes. */
-  static queryOf<C extends (typeof Ad4mModel)[]>(
-    perspective: PerspectiveProxy,
-    classes: [...C],
-    query?: Query,
-    options: LiveOptions = {},
-  ): LiveQuery<Page<InstanceType<C[number]>>> {
-    // Copy once, so a caller changing its array later does not change hydration.
-    const classList = [...classes];
-    const withAll = Ad4mModel.withIncludeAll(classList, query ?? {});
-    const { classNames, query: wire } = Ad4mModel.prepareUnionQueryParams(classList, withAll);
-    return perspective.client.liveQuery<Page<InstanceType<C[number]>>>(
-      perspective.uuid, { className: classNames, query: wire },
-      (raw) => ({
-        results: Ad4mModel.parseUnionResult(classList, perspective, structuredClone(raw), withAll.include, withAll.properties) as InstanceType<C[number]>[],
-        ...(raw?.totalCount !== undefined ? { totalCount: raw.totalCount } : {}),
-      }),
-      options,
-    );
-  }
-
-  /**
-   * Run a model query in the executor and build instances from its rows.
-   *
-   * @internal
-   */
-  private static async executeModelQuery<T extends Ad4mModel>(
-    this: typeof Ad4mModel & (new (...args: any[]) => T),
-    perspective: PerspectiveProxy,
-    query: Query = {},
-    classNameOverride?: string | null,
-    options?: CallOptions,
-  ): Promise<Page<T>> {
-    query = Ad4mModel.withIncludeAll([this], query);
-    const { className, query: wire } = this.prepareModelQueryParams(query, classNameOverride);
-    const result = await perspective.modelQuery(className, wire, options);
-
-    return {
-      results: this.parseModelResult(perspective, result, query.include, query.properties),
-      totalCount: result.totalCount,
-    };
+    return Ad4mModel.of(this).query(perspective, query as Query, options) as LiveQuery<Page<T & IncludeExtras<T, IncludeOf<Q>>>>;
   }
 
   /**
    * Gets all instances of the model in the perspective that match the query params.
-   * 
+   *
    * @param perspective - The perspective to search in
    * @param query - Optional query parameters to filter results
    * @returns Array of matching models
@@ -1172,18 +1066,12 @@ export class Ad4mModel {
    * ```
    */
   static async findAll<T extends Ad4mModel, Q extends TypedQuery<T> = {}>(
-    this: typeof Ad4mModel & (new (...args: any[]) => T),
+    this: ModelClass<T>,
     perspective: PerspectiveProxy,
     query?: Q,
     options?: CallOptions,
   ): Promise<(T & IncludeExtras<T, IncludeOf<Q>>)[]> {
-    const q = (query ?? {}) as Query;
-    if (q.properties && q.properties.length === 0) {
-      throw new Error("properties[] must not be empty — omit the field to return all properties, or specify at least one field name");
-    }
-
-    const { results } = await this.executeModelQuery(perspective, q, undefined, options);
-    return results as (T & IncludeExtras<T, IncludeOf<Q>>)[];
+    return Ad4mModel.of(this).findAll(perspective, query as Query, options) as Promise<(T & IncludeExtras<T, IncludeOf<Q>>)[]>;
   }
 
   /**
@@ -1206,79 +1094,51 @@ export class Ad4mModel {
    * ```
    */
   static async findOne<T extends Ad4mModel, Q extends TypedQuery<T> = {}>(
-    this: typeof Ad4mModel & (new (...args: any[]) => T),
+    this: ModelClass<T>,
     perspective: PerspectiveProxy,
     query?: Q,
     options?: CallOptions,
   ): Promise<(T & IncludeExtras<T, IncludeOf<Q>>) | null> {
-    const limitedQuery = { ...((query ?? {}) as Query), limit: 1 } as Q;
-    const results = await this.findAll<T, Q>(perspective, limitedQuery, options);
-    return results[0] ?? null;
+    return Ad4mModel.of(this).findOne(perspective, query as Query, options) as Promise<(T & IncludeExtras<T, IncludeOf<Q>>) | null>;
   }
 
   /**
-   * Gets all instances with count of total matches without offset & limit applied.
-   * 
-   * @param perspective - The perspective to search in
-   * @param query - Optional query parameters to filter results
-   * @returns Object containing results array and total count
+   * One page of the instances that match the query: `limit` rows after
+   * `offset`. `totalCount`, the number of matches before `limit` and
+   * `offset`, is set when the query asks for `count`; without `count` the
+   * executor runs no count.
+   *
+   * Any offset is served. A row added while you page shifts every later page,
+   * so a row can repeat or be skipped; read again from the start when that
+   * matters.
    *
    * @example
    * ```typescript
-   * const { results, totalCount } = await Recipe.findAllAndCount(perspective, {
+   * const page = await Recipe.findPage(perspective, {
    *   where: { category: "Dessert" },
-   *   limit: 10
+   *   limit: 10,
+   *   offset: 20,
+   *   count: true,
    * });
-   * console.log(`Showing 10 of ${totalCount} dessert recipes`);
+   * console.log(`Showing ${page.results.length} of ${page.totalCount} dessert recipes`);
    * ```
    */
-  static async findAllAndCount<T extends Ad4mModel, Q extends TypedQuery<T> = {}>(
-    this: typeof Ad4mModel & (new (...args: any[]) => T),
+  static async findPage<T extends Ad4mModel, Q extends TypedQuery<T> = {}>(
+    this: ModelClass<T>,
     perspective: PerspectiveProxy,
-    query?: Q,
+    query: Q & { limit: number },
     options?: CallOptions,
-  ): Promise<ResultsWithTotalCount<T & IncludeExtras<T, IncludeOf<Q>>>> {
-    const answer = await this.executeModelQuery(perspective, { ...((query ?? {}) as Query), count: true }, undefined, options);
-    return { results: answer.results as (T & IncludeExtras<T, IncludeOf<Q>>)[], totalCount: requireTotalCount(answer) };
+  ): Promise<Page<T & IncludeExtras<T, IncludeOf<Q>>>> {
+    return Ad4mModel.of(this).findPage(perspective, query as Query & { limit: number }, options) as Promise<Page<T & IncludeExtras<T, IncludeOf<Q>>>>;
   }
 
   /**
-   * Helper function for pagination with explicit page size and number.
-   * 
-   * @param perspective - The perspective to search in
-   * @param pageSize - Number of items per page
-   * @param pageNumber - Which page to retrieve (1-based)
-   * @param query - Optional additional query parameters
-   * @returns Paginated results with metadata
-   * 
-   * @example
-   * ```typescript
-   * const page = await Recipe.paginate(perspective, 10, 1, {
-   *   where: { category: "Main Course" }
-   * });
-   * console.log(`Page ${page.pageNumber} of recipes, ${page.results.length} items`);
-   * ```
-   */
-  static async paginate<T extends Ad4mModel, Q extends TypedQuery<T> = {}>(
-    this: typeof Ad4mModel & (new (...args: any[]) => T),
-    perspective: PerspectiveProxy,
-    pageSize: number,
-    pageNumber: number,
-    query?: Q,
-    options?: CallOptions,
-  ): Promise<PaginationResult<T & IncludeExtras<T, IncludeOf<Q>>>> {
-    const paginationQuery = { ...((query ?? {}) as Query), limit: pageSize, offset: pageSize * (pageNumber - 1), count: true };
-    const answer = await this.executeModelQuery(perspective, paginationQuery, undefined, options);
-    return { results: answer.results as (T & IncludeExtras<T, IncludeOf<Q>>)[], totalCount: requireTotalCount(answer), pageSize, pageNumber };
-  }
-
-  /**
-   * Gets a count of all matching instances.
-   * 
+   * Gets a count of all matching instances: one query that reads no rows.
+   *
    * @param perspective - The perspective to search in
    * @param query - Optional query parameters to filter results
    * @returns Total count of matching entities
-   * 
+   *
    * @example
    * ```typescript
    * const totalRecipes = await Recipe.count(perspective);
@@ -1288,12 +1148,57 @@ export class Ad4mModel {
    * ```
    */
   static async count<T extends Ad4mModel>(
-    this: typeof Ad4mModel & (new (...args: any[]) => T),
+    this: ModelClass<T>,
     perspective: PerspectiveProxy,
     query?: TypedQuery<T>,
     options?: CallOptions,
   ): Promise<number> {
-    return requireTotalCount(await this.executeModelQuery(perspective, { ...((query ?? {}) as Query), limit: 0, count: true }, undefined, options));
+    return Ad4mModel.of(this).count(perspective, query as Query, options);
+  }
+
+  /**
+   * The reads (`findAll`, `findOne`, `findPage`, `count` and the live
+   * `query`) of several model classes at once, or of the classes registered
+   * under the given names.
+   *
+   * Over several classes one query reads their union: `where`, `order`,
+   * `limit` and `offset` apply once, over all of them. Each result is an
+   * instance of the class the executor read it as: the first `preferClasses`
+   * entry it conforms to, otherwise the most specific of the classes it
+   * conforms to. A record that is several of them is returned once;
+   * `__subjectClasses` on it names every class it conforms to.
+   *
+   * - `where` on a property a class does not declare excludes that class's rows.
+   * - `order` on such a property sorts those rows last, in both directions,
+   *   then by id.
+   *
+   * By name, the executor resolves each name to its registered class; the rows
+   * are plain `Ad4mModel` instances, and `includeAll` is not available (list
+   * the relations in `include`).
+   *
+   * @example
+   * ```typescript
+   * const items = await Ad4mModel.of(Placement, EdgeRoute).findAll(perspective, {
+   *   parent: { id: canvas.id, predicate: "canvas://item" },
+   *   order: { zIndex: "ASC" },
+   *   limit: 50,
+   * });
+   * for (const item of items) {
+   *   if (item instanceof Placement) { ... }
+   * }
+   *
+   * const cards = await Ad4mModel.of("Card").findAll(perspective, { where: { title: "one" } });
+   * ```
+   */
+  static of<C extends ModelClass[]>(...classes: C): ModelSet<InstanceType<C[number]>>;
+  static of(...classNames: string[]): ModelSet<Ad4mModel>;
+  static of(...classes: (ModelClass | string)[]): ModelSet<Ad4mModel> {
+    if (!classes.length) throw new Error("Ad4mModel.of needs at least one class or class name");
+    const names = classes.filter((c): c is string => typeof c === "string");
+    if (!names.length) return new ModelSet(classes as ModelClass[]);
+    if (names.length < classes.length) throw new Error("Ad4mModel.of takes model classes or class names, not both");
+    if (names.some((name) => !name)) throw new Error("Ad4mModel.of: a class name must not be empty");
+    return new ModelSet([Ad4mModel as ModelClass], names);
   }
 
   /** Resolve a relation argument to a plain string ID. Accepts either a raw
