@@ -722,3 +722,58 @@ async fn local_membership_counts_shared_and_local_links_together() {
         }
     }
 }
+
+/// A `local` read needs `Local` evidence of the class read: a `Local` link with a flag's
+/// predicate but another value is no such evidence, even though the `Shared` links prove
+/// the class.
+#[tokio::test]
+async fn a_local_read_needs_the_flag_value_in_the_local_evidence() {
+    let store = SparqlStore::new(None).unwrap();
+    let signer = TestSigner::generate();
+    let c = "ls://c/1";
+    for l in [
+        ls_link(
+            &signer,
+            c,
+            "ad4m://type",
+            "ls://Card",
+            0,
+            LinkStatus::Shared,
+        ),
+        ls_link(
+            &signer,
+            c,
+            "ls://title",
+            "literal:string:shared",
+            1,
+            LinkStatus::Shared,
+        ),
+        ls_link(
+            &signer,
+            c,
+            "ad4m://type",
+            "ls://Other",
+            2,
+            LinkStatus::Local,
+        ),
+    ] {
+        store.add_link(&l).unwrap();
+    }
+    for limit in [None, Some(10), Some(0)] {
+        let result = execute_model_query_from_json(
+            &store,
+            "Card",
+            &ModelQueryInput {
+                limit,
+                count: Some(true),
+                link_status: Some(LinkStatus::Local),
+                ..Default::default()
+            },
+            MIXED_SHAPE_JSON,
+        )
+        .await
+        .unwrap();
+        assert!(result.instances.is_empty(), "limit {limit:?}: no row");
+        assert_eq!(result.total_count, Some(0), "limit {limit:?}: no count");
+    }
+}

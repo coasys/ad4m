@@ -911,8 +911,9 @@ fn walked_pairs(pairs: &[(String, String)], path: &str) -> String {
 ///
 /// A `linkStatus: local` read (`local_read`) runs on the caller's private store alone, so its
 /// values are `Local` ones, but its membership counts the `Shared` links too: the triples read
-/// [`VIEW_LINKS_GRAPH`], and the caller must hold a `Local` link of one of the class's
-/// membership predicates, read from the private store the read runs on.
+/// [`VIEW_LINKS_GRAPH`], and the caller must hold a `Local` link that matches one of the
+/// class's membership patterns (a fixed flag with its value), read from the private store
+/// the read runs on.
 ///
 /// A class with no flag and no required property keeps a test of [`ruleless_member`]; a class
 /// that also declares no predicate restricts nothing. `Container` is classless: no pattern.
@@ -935,39 +936,44 @@ pub(super) fn class_member(
     // One subject can be tested against two classes in one query (a holder and the class
     // read), and their flags must not share a variable.
     let var = member_var(&shape.target_class, subject);
-    let mut body = String::new();
-    for (i, (p, v)) in triples.iter().enumerate() {
-        if !emittable_iri(p) {
-            return " FILTER(false)".into();
-        }
-        let pred = format!("<{p}>");
-        let obj = format!("?_member_{var}_{i}");
-
-        body.push_str(&format!(" {subject} {pred} {obj} ."));
+    if triples.iter().any(|(p, _)| !emittable_iri(p)) {
+        return " FILTER(false)".into();
+    }
+    // One flag or required property as a pattern: the link `subject <p> obj`, with the
+    // flag's value when the class fixes one.
+    let triple = |p: &str, v: &Option<String>, obj: &str| {
+        let mut pattern = format!(" {subject} <{p}> {obj} .");
         if let Some(value) = v {
             let term = crate::perspectives::sparql_store::target_to_storage_term(value);
             match &term {
                 // A node whose text is no IRI cannot be written as `<...>`: compare its text.
                 oxigraph::model::Term::NamedNode(n) if !emittable_iri(n.as_str()) => {
-                    body.push_str(&format!(
+                    pattern.push_str(&format!(
                         " FILTER(isIRI({obj}) && STR({obj}) = \"{}\") ",
                         escape_sparql_string(n.as_str())
                     ));
                 }
-                _ => body.push_str(&format!(" FILTER(sameTerm({obj}, {term})) ")),
+                _ => pattern.push_str(&format!(" FILTER(sameTerm({obj}, {term})) ")),
             }
         }
-    }
+        pattern
+    };
+    let body: String = triples
+        .iter()
+        .enumerate()
+        .map(|(i, (p, v))| triple(p, v, &format!("?_member_{var}_{i}")))
+        .collect();
     if !local_read {
         return body;
     }
-    let mut predicates: Vec<String> = triples.iter().map(|(p, _)| format!("<{p}>")).collect();
-    predicates.sort();
-    predicates.dedup();
-    format!(
-        " GRAPH <{VIEW_LINKS_GRAPH}> {{{body}}} FILTER EXISTS {{ {subject} ?_gate_{var} ?_gated_{var} . FILTER(?_gate_{var} IN ({})) }}",
-        predicates.join(", ")
-    )
+    // The `Local` witness: one link of the private store that matches one of the class's
+    // patterns, its fixed value included.
+    let witness = triples
+        .iter()
+        .map(|(p, v)| format!("{{{}}}", triple(p, v, &format!("?_gated_{var}"))))
+        .collect::<Vec<_>>()
+        .join(" UNION ");
+    format!(" GRAPH <{VIEW_LINKS_GRAPH}> {{{body}}} FILTER EXISTS {{ {witness} }}")
 }
 
 /// The stem of the helper variables of `class`'s membership test on `subject`: a different stem

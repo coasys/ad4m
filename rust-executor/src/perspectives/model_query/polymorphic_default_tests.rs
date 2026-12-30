@@ -528,6 +528,59 @@ async fn a_local_polymorphic_include_classifies_by_the_shared_schema() {
     assert_eq!(note["body"], "local", "{note}");
 }
 
+/// A `local` polymorphic include needs `Local` evidence of the class: a `Local` link with the
+/// class's flag predicate but another value is no such evidence, even though the `Shared`
+/// links prove the class.
+#[tokio::test]
+async fn a_local_polymorphic_include_needs_the_flag_value_in_the_local_evidence() {
+    let (resolver, placement) = shapes(true, true);
+    resolver.register(
+        "NoteBlock",
+        parse_shape_from_json(
+            r#"{"className":"NoteBlock","properties":{
+                 "flag":{"predicate":"we://flag","required":true,"flag":true,"initial":"we://note_block"}
+               },"relations":{}}"#,
+            "NoteBlock",
+        )
+        .unwrap(),
+    );
+    let store = world(false);
+    for (s, p, t) in [
+        (
+            "we://models/NoteBlock",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://SubjectClass",
+        ),
+        ("we://n/1", "we://flag", "we://note_block"),
+    ] {
+        store.add_link(&make_link(s, p, t, "3")).unwrap();
+    }
+    let signer = crate::agent::signatures::TestSigner::generate();
+    for (s, p, t) in [
+        ("we://p/2", "we://flag", "we://placement"),
+        ("we://p/2", "we://placed_node", "we://n/1"),
+        ("we://n/1", "we://flag", "we://other_block"),
+    ] {
+        let mut link =
+            crate::perspectives::model_query::test_helpers::signed_link_by(&signer, s, p, t, "4");
+        link.status = Some(LinkStatus::Local);
+        store.add_link(&link).unwrap();
+    }
+    let query = q(json!({ "linkStatus": "LOCAL", "include": { "node": { "polymorphic": true } } }));
+    let result = fixture_query(&store, placement.as_ref(), &query, &resolver)
+        .await
+        .unwrap();
+    let placed = result
+        .instances
+        .iter()
+        .find(|r| r["id"] == "we://p/2")
+        .unwrap_or_else(|| panic!("we://p/2 returned: {:?}", result.instances));
+    assert_ne!(
+        placed["node"]["__subjectClass"], "we://models/NoteBlock",
+        "{placed}"
+    );
+}
+
 /// A polymorphic include classifies its targets under the run's stop: a run that has stopped
 /// ends there, even when no target has a class and no group query would run.
 #[tokio::test]
