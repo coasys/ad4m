@@ -483,8 +483,10 @@ async fn a_claim_landing_during_entry_signing_keeps_its_shapes() {
     tokio::time::timeout(Duration::from_secs(10), gate.arrived())
         .await
         .expect("the mount did not reach the ownership check");
-    p.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(theirs.clone()))
-        .unwrap();
+    p.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(
+        theirs.clone(),
+    ))
+    .unwrap();
     gate.release();
 
     let error = tokio::time::timeout(Duration::from_secs(10), mount)

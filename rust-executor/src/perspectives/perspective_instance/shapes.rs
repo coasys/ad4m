@@ -321,16 +321,8 @@ impl PerspectiveInstance {
         drop_classes: &[String],
         context: &AgentContext,
     ) -> Result<RegisterResult, AnyError> {
-        self.register_shapes_inner(
-            shapes,
-            extra,
-            Vec::new(),
-            drop_classes,
-            context,
-            false,
-            &[],
-        )
-        .await
+        self.register_shapes_inner(shapes, extra, Vec::new(), drop_classes, context, false, &[])
+            .await
     }
 
     /// [`Self::register_shapes_with`] for a caller that already holds

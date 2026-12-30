@@ -32,11 +32,7 @@ impl ExpectedLinks {
     /// must go in only where it still stands
     /// ([`PerspectiveInstance::persist_link_diff_if`]): the same tuples
     /// `links_held` compares at the write.
-    pub(crate) fn of_read(
-        source: &str,
-        predicate: &str,
-        read: &[DecoratedLinkExpression],
-    ) -> Self {
+    pub(crate) fn of_read(source: &str, predicate: &str, read: &[DecoratedLinkExpression]) -> Self {
         ExpectedLinks {
             source: source.to_string(),
             predicate: predicate.to_string(),
