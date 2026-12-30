@@ -3,8 +3,6 @@
 # Multi-stage build: full toolchain → minimal runtime
 #
 # Build args:
-#   INCLUDE_FLUX=true     — bundle the Flux web app (served at /apps/flux/ on port 8080,
-#                           beside the executor API)
 #   INCLUDE_MODELS=false  — ship local AI in the image: the llama-server and nemo-speech
 #                           runtimes and the models `ai.localInstall` picks (several GB),
 #                           started with the executor, no download at run time
@@ -22,12 +20,13 @@
 # language and file storage language keep their data in the local universe's bootstrap store gateway
 # (127.0.0.1:8787, scripts/local-universe/README.md): the container needs that gateway reachable on
 # that address. A /data volume from another universe is refused; use a new volume.
+#
+# The image has no web app. Port 8080 is a proxy for the executor's /api/* and /health.
 # =============================================================================
 
 ARG RUST_VERSION=1.92
 ARG NODE_MAJOR=24
 ARG GO_VERSION=1.24.6
-ARG INCLUDE_FLUX=true
 ARG INCLUDE_MODELS=false
 ARG LOCAL_AI_DEVICE=cpu
 
@@ -254,53 +253,8 @@ RUN rm -rf /home/builder/deno-local /home/builder/rusty_v8-local \
     && rm -rf /tmp/rustc* \
     && rm -rf /home/builder/.cargo/registry/cache
 
-# ── The local universe's file-storage language address ─────────────────
-# The Flux sources name the file-storage language by the old universe-independent address;
-# stage 2a swaps in this one, the address the `local` seed's `fileStorageLanguage` carries.
-RUN node --input-type=module -e \
-    'import { readLocalLanguages } from "./bootstrap-languages/local/languages.mjs"; process.stdout.write(readLocalLanguages().addresses.fileStorageLanguage)' \
-    > /home/builder/ad4m/local-file-storage-hash.txt
-
 # =============================================================================
-# Stage 2a: Flux web app (conditional)
-# =============================================================================
-FROM ubuntu:24.04 AS flux-builder
-
-ARG NODE_MAJOR
-ARG INCLUDE_FLUX
-
-ENV DEBIAN_FRONTEND=noninteractive
-
-RUN if [ "${INCLUDE_FLUX}" != "true" ]; then exit 0; fi && \
-    apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git nodejs && \
-    curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - && \
-    apt-get install -y --no-install-recommends nodejs && \
-    npm install -g pnpm@9.15.0 && \
-    rm -rf /var/lib/apt/lists/*
-
-COPY --from=builder /home/builder/ad4m/local-file-storage-hash.txt /tmp/file-storage-hash.txt
-
-RUN if [ "${INCLUDE_FLUX}" != "true" ]; then exit 0; fi && \
-    git clone --depth 1 --single-branch --branch dev \
-      https://github.com/coasys/flux.git /flux
-
-RUN if [ "${INCLUDE_FLUX}" != "true" ]; then exit 0; fi && \
-    cd /flux && \
-    LOCAL_FS_HASH=$(cat /tmp/file-storage-hash.txt) && \
-    sed -i "s/QmzSYwddqhm49PrRMzSrJf3AvmmreXMKtr1u56nbTjBFVmCzS8N/${LOCAL_FS_HASH}/g" \
-      packages/constants/src/languages.ts && \
-    echo "Patched Flux FILE_STORAGE_LANGUAGE source → ${LOCAL_FS_HASH}" && \
-    pnpm install --no-frozen-lockfile && \
-    VITE_ALLOWED_ORIGINS="" VITE_BASE=/apps/flux/ NODE_OPTIONS='--max-old-space-size=4096' pnpm run build
-
-RUN mkdir -p /flux-dist && \
-    if [ "${INCLUDE_FLUX}" = "true" ] && [ -d /flux/app/dist ]; then \
-      cp -r /flux/app/dist/* /flux-dist/; \
-    fi
-
-# =============================================================================
-# Stage 2b: Local AI runtimes and models (conditional)
+# Stage 2: Local AI runtimes and models (conditional)
 # =============================================================================
 # The executor's own installer (`ad4m-executor local-ai install`): the plan for this
 # build machine held to LOCAL_AI_DEVICE, downloaded and checked against the manifest's
@@ -367,11 +321,7 @@ RUN ARCH=$(dpkg --print-architecture) && \
 COPY --from=builder /home/builder/ad4m-bin /usr/local/bin/ad4m
 COPY --from=builder /home/builder/ad4m-executor-bin /usr/local/bin/ad4m-executor
 
-# Flux web app (served at /apps/flux/; empty dir if INCLUDE_FLUX=false)
-COPY --from=flux-builder /flux-dist/ /opt/ad4m/flux-dist/
-
-RUN useradd -m -s /bin/bash ad4m && mkdir -p /data && chown ad4m:ad4m /data \
-    && chown -R ad4m:ad4m /opt/ad4m/flux-dist/
+RUN useradd -m -s /bin/bash ad4m && mkdir -p /data && chown ad4m:ad4m /data
 
 # Local AI runtimes, models and their selection (empty dirs if INCLUDE_MODELS=false);
 # docker-entrypoint.sh hands them to the executor. Owned by ad4m so a later
@@ -385,7 +335,7 @@ COPY --chmod=644 docker/ai-env.sh /usr/local/lib/ad4m/ai-env.sh
 
 WORKDIR /data
 
-# Caddy reverse proxy (Flux web app + executor API)
+# Caddy reverse proxy: the executor's /api/* and /health (PROXY_PORT)
 EXPOSE 8080
 # WS-RPC API (direct, for non-browser clients)
 EXPOSE 12000

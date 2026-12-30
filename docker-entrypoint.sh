@@ -205,14 +205,20 @@ ws_rpc() {
 # shellcheck source=docker/ai-env.sh
 . /usr/local/lib/ad4m/ai-env.sh
 
-# ── Reverse proxy (Caddy: the Flux web app + executor API on one origin) ───
+# ── API proxy (Caddy: the executor's /api/* and /health on one port) ─────────
+# PROXY_PORT is its port. WE_PORT, the old name, is read when PROXY_PORT is not set.
 CADDY_PID=""
-start_web_server() {
-    local flux_dist="/opt/ad4m/flux-dist"
-    local web_port="${WEB_PORT:-8080}"
+start_api_proxy() {
+    local proxy_port="${PROXY_PORT:-}"
+    if [ -z "${proxy_port}" ] && [ -n "${WE_PORT:-}" ]; then
+        echo "WE_PORT is an old name: set PROXY_PORT instead."
+        proxy_port="${WE_PORT}"
+    fi
+    proxy_port="${proxy_port:-8080}"
 
-    if [ ! -f "${flux_dist}/index.html" ]; then
-        echo "Flux not bundled — skipping reverse proxy."
+    # The agent-harness image (tests/agent-harness/interop/executor) has no Caddy.
+    if ! command -v caddy >/dev/null 2>&1; then
+        echo "No caddy in this image: the API is on port 12000 only."
         return
     fi
 
@@ -222,7 +228,7 @@ start_web_server() {
     admin off
 }
 
-:${web_port} {
+:${proxy_port} {
     handle /health {
         reverse_proxy localhost:12000
     }
@@ -230,30 +236,12 @@ start_web_server() {
     handle /api/* {
         reverse_proxy localhost:12000
     }
-
-    # Flux assets referenced as root-relative paths
-    handle /audio-processor.js {
-        root * ${flux_dist}
-        file_server
-    }
-    handle /icon.png {
-        root * ${flux_dist}
-        file_server
-    }
-
-    handle_path /apps/flux/* {
-        root * ${flux_dist}
-        try_files {path} /index.html
-        file_server
-        header -X-Frame-Options
-    }
 }
 CADDYEOF
 
-    echo "Starting Caddy reverse proxy on port ${web_port}..."
+    echo "Starting the API proxy (/api/*, /health) on port ${proxy_port}..."
     caddy run --config "${caddyfile}" --adapter caddyfile &
     CADDY_PID=$!
-    echo "Flux serving at http://0.0.0.0:${web_port}/apps/flux/, the API proxy beside it"
 }
 
 # ── Local AI shipped in the image (INCLUDE_MODELS=true) ──────────────────────
@@ -282,7 +270,7 @@ trap cleanup TERM INT
 wait_for_executor
 maybe_setup_agent
 setup_ai_models || true
-start_web_server
+start_api_proxy
 
 # Wait for executor to exit; propagate its exit code.
 wait "${EXECUTOR_PID}"
