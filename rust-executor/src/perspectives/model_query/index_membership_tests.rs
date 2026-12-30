@@ -124,7 +124,7 @@ fn oracle(
                             && f.predicate == predicate
                             && f.valid
                             && (f.shared || !shared_only)
-                            && value.as_ref().map_or(true, |v| &f.target == v)
+                            && value.as_ref().is_none_or(|v| &f.target == v)
                     })
                 })
             })
