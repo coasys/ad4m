@@ -43,6 +43,8 @@ if (process.argv[2] === 'stop') {
   const alive = () => ours.filter(([pid, since]) => startOf(pid) === since)
   for (const end = Date.now() + 15_000; alive().length && Date.now() < end; ) await wait(100)
   for (const [pid] of alive()) process.kill(pid, 'SIGKILL')
+  for (const end = Date.now() + 5_000; alive().length && Date.now() < end; ) await wait(100)
+  if (alive().length) throw new Error(`these processes of the world did not end: ${alive().map(([pid]) => pid).join(' ')}`)
   process.exit(0)
 }
 if (process.argv[2] !== 'start') throw new Error('usage: browser-live-world.mjs start | stop')
