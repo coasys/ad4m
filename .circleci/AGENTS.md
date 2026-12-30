@@ -77,6 +77,10 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 - `publish-executor` (light pool, after `build`) publishes the stashed executor at
   `https://executor.ad4m.dev/<commit>/manifest.json`, and beside it `identity-store` and the
   test `holder` (`identity-store.manifest.json`, `holder.manifest.json`). No job requires it.
+  Each manifest is signed: `manifest.json.sig` (and one per other manifest) sits beside it
+  (see "Executor signing key" below). The job uses the CircleCI context `executor-signing`, and fails
+  before it writes anything when `EXECUTOR_SIGNING_KEY` is missing. Because a job that names a
+  context does not start on a fork PR, it does not run there.
 - `clippy` starts with the pipeline, beside `build`, and only lints
   (`cargo clippy --all --exclude ad4m-launcher`). It does not restore `build`'s
   artifacts. The Deno snapshot comes from the host-wide cache; a miss writes
@@ -213,6 +217,41 @@ The `deploy-scripts` job runs `scripts/release-checksum.test.sh`, `deploy/servic
 and shellchecks `deploy/services/`; it does not run
 `deploy/services/test/deploy.test.sh`, which builds both images and needs Docker (run it by hand
 when `deploy/services/` changes).
+
+### Executor signing key
+
+The executor `publish-executor` publishes is signed, and its consumers verify the signature
+against a pinned public key before they use the binary. The tool is OpenSSH's
+`ssh-keygen -Y sign` and `-Y verify` (ed25519, namespace `ad4m-executor`): it is on every runner and
+consumer already, and the allowed-signers file is the pin.
+
+- `scripts/executor-sign.sh` (run by `publish-executor`) writes `<manifest>.sig` for each manifest,
+  then `scripts/executor-verify.sh` checks the folder against the pinned key before it is published.
+  The private key is the variable `EXECUTOR_SIGNING_KEY` (the OpenSSH private key as text, or its
+  base64) of the CircleCI context `executor-signing`. Only `publish-executor` names that context.
+  The script writes the key to a mode-600 temp file and removes it on exit; it never prints it.
+- The pin is `scripts/executor-signers` here and `.github/executor-signers` in coasys/we: one line
+  `ad4m-executor namespaces="ad4m-executor" ssh-ed25519 AAAA...`. While a file lists no key, every
+  consumer fails with "no executor signing key is pinned".
+- Consumers: `scripts/fetch-ci-executor.py` (PR builds), `scripts/coasys-spaces.sh` and
+  `scripts/feed-scale.sh` (nightlies), and in coasys/we `scripts/ad4m-executor-download.mjs`.
+  A missing or wrong signature, or a binary whose sha256 is not the signed manifest's, fails the
+  consumer (the PR build falls back to compiling; WE's download exits non-zero). Executors
+  published before signing have no `.sig` and are refused the same way.
+
+Set the key (a person does this; no job or agent creates it):
+
+1. `ssh-keygen -t ed25519 -N '' -C ad4m-executor -f executor-signing`.
+2. In CircleCI, create the context `executor-signing` and add `EXECUTOR_SIGNING_KEY` =
+   `base64 -w0 executor-signing`. Restrict the context to the people who may publish.
+3. Put `ad4m-executor namespaces="ad4m-executor" <first two fields of executor-signing.pub>` into
+   `scripts/executor-signers` here and `.github/executor-signers` in coasys/we. Merge ad4m first, so
+   `publish-executor` signs, then WE.
+4. Keep the private key only in the context; delete the local copy.
+
+Rotate: make a new key as above; add its line to both signers files beside the old one and merge
+both; replace `EXECUTOR_SIGNING_KEY` in the context; once every commit WE or ad4m still fetches was
+published with the new key (the host keeps 35 days), remove the old line from both files.
 
 ## Nightly (`nightly-llm-e2e` workflow)
 
