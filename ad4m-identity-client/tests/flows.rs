@@ -28281,7 +28281,7 @@ async fn a_later_format_after_the_rotation_leaves_the_revoke_pending_with_its_ca
 /// the ticket's checks against the log, the claim, the match code, then, once linked, its key
 /// in the replayed log and the private record, opened with the receipt checked.
 #[tokio::test]
-async fn a_browser_links_through_the_device_module_alone() {
+async fn a_browser_is_linked_through_the_device_module_alone() {
     use ad4m_identity_core::device::{self, EncKey};
     use ad4m_identity_core::inbox::Accept;
 
@@ -28442,12 +28442,12 @@ async fn a_browser_links_through_the_device_module_alone() {
     .unwrap();
     assert_eq!(opened.devices[&key_id].name, "Chrome");
     // The browser runs no executor, so the picker leaves it out.
-    assert!(device::picker_devices(&opened)
+    assert!(device::picker_devices(&opened, &chain)
         .iter()
         .all(|d| d.key_id != key_id));
 }
 
-/// "Link this browser" with both ends in a browser: the phone's page (`holder`, `browser_link`,
+/// "Link this browser" with both ends in a browser: the phone's page (`holder`, `device_link`,
 /// what the WASM package exports) against the store's routes, with no executor on either side.
 /// The phone takes the typed code, and the right one puts the computer's key into the stored
 /// log; the key reads the store as a device until the phone revokes it.
@@ -28482,7 +28482,7 @@ async fn a_phone_page_links_a_browser_at_the_store_and_revokes_it() {
     let _ = page.publish(&add).await;
     assert_eq!(fold_page(&page.log().await).head(), chain.head());
 
-    let revoke = ad4m_identity_core::browser_link::sign_revoke(
+    let revoke = ad4m_identity_core::device_link::sign_revoke(
         &page.master,
         &page.events().await,
         std::slice::from_ref(&key_id),
@@ -28605,14 +28605,14 @@ impl PhonePage {
     }
 
     /// Scans `computer`'s code: the offer, then the ticket, at the store.
-    async fn scan(&self, computer: &Laptop) -> ad4m_identity_core::browser_link::BrowserLink {
-        let (link, requests) = ad4m_identity_core::browser_link::BrowserLink::open(
+    async fn scan(&self, computer: &Laptop) -> ad4m_identity_core::device_link::DeviceLink {
+        let (link, requests) = ad4m_identity_core::device_link::DeviceLink::open(
             &self.master,
             &self.events().await,
             &computer.string(),
             STORE_URL,
             &StoreKey::from_secret(STORE_SECRET).did(),
-            false,
+            link::ShownBy::SignIn,
             SystemClock.now(),
             &mut rand_core::OsRng,
         )
@@ -28638,7 +28638,7 @@ impl PhonePage {
 
     async fn claim_view(
         &self,
-        link: &ad4m_identity_core::browser_link::BrowserLink,
+        link: &ad4m_identity_core::device_link::DeviceLink,
     ) -> link::ClaimView {
         let (code, listed) = self
             .signed("GET", &format!("/v1/offers/{}", self.scid), None)
