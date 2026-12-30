@@ -2359,6 +2359,12 @@ jobs:
           command: bash scripts/coasys-spaces.sh build-web
           no_output_timeout: 20m
       - run:
+          # The local universe syncs spaces through a link server at 127.0.0.1:3456 (ad4m#2449; WE pins
+          # ad4m#2374). The test step starts it on a fresh data folder and stops it in every case.
+          name: Build the link server
+          command: bash scripts/coasys-spaces.sh link-server build
+          no_output_timeout: 10m
+      - run:
           # Model calls share staging's one llama-server slot and may wait a few
           # minutes in the queue, then generate. The suite prints a wait line
           # each minute, so this bound is silence, not the length of a call.
