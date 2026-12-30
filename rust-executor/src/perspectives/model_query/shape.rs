@@ -287,7 +287,7 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
         };
 
         // Extract local property name from prop_uri: "namespace://ClassName.propName" -> "propName"
-        let name = prop_uri
+        let mut name = prop_uri
             .rsplit_once('.')
             .map(|(_, n)| n.to_string())
             .unwrap_or_else(|| {
@@ -296,16 +296,16 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
                     .unwrap_or("unknown")
                     .to_string()
             });
-
         // Registration refuses these names, but a shape can also arrive by sync. A getter
         // or transform of one of them would replace the instance's own key after
-        // hydration, and readers tell whose record it is by its `id`.
+        // hydration, and readers tell whose record it is by its `id`. The property is
+        // renamed, not dropped: its flag and `min_count` still say who is an instance.
         if ALWAYS_KEPT.contains(&name.as_str()) || name == "__links" {
             log::warn!(
                 "SHACL shape for class '{class_name}': property '{prop_uri}' takes a key every \
-                 instance carries; it is left out"
+                 instance carries; it reads as '__reserved_{name}'"
             );
-            continue;
+            name = format!("__reserved_{name}");
         }
 
         // Flags are detected structurally: sh:hasValue + sh:minCount >= 1

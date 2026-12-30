@@ -6743,3 +6743,52 @@ async fn a_transform_cannot_give_a_record_another_persons_signer() {
     })
     .await;
 }
+
+/// A block whose only flag takes a name registration refuses.
+const RESERVED_FLAG_SDNA: &str = r#"{
+  "target_class": "we://Block",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
+  ],
+  "properties": [
+    {"path":"we://kind","name":"marker","has_value":"we://block","min_count":1,"max_count":1},
+    {"path":"we://text","name":"text","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://text","target":"value"}]}
+  ]
+}"#;
+
+/// The loader keeps such a property's rule: a record without the flag is still no instance.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flag_of_a_reserved_name_still_decides_who_is_an_instance() {
+    use crate::agent::signatures::TestSigner;
+
+    let peer = TestSigner::generate();
+    let (handler, uuid, _guard) = setup_with(&[], false).await;
+    let mut links = peer_class_links(&peer, RESERVED_FLAG_SDNA, &[("marker", "__links")]);
+    links.extend([
+        signed_link(&peer, "ad4m://block", "we://kind", "we://block", 1),
+        signed_link(&peer, "ad4m://block", "we://text", "literal:string:a", 1),
+        signed_link(&peer, "ad4m://other", "we://text", "literal:string:b", 2),
+    ]);
+    crate::perspectives::get_perspective(&uuid)
+        .unwrap()
+        .diff_from_link_language(crate::types::PerspectiveDiff::from_additions(links))
+        .await
+        .expect("diff_from_link_language");
+
+    let queried = parse(
+        &handler
+            .instance_query(Parameters(InstanceQueryParams {
+                perspective_id: uuid.clone(),
+                class_name: "Block".into(),
+                filter: None,
+                parent: None,
+                limit: None,
+                offset: None,
+                include_unverified: None,
+            }))
+            .await,
+    );
+    assert_eq!(queried["count"], 1, "{queried}");
+    assert_eq!(queried["instances"][0]["id"], "ad4m://block", "{queried}");
+}
