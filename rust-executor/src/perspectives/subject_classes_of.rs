@@ -38,15 +38,16 @@
 
 use anyhow::Error;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::model_query::sparql_builder::LinkGuard;
 use super::model_query::types::{ModelShape, ShapeProperty, ShapeResolver};
 use super::model_query::utils::looks_like_absolute_iri;
 use super::shacl_parser::{class_name_of, ABSTRACT_PREDICATE};
 use super::sparql_store::current::SingleProperty;
 use super::sparql_store::type_index::{concrete_types_of, ClassRule, ALL_GRAPH};
-use super::sparql_store::{EvalStop, SparqlStore};
+#[cfg(test)]
+use super::sparql_store::TypeDirtMark;
+use super::sparql_store::{DirtSnapshot, EvalStop, SparqlStore};
 
 /// Every subject class registered in this perspective.
 ///
@@ -54,23 +55,16 @@ use super::sparql_store::{EvalStop, SparqlStore};
 /// `<namespace://ClassName> http://www.w3.org/1999/02/22-rdf-syntax-ns#type <ad4m://SubjectClass>`, so the class
 /// names are the local parts of those subjects.
 ///
-/// The registration triple joins a *counting* reifier, as every schema read
-/// does: a link whose stored verdict does not count registers no class.
+/// The registration triple is read from the default graph, which holds admitted
+/// links only, as every schema read does: a link whose stored verdict does not
+/// count registers no class.
 pub fn all_subject_class_names(stop: &EvalStop, store: &SparqlStore) -> Result<Vec<String>, Error> {
-    let query = format!(
-        r#"
-        SELECT ?targetClass WHERE {{
-            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .{type_guard}
-        }}
-    "#,
-        type_guard = LinkGuard::default().join(
-            "?_ga_type",
-            "?targetClass",
-            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
-            "<ad4m://SubjectClass>"
-        ),
-    );
-    let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &query)?)?;
+    let query = r#"
+        SELECT ?targetClass WHERE {
+            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .
+        }
+    "#;
+    let rows: Vec<Value> = serde_json::from_str(&store.query(stop, query)?)?;
 
     let mut names: Vec<String> = rows
         .iter()
@@ -89,44 +83,24 @@ pub fn all_subject_class_names(stop: &EvalStop, store: &SparqlStore) -> Result<V
 /// sorted. Two classes may share a name (`a://Task`, `b://Task`); each is its
 /// own class here.
 ///
-/// Every triple joins a counting reifier, inside the `MINUS` too (the
+/// Every triple is read from the default graph, inside the `MINUS` too (the
 /// abstract index's rule): a marker that does not count makes no class
 /// abstract, and a shape link that does not count marries the class to no
 /// marked shape — neither one hides it from this list.
-///
-/// `MINUS`, not `FILTER NOT EXISTS`: the two agree here (the group shares
-/// `?targetClass` with the outer pattern), but Oxigraph evaluates a reifier
-/// join inside `NOT EXISTS` per class by scanning every reifier in the store
-/// — a second per call in a perspective of a few thousand links, against
-/// tens of milliseconds for `MINUS`.
 pub fn concrete_subject_classes(
     stop: &EvalStop,
     store: &SparqlStore,
 ) -> Result<Vec<String>, Error> {
-    let guard = LinkGuard::default();
     let query = format!(
         r#"
         SELECT ?targetClass WHERE {{
-            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .{type_guard}
+            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .
             MINUS {{
-                ?targetClass <ad4m://shape> ?shape .{shape_guard}
-                ?shape <{ABSTRACT_PREDICATE}> ?marker .{marker_guard}
+                ?targetClass <ad4m://shape> ?shape .
+                ?shape <{ABSTRACT_PREDICATE}> ?marker .
             }}
         }}
-    "#,
-        type_guard = guard.join(
-            "?_gc_type",
-            "?targetClass",
-            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
-            "<ad4m://SubjectClass>"
-        ),
-        shape_guard = guard.join("?_gc_shape", "?targetClass", "<ad4m://shape>", "?shape"),
-        marker_guard = guard.join(
-            "?_gc_marker",
-            "?shape",
-            &format!("<{ABSTRACT_PREDICATE}>"),
-            "?marker"
-        ),
+    "#
     );
     let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &query)?)?;
     let mut classes: Vec<String> = rows
@@ -336,6 +310,14 @@ fn class_names(by_iri: HashMap<String, Vec<String>>) -> HashMap<String, Vec<Stri
         .collect()
 }
 
+// Fires in `indexed_class_iris_of` between the dirt snapshot and the row
+// reads, so a test lands a shape write's mark exactly there.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DIRT_MID_READ: std::cell::RefCell<TypeDirtMark> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Each URI's classes by target class IRI, most specific first, read from a graph of the type
 /// index: one triple lookup per URI, no join. Two classes of one name are told apart here, so a
 /// reader hydrates an instance through the class it conforms to.
@@ -345,22 +327,74 @@ pub(crate) fn indexed_class_iris_of(
     resolver: &dyn ShapeResolver,
     uris: &[String],
 ) -> HashMap<String, Vec<String>> {
-    if store.types_dirty() {
-        let guard = LinkGuard {
-            status: (graph == super::sparql_store::type_index::SHARED_GRAPH)
-                .then_some(&crate::types::LinkStatus::Shared),
-            include_unverified: None,
-        };
-        return structural_classes(&EvalStop::none(), store, resolver, uris, &[], guard)
+    // The dirt applied below is read before the row reads: a shape write that marks a
+    // class between them would leave it answered from rows its rebuild may rewrite.
+    // Recompute while the marked set moves — the snapshot's version moves on every
+    // dirt write, so a rebuild that cleaned up after itself between the two reads
+    // counts as a move too; when it does not settle, every class is tested on the
+    // links.
+    for _ in 0..crate::perspectives::sparql_store::TYPE_DIRT_RETRIES {
+        let before = store.type_dirt();
+        #[cfg(test)]
+        DIRT_MID_READ.with(|mark| {
+            // The borrow ends before `observe` runs: a hook that drives a
+            // write may re-enter this function.
+            let observe = mark.borrow_mut().take();
+            if let Some(observe) = observe {
+                observe(store);
+            }
+        });
+        let out = classify_indexed(store, graph, resolver, uris, &before);
+        if store.type_dirt() == before {
+            return out;
+        }
+    }
+    classify_indexed(store, graph, resolver, uris, &DirtSnapshot::ALL_STALE)
+}
+
+/// One pass of [`indexed_class_iris_of`], classifying under `dirt` as
+/// [`SparqlStore::type_dirt`] reads it.
+fn classify_indexed(
+    store: &SparqlStore,
+    graph: &str,
+    resolver: &dyn ShapeResolver,
+    uris: &[String],
+    dirt: &DirtSnapshot,
+) -> HashMap<String, Vec<String>> {
+    let DirtSnapshot {
+        any: any_dirty,
+        classes,
+        ..
+    } = dirt;
+    if *any_dirty && classes.is_none() {
+        // Every class's rows can be stale: classify them all from the links.
+        return structural_classes(&EvalStop::none(), store, resolver, uris, &[], None)
             .unwrap_or_else(|e| {
                 log::warn!("structural classification failed: {e}");
                 HashMap::new()
             });
     }
+    // The classes a scoped rebuild is recomputing answer structurally; the stored
+    // `rdf:type` rows of every other class are trusted as they are.
+    let dirty = classes.clone().unwrap_or_default();
+    let structural = if dirty.is_empty() {
+        HashMap::new()
+    } else {
+        structural_classes(&EvalStop::none(), store, resolver, uris, &[], Some(&dirty))
+            .unwrap_or_else(|e| {
+                log::warn!("structural classification failed: {e}");
+                HashMap::new()
+            })
+    };
     let mut out = HashMap::new();
     for uri in uris.iter().filter(|u| looks_like_absolute_iri(u)) {
+        let mut classes = concrete_types_of(store, graph, uri);
+        classes.retain(|class| !dirty.contains(class));
+        if let Some(found) = structural.get(uri) {
+            classes.extend(found.iter().cloned());
+        }
         let mut matches: Vec<(String, usize)> = Vec::new();
-        for class in concrete_types_of(store, graph, uri) {
+        for class in classes {
             // A class the resolver cannot load has no rule, so it is not in the index.
             let Ok(shape) = resolver.get_shape(&class) else {
                 continue;
@@ -384,7 +418,7 @@ pub(crate) fn subject_class_iris_of_with_pending(
     uris: &[String],
     pending: &[(String, String, String)],
 ) -> Result<HashMap<String, Vec<String>>, Error> {
-    structural_classes(stop, store, resolver, uris, pending, LinkGuard::default())
+    structural_classes(stop, store, resolver, uris, pending, None)
 }
 
 fn structural_classes(
@@ -393,7 +427,7 @@ fn structural_classes(
     resolver: &dyn ShapeResolver,
     uris: &[String],
     pending: &[(String, String, String)],
-    guard: LinkGuard,
+    only: Option<&BTreeSet<String>>,
 ) -> Result<HashMap<String, Vec<String>>, Error> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     if uris.is_empty() {
@@ -418,6 +452,13 @@ fn structural_classes(
     // Load every class's shape once, by its IRI. Shapes are cached per
     // perspective, so this is a map lookup after the first call.
     let classes = concrete_subject_classes(stop, store)?;
+    let classes: Vec<String> = match only {
+        Some(keep) => classes
+            .into_iter()
+            .filter(|class| keep.contains(class))
+            .collect(),
+        None => classes,
+    };
     type ClassTriples = (String, Vec<(String, Option<String>)>);
     let mut shapes: Vec<ClassTriples> = Vec::new();
     for class in classes {
@@ -469,7 +510,7 @@ fn structural_classes(
     }
 
     if !flag_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &flag_preds, true, guard)?;
+        let rows = fetch(stop, store, &values_clause, &flag_preds, true)?;
         for row in &rows {
             let (s, p, o) = match (row["s"].as_str(), row["p"].as_str(), row["target"].as_str()) {
                 (Some(s), Some(p), Some(o)) => (s, p, o),
@@ -489,7 +530,7 @@ fn structural_classes(
     }
 
     if !presence_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &presence_preds, false, guard)?;
+        let rows = fetch(stop, store, &values_clause, &presence_preds, false)?;
         for row in &rows {
             let (s, p) = match (row["s"].as_str(), row["p"].as_str()) {
                 (Some(s), Some(p)) => (s, p),
@@ -547,7 +588,6 @@ fn fetch(
     values_clause: &str,
     preds: &HashSet<&str>,
     with_object: bool,
-    guard: LinkGuard,
 ) -> Result<Vec<Value>, Error> {
     let pred_values = preds
         .iter()
@@ -557,14 +597,11 @@ fn fetch(
 
     let query = if with_object {
         format!(
-            // ?target invokes wire hydration; ?o loses the datatype and literal prefix.
-            "SELECT DISTINCT ?s ?p ?target WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?target .{guard} }}",
-            guard = guard.join("?_r", "?s", "?p", "?target")
+            "SELECT DISTINCT ?s ?p ?target WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?target . }}"
         )
     } else {
         format!(
-            "SELECT DISTINCT ?s ?p WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?_o .{guard} }}",
-            guard = guard.join("?_r", "?s", "?p", "?_o")
+            "SELECT DISTINCT ?s ?p WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?_o . }}"
         )
     };
 

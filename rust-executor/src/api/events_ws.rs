@@ -1386,7 +1386,7 @@ mod audience_matrix_tests {
                 target: target.to_string(),
             };
             let added = p
-                .add_link(link("first"), LinkStatus::Local, None, &main)
+                .add_link(link("first"), LinkStatus::Shared, None, &main)
                 .await
                 .unwrap();
             let updated = p

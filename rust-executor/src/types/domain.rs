@@ -464,10 +464,6 @@ pub struct LinkQuery {
     pub source: Option<String>,
     pub target: Option<String>,
     pub until_date: Option<DateTime>,
-    /// A display read leaves out links whose verdict is `invalid`; `Some(true)` returns
-    /// them too, each with its verdict (so the owner can see and remove them).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include_unverified: Option<bool>,
 }
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
@@ -893,9 +889,12 @@ pub struct RuntimeInfo {
     pub ad4m_executor_commit: Option<String>,
     pub is_initialized: bool,
     pub is_unlocked: bool,
+    /// Optional executor features a client can test for, e.g. `hostingAutoPayout`
+    /// (the `hosting.payout*` RPCs).
+    pub features: Vec<String>,
     /// The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
     /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
-    /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `unytBootstrapUrl`,
+    /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `relayLogin`, `unytBootstrapUrl`,
     /// `unytRelayUrl`, `unytAuthUrl`.
     pub universe: UniverseDescriptor,
 }
@@ -924,9 +923,13 @@ pub struct UniverseDescriptor {
     /// The gateway URL the bootstrap store (language bundles) is fetched through.
     pub bootstrap_store_gateway: String,
     /// The base URL (no path) of the universe's identity services, when it has them: the email
-    /// check a new identity needs (`{identityServices}/api/vouch`). The local universe has none.
+    /// check a new identity needs (the page `{identityServices}/email`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_services: Option<String>,
+    /// The base URL (no path) of the universe's relay-login service, when it has one: the TURN
+    /// logins of vouched identities (`{relayLogin}/v1/login`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_login: Option<String>,
     /// The Unyt signers this universe's `unytJoin` accepts.
     pub unyt_trusted_signers: Vec<String>,
     /// The seed's Unyt bootstrap URL for a non-MainNet signer, when the universe sets one.
@@ -951,6 +954,9 @@ pub struct UniverseIdentityStore {
     /// The store keys (multikeys) a signed head must carry.
     pub keys: Vec<String>,
 }
+
+/// The values of [`RuntimeInfo::features`].
+pub const RUNTIME_FEATURES: &[&str] = &["hostingAutoPayout"];
 
 /// Readiness status returned by the `runtimeReadiness` query.
 /// Each field indicates whether a subsystem has completed initialization.

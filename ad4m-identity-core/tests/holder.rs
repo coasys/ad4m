@@ -237,6 +237,148 @@ fn the_hosts_claim_is_checked_and_its_add_joins_the_log() {
     assert!(!chain.state().is_bot(&key_id));
 }
 
+/// The kind of an offer is the holder's: a claim, whatever it asks for, adds a bot offer's key with
+/// the bot mark, and the steps for a host take no bot offer, nor the other way round.
+#[test]
+fn a_bot_offer_adds_a_bot_key_and_never_a_device() {
+    let (seed, events) = identity();
+    let opened =
+        holder::open_bot_offer(&seed, &events, "https://s.example", NOW, &mut OsRng).unwrap();
+    let chain = fold_json(&events).unwrap();
+    assert_eq!(
+        link::verify_offer(&opened.signed_offer, &chain, NOW),
+        Ok(())
+    );
+    assert_eq!(opened.signed_offer.offer.kind, OfferKind::Bot);
+    assert_eq!(
+        OfferString::parse_link(&opened.offer_link),
+        OfferString::parse(&opened.offer_string)
+    );
+    let device = SigningKey::from_bytes(&[44; 32]);
+    let string = OfferString::parse(&opened.offer_string).unwrap();
+    let greedy = link::make_claim(
+        &string.scid,
+        &string.offer_id,
+        *link::decode_secret(&string.s).unwrap(),
+        &device,
+        x25519_multikey_of(&X25519Secret::random_from_rng(OsRng)),
+        true,
+        Some("A computer".into()),
+    )
+    .unwrap();
+    let view = link::claim_view(&greedy, NOW);
+    let reason = |f: holder::Failure| f.reason;
+    assert_eq!(
+        holder::check_claim(&opened.signed_offer, &view).map_err(reason),
+        Err("NotAHostOffer".into())
+    );
+    assert_eq!(
+        holder::sign_add(&seed, &events, &opened.signed_offer, &view)
+            .unwrap_err()
+            .reason,
+        "NotAHostOffer"
+    );
+    let checked = holder::check_bot_claim(&opened.signed_offer, &view).unwrap();
+    assert_eq!(checked.device_key, device.key());
+    let add = holder::sign_bot_add(&seed, &events, &opened.signed_offer, &view).unwrap();
+    assert_eq!(
+        link::check_add(&opened.signed_offer, &view, chain.state(), &add, NOW),
+        Ok(())
+    );
+    let mut grown = events.clone();
+    grown.push(serde_json::to_value(&add).unwrap());
+    let grown = fold_json(&grown).unwrap();
+    assert!(grown.state().is_bot(&device.key()));
+
+    let host = holder::open_offer(&seed, &events, "https://s.example", NOW, &mut OsRng).unwrap();
+    let view = claim_of(&host, &device);
+    assert_eq!(
+        holder::check_bot_claim(&host.signed_offer, &view).map_err(reason),
+        Err("NotABotOffer".into())
+    );
+    assert_eq!(
+        holder::sign_bot_add(&seed, &events, &host.signed_offer, &view)
+            .unwrap_err()
+            .reason,
+        "NotABotOffer"
+    );
+}
+
+/// An opened offer's string and link carry its secret, so its `Debug` shows neither.
+#[test]
+fn debug_of_an_opened_offer_hides_the_secret() {
+    let (master, events) = identity();
+    let opened =
+        holder::open_bot_offer(&master, &events, "https://s.example", NOW, &mut OsRng).unwrap();
+    let secret = OfferString::parse(&opened.offer_string).unwrap().s;
+    for shown in [format!("{opened:?}"), format!("{opened:#?}")] {
+        assert!(shown.contains(&opened.signed_offer.offer.offer_id));
+        for hidden in [&secret, &opened.offer_string, &opened.offer_link] {
+            assert!(!shown.contains(hidden.as_str()));
+        }
+    }
+}
+
+type SignStep = fn(
+    &MasterKey,
+    &[Value],
+    &SignedOffer,
+    &ClaimView,
+) -> Result<ad4m_identity_core::Event, holder::Failure>;
+
+/// Both `add` steps check the offer they are handed against the log: a page may have kept it
+/// somewhere since it opened it.
+#[test]
+fn an_add_is_signed_only_for_an_offer_the_master_signed() {
+    let (master, events) = identity();
+    let (stranger, other_events) = identity();
+    let device = SigningKey::from_bytes(&[45; 32]);
+    let store = "https://s.example";
+    let node = holder::open_offer(&master, &events, store, NOW, &mut OsRng).unwrap();
+    let bot = holder::open_bot_offer(&master, &events, store, NOW, &mut OsRng).unwrap();
+    let steps: [(holder::Opened, OfferKind, SignStep, SignStep); 2] = [
+        (node, OfferKind::Bot, holder::sign_add, holder::sign_bot_add),
+        (bot, OfferKind::Node, holder::sign_bot_add, holder::sign_add),
+    ];
+    for (opened, other_kind, own_step, other_step) in steps {
+        let view = claim_of(&opened, &device);
+        let offer = &opened.signed_offer;
+        let reason = |step: SignStep, master: &MasterKey, events: &[Value], offer: &SignedOffer| {
+            step(master, events, offer, &view).unwrap_err().reason
+        };
+        assert!(own_step(&master, &events, offer, &view).is_ok());
+
+        let mut changed = offer.clone();
+        changed.offer.kind = other_kind;
+        assert_eq!(reason(other_step, &master, &events, &changed), "signature");
+        let mut other_signer = offer.clone();
+        other_signer.by.key_id = "m1".into();
+        assert_eq!(reason(own_step, &master, &events, &other_signer), "signer");
+        assert_eq!(reason(own_step, &stranger, &events, offer), "NotMaster");
+        assert_eq!(
+            reason(own_step, &stranger, &other_events, offer),
+            "wrong-chain"
+        );
+    }
+}
+
+/// The store takes an `add` for an offer opened before another device joined, so the step signs it.
+#[test]
+fn an_offer_opened_below_the_head_still_adds_its_key() {
+    let (master, mut events) = identity();
+    let open = |events: &[Value]| {
+        holder::open_bot_offer(&master, events, "https://s.example", NOW, &mut OsRng).unwrap()
+    };
+    let (first, second) = (open(&events), open(&events));
+    for (opened, seed) in [(first, 46), (second, 47)] {
+        let device = SigningKey::from_bytes(&[seed; 32]);
+        let view = claim_of(&opened, &device);
+        let add = holder::sign_bot_add(&master, &events, &opened.signed_offer, &view).unwrap();
+        events.push(serde_json::to_value(&add).unwrap());
+        assert!(fold_json(&events).unwrap().state().is_bot(&device.key()));
+    }
+}
+
 #[test]
 fn a_claim_the_device_did_not_cosign_is_refused() {
     let (seed, events) = identity();

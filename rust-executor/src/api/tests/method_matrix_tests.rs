@@ -515,6 +515,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("perspective.create", || json!({ "name": "n" })),
     // Guard::Owns on a perspective: the params beside `uuid`.
+    (
+        "perspective.setIncludeUnverifiedByDefault",
+        || json!({"enabled":true}),
+    ),
     ("perspective.queryProlog", || json!({ "query": "true." })),
     ("perspective.querySparql", || json!({ "query": "ASK {}" })),
     (
@@ -1244,6 +1248,8 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
         vec![
             "agent.signSessionStatement",
             "agent.unlock",
+            "hosting.payoutNow",
+            "hosting.setPayoutConfig",
             "identity.acceptJoin",
             "identity.cancelJoin",
             "identity.custodyStatus",
@@ -1531,6 +1537,11 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "host.revokeInvite",
             "host.setPolicy",
             "host.tenants",
+            "hosting.payoutConfig",
+            "hosting.payoutLog",
+            "hosting.payoutNow",
+            "hosting.payoutStatus",
+            "hosting.setPayoutConfig",
             "identity.acceptJoin",
             "identity.cancelJoin",
             "identity.custodyStatus",

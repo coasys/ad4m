@@ -15,7 +15,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::subscriptions::blocking_check;
-use super::subscriptions::RECHECK_SLOTS;
+use super::subscriptions::{RECHECK_SLOTS, SUB_RUN_SLOTS};
 use super::PerspectiveInstance;
 use crate::perspectives::flow_evaluator::RequiresQueryable;
 use crate::perspectives::model_query::QueryClasses;
@@ -32,12 +32,15 @@ use tokio_util::sync::CancellationToken;
 /// What a run is the answer to. Two calls with equal keys get the same rows.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct RunKey {
+    widened: bool,
     classes: QueryClasses,
     /// The query text as the caller sent it: key order can matter (a
     /// multi-key `order` ranks by it), so no spelling is normalised. The SDK
-    /// sends one text for one call. No agent: a result does not depend on who
-    /// asks, so agents share a run.
+    /// sends one text for one call.
     query: String,
+    /// The agent whose view the run reads: a result is its own agent's, so
+    /// agents share a run only when they read the same links.
+    viewer: Option<String>,
     /// How long a missing class is waited for: it decides whether the run fails.
     shape_wait: Duration,
     /// The store's write generation when the call started: a read after a
@@ -50,6 +53,23 @@ pub(super) struct RunKey {
 
 /// A settled run's answer; the error is its message.
 type Reply = Result<Arc<str>, Arc<str>>;
+
+/// Who a run waits for on [`RECHECK_SLOTS`]: an interactive call
+/// (`perspective.modelQuery` and the executor's internal reads) takes a
+/// slot alone, while subscription work — a model subscription's first run
+/// and its re-checks — takes one of [`SUB_RUN_SLOTS`] first and keeps both
+/// while it runs, so it can fill at most that share of the pool and never
+/// starve the calls a client is waiting on. The share is half the pool but
+/// at least one, so on a one-core executor subscription work *can* hold the
+/// whole pool — there is no general slot left to reserve. A run's lane is
+/// its creator's: a caller that joins a run someone else started rides that
+/// run's lane, so an interactive call that joins a subscription run queues
+/// on the subscription's share with it, not on the pool alone.
+#[derive(Clone, Copy)]
+pub(super) enum RunLane {
+    Interactive,
+    Subscription,
+}
 
 struct Run {
     id: u64,
@@ -93,19 +113,21 @@ impl Drop for Waiter<'_> {
 
 impl PerspectiveInstance {
     /// Run a model query through the runner and return its serialized result.
-    /// `stop` ends this caller's wait, not a run others wait for.
+    /// `stop` ends this caller's wait, not a run others wait for; `lane` is
+    /// who the run competes for a slot as (see [`RunLane`]).
     pub(super) async fn run_model_query(
         &self,
         stop: &EvalStop,
         classes: &QueryClasses,
         query_json: &str,
         shape_wait: Duration,
+        lane: RunLane,
     ) -> Result<String, AnyError> {
         if let Some(err) = stop.stopped_err("query") {
             return Err(err);
         }
         let key = self.run_key(classes, query_json, shape_wait);
-        let (reply, _waiter) = self.join_run(key, classes, query_json);
+        let (reply, _waiter) = self.join_run(key, classes, query_json, lane);
         let reply = tokio::select! {
             reply = reply => reply,
             err = stopped(stop) => return Err(err),
@@ -117,8 +139,10 @@ impl PerspectiveInstance {
 
     fn run_key(&self, classes: &QueryClasses, query_json: &str, shape_wait: Duration) -> RunKey {
         RunKey {
+            widened: self.sparql_store.reads_unadmitted(),
             classes: classes.clone(),
             query: query_json.to_string(),
+            viewer: self.viewer().map(str::to_string),
             shape_wait,
             // Read before the run starts, as `write_generation` asks.
             writes: self.sparql_store.write_generation(),
@@ -132,6 +156,7 @@ impl PerspectiveInstance {
         key: RunKey,
         classes: &QueryClasses,
         query_json: &str,
+        lane: RunLane,
     ) -> (Shared<BoxFuture<'static, Reply>>, Waiter<'_>) {
         let mut state = self.runs.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(run) = state.runs.get_mut(&key) {
@@ -155,7 +180,7 @@ impl PerspectiveInstance {
             let key = key.clone();
             async move {
                 let reply = perspective
-                    .execute_run(classes, query_json, shape_wait, cancel)
+                    .execute_run(classes, query_json, shape_wait, lane, cancel)
                     .await;
                 // Settled: later calls start their own run.
                 let mut state = perspective.runs.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -191,15 +216,27 @@ impl PerspectiveInstance {
     }
 
     /// The run itself, on a blocking slot and under its own deadline gate. A
-    /// run nobody waits for any more leaves the slot queue without running.
+    /// run nobody waits for any more leaves the slot queue without running. A
+    /// [`RunLane::Subscription`] run holds a [`SUB_RUN_SLOTS`] permit before
+    /// its slot, so subscription work can fill at most that share of the pool.
     async fn execute_run(
         &self,
         classes: QueryClasses,
         query_json: String,
         shape_wait: Duration,
+        lane: RunLane,
         cancel: CancellationToken,
     ) -> Reply {
         const CANCELLED: &str = "model query run cancelled";
+        let _sub_permit = match lane {
+            RunLane::Subscription => Some(tokio::select! {
+                permit = SUB_RUN_SLOTS.clone().acquire_owned() => {
+                    permit.expect("the subscription run semaphore is never closed")
+                }
+                _ = cancel.cancelled() => return Err(CANCELLED.into()),
+            }),
+            RunLane::Interactive => None,
+        };
         let permit = tokio::select! {
             permit = RECHECK_SLOTS.clone().acquire_owned() => {
                 permit.expect("the re-check semaphore is never closed")
@@ -228,7 +265,7 @@ impl PerspectiveInstance {
         #[cfg(not(target_arch = "wasm32"))]
         let joined = {
             let runtime = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(blocking_check(runtime, permit, run.boxed())).await
+            tokio::task::spawn_blocking(blocking_check(runtime, vec![permit], run.boxed())).await
         };
         #[cfg(target_arch = "wasm32")]
         let joined = {
@@ -303,7 +340,7 @@ mod tests {
          "setter":[{"action":"setSingleTarget","source":"this","predicate":"test://rank","target":"value"}]}
       ]
     }"#;
-    const QUERY: &str = r#"{"includeUnverified": true}"#;
+    const QUERY: &str = "{}";
 
     async fn perspective() -> PerspectiveInstance {
         setup_perspective_no_llm(&[("Todo", TODO_SDNA)]).await.0
@@ -377,7 +414,7 @@ mod tests {
     async fn different_queries_and_classes_run_apart() {
         let p = perspective().await;
         let before = evaluations::count(&p.uuid);
-        let paged = r#"{"includeUnverified": true, "limit": 1}"#;
+        let paged = r#"{"limit": 1}"#;
         let (a, b) = tokio::join!(p.model_query("Todo", QUERY), p.model_query("Todo", paged));
         a.unwrap();
         b.unwrap();
@@ -389,10 +426,11 @@ mod tests {
         let p = perspective().await;
         let slots = hold_slots();
         let key = p.run_key(&todos(), QUERY, Duration::ZERO);
-        let (_, old) = p.join_run(key.clone(), &todos(), QUERY);
+        assert!(key != p.with_unadmitted().run_key(&todos(), QUERY, Duration::ZERO));
+        let (_, old) = p.join_run(key.clone(), &todos(), QUERY, RunLane::Interactive);
         // The old run settled and left the map, then a new run took its key.
         p.runs.0.lock().unwrap().runs.remove(&key);
-        let (_, new) = p.join_run(key.clone(), &todos(), QUERY);
+        let (_, new) = p.join_run(key.clone(), &todos(), QUERY, RunLane::Interactive);
         assert_ne!(old.id, new.id);
         drop(old);
         assert_eq!(in_flight(&p), 1, "the old waiter left the new run alone");
@@ -500,10 +538,8 @@ mod tests {
         let p = perspective().await;
         write_ranked(&p, 1, "a", "2");
         write_ranked(&p, 2, "b", "1");
-        let by_title =
-            r#"{"includeUnverified": true, "order": {"title": "ASC", "rank": "ASC"}, "limit": 1}"#;
-        let by_rank =
-            r#"{"includeUnverified": true, "order": {"rank": "ASC", "title": "ASC"}, "limit": 1}"#;
+        let by_title = r#"{"order": {"title": "ASC", "rank": "ASC"}, "limit": 1}"#;
+        let by_rank = r#"{"order": {"rank": "ASC", "title": "ASC"}, "limit": 1}"#;
         let before = evaluations::count(&p.uuid);
         let (a, b) = tokio::join!(
             p.model_query("Todo", by_title),
@@ -513,6 +549,43 @@ mod tests {
         assert!(a.contains("test://t1") && !a.contains("test://t2"), "{a}");
         assert!(b.contains("test://t2") && !b.contains("test://t1"), "{b}");
         assert_eq!(evaluations::count(&p.uuid) - before, 2);
+    }
+
+    /// Every subscription-lane slot held: a subscription run queues for its
+    /// share of the pool even while the pool's slots are all free, and an
+    /// interactive read is answered on them meanwhile.
+    #[tokio::test]
+    async fn subscription_runs_queue_on_their_share_not_the_pools() {
+        let p = perspective().await;
+        write_todo(&p, 1);
+        let share = SUB_RUN_SLOTS
+            .clone()
+            .acquire_many_owned(SUB_RUN_SLOTS.available_permits() as u32)
+            .await
+            .unwrap();
+        let queued = tokio::spawn({
+            let p = p.clone();
+            async move {
+                p.run_model_query(
+                    &EvalStop::none(),
+                    &todos(),
+                    QUERY,
+                    Duration::ZERO,
+                    RunLane::Subscription,
+                )
+                .await
+            }
+        });
+        settle().await;
+        let rows = p.model_query("Todo", QUERY).await.unwrap();
+        assert!(rows.contains("test://t1"), "{rows}");
+        assert!(
+            !queued.is_finished(),
+            "the subscription run queued for its share"
+        );
+        drop(share);
+        let rows = queued.await.unwrap().unwrap();
+        assert!(rows.contains("test://t1"), "{rows}");
     }
 
     #[tokio::test]
@@ -657,6 +730,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 format!("c{n}"),
                 subscriber.map(String::from),
+                None,
             )
             .await
             .unwrap();

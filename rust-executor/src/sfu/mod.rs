@@ -22,6 +22,7 @@ pub mod reachability;
 pub mod relay;
 pub mod room;
 pub mod server;
+pub mod turn_grant;
 pub mod types;
 
 mod service;

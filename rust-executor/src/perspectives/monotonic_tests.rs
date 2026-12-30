@@ -23,9 +23,10 @@ const RETRACTED: &str = "ad4m://retracted";
 const ROLE_GRANT_REVOKED: &str = "ad4m://flow/role_grant_revoked";
 const PLAIN: &str = "test://likes";
 
+/// The perspective as its agent's calls hold it: the shared links and the agent's own `Local` ones.
 async fn fixture() -> (PerspectiveInstance, AgentContext) {
     let (perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
-    (perspective, ctx)
+    (perspective.for_caller(&ctx), ctx)
 }
 
 fn signed(signer: &TestSigner, source: &str, predicate: &str, target: &str) -> LinkExpression {
@@ -65,6 +66,7 @@ async fn sync_in(
 }
 
 fn present(p: &PerspectiveInstance, link: &LinkExpression) -> bool {
+    // As the fixture's agent reads it: the shared links and the Local ones it stored.
     p.sparql_store
         .get_link(
             &crate::perspectives::sparql_store::EvalStop::none(),

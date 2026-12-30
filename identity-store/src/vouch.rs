@@ -161,7 +161,7 @@ impl Store {
     }
 
     /// The keys a note must verify under, fetching the service key when none is known.
-    async fn vouch_keys(&self) -> Result<Vec<String>, ApiError> {
+    pub(crate) async fn vouch_keys(&self) -> Result<Vec<String>, ApiError> {
         let known = self.vouch_keys_known();
         if !known.is_empty() {
             return Ok(known);

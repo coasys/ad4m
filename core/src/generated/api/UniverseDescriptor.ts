@@ -41,9 +41,14 @@ linkServer: string,
 bootstrapStoreGateway: string, 
 /**
  * The base URL (no path) of the universe's identity services, when it has them: the email
- * check a new identity needs (`{identityServices}/api/vouch`). The local universe has none.
+ * check a new identity needs (the page `{identityServices}/email`).
  */
 identityServices?: string | null, 
+/**
+ * The base URL (no path) of the universe's relay-login service, when it has one: the TURN
+ * logins of vouched identities (`{relayLogin}/v1/login`).
+ */
+relayLogin?: string | null, 
 /**
  * The Unyt signers this universe's `unytJoin` accepts.
  */

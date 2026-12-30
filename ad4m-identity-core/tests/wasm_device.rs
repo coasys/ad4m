@@ -151,7 +151,10 @@ fn the_record_vector_opens_through_the_log_and_the_receipt() {
         serde_json::from_str::<Value>(r["plaintext"].as_str().unwrap()).unwrap()
     );
     // No device of the record runs an executor at an address.
-    assert_eq!(rust(&picker_devices(js(&record)).unwrap()), json!([]));
+    assert_eq!(
+        rust(&picker_devices(js(&record), &chain).unwrap()),
+        json!([])
+    );
     // A store that is not trusted, or another device's key, is refused.
     let err = rust(
         &open_record(

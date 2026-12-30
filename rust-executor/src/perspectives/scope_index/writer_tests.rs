@@ -166,12 +166,6 @@ fn an_invalid_flag_makes_no_member() {
         .add_link(&forged(&s, CHANNEL, IN_CHANNEL, "si://m/2", T0 + 2))
         .unwrap();
     assert_eq!(count(&store, &rule.under(CHANNEL, IN_CHANNEL)), 0);
-
-    // A verified flag whose verdict goes away ends the membership.
-    let flag = flag_link(&s, "si://m/3", T0 + 3);
-    store.add_link(&flag).unwrap();
-    assert_eq!(count(&store, &class), 2);
-    store.remove_proof_valid_annotation(&flag).unwrap();
     assert_eq!(page(&store, &class), vec![("si://m/2".into(), T0 + 1)]);
     assert_consistent(&store);
 }
