@@ -1978,6 +1978,70 @@ async fn an_unrelated_drop_keeps_a_class_whose_shared_node_does_not_rebuild() {
     );
 }
 
+/// A flag literal that looks like a URI is stored as a `literal:string:`
+/// term, not an IRI. Dropping the class the property node is shared with
+/// must keep that term: rebuilding the surviving class's shape turns it
+/// into an IRI otherwise, and the stored literal goes with the dropped
+/// class. An IRI-valued flag beside it is the control.
+#[tokio::test]
+async fn dropping_a_class_keeps_a_uri_looking_literal_flag() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    const HAS_VALUE: &str = "http://www.w3.org/ns/shacl#hasValue";
+    let flag = "literal:string:https%3A%2F%2Fexample.com";
+    let thing: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "a://Thing",
+        "properties": [
+            {"path": "a://kept", "name": "x.y", "has_value": flag, "min_count": 1, "max_count": 1},
+            {"path": "a://kind", "name": "x.z", "has_value": "a://Flag", "min_count": 1, "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    let nested: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "a://Thing.x",
+        "properties": [
+            {"path": "a://kept", "name": "y", "has_value": flag, "min_count": 1, "max_count": 1},
+            {"path": "a://kind", "name": "z", "has_value": "a://Flag", "min_count": 1, "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    perspective
+        .register_shapes(vec![thing, nested], &ctx)
+        .await
+        .unwrap();
+    assert!(count(&perspective, "a://Thing.x.y", HAS_VALUE, flag) >= 1);
+
+    // The surviving class is not in the call — an unmount's call holds no
+    // shapes — so the links it keeps are rebuilt from its stored shape.
+    perspective
+        .register_shapes_with(
+            vec![],
+            crate::types::LinkMutations::default(),
+            &["a://Thing".to_string()],
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        count(&perspective, "a://Thing.x.y", HAS_VALUE, flag) >= 1,
+        "the shared node's literal flag was removed with the dropped class"
+    );
+    assert_eq!(
+        count(
+            &perspective,
+            "a://Thing.x.y",
+            HAS_VALUE,
+            "https://example.com"
+        ),
+        0,
+        "the literal flag was rewritten as an IRI"
+    );
+    assert!(
+        count(&perspective, "a://Thing.x.z", HAS_VALUE, "a://Flag") >= 1,
+        "the shared node's IRI flag was removed with the dropped class"
+    );
+}
+
 /// A class in `bench{i}://` with 5 string properties, as an app's model
 /// registration builds it.
 fn bench_class(i: usize) -> SHACLShape {

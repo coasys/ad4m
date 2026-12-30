@@ -189,6 +189,13 @@ pub struct PropertyShape {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
     pub has_value: Option<String>,
+    /// The link term `has_value` was read back as; `shape_from_links`
+    /// alone sets it. `shape_links` writes it again, so a `literal:`
+    /// flag that looks like a URI is not rebuilt as an IRI. In-memory
+    /// only: it never serializes.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub has_value_term: Option<String>,
     /// Transform expression (SHACL-AF Node Expression).
     /// Serialized as JSON and stored as a `literal:string:` link.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2089,10 +2096,17 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         // sh:hasValue marks @Flag properties.  The target is stored as either
         // a URI (typical for ad4m://type-style flags) or as a literal value.
         if let Some(has_value) = &prop.has_value {
-            let target = if has_value.contains("://") || has_value.starts_with("literal:") {
-                has_value.clone()
-            } else {
-                format!("literal:string:{}", urlencoding::encode(has_value))
+            let target = match &prop.has_value_term {
+                // The term a read-back was stored as: a literal that looks
+                // like a URI must not be rebuilt as one.
+                Some(term) => term.clone(),
+                None => {
+                    if has_value.contains("://") || has_value.starts_with("literal:") {
+                        has_value.clone()
+                    } else {
+                        format!("literal:string:{}", urlencoding::encode(has_value))
+                    }
+                }
             };
             links.push(Link {
                 source: prop_shape_uri.clone(),
@@ -2440,7 +2454,10 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
         .filter_map(|node| {
             let path = first(&node, "http://www.w3.org/ns/shacl#path")?;
             let name = property_node_name(target_class, &node);
-            let has_value = first(&node, "http://www.w3.org/ns/shacl#hasValue").map(|v| {
+            // `has_value` holds the decoded value; the stored term is
+            // kept beside it so a rebuild writes the same term kind.
+            let has_value_term = first(&node, "http://www.w3.org/ns/shacl#hasValue");
+            let has_value = has_value_term.clone().map(|v| {
                 if v.starts_with("literal:string:") {
                     literal_value(&v)
                 } else {
@@ -2484,6 +2501,7 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
                 where_predicates: json(text(&node, "ad4m://wherePredicates")),
                 filter: flag(&node, "ad4m://filter"),
                 has_value,
+                has_value_term,
                 transform: json(text(&node, "ad4m://transform")),
                 in_values: json(text(&node, "http://www.w3.org/ns/shacl#in")),
                 pattern: text(&node, "http://www.w3.org/ns/shacl#pattern"),
