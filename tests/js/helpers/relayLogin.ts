@@ -9,7 +9,7 @@ import { getFreePorts, registerPorts, deregisterPorts } from "./ports.js";
 
 const STACK = path.join(REPO_ROOT, "scripts", "local-universe", "stack.mjs");
 
-/** The relay a relay-login service hands vouched identities: its URLs and coturn's `static-auth-secret`. */
+/** The relay a relay-login service hands identities with a pass: its URLs and coturn's `static-auth-secret`. */
 export interface TurnRelay {
     urls: string[];
     secret: string;

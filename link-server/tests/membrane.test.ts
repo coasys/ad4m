@@ -34,7 +34,7 @@ const multikey = (publicKey: Uint8Array) => `z${base58.encode(Uint8Array.from([0
 
 type Identity = { did: string; deviceKey: Uint8Array; pass: object; passSig: string };
 
-/** An identity store key, and the vouched identities (did:scid with a device key) it passes. */
+/** An identity store key, and the identities (did:scid with a device key) it passes. */
 class Store {
   readonly privateKey = ed.utils.randomPrivateKey();
   multikey = "";

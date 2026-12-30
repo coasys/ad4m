@@ -299,7 +299,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
         return reply.code(401).send({ error: "invalid signature" });
       }
 
-      // Creating a room and joining by auto-admit are the two ways in that need a vouched identity;
+      // Creating a room and joining by auto-admit are the two ways in that need a pass;
       // a member the ACL lists signs in without a pass.
       const room = ctx.db.getRoom(roomId);
       const member = room !== undefined && ctx.db.isMember(roomId, body.did);

@@ -2,8 +2,8 @@ import { readFileSync } from "node:fs";
 
 /**
  * The membrane check of a write (section 18 of `docs-src/identity/did-scid-coasys-1.md`): the
- * header `X-Coasys-Membrane` carries a pass that the identity store signed for a vouched
- * identity, and a request signature by the device key the pass names. The rule is the Rust code
+ * header `X-Coasys-Membrane` carries a pass that the identity store signed for an identity it
+ * admitted, and a request signature by the device key the pass names. The rule is the Rust code
  * of `ad4m-identity-core/src/membrane.rs`, run as `@coasys/identity-wasm`. The server loads the
  * package at start (`loadMembrane`), and only when it checks a membrane: `tsc` and a server
  * without store keys do not need the package.

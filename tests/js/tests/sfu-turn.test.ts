@@ -61,7 +61,9 @@ describe("SFU: calls through a TURN relay with credentials from the relay-login 
     coturn = await startCoturn(SECRET);
     world = await startWorld({
       id: `turn-${Date.now().toString(36)}`,
-      users: [{ name: "ann", vouched: true }, { name: "ben", vouched: true }, { name: "gus" }],
+      // ann holds a vouching note, ben's identity entered the store by a proof of work, and the
+      // store denies gus.
+      users: [{ name: "ann", vouched: true }, { name: "ben" }, { name: "gus", denied: true }],
       neighbourhoods: [{ name: "space", owner: "ann", members: ["ann", "ben", "gus"], call: { mode: "designated" } }],
       relay: { urls: [coturn.url], secret: SECRET },
     });
@@ -74,7 +76,7 @@ describe("SFU: calls through a TURN relay with credentials from the relay-login 
     coturn?.stop();
   });
 
-  it("hands each vouched member a pair of their own that lasts about 12 hours, not as long as their pass, and never the secret", async () => {
+  it("hands each admitted member, vouched or not, a pair of their own that lasts about 12 hours, not as long as their pass, and never the secret", async () => {
     for (const name of ["ann", "ben"]) {
       const before = Math.floor(Date.now() / 1000);
       const servers = await iceServersOf(world, name);
@@ -91,7 +93,7 @@ describe("SFU: calls through a TURN relay with credentials from the relay-login 
     }
   });
 
-  it("hands a member without a vouching note no relay", async () => {
+  it("hands a member the identity store denies no relay", async () => {
     expect(await iceServersOf(world, "gus")).to.deep.equal([]);
   });
 

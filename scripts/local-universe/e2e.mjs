@@ -79,7 +79,7 @@ let custodies = [];
 /**
  * An executor with its own custody and a vouched identity made through the email check (the flow of `identityPhase`).
  * The link server takes a room's creator and a joiner by auto-admit only with a pass of the universe's identity store,
- * and the store gives a pass only to a vouched identity, so an executor that syncs needs one.
+ * and the store gives a pass only to an identity it admitted, so an executor that syncs needs one.
  */
 async function executorWithIdentity(universe, mode, executorOptions) {
   const { services } = universe;

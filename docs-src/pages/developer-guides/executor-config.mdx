@@ -54,7 +54,7 @@ ignored, and the error names the key by its path, e.g.
 | `sfu_udp_port` | number | a free port, new at each start | `--sfu-udp-port` / `AD4M_SFU_UDP_PORT` |
 | `sfu_public_addr` | string (IP) | the STUN probe's address | `--sfu-public-addr` / `AD4M_SFU_PUBLIC_ADDR` |
 | `sfu_stun_server` | string (`host:port`) | no probe | `--sfu-stun-server` / `AD4M_SFU_STUN_SERVER` |
-| `sfu_ice_servers` | list of `{urls, username?, credential?, secret?}` | none: the relay-login service of the universe grants vouched identities a relay, else callers use public STUN | `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` (a JSON array) |
+| `sfu_ice_servers` | list of `{urls, username?, credential?, secret?}` | none: the relay-login service of the universe grants identities with a membrane pass a relay, else callers use public STUN | `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` (a JSON array) |
 | `ai_endpoints` | list of endpoints | none | file only, see below |
 | `ai_models` | list of models | none | file only, see below |
 | `ai_defaults` | object: `llm`, `embedding`, `transcription` → model name | none | file only, see below |
@@ -142,7 +142,7 @@ from there only: no neighbourhood or app sets them. The list replaces the
 SDK's public STUN, so include a STUN server if callers need one. The executor
 does not use the list for its own media. Without this setting, the executor asks
 the relay-login service that its universe names (`relayLogin` in the seed) for
-a relay: a vouched identity that acts on this host receives the network's TURN
+a relay: an identity with a membrane pass that acts on this host receives the network's TURN
 URLs and a login of its own, valid for 12 hours (not as long as its membrane
 pass; the executor asks again before it ends); any other caller, a universe with no
 relay-login service, and a service that does not answer, give an empty list

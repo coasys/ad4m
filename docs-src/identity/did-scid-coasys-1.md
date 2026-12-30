@@ -1636,20 +1636,19 @@ current master key:
 ## 18. The membrane: writes to the services of a universe
 
 The services of a universe that take a write from anyone (the bootstrap store gateway and the
-link server, for room creation and auto-admit join, and the identity store, for the agent record of a `did:key`) take it only from a vouched identity. The relay-login service (`POST /v1/login`) gives a TURN login only to one; the login lasts 12 hours from the request, not as long as the pass. They
+link server, for room creation and auto-admit join, and the identity store, for the agent record of a `did:key`) take it only from an identity with a pass. The relay-login service (`POST /v1/login`) gives a TURN login only to one; the login lasts 12 hours from the request, not as long as the pass. They
 ask the identity store nothing: the check is two Ed25519 verifications.
 
 **The pass.** `POST /v1/pass` at the identity store, a store request (section 17) signed by a
 device key that is valid at the head. The store answers `{pass, sig}`, where `pass` is
 `{did, key, exp}` (the identity, the device key as a multikey, Unix seconds) and `sig` is the
 store key's proof value over the pass in domain `coasys:membrane-pass`. The pass lives 3300
-seconds, and no service takes one that lives longer than `PASS_MAX_TTL_S` (3600). The store
-refuses with `403`: `sign-in-key` (a sign-in key only proves that the person is here),
-`denied` (the identity is in the store's `DENY_DIDS`) and `not-vouched` (the log holds no
-vouching note that verifies under a key the store trusts, section 14); `409 forked` for a frozen
-log. A bot key of a vouched identity gets a pass. The store keeps no list of the passes it made.
-So a pass works until it ends: an identity that goes into `DENY_DIDS`, or loses its vouching
-note, still passes the gateway and the link server, and gets a relay login, with a pass it holds, for at most 12 hours (the
+seconds, and no service takes one that lives longer than `PASS_MAX_TTL_S` (3600). Every identity
+that the store admitted gets a pass: the store admitted it by a vouching note or by a proof of
+work (section 14), and that admission is the brake. The store refuses with `403`: `sign-in-key`
+(a sign-in key only proves that the person is here) and `denied` (the identity is in the store's
+`DENY_DIDS`); `409 forked` for a frozen log. A bot key gets a pass. The store keeps no list of the passes it made.
+So a pass works until it ends: an identity that goes into `DENY_DIDS` still passes the gateway and the link server, and gets a relay login, with a pass it holds, for at most 12 hours (the
 life of one login). The executor keeps using a held pass while the store does not answer, so
 this is the revocation time with the store away too.
 

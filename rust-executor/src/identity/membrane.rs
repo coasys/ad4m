@@ -3,13 +3,13 @@
 //! One rule: a write (any method but `GET`, `HEAD` and `OPTIONS`) to a service that the active
 //! seed names ([`crate::runtime_service::BootstrapSeed::service_urls`]: same scheme and authority) carries
 //! `X-Coasys-Membrane` (`ad4m_identity_core::membrane`) when the agent can get a pass. The header
-//! holds a pass that the identity store signed for a vouched identity, and a request signature by
-//! the device key the pass names. Any language may write to these services, so the rule does not
+//! holds a pass that the identity store signed for an identity it admitted, and a request
+//! signature by the device key the pass names. Any language may write to these services, so the rule does not
 //! name one. A service that needs no pass for a route ignores the header. A language does not
 //! build the header: the fetch of every language runtime asks [`header_for`] for each write
 //! (`js_core/language_bootstrap.js`), so the bundles of the bootstrap languages stay as they are.
 //!
-//! A pass opens a door; it is never a login. It shows that a vouched identity stands behind a
+//! A pass opens a door; it is never a login. It shows that an admitted identity stands behind a
 //! write, and nothing more: any language signs through this fetch, also one that came with a
 //! joined space, so no service may take a pass in place of its own proof of who may act.
 //!
@@ -22,20 +22,20 @@
 //!
 //! A pass comes from `POST /v1/pass` at the identity store, kept for each signing agent and
 //! asked again [`RENEW_BEFORE_S`] before it ends. That request goes out from this module, not
-//! through [`header_for`], so it never asks for a pass. When the store refuses (`not-vouched`,
-//! `sign-in-key`, `denied`), or gives no answer it can read ([`STORE_UNREACHABLE`]), the write
+//! through [`header_for`], so it never asks for a pass. When the store refuses (`403`:
+//! `sign-in-key`, `denied`, `signer`), or gives no answer it can read ([`STORE_UNREACHABLE`]), the write
 //! still goes out, without the header, as [`Membrane::Bare`] with that reason. The service
 //! decides: one that needs a pass answers `401 membrane-required`, and the fetch gives that
 //! answer the store's reason in place of `missing`
-//! (`js_core/language_bootstrap.js`). A service that needs none takes the write, so a person who
-//! is not vouched yet can still attach a vouching note or revoke a device, and a store that is
-//! away stops no write that needs no pass. An agent that still holds a pass that has not ended
+//! (`js_core/language_bootstrap.js`). A service that needs none takes the write, so a person whose
+//! identity gets no pass can still revoke a device, and a store that is away stops no write
+//! that needs no pass. An agent that still holds a pass that has not ended
 //! uses it when the store is away; only a refusal drops it. The wait for a pass is at most
 //! [`PASS_TIMEOUT`], and a store that did not answer is not asked again for
 //! [`UNREACHABLE_FOR_S`]. A refusal is kept for the key it was given for, for [`REFUSED_FOR_S`]:
 //! every write in that time answers `Bare` with its reason, without a request to the store.
-//! [`forget_refusal`] drops it when this executor appends events to the identity's log (a
-//! vouching note), so a person who was just vouched does not wait.
+//! [`forget_refusal`] drops it when this executor appends events to the identity's log (for
+//! example a new device key), so the person does not wait.
 //!
 //! One exception: a write to the gateway carries `Authorization: Bearer` with the gateway's
 //! operator token, in place of a membrane, when [`GATEWAY_TOKEN_ENV`] is set
@@ -69,9 +69,9 @@ const PASS_TIMEOUT: Duration = Duration::from_secs(3);
 const UNREACHABLE_FOR_S: u64 = 30;
 
 /// After the store refused a key a pass, the store is not asked again for this key for this many
-/// seconds, and every write answers with the refusal's reason. Short: a person who was just
-/// vouched must not wait long ([`forget_refusal`] ends the wait at once for a note this executor
-/// attaches).
+/// seconds, and every write answers with the refusal's reason. Short: a person whose answer
+/// changed must not wait long ([`forget_refusal`] ends the wait at once for an append this
+/// executor makes).
 const REFUSED_FOR_S: u64 = 60;
 
 /// The reason of a write that goes out bare because the identity store gave no pass and no
@@ -131,8 +131,8 @@ fn slots() -> &'static Mutex<HashMap<String, Slot>> {
 }
 
 /// Drops the refusal that is kept for the identity `did`, so the next write asks the store for a
-/// pass. Called when this executor appends events to the log of `did` (a vouching note, a new
-/// device key), which can change the store's answer.
+/// pass. Called when this executor appends events to the log of `did` (a new device key, a
+/// revoke), which can change the store's answer.
 pub async fn forget_refusal(did: &str) {
     let slot = slots().lock().unwrap().get(did).cloned();
     if let Some(slot) = slot {
@@ -455,7 +455,7 @@ mod tests {
             .await
             .unwrap()
         else {
-            panic!("a vouched agent gets a header");
+            panic!("an agent with a pass gets a header");
         };
         let store_keys = [ad4m_hash_chain::encode_ed25519_multikey(
             key.verifying_key().as_bytes(),
@@ -504,7 +504,7 @@ mod tests {
         let mut world = Bound::new(82).await;
         let (store, _) = mock_store(
             "403 Forbidden",
-            r#"{"error":"not-vouched","detail":"no note"}"#.into(),
+            r#"{"error":"denied","detail":"the identity gets no pass"}"#.into(),
         )
         .await;
         use_store(&mut world, store);
@@ -512,7 +512,7 @@ mod tests {
         let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
             .await
             .unwrap();
-        assert_eq!(answer, Membrane::Bare("not-vouched".into()));
+        assert_eq!(answer, Membrane::Bare("denied".into()));
     }
 
     #[tokio::test]
@@ -639,7 +639,7 @@ mod tests {
         let mut world = Bound::new(87).await;
         let (store, seen) = mock_store(
             "403 Forbidden",
-            r#"{"error":"not-vouched","detail":"no note"}"#.into(),
+            r#"{"error":"denied","detail":"the identity gets no pass"}"#.into(),
         )
         .await;
         use_store(&mut world, store);
@@ -648,7 +648,7 @@ mod tests {
             let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
                 .await
                 .unwrap();
-            assert_eq!(answer, Membrane::Bare("not-vouched".into()));
+            assert_eq!(answer, Membrane::Bare("denied".into()));
         }
         assert_eq!(
             seen.lock().unwrap().len(),
@@ -662,7 +662,7 @@ mod tests {
         let mut world = Bound::new(88).await;
         let (store, seen) = mock_store(
             "403 Forbidden",
-            r#"{"error":"not-vouched","detail":"no note"}"#.into(),
+            r#"{"error":"denied","detail":"the identity gets no pass"}"#.into(),
         )
         .await;
         use_store(&mut world, store);
@@ -679,7 +679,7 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1);
 
         forget_refusal(&position.did).await;
-        assert_eq!(write().await.unwrap(), Membrane::Bare("not-vouched".into()));
+        assert_eq!(write().await.unwrap(), Membrane::Bare("denied".into()));
         assert_eq!(
             seen.lock().unwrap().len(),
             2,
@@ -848,14 +848,14 @@ mod tests {
         let mut world = Bound::new(89).await;
         let (store, _) = mock_store(
             "403 Forbidden",
-            r#"{"error":"not-vouched","detail":"no note"}"#.into(),
+            r#"{"error":"denied","detail":"the identity gets no pass"}"#.into(),
         )
         .await;
         use_store(&mut world, store);
         for url in SERVICE_WRITES {
             assert_eq!(
                 post(&world, url, None).await,
-                Membrane::Bare("not-vouched".into()),
+                Membrane::Bare("denied".into()),
                 "{url}"
             );
         }

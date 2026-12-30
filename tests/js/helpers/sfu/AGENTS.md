@@ -155,11 +155,14 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   a real identity-store with a vouching service of its own, `helpers/vouch.ts`,
   and writes a seed whose `relayLogin` names the Worker,
   `helpers/relayLogin.ts`) and one executor with no `sfu_ice_servers`;
-  `vouched` users are minted with a vouching note. It needs the Worker's
+  `vouched` users are minted with a vouching note, the others by a proof of
+  work, and `denied` users go into the store's `DENY_DIDS` (the executor
+  restarts, so it holds no pass of theirs). It needs the Worker's
   wrangler (`pnpm --filter relay-login install`) and the built `identity-wasm`.
-  It checks the pair the service grants a vouched member (the username holds
+  It checks the pair the service grants a vouched member and a member with no
+  note (the username holds
   the identity's DID, the expiry is 12 hours from the request, not the pass's), that
-  a member without a note gets none, that the relay refuses a
+  a denied member gets none, that the relay refuses a
   pair made with another secret, and that a participant joined with
   `relayOnly` (`iceTransportPolicy: "relay"`) has media both ways through a
   `relay`/`tcp` candidate pair (`Snapshot.selectedLocals`). Then W5 and F3 of the wind tunnel run with the grant as

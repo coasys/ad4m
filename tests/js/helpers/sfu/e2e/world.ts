@@ -31,7 +31,7 @@ export interface WorldSpec {
   /** A label for data directories and users, so worlds never share state. */
   id: string;
   /** `main`: the executor's main agent, called with the operator's credential, not a managed user. */
-  users: { name: string; main?: boolean; vouched?: boolean }[];
+  users: { name: string; main?: boolean; vouched?: boolean; denied?: boolean }[];
   neighbourhoods: {
     name: string;
     owner: string;
@@ -42,8 +42,10 @@ export interface WorldSpec {
   /**
    * The relay of the world's relay-login service (its `TURN_URLS` and `TURN_SECRET`); the
    * world's identity store admits by a vouching service of its own and the executor's seed names
-   * the relay-login service. A user with `vouched` is minted with a vouching note, so the
-   * executor takes a relay login for it from the service.
+   * the relay-login service. A user with `vouched` is minted with a vouching note; a user without
+   * it is admitted by a proof of work. Both get a pass, so the executor takes a relay login for
+   * each from the service. A user with `denied` is in the store's `DENY_DIDS`: it gets no pass and
+   * no relay login.
    */
   relay?: TurnRelay;
   /** Added to the executor's environment: `AD4M_<FLAG>` settings. */
@@ -146,6 +148,16 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
     await admin.runtime.setMultiUserEnabled(true);
     phase("generate the main agent");
 
+    const restartExecutor = async () => {
+      const old = executor!;
+      await gracefulShutdown(old, `${spec.id} executor`);
+      // The same arguments, without the init that would wipe its data.
+      executor = await spawnExecutor(old.spawnargs.slice(1), port, {
+        env: { ...spec.executorEnv, ...tenants?.executorEnv() },
+      });
+      await admin.agent.unlock("passphrase", true);
+    };
+
     const users: Record<string, WorldUser> = {};
     for (const { name, main, vouched } of spec.users) {
       if (main) {
@@ -158,6 +170,13 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
       users[name] = { name, port, token: tenant.token, did: tenant.did, didScid: tenant.didScid, client: tenant.client };
     }
     phase(`create ${spec.users.length} users`);
+    const denied = spec.users.filter((u) => u.denied).map((u) => users[u.name].didScid);
+    if (denied.length) {
+      await tenants!.store.deny(denied);
+      // The executor may hold a pass of a denied user from the mint: a restart drops it.
+      await restartExecutor();
+      phase("deny users");
+    }
 
     const urls = new Map<string, string>();
     for (const n of spec.neighbourhoods) {
@@ -193,15 +212,7 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
         if (!executor?.pid) throw new Error(`${spec.id} executor is not running`);
         return executor.pid;
       },
-      restartExecutor: async () => {
-        const old = executor!;
-        await gracefulShutdown(old, `${spec.id} executor`);
-        // The same arguments, without the init that would wipe its data.
-        executor = await spawnExecutor(old.spawnargs.slice(1), port, {
-          env: { ...spec.executorEnv, ...tenants?.executorEnv() },
-        });
-        await admin.agent.unlock("passphrase", true);
-      },
+      restartExecutor,
       stop,
     };
   } catch (error) {

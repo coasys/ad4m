@@ -2,8 +2,8 @@
 //   POST /            body {"key": string, "value": string}  -> 200 "Stored"; a key that exists -> 400 "Key already exists"
 //   GET  /?key=<key>                                        -> 200 {"url": "<this gateway>/object/<key>"}
 //   GET  /object/<key>                                      -> 200 the stored value, or 404
-// A write carries a membrane (header `X-Coasys-Membrane`): a pass of the universe's identity store for a
-// vouched identity, and a request signature by the device key the pass names (`ad4m_identity_core::membrane`).
+// A write carries a membrane (header `X-Coasys-Membrane`): a pass of the universe's identity store for an
+// identity it admitted, and a request signature by the device key the pass names (`ad4m_identity_core::membrane`).
 // STORE_KEYS (the identity store's keys, comma-separated multikeys, from the universe's seed) says whose
 // pass counts. A write without a valid membrane is `401 {"error":"membrane-required","reason":...}`. The
 // writer's DID is kept as the object's custom metadata `writer` and never served.

@@ -5,9 +5,10 @@
  *
  * - Agent A holds an identity that a vouching service vouched for: an expression of a test language
  *   that posts to the gateway is stored there, and its neighbourhood publish makes a room at the
- *   link server (only a vouched agent can create a room there, and only A is vouched).
- * - Agent B holds an identity that nobody vouched for: the same write is refused and the refusal
- *   reaches the client as `membrane-required` with the store's reason `not-vouched`.
+ *   link server (only an agent with a pass can create a room there, and only A gets one).
+ * - Agent B holds an identity that the store admitted by a proof of work, and the store's
+ *   `DENY_DIDS` lists it: the store gives B no pass, the same write is refused, and the refusal
+ *   reaches the client as `membrane-required` with the store's reason `denied`.
  * The local universe's own languages use the host's key-value store, not the gateway, so the seed of
  * the suite names the real `neighbourhood-language` and `centralized-file-storage` instead (built here
  * for the `local` universe, with this suite's gateway): a vouched agent publishes a neighbourhood whose
@@ -16,7 +17,7 @@
  * language does.
  * - Agent B is a member of A's room (the suite adds it to the room's ACL): it signs in without a
  *   pass, because the link server asks for one only of a newcomer. As a newcomer to another room of
- *   A, B is refused by the server, with the store's reason `not-vouched`.
+ *   A, B is refused by the server, with the store's reason `denied`.
  * - A write to the gateway or the link server without the header is refused with `missing`.
  *
  * Needs the wrangler of `bootstrap-store-gateway` (`pnpm --filter bootstrap-store-gateway install`),
@@ -170,7 +171,11 @@ describe("The membrane of the infra services", () => {
 
         const created = await holderA.send({ cmd: "create", vouch: vouching.token() });
         didA = created.did;
-        await holderB.send({ cmd: "create" });
+        // B's identity enters the store by a proof of work, so the store would give it a pass. The
+        // store denies it instead: B's executor asks for a pass only at a write to a service, and
+        // it makes none before this restart.
+        const createdB = await holderB.send({ cmd: "create" });
+        await store.deny([createdB.did]);
     });
 
     after(async () => {
@@ -307,18 +312,18 @@ export async function expressionGet(address) {
         expect(stored.data_base64).to.equal(file.data_base64);
     });
 
-    it("lets a member who is not vouched sign in to a room without a pass", async () => {
+    it("lets a member who gets no pass sign in to a room without one", async () => {
         const room = roomA;
         const didB = (await clientB.agent.me()).did;
         linkServerDb((db) => db.prepare("INSERT INTO acl (room_id, did, added_at) VALUES (?, ?, ?)").run(room, didB, new Date().toISOString()), false);
         await clientB.neighbourhood.joinFromUrl(neighbourhoodA);
         await pollUntil(async () => signedIn(room, didB), {
             timeoutMs: 60000,
-            label: "the unvouched member signed in to the room",
+            label: "the member without a pass signed in to the room",
         });
     });
 
-    it("refuses a newcomer who is not vouched at the link server, with the store's reason", async () => {
+    it("refuses a newcomer who gets no pass at the link server, with the store's reason", async () => {
         const before = new Set(rooms());
         const url = await publishNeighbourhood(clientA, "membrane-newcomer");
         await pollUntil(async () => rooms().some((id) => !before.has(id)), {
@@ -329,14 +334,14 @@ export async function expressionGet(address) {
         const didB = (await clientB.agent.me()).did;
         const log = path.join(ctx.stateDir, "logs", "executor-b.log");
         await clientB.neighbourhood.joinFromUrl(url);
-        await pollUntil(async () => /membrane-required.{0,20}not-vouched/.test(fs.readFileSync(log, "utf8")), {
+        await pollUntil(async () => /membrane-required.{0,20}denied/.test(fs.readFileSync(log, "utf8")), {
             timeoutMs: 60000,
             label: "the link server's refusal with the store's reason in B's log",
         });
         expect(signedIn(room, didB), "the newcomer holds no session").to.equal(false);
     });
 
-    it("refuses an unvouched agent with membrane-required and the store's reason", async () => {
+    it("refuses an agent who gets no pass with membrane-required and the store's reason", async () => {
         // B cannot publish a language either (the language-language writes to the gateway), so it writes through a system language.
         const refusal = await clientB.expression.create({ name: "b.txt", file_type: "text/plain", data_base64: "aGVsbG8=" }, "file-storage").then(
             () => null,
@@ -344,7 +349,7 @@ export async function expressionGet(address) {
         );
         expect(refusal, "the publish must fail").to.not.be.null;
         expect(refusal!.message).to.include("membrane-required");
-        expect(refusal!.message).to.include("not-vouched");
+        expect(refusal!.message).to.include("denied");
     });
 
     it("refuses a write with no header at the gateway and at the link server", async () => {

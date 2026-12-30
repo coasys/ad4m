@@ -122,6 +122,16 @@ export class IdentityStore {
         await this.run();
     }
 
+    /**
+     * Restarts the store with `DENY_DIDS` set to `dids`: it gives them no pass (`403 denied`).
+     * Every identity the store admitted gets a pass otherwise, by a vouching note or a proof of
+     * work. A pass the store gave before the restart still works until it ends.
+     */
+    async deny(dids: string[]) {
+        this.env.DENY_DIDS = dids.join(",");
+        await this.restart();
+    }
+
     /** Copies the database (stopped store) to `to`. */
     saveDb(to: string) {
         for (const suffix of ["", "-wal", "-shm"]) {

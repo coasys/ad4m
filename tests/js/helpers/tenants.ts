@@ -80,9 +80,9 @@ export class TenantFactory {
         buildIdentityTools();
         const [port] = await getFreePorts(1);
         registerPorts([port]);
-        // With a relay, the store admits identities by a vouching service of its own and a
-        // relay-login service gives the vouched ones a relay: only a tenant minted `vouched` has a
-        // pass.
+        // With a relay, the store also admits identities by a vouching service of its own, and a
+        // relay-login service gives each identity with a pass a relay: a tenant minted `vouched`
+        // and one admitted by a proof of work both get one, unless the store denies it.
         const vouching = relay ? await VouchingService.start() : null;
         const store = await IdentityStore.start(
             path.join(TEST_DIR, `identity-store-${name}`),

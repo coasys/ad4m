@@ -1,11 +1,12 @@
-//! The membrane: how a Coasys service checks that a write comes from a vouched identity
+//! The membrane: how a Coasys service checks that a write comes from an admitted identity
 //! (section 18 of `docs-src/identity/did-scid-coasys-1.md`).
 //!
 //! A write carries two signatures in one header, `X-Coasys-Membrane`:
 //!
 //! - a [`MembranePass`] `{did, key, exp}`, signed by the identity store's key under
 //!   [`MEMBRANE_PASS_DOMAIN`]: this device key belongs to this identity until `exp`. The store
-//!   signs it only for a vouched identity (`POST /v1/pass`);
+//!   signs it for an identity it admitted, by a vouching note or a proof of work, unless its
+//!   `DENY_DIDS` lists the identity (`POST /v1/pass`);
 //! - a [`MembraneRequest`] `{aud, method, path, bodyHash, exp}`, signed by the pass's `key`
 //!   under [`MEMBRANE_REQUEST_DOMAIN`]: this one write.
 //!
@@ -32,7 +33,7 @@ pub const PASS_MAX_TTL_S: u64 = 3600;
 /// A request expires at most this long after its signer makes it.
 pub const REQUEST_MAX_TTL_S: u64 = 120;
 
-/// The store's statement that `key` speaks for the vouched identity `did` until `exp`.
+/// The store's statement that `key` speaks for the admitted identity `did` until `exp`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MembranePass {

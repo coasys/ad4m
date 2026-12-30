@@ -120,30 +120,58 @@ async fn a_sign_in_key_gets_no_pass() {
     assert_error(&reply, StatusCode::FORBIDDEN, "sign-in-key");
 }
 
-#[tokio::test]
-async fn an_identity_without_a_vouching_note_gets_no_pass() {
-    let (t, _server) = world(|s| s).await;
-    let mut alice = Person::new("alice");
-    t.publish(&alice).await;
-    let phone = Device::new("alice phone");
-    let id = t.link(&mut alice, &phone, OfferKind::Device).await;
-    let reply = ask_pass(&t, &alice, &id, &phone.key).await;
-    assert_error(&reply, StatusCode::FORBIDDEN, "not-vouched");
+/// A person published by a proof of work (no vouching token, so no note), with a device key.
+async fn admitted_by_proof_of_work(t: &TestStore, name: &str) -> (Person, Device, String) {
+    let mut person = Person::new(name);
+    t.publish(&person).await;
+    assert_eq!(t.admitted_by(&person.scid()), "brake");
+    let phone = Device::new(&format!("{name} phone"));
+    let id = t.link(&mut person, &phone, OfferKind::Device).await;
+    (person, phone, id)
 }
 
 #[tokio::test]
-async fn a_note_signed_by_a_key_the_store_does_not_trust_gets_no_pass() {
+async fn an_identity_admitted_by_a_proof_of_work_gets_a_pass_a_service_takes() {
+    let (t, _server) = world(|s| s).await;
+    let (alice, phone, id) = admitted_by_proof_of_work(&t, "alice").await;
+    let reply = ask_pass(&t, &alice, &id, &phone.key).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let pass: MembranePass = serde_json::from_value(reply.body["pass"].clone()).unwrap();
+    assert_eq!(pass.did, alice.did());
+    assert_eq!(pass.key.as_str(), multikey(&phone.key));
+
+    let req = MembraneRequest::new("files.example", "POST", "/store/k", b"{}", T0 + 60);
+    let sig = reply.body["sig"].as_str().unwrap().to_string();
+    let header = ad4m_identity_core::sign_request(pass.clone(), sig, req, |bytes| {
+        ed25519_dalek::Signer::sign(&phone.key, bytes).to_bytes()
+    })
+    .unwrap();
+    let store_keys = vec![t.store_key()];
+    let checked = verify_header(
+        &header.encode().unwrap(),
+        &Expected {
+            aud: "files.example",
+            method: "POST",
+            path: "/store/k",
+            body: b"{}",
+            now: T0,
+            store_keys: &store_keys,
+        },
+    )
+    .unwrap();
+    assert_eq!(checked, pass);
+}
+
+#[tokio::test]
+async fn an_identity_admitted_by_a_proof_of_work_and_denied_gets_no_pass() {
     let (t, server) = world(|s| s).await;
-    let mut alice = vouched(&t, &server, "alice").await;
-    let phone = Device::new("alice phone");
-    let id = t.link(&mut alice, &phone, OfferKind::Device).await;
-    let other = multikey(&common::agent::key("another voucher"));
+    let (alice, phone, id) = admitted_by_proof_of_work(&t, "alice").await;
     let t = t.restarted_with(Settings {
-        vouch_keys: vec![other],
+        deny_dids: vec![alice.did()],
         ..TestStore::vouch_settings(&server.url())
     });
     let reply = ask_pass(&t, &alice, &id, &phone.key).await;
-    assert_error(&reply, StatusCode::FORBIDDEN, "not-vouched");
+    assert_error(&reply, StatusCode::FORBIDDEN, "denied");
 }
 
 #[tokio::test]

@@ -199,7 +199,7 @@ fn into_ice_servers(grant: TurnGrant) -> Vec<IceServer> {
 /// The warning at start for an executor that holds a relay secret in `sfu_ice_servers` and whose
 /// seed also names a relay-login service: any entry in that list keeps the service from being
 /// asked, so every member gets a relay login from the executor and the service's check of the
-/// vouched identity never runs. None otherwise. It names no URL: a configured URL may hold
+/// identity's pass never runs. None otherwise. It names no URL: a configured URL may hold
 /// credentials.
 pub fn relay_secret_warning(
     relay_login: Option<&str>,
@@ -211,7 +211,7 @@ pub fn relay_secret_warning(
         .any(|server| server.secret.is_some())
         .then(|| {
             "sfu: sfu_ice_servers holds a relay secret, so this executor gives every member a \
-             TURN login and the relay-login service never checks that the identity is vouched. \
+             TURN login and the relay-login service never checks the identity's pass. \
              Clear sfu_ice_servers to use the relay-login service: any entry in it, a STUN \
              entry too, keeps the service from being asked."
                 .to_string()
@@ -533,12 +533,12 @@ mod tests {
         assert!(servers.is_empty());
     }
 
-    /// An identity that is not vouched gets no pass: the relay-login service is not asked, and
+    /// An agent the store refuses a pass: the relay-login service is not asked, and
     /// the empty answer holds for one minute.
     #[tokio::test]
     async fn a_refused_or_unsigned_agent_asks_nobody_and_is_asked_again_after_a_minute() {
         for membrane in [
-            Membrane::Bare("not-vouched".into()),
+            Membrane::Bare("sign-in-key".into()),
             Membrane::Bare("denied".into()),
             Membrane::Unsigned,
         ] {

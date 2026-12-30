@@ -61,7 +61,7 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
     },
     Domain {
         name: "coasys:membrane-pass",
-        signs: "a membrane pass: the store's statement that a device key speaks for a vouched identity, signed by the store key",
+        signs: "a membrane pass: the store's statement that a device key speaks for an identity the store admitted, signed by the store key",
         owner: "membrane",
         scheme: Scheme::DomainField,
     },

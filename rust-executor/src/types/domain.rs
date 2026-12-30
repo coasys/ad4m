@@ -927,7 +927,7 @@ pub struct UniverseDescriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_services: Option<String>,
     /// The base URL (no path) of the universe's relay-login service, when it has one: the TURN
-    /// logins of vouched identities (`{relayLogin}/v1/login`).
+    /// logins of identities with a membrane pass (`{relayLogin}/v1/login`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_login: Option<String>,
     /// The Unyt signers this universe's `unytJoin` accepts.

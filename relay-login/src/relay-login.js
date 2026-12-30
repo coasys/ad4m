@@ -1,10 +1,10 @@
-// Relay login: one per universe, the service that gives a vouched identity a login for the universe's
+// Relay login: one per universe, the service that gives an identity with a pass a login for the universe's
 // TURN relay (coturn with `use-auth-secret`).
 //   POST /v1/login   empty body, header `X-Coasys-Membrane`
 //     -> 200 {"iceServers": [{"urls": [...], "username": "...", "credential": "..."}], "expiresAt": <unix s>}
 //     -> 401 {"error": "membrane-required", "reason": "<reason>"}   no valid membrane
 //     -> 404 {"error": "no-relay"}                                   TURN_URLS or TURN_SECRET not set
-// The membrane (`X-Coasys-Membrane`) is a pass of the universe's identity store for a vouched identity,
+// The membrane (`X-Coasys-Membrane`) is a pass of the universe's identity store for an identity it admitted,
 // and a request signature by the device key the pass names (`ad4m_identity_core::membrane`). It is
 // checked offline: no call to the store. STORE_KEYS (the identity store's keys, comma-separated
 // multikeys, from the universe's seed) says whose pass counts. The request is signed for the empty body.

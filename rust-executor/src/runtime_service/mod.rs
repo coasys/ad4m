@@ -57,7 +57,8 @@ pub struct BootstrapSeed {
     )]
     pub identity_services: Option<String>,
     /// The base URL (no path) of the universe's relay-login service: `{url}/v1/login` gives a
-    /// vouched identity a TURN login (`sfu::turn_grant`). None: the universe has no relay.
+    /// identity with a membrane pass a TURN login (`sfu::turn_grant`). None: the universe has no
+    /// relay.
     #[serde(
         rename = "relayLogin",
         default,
@@ -870,7 +871,7 @@ mod tests {
     }
 
     /// The development and staging seeds name their relay-login service (the TURN logins of
-    /// vouched identities), production and local name none, and `runtime.info` reports the seed's.
+    /// identities with a pass), production and local name none, and `runtime.info` reports the seed's.
     #[test]
     fn the_seed_names_the_relay_login_and_the_descriptor_reports_it() {
         let relay_login = |universe| {

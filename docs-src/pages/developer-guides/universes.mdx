@@ -25,7 +25,7 @@ Agents in different universes do not share an identity store, a hosting index, U
 | `holochainBootstrap`, `holochainRelay` | Holochain bootstrap and relay servers |
 | `hostingIndex` | the hosting index the CLI and executor use by default |
 | `identityServices` | optional: the base URL (no path) of the identity services, whose email page (`/email`) checks an email address when an identity store requires a vouching token for a new identity (a new identity needs no email check otherwise). https, except `local`: `http://127.0.0.1:8082`, the identity site that `pnpm local up` starts |
-| `relayLogin` | optional: the base URL (no path) of the relay-login service (`relay-login/`), which gives a vouched identity a login for the TURN relay when the executor has no `sfu_ice_servers`. https; `local` has none |
+| `relayLogin` | optional: the base URL (no path) of the relay-login service (`relay-login/`), which gives an identity with a membrane pass a login for the TURN relay when the executor has no `sfu_ice_servers`. https; `local` has none |
 | `linkServer` | the link server |
 | `bootstrapStoreGateway` | the gateway that serves the bootstrap store (language bundles); source and deploy steps: `bootstrap-store-gateway/` |
 | `unytTrustedSigners` | the Unyt signers the executor trusts |

@@ -162,9 +162,9 @@ impl Store {
     }
 
     /// The membrane of a `did:key` write, when [`crate::Settings::membrane_aud`] is set: a pass
-    /// of this store's key for a vouched identity not in `DENY_DIDS`, and a request signature by
-    /// the pass's key for this store, method, path and body. The pass's identity need not be the
-    /// record's: a guest's record goes under its host's pass.
+    /// of this store's key for an identity it admitted and that `DENY_DIDS` does not list, and a
+    /// request signature by the pass's key for this store, method, path and body. The pass's
+    /// identity need not be the record's: a guest's record goes under its host's pass.
     fn check_membrane(
         &self,
         incoming: &Incoming<'_>,
