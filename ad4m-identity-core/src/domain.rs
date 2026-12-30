@@ -60,6 +60,18 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         scheme: Scheme::DomainField,
     },
     Domain {
+        name: "coasys:membrane-pass",
+        signs: "a membrane pass: the store's statement that a device key speaks for a vouched identity, signed by the store key",
+        owner: "membrane",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
+        name: "coasys:membrane-request",
+        signs: "one write to a Coasys service, signed by the device key a membrane pass names",
+        owner: "membrane",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
         name: "coasys:head",
         signs: "the store's signed heads",
         owner: "identity",
@@ -149,6 +161,7 @@ pub const LABELS: &[&str] = &[
     "coasys:pair-id:1",
     "coasys:pair-key:1",
     "coasys:match",
+    "coasys:code-step",
     "coasys:wrap:1",
     "coasys:auth:1",
     "coasys:record",
@@ -300,6 +313,10 @@ pub const AGENT_RECORD_DOMAIN: &str = "coasys:agent-record";
 pub const HEAD_DOMAIN: &str = "coasys:head";
 /// The signing domain of signed requests to the store.
 pub const REQUEST_DOMAIN: &str = "coasys:store-request";
+/// The signing domain of membrane passes, signed by the store key.
+pub const MEMBRANE_PASS_DOMAIN: &str = "coasys:membrane-pass";
+/// The signing domain of a write to a service behind the membrane, signed by the pass's key.
+pub const MEMBRANE_REQUEST_DOMAIN: &str = "coasys:membrane-request";
 /// The signing domain of key statements: a device key's login or renewal on an executor, and an
 /// executor's sign-in to the hosting index.
 pub const SESSION_DOMAIN: &str = "coasys:session";

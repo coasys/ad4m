@@ -284,13 +284,58 @@ fn agent() -> Result<Agent, AnyhowWrapperError> {
     })
 }
 
+/// What the fetch of a language does with a write (`identity::membrane`): `header` is the
+/// `X-Coasys-Membrane` value to send, `authorization` the `Authorization` value to send (the
+/// gateway's operator credential), `bare` the identity store's reason for no pass: the write
+/// goes out without a header, the service decides, and its `membrane-required` answer gets the
+/// reason. All absent: send the write as it is.
+#[derive(serde::Serialize, Default)]
+struct MembraneAnswer {
+    header: Option<String>,
+    authorization: Option<String>,
+    bare: Option<String>,
+}
+
+/// The membrane header of a write the language's fetch is about to send to `url`: signed for
+/// the agent the call runs for, and only for the seed's own services (any write to one). A call with no token
+/// gets no header.
+// nofast: a fast op cannot keep the call token borrowed across its awaits.
+#[op2(async(lazy), nofast)]
+#[serde]
+async fn agent_membrane(
+    #[string] method: String,
+    #[string] url: String,
+    #[buffer(copy)] body: Box<[u8]>,
+    #[cppgc] call: Option<&CallAgent>,
+) -> MembraneAnswer {
+    use crate::identity::membrane::{header_for, Membrane};
+    let Some(agent) = call.map(|call| call.agent().clone()) else {
+        return MembraneAnswer::default();
+    };
+    match header_for(&agent, &method, &url, &body).await {
+        Membrane::Header(header) => MembraneAnswer {
+            header: Some(header),
+            ..Default::default()
+        },
+        Membrane::Authorization(value) => MembraneAnswer {
+            authorization: Some(value),
+            ..Default::default()
+        },
+        Membrane::Bare(reason) => MembraneAnswer {
+            bare: Some(reason),
+            ..Default::default()
+        },
+        Membrane::Unsigned => MembraneAnswer::default(),
+    }
+}
+
 // Languages sign and read through these ops. Unlocking, locking, reloading the keystore
 // and overwriting the main agent's profile stay out: any language could otherwise probe the
 // passphrase, lock the executor under a passphrase of its own, or rewrite the main agent's
 // profile.
 deno_core::extension!(
     agent_service,
-    ops = [agent_call_token, agent_did_document, agent_signing_key_id, agent_did, agent_create_signed_expression, agent_create_signed_expression_stringified, agent_create_signed_expression_for_user, agent_did_for_user, agent_list_user_emails, agent_get_all_local_user_dids, agent_agent_for_user, agent_sign, agent_sign_string_hex, agent_open_sealed, agent_is_initialized, agent_is_unlocked, agent],
+    ops = [agent_call_token, agent_did_document, agent_signing_key_id, agent_did, agent_create_signed_expression, agent_create_signed_expression_stringified, agent_create_signed_expression_for_user, agent_did_for_user, agent_list_user_emails, agent_get_all_local_user_dids, agent_agent_for_user, agent_sign, agent_sign_string_hex, agent_open_sealed, agent_is_initialized, agent_is_unlocked, agent, agent_membrane],
     esm_entry_point = "ext:agent_service/agent_extension.js",
     esm = [dir "src/js_core", "agent_extension.js"]
 );

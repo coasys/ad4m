@@ -141,11 +141,14 @@ export function AgentProvider({ children }: any) {
   const lockAgent = async (passphrase: string) => {
     setLoading(true);
 
-    const status = await client!.agent.lock(passphrase);
-
-    handleLogin(client!, status!.isUnlocked, status!.did!);
-
-    setLoading(false);
+    try {
+      const status = await client!.agent.lock(passphrase);
+      handleLogin(client!, status!.isUnlocked, status!.did!);
+    } catch (error) {
+      console.error("Error locking agent:", error);
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (

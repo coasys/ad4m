@@ -1,4 +1,4 @@
-name: Isolate persistent WE runner state
+name: Isolate persistent runner state
 description: Give each Linux runner slot its own tool, package and Android caches, outside the clean checkout.
 runs:
   using: composite

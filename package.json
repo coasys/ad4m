@@ -5,6 +5,8 @@
     "docs-src",
     "ui",
     "connect",
+    "connect-lib",
+    "identity-wasm",
     "bootstrap-languages/*",
     "tests/js",
     "rust-executor",
@@ -24,6 +26,9 @@
     "dev": "turbo run dev --parallel",
     "serve": "turbo run serve",
     "lint": "turbo run lint",
+    "local": "node scripts/local-universe/cli.mjs",
+    "local:e2e": "node scripts/local-universe/e2e.mjs",
+    "local:test": "node --test scripts/local-universe/*.test.mjs",
     "test": "turbo run test --concurrency=1",
     "test:macos": "turbo run test:macos --concurrency=1",
     "test:linux": "turbo run test:linux --concurrency=1",
@@ -77,6 +82,6 @@
       "pako": "2.1.0"
     }
   },
-  "version": "0.13.1-staging.33",
+  "version": "0.13.1-staging.34",
   "packageManager": "pnpm@9.15.0"
 }

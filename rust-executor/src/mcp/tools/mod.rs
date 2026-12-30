@@ -69,8 +69,8 @@ use std::sync::Arc;
 use axum::http::request::Parts as HttpRequestParts;
 
 /// What a refused caller is told: how to authenticate.
-const AUTHENTICATE_HINT: &str = "Use request_capability + generate_jwt, login_email, or signup + \
-     verify_email_code to authenticate.";
+const AUTHENTICATE_HINT: &str = "Use request_capability + generate_jwt to authenticate, or send \
+     the token of a key login (user.loginWithKey) as the Authorization header.";
 
 /// The refusal for a caller without a working session: anonymous (`None`), or a token that
 /// opens none or stopped working (`Some`). Every refusal starts "Authentication required".
@@ -150,7 +150,7 @@ or neighbourhood_join_from_url -> describe_perspective -> instance_query / insta
 to read, instance_create to write.";
 
 /// Tool names that can be called without authentication.
-/// These are the auth bootstrapping tools for multi-user mode, plus the
+/// These are the auth bootstrapping tools, plus the
 /// documentation (which is what tells a cold agent how to authenticate).
 ///
 /// Being listed here only means `call_tool` does not refuse an anonymous caller or a
@@ -159,10 +159,6 @@ to read, instance_create to write.";
 /// `handle_capability_request` in auth.rs (issue #851, sub-problem 3).
 pub(crate) const AUTH_TOOLS: &[&str] = &[
     "get_documentation",
-    "login_email",
-    "signup",
-    "verify_email_code",
-    "request_login_verification",
     "request_capability",
     "generate_jwt",
     "auth_status",
@@ -290,7 +286,9 @@ pub(crate) fn request_context(session: Arc<Session>) -> crate::types::RequestCon
         session,
         connection_id: None,
         peer: None,
+        client_ip: None,
         query_slots: None,
+        origin: None,
     }
 }
 
@@ -441,15 +439,6 @@ impl Ad4mMcpHandler {
             .with_route((Self::instance_query_tool_attr(), Self::instance_query))
             .with_route((Self::instance_get_tool_attr(), Self::instance_get))
             .with_route((Self::instance_update_tool_attr(), Self::instance_update))
-            // instances/template_tools.rs: described by the bundle that runs them
-            .with_route((
-                instances::template_tools::from_bundle(Self::template_read_tool_attr()),
-                Self::template_read,
-            ))
-            .with_route((
-                instances::template_tools::from_bundle(Self::template_update_tool_attr()),
-                Self::template_update,
-            ))
             .with_route((
                 Self::instance_add_to_collection_tool_attr(),
                 Self::instance_add_to_collection,
@@ -486,18 +475,11 @@ impl Ad4mMcpHandler {
                 Self::flow_valid_outputs,
             ))
             // auth.rs
-            .with_route((Self::login_email_tool_attr(), Self::login_email))
             .with_route((
                 Self::request_capability_tool_attr(),
                 Self::request_capability,
             ))
             .with_route((Self::generate_jwt_tool_attr(), Self::generate_jwt))
-            .with_route((Self::signup_tool_attr(), Self::signup))
-            .with_route((
-                Self::request_login_verification_tool_attr(),
-                Self::request_login_verification,
-            ))
-            .with_route((Self::verify_email_code_tool_attr(), Self::verify_email_code))
             .with_route((Self::auth_status_tool_attr(), Self::auth_status))
             // profiles.rs
             .with_route((Self::get_my_did_tool_attr(), Self::get_my_did))
@@ -624,26 +606,18 @@ impl Ad4mMcpHandler {
 
     /// Open the MCP session's session from a login tool's token and return a success JSON
     /// response.
-    pub(crate) async fn store_token_and_respond(
-        &self,
-        token: String,
-        email: Option<&str>,
-        message: &str,
-    ) -> String {
+    pub(crate) async fn store_token_and_respond(&self, token: String, message: &str) -> String {
         self.context
             .caller
             .sign_in(&token, &self.context.admin_credential, self.context.reach)
             .await;
 
-        let mut resp = json!({
+        json!({
             "success": true,
             "token": token,
             "message": message,
-        });
-        if let Some(e) = email {
-            resp["user_email"] = json!(e);
-        }
-        resp.to_string()
+        })
+        .to_string()
     }
 
     /// Whether the caller may read perspective `uuid`: the guard of the RPC methods that
@@ -685,6 +659,13 @@ impl Ad4mMcpHandler {
                 "Perspective {uuid} not found"
             )))
         })?;
+        // The perspective as the caller sees it: the shared links and its own `Local` ones,
+        // unless the context reads shared links only.
+        let perspective = if self.context.shared_links_only {
+            perspective.viewed_as(None)
+        } else {
+            perspective.for_caller(&session.acts_as())
+        };
         Ok((perspective, session))
     }
 

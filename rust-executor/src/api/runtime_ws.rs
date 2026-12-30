@@ -16,7 +16,9 @@ use crate::runtime_service::notification_access::{
 };
 use crate::runtime_service::RuntimeService;
 use crate::types::domain::{ComputeLogEntry, ImportResult};
-use crate::types::{LanguageMeta, PerspectiveExpression, RequestContext, RuntimeInfo, SentMessage};
+use crate::types::{
+    LanguageMeta, PerspectiveExpression, RequestContext, RuntimeInfo, SentMessage, RUNTIME_FEATURES,
+};
 use crate::types::{Notification, NotificationView};
 
 use super::guards::Guard;
@@ -32,13 +34,16 @@ use super::ws_handler::{HandlerMap, NoParams, ParamExt, WsRpcError};
 async fn get_runtime_info(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     // The universe descriptor does not need an agent: a fresh executor reports it too, so a
     // client can key its tokens and caches on the seed hash before `agent.generate`.
+    // Read before the agent lock: the descriptor takes the runtime service's lock.
+    let universe = crate::runtime_service::universe_info();
     let info = AgentService::with_global_instance(|agent_service| {
         Ok::<RuntimeInfo, WsRpcError>(RuntimeInfo {
             is_initialized: agent_service.is_initialized(),
             is_unlocked: agent_service.is_unlocked(),
             ad4m_executor_version: AD4M_VERSION.clone(),
             ad4m_executor_commit: AD4M_COMMIT.clone(),
-            universe: crate::runtime_service::universe_info(),
+            features: RUNTIME_FEATURES.iter().map(|f| f.to_string()).collect(),
+            universe,
         })
     })?;
     Ok(serde_json::to_value(info)?)
@@ -177,16 +182,14 @@ async fn export_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             // perspectives: the rule `Guard::Owns` applies (a "db" export names none).
             let perspective =
                 super::perspectives_ws::get_perspective_with_access(uuid, &ctx).await?;
+            // The export is the caller's backup of the perspective: their own `Local`
+            // links go with it, and the links that wait for a check or failed one,
+            // each with its verdict. The file does not name the caller: a restore names
+            // them as the `owner` of the `Local` links.
             let links = perspective
-                .get_links(&crate::types::LinkQuery {
-                    source: None,
-                    target: None,
-                    predicate: None,
-                    from_date: None,
-                    until_date: None,
-                    limit: None,
-                    include_unverified: None,
-                })
+                .for_caller(&ctx.acts_as())
+                .with_unadmitted()
+                .get_links(&crate::types::LinkQuery::default())
                 .await
                 .map_err(|e| WsRpcError::internal(e.to_string()))?;
             let snapshot = crate::types::domain::Perspective { links };
@@ -231,8 +234,17 @@ async fn import_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             // so `get_perspective_with_access` admits it unconditionally.
             let perspective =
                 super::perspectives_ws::get_perspective_with_access(uuid, &ctx).await?;
+            // The `local` links go to the private store of the owner the operator names: an
+            // agent of this executor.
+            if let Some(owner) = body.owner.as_deref() {
+                if !crate::identity::is_local_agent(owner) {
+                    return Err(WsRpcError::bad_request(format!(
+                        "owner {owner} is not an agent of this executor"
+                    )));
+                }
+            }
             let stats = perspective
-                .import_links_file(std::path::Path::new(&body.file_path))
+                .import_links_file(std::path::Path::new(&body.file_path), body.owner.as_deref())
                 .await
                 .map_err(|e| {
                     // A file the store refuses is the caller's input: 400. A failure of
@@ -915,7 +927,7 @@ async fn unyt_hot_agent_pubkey(
 /// The funds-moving and wallet-removing calls (A1): registered `.local_only()`, and here the
 /// tokenless loopback operator (an executor without an admin credential, where any local
 /// process or web page is the operator) is refused too. Only the admin credential may.
-fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
+pub(crate) fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
     match ctx.session.operator_source() {
         Some(crate::agent::session::OperatorSource::Credential) => Ok(()),
         _ => Err(WsRpcError::forbidden(
@@ -943,7 +955,7 @@ async fn unyt_send_hot(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
             "'recipient' is not a Holochain agent key (uhCAk…)",
         ));
     }
-    let hash = crate::unyt_service::send_hot(&body.recipient, &body.amount, None)
+    let hash = crate::hosting_payout::send_one(body.recipient, body.amount)
         .await
         .map_err(unyt_err)?;
     Ok(Value::String(hash))
@@ -976,7 +988,7 @@ async fn unyt_commit(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             "'proposal' is not an action hash (uhCkk…)",
         ));
     }
-    let hash = crate::unyt_service::commit_to_proposal(&body.proposal)
+    let hash = crate::hosting_payout::commit_one(body.proposal)
         .await
         .map_err(|e| {
             if e.to_string().contains("waits for this wallet") {

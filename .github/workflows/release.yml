@@ -94,7 +94,7 @@ jobs:
             fi
           fi
 
-          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue; do
+          for dir in core ad4m-hooks/helpers identity-wasm connect connect-lib ad4m-hooks/react ad4m-hooks/vue; do
             NAME="$(node -p "require('./$dir/package.json').name")"
             if [ -n "$(npm view "$NAME@$VERSION" version 2>/dev/null)" ]; then
               PUBLISHED_FROM="$(npm view "$NAME@$VERSION" gitHead 2>/dev/null)"
@@ -154,7 +154,9 @@ jobs:
           tag_name: ${{ steps.create_tag.outputs.version }}
           release_name: ADAM ${{ steps.create_tag.outputs.version }}${{ needs.channel.outputs.channel == 'staging' && ' Prerelease' || '' }}
           body: |
-            See the assets to download this version and install: the Coasys app for Linux (`.AppImage`), macOS (`.dmg`) and Android (`.apk`), the headless executor and the CLI client. Each file has a `.sha256` beside it.
+            See the assets to download this version and install: the Coasys browser for Linux (`.AppImage`) and macOS (`.dmg`), the headless executor and the CLI client. Each file has a `.sha256` beside it.
+
+            **Have your recovery phrase ready before you update from the earlier Coasys app.** The Coasys browser replaces it and starts with a data folder of its own, so you restore your ID with the recovery phrase. The earlier app's data stays on disk.
 
             The headless executor for servers is `ad4m-cli-executor-linux-<version>-x64` (Linux x86_64) or `ad4m-cli-executor-macos-<version>-aarch64` (macOS, Apple silicon). Each has a `.sha256` file beside it. Download both into one folder and check the binary before you run it:
 
@@ -168,7 +170,7 @@ jobs:
           prerelease: ${{ needs.channel.outputs.channel == 'staging' }}
 
   # ============================================================================
-  # The executor, the CLI client, the Coasys app (desktop, Android) and the Coasys web app, all from
+  # The executor, the CLI client, the Coasys browser (desktop) and its web app, all from
   # this commit. The jobs are shared with the PR check: .github/workflows/build-apps.yml.
   # ============================================================================
   build:
@@ -305,6 +307,18 @@ jobs:
       - name: Build modules
         run: pnpm run build-npm-packages
 
+      # `@coasys/identity-wasm` is Rust built for wasm32, which `build-npm-packages` does not
+      # build. The wasm-bindgen CLI must be the version `Cargo.lock` pins; the build script
+      # refuses another.
+      - name: Set up Rust for the identity wasm package
+        run: |
+          rustup target add wasm32-unknown-unknown
+          WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+
+      - name: Build identity-wasm
+        run: pnpm --filter @coasys/identity-wasm run build
+
       - name: Change Package Visibility to Public
         run: |
           cd core
@@ -321,7 +335,7 @@ jobs:
           REPO_URL: https://github.com/${{ github.repository }}
         run: |
           GIT_HEAD="$(git rev-parse HEAD)"
-          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue; do
+          for dir in core ad4m-hooks/helpers identity-wasm connect connect-lib ad4m-hooks/react ad4m-hooks/vue; do
             GIT_HEAD="$GIT_HEAD" node -e "
               const fs = require('fs');
               const file = '$dir/package.json';
@@ -353,7 +367,7 @@ jobs:
           VERSION: ${{ steps.extract_version.outputs.version }}
         run: |
           COMMIT="$(git rev-parse HEAD)"
-          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue; do
+          for dir in core ad4m-hooks/helpers identity-wasm connect connect-lib ad4m-hooks/react ad4m-hooks/vue; do
             NAME="$(node -p "require('./$dir/package.json').name")"
             if [ -n "$(npm view "$NAME@$VERSION" version 2>/dev/null)" ]; then
               PUBLISHED_FROM="$(npm view "$NAME@$VERSION" gitHead 2>/dev/null)"

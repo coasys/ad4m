@@ -9,14 +9,14 @@ use ad4m_identity_core::{
     commitment, did_of, error_code, event_hash, pow, ChainError, ChainPolicy, Event, FoldError,
     FormatError, KelChain, KelPolicy, Op, KEL_DOMAIN,
 };
-use ad4m_ldk::identity::{AppendRequest, KeyIndexEntry, LogPage, SignedHead};
+use ad4m_ldk::identity::{AppendRequest, KeyIndexEntry, LogPage, SignedHead, VouchNote};
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::db::{self, to_sql, KEL};
 use crate::error::ApiError;
 use crate::held::{fold_bytes_of, state_before, FoldBytes};
 use crate::transfer::LogImport;
-use crate::{inbox, offers};
+use crate::{inbox, offers, vouch};
 use crate::{Fault, Store, Topic};
 
 /// Events per append.
@@ -67,17 +67,35 @@ fn events_of(body: &[u8]) -> Result<Vec<Event>, ApiError> {
         .collect()
 }
 
-/// How a new log with no vouching note is admitted (section 14, host admission policy, of
-/// `docs-src/identity/did-scid-coasys-1.md`). There is no brake yet: no
-/// bucket per address, no store-wide ceiling and no required proof of work. A proof that is
-/// sent must still meet `POW_BITS`, so the request format and the client's work stay those
-/// of the format. The brake adds the buckets and makes the proof required here; it runs once
-/// event #0 has replayed and before the rest of the append replays.
+/// How an append of event #0 to a log the store does not hold is admitted (section 14, host
+/// admission policy, of `docs-src/identity/did-scid-coasys-1.md`).
+#[derive(Clone, Copy)]
+pub enum Admission<'a> {
+    /// No vouching token: a proof of work, which `Settings::vouch_required` refuses.
+    Open,
+    /// A vouching token not yet redeemed: every check of the append runs, nothing is committed.
+    VouchCheck,
+    /// A token the vouching service redeemed for `note`: the log is committed with it.
+    Vouched(&'a VouchNote),
+}
+
+/// How a new log with no vouching token is admitted. When the store requires a token
+/// (`Settings::vouch_required`) it is refused (`403 vouch-required`), a proof of work or none.
+/// Otherwise a proof that is sent must meet `pow_bits`, and none is needed: there is no brake yet
+/// (no bucket per address, no store-wide ceiling). It runs once event #0 has replayed and before
+/// the rest of the append replays.
 pub fn admit_new_log(
     scid: &str,
     proof: Option<&ad4m_ldk::identity::Pow>,
     bits: u8,
+    vouch_required: bool,
 ) -> Result<(), ApiError> {
+    if vouch_required {
+        return Err(ApiError::forbidden(
+            "vouch-required",
+            "this store admits a new log only with a vouching token (an email check)",
+        ));
+    }
     if let Some(proof) = proof {
         let proof = pow::Pow {
             nonce: proof.nonce.clone(),
@@ -481,12 +499,47 @@ impl Store {
     /// `body` is the text `req` was parsed from: the events are parsed again from their own
     /// text there, so an event that names a member twice is refused (`DuplicateMember`), which
     /// `req.events` (each a `Value`, holding only the last of the two) cannot show.
-    pub fn append(
+    ///
+    /// Event #0 with a vouching token: every check of the append runs first (nothing committed),
+    /// then the token is redeemed (`vouch.rs`), then the log is committed with its note
+    /// (`admitted_by = 'vouch'`): a token is spent only on an append that passes.
+    pub async fn append(
         &self,
         scid: &str,
         req: &AppendRequest,
         body: &[u8],
     ) -> Result<SignedHead, ApiError> {
+        let committed = |head: Option<SignedHead>| {
+            head.ok_or_else(|| ApiError::internal("the append committed no head"))
+        };
+        let Some(token) = &req.vouch else {
+            return self.append_without_token(scid, req, body);
+        };
+        self.append_admitted(scid, req, body, Admission::VouchCheck)?;
+        let note = self.redeem(token, &did_of(scid)).await?;
+        committed(self.append_admitted(scid, req, body, Admission::Vouched(&note))?)
+    }
+
+    /// The append of a request with no vouching token: no network call, so no await.
+    pub(crate) fn append_without_token(
+        &self,
+        scid: &str,
+        req: &AppendRequest,
+        body: &[u8],
+    ) -> Result<SignedHead, ApiError> {
+        self.append_admitted(scid, req, body, Admission::Open)?
+            .ok_or_else(|| ApiError::internal("the append committed no head"))
+    }
+
+    /// The append, with event #0 of a new log admitted by `admission`. `None` for
+    /// [`Admission::VouchCheck`], which commits nothing.
+    fn append_admitted(
+        &self,
+        scid: &str,
+        req: &AppendRequest,
+        body: &[u8],
+        admission: Admission<'_>,
+    ) -> Result<Option<SignedHead>, ApiError> {
         if req.events.is_empty() {
             return Err(ApiError::invalid(
                 "malformed",
@@ -523,6 +576,22 @@ impl Store {
         // The sender's authority before any replay: the first event must carry the proof of the
         // master the key index names for it (`authenticate_first`).
         if let Some(head) = SqliteChainStore::head_in(&tx, KEL, &scid.to_string())? {
+            if let Admission::Vouched(_) = admission {
+                // The log was created while the token was redeemed.
+                return Err(ApiError::conflict(&current_head(&tx, scid)?));
+            }
+            if (req.vouch.is_some() || req.pow.is_some()) && first.seq == 0 {
+                // A resent event #0 that the store holds is a stored event, as without a token:
+                // `409` with the head, and the token is not redeemed again. The response of the
+                // first append may have been lost, and the sender recovers the head from this.
+                if let (Some(ours), Ok(theirs)) =
+                    (db::stored_hash(&tx, scid, 0)?, event_hash(first))
+                {
+                    if ours == theirs {
+                        return Err(ApiError::conflict(&current_head(&tx, scid)?));
+                    }
+                }
+            }
             if req.vouch.is_some() || req.pow.is_some() {
                 return Err(ApiError::invalid(
                     "malformed",
@@ -569,10 +638,13 @@ impl Store {
                     ));
                 }
                 chain = KelChain::genesis(&KelPolicy, first).map_err(|e| chain_error(&e))?;
-                admit_new_log(scid, req.pow.as_ref(), self.settings.pow_bits)?;
-                if req.vouch.is_some() {
-                    // No vouching service exists yet: nothing is committed.
-                    return Err(ApiError::unavailable("vouch-unavailable"));
+                if let Admission::Open = admission {
+                    admit_new_log(
+                        scid,
+                        req.pow.as_ref(),
+                        self.settings.pow_bits,
+                        self.settings.vouch_required,
+                    )?;
                 }
                 claim_checks.push(None);
                 rest = &events[1..];
@@ -634,6 +706,9 @@ impl Store {
             }
         }
 
+        if let Admission::VouchCheck = admission {
+            return Ok(None);
+        }
         // The one-transaction rule: the events, the head, the key index, the feed, the spent
         // claims and the purges in one transaction.
         let entries = events
@@ -665,9 +740,19 @@ impl Store {
         };
         self.fault_point(Fault::AfterEvents)?;
         if new_log {
+            let admitted_by = match admission {
+                Admission::Vouched(note) => {
+                    vouch::put_note(&tx, scid, note, now)?;
+                    "vouch"
+                }
+                Admission::Open => "brake",
+                Admission::VouchCheck => {
+                    return Err(ApiError::internal("a vouch check reached the commit"))
+                }
+            };
             tx.execute(
-                "INSERT INTO logs (scid, created_at, admitted_by) VALUES (?1, ?2, 'brake')",
-                params![scid, to_sql(now)?],
+                "INSERT INTO logs (scid, created_at, admitted_by) VALUES (?1, ?2, ?3)",
+                params![scid, to_sql(now)?, admitted_by],
             )?;
         }
         db::put_keys(&tx, chain.state())?;
@@ -699,7 +784,7 @@ impl Store {
             topics.extend(listed_keys(event).into_iter().map(Topic::key));
         }
         self.changed(&topics);
-        Ok(signed)
+        Ok(Some(signed))
     }
 
     /// Writes the log of an export (`transfer.rs`) into a store that holds none of `scid`, in one
@@ -739,6 +824,7 @@ impl Store {
             appended_at,
             rivals,
             admitted_by,
+            note,
             created_at,
             head_time,
         } = *log;
@@ -861,6 +947,18 @@ impl Store {
         let head = chain.head();
         let signed = self.key.sign_head(scid, head.seq, &head.hash, head_time);
         db::put_head(&tx, &signed)?;
+        if let Some(note) = note {
+            // Only a note that verifies under the keys known here: an exported note is data of
+            // the old file, and a note the store does not pass would read as `vouched: false`.
+            if vouch::note_vouches(note, &did_of(scid), &self.vouch_keys_known()) {
+                vouch::put_note(&tx, scid, note, created_at)?;
+            } else {
+                eprintln!(
+                    "identity-store: the note of {scid} does not verify under the known vouching \
+                     keys (VOUCH_KEYS); the log is imported without it"
+                );
+            }
+        }
         for rival in rivals {
             let head = SqliteChainStore::head_in(&tx, KEL, &scid.to_string())?
                 .ok_or_else(|| ApiError::internal(format!("log {scid} has no head")))?;
@@ -892,13 +990,19 @@ impl Store {
         };
         let rows = db::events_from(&conn, scid, from, PAGE_EVENTS)?;
         let (events, appended_at) = rows.into_iter().unzip();
+        let note = vouch::stored_note(&conn, scid)?;
+        // `vouched` is the store's reading of the note under the keys it knows (`vouch.rs`); a
+        // reader with its own trusted keys checks `note` itself.
+        let trusted = self.vouch_keys_known();
+        let vouched = note
+            .as_ref()
+            .is_some_and(|n| vouch::note_vouches(n, &did_of(scid), &trusted));
         Ok(Some(LogPage {
             events,
             appended_at,
             head,
-            // No vouching notes yet: `vouched` reads false and `note` is empty.
-            note: None,
-            vouched: false,
+            note,
+            vouched,
         }))
     }
 

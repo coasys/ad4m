@@ -6,6 +6,7 @@ use std::sync::Arc;
 use ad4m_identity_core::link::{Claim, SignedOffer};
 use ad4m_identity_core::record::SealedRecord;
 use ad4m_identity_core::requests::PostedRequest;
+use ad4m_identity_core::MEMBRANE_HEADER;
 use ad4m_ldk::identity::{AgentRecord, AppendRequest, InboxWrite, PowParams};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -62,6 +63,7 @@ pub fn router(store: Arc<Store>) -> Router {
             header::CONTENT_TYPE,
             header::HeaderName::from_static(REQUEST_HEADER),
             header::HeaderName::from_static(PRE_INBOX_HEADER),
+            header::HeaderName::from_static(MEMBRANE_HEADER),
         ]);
     // The public did:scid host profile: anyone may read a log and its head from any origin,
     // so a browser or another resolver needs no AD4M. Writes keep the configured origins.
@@ -79,6 +81,7 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/v1/logs/{scid}/events", post(append))
         .route("/v1/keys/{multikey}", get(key_owner))
         .route("/v1/notes/{scid}", post(attach_note))
+        .route("/v1/pass", post(make_pass))
         .route("/v1/agents/{did}", get(agent).put(put_agent))
         .route("/v1/offers/{scid}", post(open_offer).get(list_offers))
         .route("/v1/offers/{scid}/{offer_id}", delete(cancel_offer))
@@ -179,9 +182,16 @@ async fn log_page(
     Query(q): Query<HashMap<String, String>>,
 ) -> Answer {
     let from = number(&q, "from")?.unwrap_or(0);
-    let (mut answer, cache) = match store.log_page(&scid, from)? {
-        Some(page) => {
+    let (mut answer, cache) = match store.log_page_vouched(&scid, from).await? {
+        Some(mut page) => {
             let cache = page_cache(from, page.events.len() as u64, page.head.seq);
+            if cache == CACHE_SETTLED {
+                // A settled page is cached for a year, and a note may come later (or the store
+                // may stop trusting its voucher): the note and `vouched` travel only on the
+                // short-lived page that holds the head, as the current head does.
+                page.note = None;
+                page.vouched = false;
+            }
             (ok(page)?, cache)
         }
         None => (
@@ -215,7 +225,7 @@ async fn append(
 ) -> Answer {
     let bytes = body(bytes)?;
     let req: AppendRequest = json_body(&bytes)?;
-    let head = store.append(&scid, &req, &bytes)?;
+    let head = store.append(&scid, &req, &bytes).await?;
     ok(json!({ "head": head }))
 }
 
@@ -242,9 +252,9 @@ async fn key_owner(
 }
 
 /// `POST /v1/notes/{scid}`. The signed request must come from a non-bot
-/// device key valid at the head, or from the current master key; then the store would redeem the
-/// token with the vouching service. No vouching service exists yet, so a valid request gets
-/// `503 {error:"vouch-unavailable"}` and nothing is stored.
+/// device key valid at the head, or from the current master key; then the store redeems the
+/// token with the vouching service and keeps the note: `201` with the note, `409
+/// already-vouched` when the log has one (`vouch.rs`).
 async fn attach_note(
     State(store): Shared,
     Path(scid): Path<String>,
@@ -254,20 +264,24 @@ async fn attach_note(
     bytes: Result<Bytes, BytesRejection>,
 ) -> Answer {
     let bytes = body(bytes)?;
-    let did = ad4m_identity_core::did_of(&scid);
-    store.verify_request(
-        &incoming(&headers, &method, &uri, &bytes),
-        Some(&did),
-        Signer::AnyKey,
-    )?;
-    let note: Value = json_body(&bytes)?;
-    let well_formed = note
-        .as_object()
-        .is_some_and(|o| o.len() == 1 && o.get("token").is_some_and(Value::is_string));
-    if !well_formed {
-        return Err(ApiError::invalid("malformed", "the body is {token}"));
-    }
-    Err(ApiError::unavailable("vouch-unavailable"))
+    let note = store
+        .attach_note(&scid, &incoming(&headers, &method, &uri, &bytes))
+        .await?;
+    Ok((StatusCode::CREATED, Json(note)).into_response())
+}
+
+/// `POST /v1/pass`: the membrane pass of the signing device key (`pass.rs`).
+async fn make_pass(
+    State(store): Shared,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Answer {
+    let bytes = body(bytes)?;
+    ok(store
+        .make_pass(&incoming(&headers, &method, &uri, &bytes))
+        .await?)
 }
 
 async fn agent(State(store): Shared, Path(did): Path<String>) -> Answer {
@@ -287,7 +301,13 @@ async fn put_agent(
 ) -> Answer {
     let bytes = body(bytes)?;
     let record: AgentRecord = json_body(&bytes)?;
-    store.put_agent(&did, &record, &incoming(&headers, &method, &uri, &bytes))?;
+    let membrane = headers.get(MEMBRANE_HEADER).and_then(|v| v.to_str().ok());
+    store.put_agent(
+        &did,
+        &record,
+        &incoming(&headers, &method, &uri, &bytes),
+        membrane,
+    )?;
     ok(json!({}))
 }
 

@@ -5,10 +5,10 @@
 # Sovereign runs on the Claude Agent SDK and injects the executor's MCP directly into
 # every session (config `ad4m.mcpUrl` + a Bearer token file), giving the agent
 # mcp__ad4m__* tools. This stands up a headless test-Sovereign image (never the
-# live host service), points it at a containerised multi-user executor with a
-# provisioned user's JWT, drives one chat turn against a mock Anthropic endpoint
+# live host service), points it at a containerised multi-user executor with the
+# operator's credential, drives one chat turn against a mock Anthropic endpoint
 # that calls `mcp__ad4m__add_perspective`, and verifies — over MCP — that the
-# perspective landed on the executor under the provisioned identity. So it proves
+# perspective landed on the executor under the operator's identity. So it proves
 # init/connect + a real MCP action round-trip through the actual harness.
 #
 # Hardened + host-isolated: private network, no host mounts (config + token go in
@@ -25,8 +25,6 @@ source "$(dirname "$0")/lib.sh"
 EXE=a2sv-exec
 SV=a2sv-sovereign
 MOCK=a2sv-mock
-EMAIL="sovereign-a2@agent.local"
-UPASS="sovereign-a2-pass-123"
 PNAME="sovereign-a2-channel"
 MCP_PORT=14431
 SV_PORT=14432
@@ -42,12 +40,12 @@ build_mock
 echo "[a2sv] start multi-user executor (MCP, Holochain off, hardened)"
 start_executor "$EXE" "$MCP_PORT"
 
-echo "[a2sv] provision Sovereign's own user identity (signup + login)"
-PROV=$(A2_ADMIN="$ADMIN" "$TSX" "$AGENTS/ad4m-user.ts" provision "http://127.0.0.1:${MCP_PORT}" "$EMAIL" "$UPASS")
+echo "[a2sv] give Sovereign the executor's operator identity (the admin credential; a multi-user executor has no email sign-up)"
+PROV=$(A2_ADMIN="$ADMIN" "$TSX" "$AGENTS/ad4m-user.ts" provision "http://127.0.0.1:${MCP_PORT}")
 JWT=$(echo "$PROV" | grep '^JWT=' | cut -d= -f2- || true)
 DID=$(echo "$PROV" | grep '^DID=' | cut -d= -f2- || true)
-if [ -z "$JWT" ] || [ -z "$DID" ]; then echo "[a2sv] FAIL — could not provision a user identity"; echo "$PROV" | sed -e 's/^JWT=.*/JWT=<redacted>/' -e 's/^/    /'; exit 1; fi
-echo "[a2sv] provisioned DID: $DID"
+if [ -z "$JWT" ] || [ -z "$DID" ]; then echo "[a2sv] FAIL — could not read the operator identity"; echo "$PROV" | sed -e 's/^JWT=.*/JWT=<redacted>/' -e 's/^/    /'; exit 1; fi
+echo "[a2sv] operator DID: $DID"
 
 echo "[a2sv] start mock LLM (Anthropic streaming; scripted ad4m tool call)"
 docker run -d --name "$MOCK" --network "$NET" -e MOCK_LLM_LOG=1 \

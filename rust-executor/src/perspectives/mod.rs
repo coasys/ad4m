@@ -35,6 +35,7 @@ mod interpretation_e2e;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod interpretation_harness_e2e;
+pub(crate) mod signal_queue;
 // `pub(crate)` so test modules outside `perspectives` (e.g. the MCP flow
 // tools, which read flow state through the same loaders) can seed a real
 // `PerspectiveInstance` instead of duplicating the setup. Still `#[cfg(test)]`,
@@ -60,7 +61,7 @@ pub mod subject_classes_of;
 pub mod utils;
 pub(crate) mod write_log;
 use crate::types::{
-    LinkQuery, LinkStatus, NeighbourhoodSignalFilter, PerspectiveEvent, PerspectiveExpression,
+    LinkStatus, NeighbourhoodSignalFilter, PerspectiveEvent, PerspectiveExpression,
     PerspectiveHandle, PerspectiveRemovedEvent, PerspectiveState,
 };
 use lazy_static::lazy_static;
@@ -81,6 +82,8 @@ lazy_static! {
     /// Cache mapping link_language address → PerspectiveHandle for fast signal routing
     static ref LINK_LANG_TO_PERSPECTIVE_HANDLE: RwLock<HashMap<String, PerspectiveHandle>> =
         RwLock::new(HashMap::new());
+    /// The telepresence signals that wait for a signer's key log, queued per sender
+    static ref WAITING_SIGNALS: std::sync::Arc<signal_queue::SignalQueues> = signal_queue::SignalQueues::new();
 }
 
 #[cfg(test)]
@@ -135,6 +138,8 @@ pub(crate) fn get_app_data_path() -> Option<String> {
 pub struct SerializedPerspective {
     #[serde(flatten)]
     pub handle: PerspectiveHandle,
+    #[serde(default)]
+    pub private_links: std::collections::BTreeMap<String, Vec<LinkExpression>>,
     pub links: Vec<LinkExpression>,
 }
 
@@ -142,16 +147,47 @@ pub struct SerializedPerspective {
 static OPENED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
 
+/// The uuids of the perspectives the start-up (`initialize_from_db`) could not open. They stay in
+/// the database; nothing that deletes a perspective's files may count them as handled.
+pub static FAILED_TO_OPEN: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Records that perspective `uuid` did not open (or, with `opened`, that it does now).
+pub(crate) fn note_open(uuid: &str, opened: bool) {
+    let mut failed = FAILED_TO_OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if opened {
+        failed.remove(uuid);
+    } else {
+        failed.insert(uuid.to_string());
+    }
+}
+
+/// Whether the start-up could not open perspective `uuid`.
+pub fn failed_to_open(uuid: &str) -> bool {
+    FAILED_TO_OPEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(uuid)
+}
+
 /// Opens every perspective in the database at start-up and marks them opened once all the
-/// tasks have ended, whether each opened or not (see [`opened`]).
+/// tasks have ended, whether each opened or not (see [`opened`]). A perspective that did not
+/// open is listed by [`failed_to_open`].
 pub fn open_at_start() {
     let tasks = initialize_from_db();
     crate::rt::spawn(async move {
         for task in tasks {
             let _ = task.await;
         }
-        OPENED.send_replace(true);
+        set_opened(true);
     });
+}
+
+/// Sets whether the start-up has opened the perspectives (`opened` waits for it). A test that
+/// has no start-up sets it by hand.
+pub(crate) fn set_opened(opened: bool) {
+    OPENED.send_replace(opened);
 }
 
 /// Waits until the start-up has opened the perspectives in the database (`open_at_start`).
@@ -185,6 +221,9 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
 
         // Spawn async task to initialize perspective
         tasks.push(crate::rt::spawn(async move {
+            // Failed until inserted: a panic below ends the task before any later mark, and
+            // `open_at_start` opens the barrier whatever the tasks did.
+            note_open(&handle_clone.uuid, false);
             let p = PerspectiveInstance::new(handle_clone.clone(), None);
 
             // Run literal:// → literal: URI migration (idempotent)
@@ -221,6 +260,7 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                         handle_clone.uuid,
                         e
                     );
+                    note_open(&handle_clone.uuid, false);
                     return;
                 }
             }
@@ -267,9 +307,12 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                         "Perspective {} was initialized by another task, discarding duplicate",
                         handle_clone.uuid
                     );
+                    // The other task opened it.
+                    note_open(&handle_clone.uuid, true);
                     false
                 } else {
                     perspectives.insert(handle_clone.uuid.clone(), RwLock::new(p.clone()));
+                    note_open(&handle_clone.uuid, true);
                     true
                 }
             };
@@ -551,11 +594,17 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
             })
             .await;
 
+        // Close the private stores of the agents' Local links before their directories go.
+        if let Err(e) = instance.sparql_store.discard_private_stores() {
+            log::warn!(
+                "Failed to remove the private stores of perspective {}: {}",
+                uuid,
+                e
+            );
+        }
+
         // Clean up the per-perspective SPARQL (Oxigraph/RocksDB) directory
-        if let Some(data_path) = get_app_data_path() {
-            let db_path = std::path::Path::new(&data_path)
-                .join("perspectives")
-                .join(uuid);
+        if let Some(db_path) = perspective_dir(uuid) {
             if db_path.exists() {
                 if let Err(e) = std::fs::remove_dir_all(&db_path) {
                     log::warn!(
@@ -581,6 +630,16 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
     }
 
     removed_instance
+}
+
+/// The folder of perspective `uuid`'s files (its SPARQL store) under the data folder, when a
+/// data folder is set.
+pub(crate) fn perspective_dir(uuid: &str) -> Option<std::path::PathBuf> {
+    get_app_data_path().map(|data_path| {
+        std::path::Path::new(&data_path)
+            .join("perspectives")
+            .join(uuid)
+    })
 }
 
 pub fn handle_perspective_diff_from_link_language(diff: PerspectiveDiff, language_address: String) {
@@ -694,27 +753,91 @@ pub async fn handle_sync_state_changed_from_link_language_impl(
 }
 
 pub fn handle_telepresence_signal_from_link_language(
-    mut signal: PerspectiveExpression,
+    signal: PerspectiveExpression,
     language_address: String,
     recipient_did: Option<String>,
 ) {
-    // Fast path: if we have a cached PerspectiveHandle, publish directly to PubSub
-    // without going through the expensive perspective_by_link_language async lookup.
-    // Uses synchronous publish to avoid Tokio task scheduling contention that can
-    // delay spawned tasks by seconds when the executor is busy with Deno operations.
-    if let Some(handle) = cached_perspective_handle(&language_address) {
+    handle_telepresence_signal_on(
+        &WAITING_SIGNALS,
+        signal,
+        language_address,
+        recipient_did,
+        |signers: Vec<signal_queue::Signer>| async move {
+            crate::identity::prepare_signers(&signers).await
+        },
+    );
+}
+
+/// [`handle_telepresence_signal_from_link_language`] on `queues`, reading key logs with `read`.
+/// Returns the task that delivers a forged signal whose perspective is not cached, so a test can
+/// wait for it.
+fn handle_telepresence_signal_on<R, RF>(
+    queues: &std::sync::Arc<signal_queue::SignalQueues>,
+    mut signal: PerspectiveExpression,
+    language_address: String,
+    recipient_did: Option<String>,
+    read: R,
+) -> Option<crate::rt::JoinHandle<()>>
+where
+    R: Fn(Vec<signal_queue::Signer>) -> RF + Send + 'static,
+    RF: std::future::Future<Output = crate::identity::cache::PendingHold> + Send + 'static,
+{
+    // The queue key is the signal's author, which the language names: a signal whose own
+    // signature fails must never join the queue of the person it names (64 forged signals
+    // would push out that person's real ones). It is `invalid` whatever any key log says, so
+    // it is judged here, with no log read, and delivered at once outside every queue; the
+    // mesh drops an invalid signal. Only the envelope is checked: a link with a failing
+    // signature inside a validly signed envelope is the author's own signal, so it takes
+    // the author's queue, not another person's.
+    if !signal.signature_holds() {
         signal.verify_signatures();
-        publish_telepresence_signal(handle, signal, recipient_did);
-    } else {
-        // Slow path: need to look up perspective by language address. Not
-        // `spawn_host_task`: a signal must not wait behind the language's diff ingests,
-        // and signals need no order.
-        crate::rt::spawn(handle_telepresence_signal_from_link_language_impl(
-            signal,
-            language_address,
-            recipient_did,
-        ));
+        return match cached_perspective_handle(&language_address) {
+            Some(handle) => {
+                publish_telepresence_signal(handle, signal, recipient_did);
+                None
+            }
+            None => Some(crate::rt::spawn(
+                handle_telepresence_signal_from_link_language_impl(
+                    signal,
+                    language_address,
+                    recipient_did,
+                ),
+            )),
+        };
     }
+    let sender = signal_queue::SenderKey::new(&language_address, &signal.author);
+    // Fast path: if we have a cached PerspectiveHandle and the sender has no signal waiting
+    // for a key log, verify on the key map and publish directly to PubSub without going through
+    // the expensive perspective_by_link_language async lookup. Uses synchronous publish to avoid
+    // Tokio task scheduling contention that can delay spawned tasks by seconds when the
+    // executor is busy with Deno operations.
+    if !queues.is_waiting(&sender) {
+        if let Some(handle) = cached_perspective_handle(&language_address) {
+            signal.verify_signatures();
+            if !signal.awaits_signer_logs() {
+                publish_telepresence_signal(handle, signal, recipient_did);
+                return None;
+            }
+        }
+    }
+    // Slow path: a signer whose log this executor has not read (a person on another executor),
+    // a sender with signals already waiting, or a perspective to look up. One queue per sender
+    // keeps their order, one task reads the log (`signal_queue`). Not `spawn_host_task`: a
+    // signal must not wait behind the language's diff ingests.
+    queues.enqueue(
+        sender,
+        signal,
+        recipient_did,
+        read,
+        move |signal, recipient_did| {
+            handle_telepresence_signal_from_link_language_impl(
+                signal,
+                language_address.clone(),
+                recipient_did,
+            )
+        },
+    );
+    None
 }
 
 /// The `signal` event that carries `signal` on `handle` to the sessions of `recipient`. The
@@ -770,12 +893,14 @@ pub(crate) fn publish_telepresence_signal(
     }
 }
 
+/// Publishes `signal`, already judged (`verify_signatures`), on the perspective of the link
+/// language `language_address`.
 pub async fn handle_telepresence_signal_from_link_language_impl(
     signal: PerspectiveExpression,
     language_address: String,
     recipient_did: Option<String>,
 ) {
-    if let Some(perspective) = perspective_by_link_language(language_address.clone()).await {
+    if let Some(perspective) = perspective_by_link_language(language_address).await {
         perspective
             .telepresence_signal_from_link_language(signal, recipient_did)
             .await;
@@ -787,21 +912,46 @@ pub async fn export_perspective(uuid: &str) -> Result<SerializedPerspective, Str
         get_perspective(uuid).ok_or_else(|| format!("Perspective not found: {}", uuid))?;
     let handle = perspective.persisted.snapshot();
 
-    let decorated_links = perspective
-        .get_links(&LinkQuery::default())
-        .await
-        .map_err(|e| e.to_string())?;
-    let links = decorated_links.into_iter().map(|l| l.into()).collect();
-
+    // Read each physical partition independently, even for identical reifiers.
+    let read = |store: &sparql_store::SparqlStore| -> Result<Vec<LinkExpression>, String> {
+        Ok(store
+            .with_unadmitted()
+            .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    };
+    let links = read(&perspective.sparql_store.shared_only())?;
+    let mut private_links = std::collections::BTreeMap::new();
+    for did in perspective.sparql_store.private_agents() {
+        let private = perspective
+            .sparql_store
+            .view_private_of(&did)
+            .ok_or("Private store unavailable for export")?;
+        private_links.insert(did, read(&private)?);
+    }
     Ok(SerializedPerspective {
         handle: handle.clone(),
         links,
+        private_links,
     })
 }
 
 pub async fn import_perspective(
     instance: SerializedPerspective,
 ) -> Result<PerspectiveHandle, String> {
+    if instance
+        .links
+        .iter()
+        .any(|l| l.status != Some(LinkStatus::Shared))
+        || instance.private_links.iter().any(|(did, links)| {
+            !crate::identity::is_local_agent(did)
+                || links.iter().any(|l| l.status != Some(LinkStatus::Local))
+        })
+    {
+        return Err("Local links require an explicit owner partition and matching status".into());
+    }
     // First check if perspective exists
     let existing = get_perspective(&instance.handle.uuid);
 
@@ -816,39 +966,28 @@ pub async fn import_perspective(
     let perspective = get_perspective(&instance.handle.uuid)
         .ok_or_else(|| "Perspective not found after creation".to_string())?;
 
-    // `instance.links` is already `LinkExpression`. Decorating just to persist
-    // would convert back at the store boundary. Missing status defaults to
-    // Local, matching the previous decorate path (not Shared).
-    // A link in the store's own metadata vocabulary is skipped, as
-    // `import_links_file` skips it: no store keeps one, and the write path
-    // refuses it, which would fail the whole import.
-    let additions: Vec<crate::types::LinkExpression> = instance
-        .links
-        .into_iter()
-        .filter(|link| {
-            !sparql_store::is_link_metadata(link.data.predicate.as_deref().unwrap_or(""))
-        })
-        .map(|mut link| {
-            if link.status.is_none() {
-                link.status = Some(LinkStatus::Local);
-            }
-            link
-        })
-        .collect();
-
-    // The proofs arrive with the file: the links are judged as a peer's are,
-    // not as this executor's own write.
-    perspective
-        .persist_link_diff(
-            &crate::types::PerspectiveDiff {
-                additions,
-                removals: vec![],
-            },
-            false,
-        )
-        .await
-        .map_err(|e| format!("Failed to persist link diff to SPARQL store: {}", e))?;
-
+    for (owner, mut additions) in std::iter::once((None, instance.links)).chain(
+        instance
+            .private_links
+            .into_iter()
+            .map(|(did, v)| (Some(did), v)),
+    ) {
+        additions
+            .retain(|l| !sparql_store::is_link_metadata(l.data.predicate.as_deref().unwrap_or("")));
+        if !additions.is_empty() {
+            perspective
+                .viewed_as(owner.as_deref())
+                .persist_link_diff(
+                    &crate::types::PerspectiveDiff {
+                        additions,
+                        removals: vec![],
+                    },
+                    false,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(instance.handle)
 }
 
@@ -856,7 +995,7 @@ pub async fn import_perspective(
 mod tests {
     use super::*;
     use crate::db::Ad4mDb;
-    use crate::types::{ExpressionProof, Link};
+    use crate::types::{ExpressionProof, Link, LinkQuery};
     use chrono::Utc;
 
     fn setup() {
@@ -953,11 +1092,19 @@ mod tests {
         add_perspective(handle.clone(), None)
             .await
             .expect("Failed to add perspective");
-        let mut perspective = get_perspective(&handle.uuid).unwrap();
-
+        let owner =
+            crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap();
+        let bob = crate::agent::signatures::TestSigner::generate();
+        Ad4mDb::with_global_instance(|db| {
+            db.add_user(&bob.did, Some("bob-restore@test"), Some("pw"))
+        })
+        .unwrap();
+        let mut perspective = get_perspective(&handle.uuid)
+            .unwrap()
+            .viewed_as(Some(&owner));
         // Add some test links to the perspective
         let test_link = LinkExpression {
-            author: "did:test:author".to_string(),
+            author: bob.did.clone(),
             timestamp: Utc::now().to_rfc3339(),
             data: Link {
                 source: "test://source".to_string(),
@@ -988,10 +1135,18 @@ mod tests {
         println!("exported: {:?}", exported);
         // Verify exported data
         assert_eq!(exported.handle.uuid, handle.uuid);
-        assert_eq!(exported.links.len(), 1);
-        assert_eq!(exported.links[0].author, test_link.author);
-        assert_eq!(exported.links[0].data.source, test_link.data.source);
-
+        assert!(exported.links.is_empty());
+        assert_eq!(
+            exported.private_links.values().next().unwrap()[0].author,
+            test_link.author
+        );
+        assert!(import_perspective(SerializedPerspective {
+            handle: handle.clone(),
+            links: vec![test_link.clone()],
+            private_links: Default::default()
+        })
+        .await
+        .is_err());
         // Remove original perspective
         remove_perspective(&handle.uuid).await;
         assert!(get_perspective(&handle.uuid).is_none());
@@ -1008,7 +1163,18 @@ mod tests {
         let imported_perspective =
             get_perspective(&handle.uuid).expect("Failed to get imported perspective");
 
+        assert!(imported_perspective
+            .viewed_as(Some(&bob.did))
+            .with_unadmitted()
+            .get_links(&LinkQuery::default())
+            .await
+            .unwrap()
+            .is_empty());
         let imported_links = imported_perspective
+            .viewed_as(Some(&owner))
+            // The fixture's proof is not a real signature, so the store keeps the link
+            // out of the admitted default graph.
+            .with_unadmitted()
             .get_links(&LinkQuery::default())
             .await
             .expect("Failed to get imported links");
@@ -1045,15 +1211,24 @@ mod tests {
 
         import_perspective(SerializedPerspective {
             handle: handle.clone(),
-            links: vec![link("test://predicate"), link(metadata)],
+            links: vec![],
+            private_links: [(
+                crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap(),
+                vec![link("test://predicate"), link(metadata)],
+            )]
+            .into(),
         })
         .await
         .expect("the metadata link is skipped, not a failure");
 
+        // The `Local` links are in the private store of the main agent, their owner.
+        let owner =
+            crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap();
         let links = get_perspective(&handle.uuid)
             .unwrap()
-            .get_links(&LinkQuery::default())
-            .await
+            .sparql_store
+            .view_for(&owner)
+            .get_all_links(&sparql_store::EvalStop::none())
             .unwrap();
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].data.predicate.as_deref(), Some("test://predicate"));

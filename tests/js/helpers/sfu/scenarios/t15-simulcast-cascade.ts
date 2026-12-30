@@ -94,6 +94,7 @@ export const t15SimulcastCascade: Scenario = {
 
       // Provision peers across both nodes.
       clusterSessions = await provisionClusterPeers({
+        tenants: cluster.tenants,
         nodes: cluster.nodes.map((n) => ({
           nodeId: n.did,
           admin: n.client,

@@ -559,7 +559,7 @@ mod tests {
     async fn retry_interpretation_parse_succeeds_on_first_attempt() {
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let attempts_clone = attempts.clone();
-        let out = retry_interpretation_parse(move |_| {
+        let out = retry_interpretation_parse(move |_, _| {
             let a = attempts_clone.clone();
             async move {
                 a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -579,7 +579,7 @@ mod tests {
         // retry_interpretation_parse must call again and succeed within budget.
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let attempts_clone = attempts.clone();
-        let out = retry_interpretation_parse(move |_| {
+        let out = retry_interpretation_parse(move |_, _| {
             let a = attempts_clone.clone();
             async move {
                 let n = a.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -602,18 +602,62 @@ mod tests {
         // and propagate the last parse error rather than looping forever.
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let attempts_clone = attempts.clone();
-        let result: anyhow::Result<InterpretationOutput> = retry_interpretation_parse(move |_| {
-            let a = attempts_clone.clone();
-            async move {
-                a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok("never parseable".to_string())
-            }
-        })
-        .await;
+        let result: anyhow::Result<InterpretationOutput> =
+            retry_interpretation_parse(move |_, _| {
+                let a = attempts_clone.clone();
+                async move {
+                    a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok("never parseable".to_string())
+                }
+            })
+            .await;
         assert!(result.is_err());
         assert_eq!(
             attempts.load(std::sync::atomic::Ordering::SeqCst),
             INTERPRETATION_MAX_ATTEMPTS
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_tells_the_model_why_the_last_answer_was_rejected() {
+        // The model leaves out `class` as long as it is asked the same thing: it
+        // only answers right once the retry names the error.
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>> = Default::default();
+        let seen_clone = seen.clone();
+        let out = retry_interpretation_parse(move |_, feedback| {
+            let seen = seen_clone.clone();
+            async move {
+                seen.lock().unwrap().push(feedback.clone());
+                match feedback {
+                    Some(why) if why.contains("missing field `class`") => {
+                        Ok(r#"[{"class":"Intention","title":"Y"}]"#.to_string())
+                    }
+                    _ => Ok(r#"[{"title":"Y"}]"#.to_string()),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.instances[0].class, "Intention");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], None);
+        assert!(seen[1]
+            .as_deref()
+            .unwrap()
+            .contains("missing field `class`"));
+    }
+
+    #[test]
+    fn retry_prompt_carries_the_rejection_reason_and_first_prompt_does_not() {
+        use crate::perspectives::interpretation::run::with_parse_feedback;
+        assert_eq!(with_parse_feedback("PROMPT", None), "PROMPT");
+        let retry = with_parse_feedback("PROMPT", Some("missing field `class`"));
+        assert!(retry.starts_with("PROMPT\n"), "{retry}");
+        assert!(retry.contains("missing field `class`"), "{retry}");
+        assert!(
+            crate::perspectives::interpretation::prompt::INTERPRETATION_SYSTEM_PROMPT
+                .contains("`class` is required on every element")
         );
     }
 

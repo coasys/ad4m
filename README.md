@@ -270,7 +270,8 @@ ad4m/
 ├── link-server/          # Self-hosted link-persistence server (Fastify/SQLite) for bootstrap-languages/server-link-language
 ├── bootstrap-store-gateway/ # Each universe's store of language bundles (Cloudflare Worker over R2)
 ├── cli/                 # Command line tools (ad4m on crates.io)
-├── connect/            # Library for connecting apps to AD4M with capability management
+├── connect/            # @coasys/ad4m-connect, deprecated (email sign-in does not work with the new executor); connect-lib/ replaces it
+├── connect-lib/        # @coasys/connect, the app's side of Coasys Connect on the web
 ├── dapp/              # DApp server for blockchain integration
 ├── ui/               # Tauri-based system tray application (AD4M Launcher)
 ├── docs-src/        # Documentation source (VitePress)
@@ -380,7 +381,7 @@ interrupted test run leaves behind.
 
 AD4M is part of a growing ecosystem:
 - **[Flux](https://github.com/coasys/flux)** — Decentralized social network built on AD4M
-- **[We](https://github.com/coasys/we)** — Collaborative workspace application
+- **[Coasys browser](https://github.com/coasys/coasys-browser)** — The Coasys app: browser and desktop client built on AD4M
 - **[OpenClaw](https://github.com/openclaw/openclaw)** — AI agent framework with AD4M integration
 - **[AD4M Launcher](https://github.com/coasys/ad4m-launcher)** — Desktop application for managing AD4M
 

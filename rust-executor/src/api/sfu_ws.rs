@@ -83,7 +83,7 @@ fn parse<P: DeserializeOwned>(params: Value) -> Result<P, WsRpcError> {
 }
 
 /// The DID the caller acts as, from its session: a user's own DID; the main agent's for the
-/// operator and for a grant on the main agent (the app tokens ad4m-connect hands out on a
+/// operator and for a grant on the main agent (the app tokens the capability flow hands out on a
 /// single-user executor). A session whose DID does not resolve is refused, never promoted to
 /// the main agent. Handlers check a capability first, so an anonymous caller never reaches
 /// this.
@@ -251,7 +251,7 @@ async fn get_config(params: Value, ctx: Arc<RequestContext>) -> Result<Value, Ws
     let p: SfuNeighbourhoodParams = parse(params)?;
     let did = member_did(&ctx, &p.neighbourhood_url)?;
     let cfg = service()?
-        .get_config(&p.neighbourhood_url, &did)
+        .get_config(&p.neighbourhood_url, &did, &ctx.session.acts_as())
         .await
         .map_err(map_room_err)?;
     Ok(serde_json::to_value(cfg)?)

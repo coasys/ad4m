@@ -115,14 +115,14 @@ async fn a_turn_reaches_only_what_session_and_caller_share() {
 }
 
 /// The tools that answer before a caller is authenticated, less the two that only read:
-/// what is left logs in, signs up, asks for a capability or mints a token.
+/// what is left asks for a capability or mints a token.
 fn session_opening_tools() -> Vec<&'static str> {
     let opening: Vec<&str> = crate::mcp::tools::AUTH_TOOLS
         .iter()
         .copied()
         .filter(|tool| !["get_documentation", "auth_status"].contains(tool))
         .collect();
-    assert_eq!(opening.len(), 6, "{opening:?}");
+    assert_eq!(opening.len(), 2, "{opening:?}");
     opening
 }
 
@@ -218,7 +218,6 @@ fn perspective_calls(p: &str, class: &str, name: &str) -> Vec<(String, Value)> {
         ),
         ("flow_valid_outputs", json!({"flow_name": "f"})),
         ("generate_waker_query", json!({"class_name": class})),
-        ("template_read", json!({"base_uri": base})),
         (
             "add_link",
             json!({
@@ -264,7 +263,6 @@ fn perspective_calls(p: &str, class: &str, name: &str) -> Vec<(String, Value)> {
             "execute_commands",
             json!({"commands": command, "expression_address": base}),
         ),
-        ("template_update", json!({"base_uri": base})),
         (
             "add_flow",
             json!({"flow_name": "planted", "shacl_json": "{}"}),

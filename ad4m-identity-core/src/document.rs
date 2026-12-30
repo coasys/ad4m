@@ -65,6 +65,9 @@ pub struct VerificationMethod {
     pub public_key_multibase: String,
     /// `coasys:bot`: the signing key of a bot.
     pub bot: bool,
+    /// `coasys:signIn`: a key that only proves the person is here (listed under
+    /// `authentication` only).
+    pub sign_in: bool,
 }
 
 /// DID Core document metadata. `versionId` and `nextVersionId` are seqs, written as decimal
@@ -145,12 +148,16 @@ fn document_at(state: &KeyState, seq: u64, also_known_as: &[String]) -> DidDocum
             controller: did.clone(),
             public_key_multibase: record.sign.clone(),
             bot: record.bot,
+            sign_in: record.sign_in,
         });
         if record.bot {
             doc.capability_invocation.push(id);
         } else {
             doc.authentication.push(id.clone());
-            doc.assertion_method.push(id);
+            // A sign-in key logs the person in; it asserts nothing for them.
+            if !record.sign_in {
+                doc.assertion_method.push(id);
+            }
         }
         // A bot has no inbox: `keyAgreement` names where to seal messages to the person.
         if let Some(enc) = record.enc.as_ref().filter(|_| !record.bot) {
@@ -161,6 +168,7 @@ fn document_at(state: &KeyState, seq: u64, also_known_as: &[String]) -> DidDocum
                 controller: did.clone(),
                 public_key_multibase: enc.clone(),
                 bot: false,
+                sign_in: false,
             });
             doc.key_agreement.push(enc_id);
         }
@@ -201,6 +209,9 @@ impl Serialize for VerificationMethod {
         map.serialize_entry("publicKeyMultibase", &self.public_key_multibase)?;
         if self.bot {
             map.serialize_entry("coasys:bot", &true)?;
+        }
+        if self.sign_in {
+            map.serialize_entry("coasys:signIn", &true)?;
         }
         map.end()
     }

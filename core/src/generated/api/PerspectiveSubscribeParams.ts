@@ -6,4 +6,4 @@ import type { ModelLiveParams } from "./ModelLiveParams";
  * (exactly one of `model` and `sparql`). The subscription id is the client's, so it can end
  * the subscription without the reply (after a timeout or an abort).
  */
-export type PerspectiveSubscribeParams = { uuid: string, subscriptionId: string, model?: ModelLiveParams, sparql?: string, };
+export type PerspectiveSubscribeParams = { includeUnverified?: boolean, uuid: string, subscriptionId: string, model?: ModelLiveParams, sparql?: string, };

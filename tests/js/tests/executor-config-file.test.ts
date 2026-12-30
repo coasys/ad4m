@@ -110,7 +110,6 @@ describe("Executor config file", () => {
             run_dapp_server: false,
             multi_user_config: {
                 enabled: true,
-                smtp_config: null,
                 tls_config: {
                     enabled: true, cert_file_path: certFile, key_file_path: keyFile, tls_port: tlsPort,
                 },

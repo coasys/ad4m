@@ -9,8 +9,7 @@ export function testPeer() {
     const did = "did:key:z" + base58(Buffer.concat([Buffer.from([0xed, 0x01]), raw]));
     return {
         did,
-        link(data: { source: string, predicate: string, target: string }) {
-            const timestamp = new Date().toISOString();
+        link(data: { source: string, predicate: string, target: string }, timestamp = new Date().toISOString()) {
             // Field order of the executor's `Link`: predicate, source, target.
             const signed = { predicate: data.predicate, source: data.source, target: data.target };
             const hash = createHash("sha256").update(JSON.stringify(signed)).update(timestamp).digest();

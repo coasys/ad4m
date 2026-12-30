@@ -159,7 +159,7 @@ impl Ad4mDb {
         request_hash: Option<&str>,
     ) -> Ad4mDbResult<bool> {
         Self::validate_credit_amount(amount)?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         let status: Option<String> = tx
             .query_row(
                 "SELECT status FROM unyt_settlements WHERE id = ?1",
@@ -237,7 +237,7 @@ impl Ad4mDb {
     /// Counts a failed processing attempt and backs off the next retry
     /// ([`retry_backoff_secs`]).
     pub fn note_unyt_settlement_attempt(&self, id: &str) -> Ad4mDbResult<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         let attempts: Option<i64> = tx
             .query_row(
                 "SELECT attempts FROM unyt_settlements WHERE id = ?1",

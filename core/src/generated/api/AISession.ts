@@ -19,7 +19,7 @@ model: string | null,
  */
 defaultPerspective: string | null, 
 /**
- * The perspective holding the agent's WE template library (#1663).
+ * The perspective holding the agent's template library.
  */
 libraryPerspective: string | null, 
 /**

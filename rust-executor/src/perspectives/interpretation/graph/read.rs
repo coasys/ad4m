@@ -19,6 +19,7 @@ pub async fn gather_transcript(
     source: &str,
     message_predicate: &str,
 ) -> anyhow::Result<Vec<TranscriptTurn>> {
+    let perspective = &perspective.processing_view();
     use crate::types::LinkQuery;
     let query = LinkQuery {
         source: Some(source.to_string()),
@@ -128,6 +129,7 @@ pub async fn gather_transcript_sparql(
     perspective: &PerspectiveInstance,
     sparql: &str,
 ) -> anyhow::Result<Vec<TranscriptTurn>> {
+    let perspective = &perspective.processing_view();
     let rows_json = perspective
         .sparql_query(sparql.to_string())
         .map_err(|e| anyhow::anyhow!("gather_transcript_sparql: SPARQL query failed: {e:#}"))?;
@@ -248,11 +250,21 @@ pub fn build_speaker_name_map(
 /// re-proposal of an existing item slip through and mint a duplicate subject.
 /// Callers can exclude affected classes upstream (via `interpretation_classes`)
 /// if they want a soft-skip.
+///
+/// Both interpretation loops call this before they call the model, so a requested class
+/// with a `Local` property is refused here ([`require_shared_property`]).
 pub async fn existing_instance_context(
     perspective: &PerspectiveInstance,
     shapes: &[ModelShape],
     scope: Option<&Scope>,
 ) -> anyhow::Result<ExistingInstances> {
+    let perspective = &perspective.processing_view();
+    for shape in shapes {
+        let class = class_label(&shape.target_class, shapes);
+        for property in &shape.properties {
+            require_shared_property(&class, property)?;
+        }
+    }
     let mut out: ExistingInstances = HashMap::new();
     for shape in shapes {
         // No declared identity property ⇒ no dedup key ⇒ skip.
@@ -395,6 +407,7 @@ pub async fn existing_relation_links(
     perspective: &PerspectiveInstance,
     shapes: &[ModelShape],
 ) -> anyhow::Result<ExistingLinks> {
+    let perspective = &perspective.processing_view();
     use crate::types::LinkQuery;
     let mut out: ExistingLinks = HashSet::new();
     let mut queried: HashSet<String> = HashSet::new();
@@ -505,7 +518,7 @@ mod tests {
                 predicate: Some("ns://body".into()),
                 target: envelope,
             },
-            LinkStatus::Local,
+            LinkStatus::Shared,
             None,
             &ctx,
         )
@@ -554,7 +567,7 @@ mod tests {
                     predicate: Some(predicate.into()),
                     target: target.into(),
                 },
-                LinkStatus::Local,
+                LinkStatus::Shared,
                 None,
                 &ctx,
             )
@@ -578,6 +591,38 @@ mod tests {
         assert_eq!(turns[0].text, "hello via sparql");
         assert_eq!(turns[0].speaker, "did:key:z6Mkalice");
         assert_eq!(turns[0].timestamp, "2026-08-18T16:18:21.287Z");
+    }
+
+    #[tokio::test]
+    async fn prompt_context_follows_shared_evidence_default() {
+        use crate::types::{Link, LinkExpression, LinkStatus};
+        let (p, shapes, _) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        let signer = crate::agent::signatures::TestSigner::generate();
+        let id = "soa://existing/task/unverified";
+        for (predicate, target) in [
+            ("ns://type", "ns://task"),
+            ("ns://title", "literal:string:Unverified"),
+        ] {
+            let mut link: LinkExpression = signer
+                .sign(Link {
+                    source: id.into(),
+                    predicate: Some(predicate.into()),
+                    target: target.into(),
+                })
+                .into();
+            link.proof.signature.clear();
+            link.status = Some(LinkStatus::Shared);
+            p.sparql_store.add_link(&link).unwrap();
+        }
+        for enabled in [false, true, false] {
+            p.sparql_store
+                .set_include_unverified_by_default(enabled)
+                .unwrap();
+            let context = existing_instance_context(&p.with_unadmitted(), &shapes, None)
+                .await
+                .unwrap();
+            assert_eq!(context.contains_key(id), enabled);
+        }
     }
 
     #[tokio::test]
@@ -662,7 +707,7 @@ mod tests {
                         predicate: Some("ns://contains".into()),
                         target: task.into(),
                     },
-                    LinkStatus::Local,
+                    LinkStatus::Shared,
                     None,
                     &ctx,
                 )

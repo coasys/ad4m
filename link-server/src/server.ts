@@ -6,6 +6,7 @@ import websocketPlugin from "@fastify/websocket";
 import { AuthManager, ChallengeStore } from "./auth.js";
 import { LinkServerDB } from "./db.js";
 import { LogTail, teeDestination } from "./log-tail.js";
+import { loadMembrane } from "./membrane.js";
 import { buildOperatorApp, type OperatorOptions } from "./operator.js";
 import { SlidingWindowLimiter } from "./rate-limit.js";
 import { registerRoutes, type RouteContext } from "./routes.js";
@@ -32,6 +33,13 @@ export interface ServerOptions {
    * testing (wind tunnel) and open-community deployments. Default false.
    */
   autoAdmit?: boolean;
+  /**
+   * The identity store's multikeys of the universe (`identityStore.keys` of its seed). When not
+   * empty, creating a room and joining by auto-admit need a membrane: a pass that one of these keys
+   * signed, and a request signature by the device key the pass names. A member the ACL lists joins
+   * without one. Default none: a self-hosted server runs without a membrane.
+   */
+  membraneStoreKeys?: string[];
   /**
    * Override the sliding-window rate limiter thresholds. Defaults: 100/min
    * per-IP auth, 300/min per-JWT room endpoints (commits included), 32 MiB/min
@@ -79,6 +87,8 @@ export interface BuiltServer {
  * `close()` to tear everything down (used heavily by tests).
  */
 export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
+  // Before the database opens: a missing package must stop the start with nothing half-built.
+  if ((opts.membraneStoreKeys ?? []).length > 0) await loadMembrane();
   const dbPath = opts.dataDir === ":memory:" ? ":memory:" : path.join(opts.dataDir, "data.sqlite");
   const db = new LinkServerDB(dbPath);
 
@@ -146,6 +156,7 @@ export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
   const ctx: RouteContext = {
     db, auth, challenges, ws, telepresence, rateLimits,
     autoAdmit: opts.autoAdmit ?? false,
+    membraneStoreKeys: opts.membraneStoreKeys ?? [],
   };
   registerRoutes(app, ctx);
   ws.register(app);
@@ -159,6 +170,10 @@ export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
 
   const admission = opts.autoAdmit ? "auto" : "allowlist";
   app.log.info({ admission }, `admission mode: ${admission}`);
+  app.log.info(
+    { membraneStoreKeys: ctx.membraneStoreKeys.length },
+    ctx.membraneStoreKeys.length > 0 ? "membrane on: room creation and auto-admit need a pass" : "membrane off"
+  );
 
   // Periodic sweep of expired JWT sessions from the DB.
   const sweepInterval = setInterval(() => {

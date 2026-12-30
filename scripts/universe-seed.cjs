@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The universe a build belongs to, fixed when it is built. Every ad4m and WE build is for exactly one
+// The universe a build belongs to, fixed when it is built. Every ad4m and app build is for exactly one
 // universe, development, staging or production. The seeds of all three universes live in
 // seeds/<universe>.json and are all compiled into every build; seeds/default-universe.txt names the
 // one a build uses when `init` is not given --universe, and is what a release seals. The committed

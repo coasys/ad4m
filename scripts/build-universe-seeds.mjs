@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Writes seeds/<universe>.json for one or every universe from two sources:
 //   - universes.json: the public inputs of the universe (identity store, Holochain bootstrap and
-//     relay, hosting index, link server, bootstrap store gateway, Unyt trusted signers, web app,
+//     relay, hosting index, link server, bootstrap store gateway, identity services, Unyt trusted signers, web app,
 //     and the agents that sign the universe's languages);
 //   - the universe's own languages: the hashes of its bootstrap languages and its language-language
 //     bundle. Every universe has its own, built with its own URLs (bootstrap-languages/universe-build.ts),
@@ -28,7 +28,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { localLanguageFields } from '../bootstrap-languages/local/languages.mjs'
+import { checkLanguageBuilds, localLanguageFields, readLocalLanguages } from '../bootstrap-languages/local/languages.mjs'
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 export const UNIVERSES = ['development', 'staging', 'production', 'local']
@@ -55,6 +55,14 @@ export const PROFILE_FIELDS = [
   'unytTrustedSigners',
   'webApp',
 ]
+/**
+ * Optional fields a seed takes from universes.json when the universe sets them (written after
+ * PROFILE_FIELDS): `identityServices` (the base URL of the identity services, no path; the local
+ * universe has none), `relayLogin` (the base URL of the relay-login service, no path; the production
+ * and local universes have none) and the Unyt transport URLs for a trusted signer that is not the MainNet signer
+ * (that one keeps its URLs pinned in the executor). A provision's own network_config still wins.
+ */
+export const OPTIONAL_PROFILE_FIELDS = ['identityServices', 'relayLogin', 'unytBootstrapUrl', 'unytRelayUrl', 'unytAuthUrl']
 const URL_FIELDS = ['holochainBootstrap', 'holochainRelay', 'hostingIndex', 'linkServer', 'bootstrapStoreGateway', 'webApp']
 /** The languages whose address no two universes may share. */
 const ADDRESS_FIELDS = ['agentLanguage', 'perspectiveLanguage', 'neighbourhoodLanguage', 'fileStorageLanguage', 'directMessageLanguage']
@@ -97,6 +105,24 @@ export function checkProfile(universe, profile) {
     const httpAllowed = field === 'holochainBootstrap' || field === 'holochainRelay'
     if (!httpAllowed && url.protocol !== 'https:') throw new Error(`universes.json: ${universe}.${field} is not https: ${value}`)
   }
+  for (const field of OPTIONAL_PROFILE_FIELDS) {
+    if (profile[field] === undefined) continue
+    if (typeof profile[field] !== 'string') {
+      throw new Error(`universes.json: ${universe}.${field} is not a string: ${JSON.stringify(profile[field])}`)
+    }
+    let url
+    try {
+      url = new URL(profile[field])
+    } catch {
+      throw new Error(`universes.json: ${universe}.${field} is not a URL: ${JSON.stringify(profile[field])}`)
+    }
+    if (universe === 'local' && !LOOPBACK.has(url.hostname)) throw new Error(`universes.json: local.${field} is not a loopback URL: ${profile[field]}`)
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error(`universes.json: ${universe}.${field} is not http(s): ${profile[field]}`)
+    if (field === 'identityServices' || field === 'relayLogin') {
+      if (universe !== 'local' && url.protocol !== 'https:') throw new Error(`universes.json: ${universe}.${field} is not https: ${profile[field]}`)
+      if (url.pathname !== '/' || url.search || url.hash) throw new Error(`universes.json: ${universe}.${field} has a path (it is a base URL): ${profile[field]}`)
+    }
+  }
   if (!Array.isArray(profile.identityStore.keys)) throw new Error(`universes.json: ${universe}.identityStore.keys is not a list`)
   if (!Array.isArray(profile.unytTrustedSigners) || profile.unytTrustedSigners.length === 0) {
     throw new Error(`universes.json: ${universe}.unytTrustedSigners is not a non-empty list`)
@@ -107,6 +133,10 @@ export function checkProfile(universe, profile) {
 export function buildSeed(universe, profile, languages) {
   if (!UNIVERSES.includes(universe)) throw new Error(`the universe is ${JSON.stringify(universe)}: it is ${UNIVERSES.join(', ')}`)
   checkProfile(universe, profile)
+  // The server link language the local seed lists was built for this seed's link server.
+  if (universe === 'local' && !readLocalLanguages().bundles.serverLinkLanguage.includes(origin(profile.linkServer))) {
+    throw new Error(`the local server link language does not carry its link server ${origin(profile.linkServer)} (rebuild bootstrap-languages/local/server-link-language.js, see bootstrap-languages/local/README.md)`)
+  }
   const seed = { trustedAgents: profile.trustedAgents }
   for (const field of LANGUAGE_FIELDS) {
     if (languages[field] === undefined) throw new Error(`the languages of ${universe} have no ${field}`)
@@ -114,6 +144,7 @@ export function buildSeed(universe, profile, languages) {
   }
   seed.network = universe
   for (const field of PROFILE_FIELDS) seed[field] = profile[field]
+  for (const field of OPTIONAL_PROFILE_FIELDS) if (profile[field] !== undefined) seed[field] = profile[field]
   return seed
 }
 
@@ -156,15 +187,6 @@ export function checkUniverses(seeds) {
     const seed = seeds[universe]
     const bundle = seed.languageLanguageBundle
     if (!bundle) continue
-    if (universe === 'local') {
-      for (const other of names.filter((n) => n !== 'local')) {
-        for (const field of URL_FIELDS) {
-          const host = new URL(seeds[other][field]).host
-          if (bundle.includes(host)) problems.push(`the local language-language bundle names ${other}'s ${field} (${host})`)
-        }
-      }
-      continue
-    }
     if (!bundle.startsWith(`// ad4m-universe: ${universe}\n`)) problems.push(`the ${universe} language-language bundle is not built for ${universe} (no \`// ad4m-universe: ${universe}\` banner)`)
     if (bundle.includes('@ad4m-universe:')) problems.push(`the ${universe} language-language bundle has an unreplaced @ad4m-universe: token`)
     const own = origin(seed.bootstrapStoreGateway)
@@ -239,7 +261,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       throw new Error('--languages is for one universe: name it')
     }
     const languages = (universe) => {
-      if (universe === 'local') return localLanguageFields()
+      if (universe === 'local') {
+        // The local seed names committed builds of real languages: refuse one that is old.
+        checkLanguageBuilds(ROOT)
+        return localLanguageFields()
+      }
       if (languagesFlag.at >= 0) return JSON.parse(fs.readFileSync(languagesFlag.value, 'utf8'))
       return committedLanguages(universe)
     }

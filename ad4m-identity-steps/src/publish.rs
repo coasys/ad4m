@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use ad4m_identity_client::flows::create::{resume, Created};
-use ad4m_identity_client::{ClientError, ExecutorRpc, Vault, ViaExecutor};
+use ad4m_identity_client::{ClientError, ExecutorRpc, RpcError, Vault, ViaExecutor};
 use ad4m_identity_core::{did_of, Event, Op};
 use futures_util::lock::Mutex as AsyncMutex;
 
@@ -67,10 +67,24 @@ impl std::fmt::Display for PublishError {
     }
 }
 
+/// Whether the store refused a publish for want of a vouching token, or for one it did not take
+/// (`400 invalid: vouch-required`, `403 forbidden: "vouch"`). A fresh email check for the same
+/// pending DID gets a token the store takes: the vouching service answers the same note for the
+/// same address and DID, also after it redeemed the first token.
+pub fn needs_vouch(e: &ClientError) -> bool {
+    matches!(e, ClientError::Rpc(e)
+        if (e.code == 400 && e.message.starts_with("invalid: vouch-required"))
+            || (e.code == 403 && e.message.starts_with("forbidden: \"vouch\"")))
+}
+
 /// How a refused publish of a kept incept stands: `None` when trying again may work (the store or
-/// the executor did not answer, a rate limit, a head signed by a key this build does not trust);
-/// else why it never will, and whether this device's key is the reason.
+/// the executor did not answer, a rate limit, a head signed by a key this build does not trust, a
+/// vouching token missing or not taken: [`needs_vouch`]); else why it never will, and whether
+/// this device's key is the reason.
 pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
+    if needs_vouch(e) {
+        return None;
+    }
     match e {
         ClientError::Rpc(e) if e.code == 409 && e.message.starts_with("key-taken") => {
             Some(Refused {
@@ -131,8 +145,9 @@ impl Held<'_> {
         &self,
         executor: &ViaExecutor<R>,
         vault: &dyn Vault,
+        vouch_token: Option<&str>,
     ) -> Result<Option<Created>, PublishError> {
-        self.gate.finish_locked(executor, vault).await
+        self.gate.finish_locked(executor, vault, vouch_token).await
     }
 }
 
@@ -144,6 +159,9 @@ pub struct PublishGate {
     one_at_a_time: AsyncMutex<()>,
     /// The refusal for good the store gave each incept (by its identifier).
     refused: Mutex<HashMap<String, Refused>>,
+    /// The last [`needs_vouch`] answer the store gave each incept: a publish with no token is
+    /// answered with it, until a token is offered.
+    vouching: Mutex<HashMap<String, RpcError>>,
 }
 
 impl PublishGate {
@@ -157,12 +175,17 @@ impl PublishGate {
     /// An incept this device can never publish, because its key already speaks for another
     /// identity, is forgotten. An incept the store has refused for good answers [`Refused`] at
     /// once, with no publish, until [`forget`](Self::forget).
+    ///
+    /// `vouch_token` goes with the incept ([`resume`]); a store that answers [`needs_vouch`] is
+    /// not remembered as refusing, but a call with no token is then answered with that answer,
+    /// with no publish, until a call offers a token (which always publishes).
     pub async fn finish<R: ExecutorRpc>(
         &self,
         executor: &ViaExecutor<R>,
         vault: &dyn Vault,
+        vouch_token: Option<&str>,
     ) -> Result<Option<Created>, PublishError> {
-        self.hold().await.finish(executor, vault).await
+        self.hold().await.finish(executor, vault, vouch_token).await
     }
 
     /// Waits for a publish that is running, then keeps the next one out until the guard is
@@ -181,6 +204,31 @@ impl PublishGate {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(scid);
+        self.vouching
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(scid);
+    }
+
+    /// What the store last answered `scid` with when it wanted a vouching token ([`needs_vouch`]).
+    fn vouch_asked(&self, scid: &str) -> Option<RpcError> {
+        self.vouching
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(scid)
+            .cloned()
+    }
+
+    /// Remembers (`Some`) or clears (`None`) the store's want of a token for `scid`.
+    fn set_vouch_asked(&self, scid: &str, asked: Option<RpcError>) {
+        let mut vouching = self
+            .vouching
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match asked {
+            Some(asked) => vouching.insert(scid.to_string(), asked),
+            None => vouching.remove(scid),
+        };
     }
 
     /// The refusal for good remembered for `scid`.
@@ -203,6 +251,7 @@ impl PublishGate {
         &self,
         executor: &ViaExecutor<R>,
         vault: &dyn Vault,
+        vouch_token: Option<&str>,
     ) -> Result<Option<Created>, PublishError> {
         let kept = vault
             .pending_incepts()
@@ -223,9 +272,15 @@ impl PublishGate {
             if let Some(refused) = self.refusal_of(&incept.scid).filter(|_| !elsewhere) {
                 return Err(PublishError::Refused(refused));
             }
+            // A store that wants a token is not asked again with none.
+            if vouch_token.is_none() && !elsewhere {
+                if let Some(asked) = self.vouch_asked(&incept.scid) {
+                    return Err(PublishError::Failed(ClientError::Rpc(asked)));
+                }
+            }
         }
         log::info!("publishing an identity whose publish was not confirmed");
-        match resume(executor, vault).await {
+        match resume(executor, vault, vouch_token).await {
             Err(ClientError::HasIdentity(held)) => {
                 if let Some(incept) = own {
                     log::warn!(
@@ -242,6 +297,13 @@ impl PublishGate {
             }
             Err(e) => {
                 if let Some(incept) = &own {
+                    self.set_vouch_asked(
+                        &incept.scid,
+                        match &e {
+                            ClientError::Rpc(asked) if needs_vouch(&e) => Some(asked.clone()),
+                            _ => None,
+                        },
+                    );
                     if let Some(refused) = refused_for_good(&e, &did_of(&incept.scid)) {
                         self.remember(&incept.scid, &refused);
                         return Err(PublishError::Refused(refused));
@@ -249,7 +311,12 @@ impl PublishGate {
                 }
                 Err(PublishError::Failed(e))
             }
-            Ok(created) => Ok(created),
+            Ok(created) => {
+                if let Some(incept) = &own {
+                    self.set_vouch_asked(&incept.scid, None);
+                }
+                Ok(created)
+            }
         }
     }
 }
@@ -258,6 +325,28 @@ impl PublishGate {
 mod tests {
     use super::*;
     use ad4m_identity_client::RpcError;
+
+    #[test]
+    fn a_vouch_refusal_is_not_for_good() {
+        let did = "did:scid:coasys:1:x";
+        for (code, message) in [
+            (400, "invalid: vouch-required"),
+            (403, "forbidden: \"vouch\""),
+        ] {
+            let e = ClientError::Rpc(RpcError {
+                code,
+                message: message.into(),
+            });
+            assert!(needs_vouch(&e), "{message}");
+            assert!(refused_for_good(&e, did).is_none(), "{message}");
+        }
+        let other = ClientError::Rpc(RpcError {
+            code: 403,
+            message: "forbidden: \"pow\"".into(),
+        });
+        assert!(!needs_vouch(&other));
+        assert!(refused_for_good(&other, did).is_some());
+    }
 
     #[test]
     fn a_400_refusal_is_for_good_and_does_not_say_try_again() {
