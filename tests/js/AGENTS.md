@@ -58,13 +58,9 @@ from all evidence. Not in any CI job (it needs real models); the unit tests
 ## Port Conflicts
 
 Sometimes an executor that an earlier run of yours started is still running and holds a port.
-End only the executors that your own runs started. From `tests/js` (from the repository root, use `node tests/js/scripts/cleanup.js`; the script finds its registry by its own path):
+End only the executors that your own runs started. The default on a shared machine is one verified pid at a time: find the listener with `ss -ltnp 'sport = :<port>'`, check that your run started it, and end that one process by its pid.
 
-```bash
-node scripts/cleanup.js   # from tests/js; ends the executors listed in tst-tmp/active-ports.json, by port
-```
-
-If a port is still in use, find the owner with `ss -ltnp 'sport = :<port>'` and end that one process by its pid, after you check that your run started it.
+`node scripts/cleanup.js` (from `tests/js`; from the repository root, `node tests/js/scripts/cleanup.js`) is the bulk form. It reads `tst-tmp/active-ports.json`, which `helpers/ports.ts` fills across all runs in one checkout, and sends `kill -9` to every process that has a connection to a registered port (`lsof -ti:<port>`, listeners and clients alike), without a check of who owns it. A concurrent run, a client of that port, or a stale port that another service uses now loses its process. Use it only where every process on those ports belongs to your run, for example in an isolated container.
 
 Never end executors by name (`pkill ad4m-executor`, `killall ad4m-executor`). A machine often runs more than one executor: another CI job, a person's node, or a shared development node. A kill by name ends all of them. On 30 Dec 2026 this ended a running development node and its online roster six times in one day.
 
