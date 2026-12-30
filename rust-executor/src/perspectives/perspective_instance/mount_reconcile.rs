@@ -338,7 +338,18 @@ impl PerspectiveInstance {
                     continue;
                 }
                 if let Err(e) = p.sync_mount(&lang).await {
-                    log::warn!("resync of mount {lang} for perspective {uuid} failed: {e}");
+                    // A still-running read is expected single-flight
+                    // contention, not a failure worth a warning.
+                    match e.downcast_ref::<crate::languages::mount_init::MountError>() {
+                        Some(crate::languages::mount_init::MountError::ReadStillRunning {
+                            ..
+                        }) => log::debug!(
+                            "resync of mount {lang} for perspective {uuid} skipped: {e}"
+                        ),
+                        _ => {
+                            log::warn!("resync of mount {lang} for perspective {uuid} failed: {e}")
+                        }
+                    }
                 }
                 if self.is_teardown.load(Ordering::Acquire) {
                     break;

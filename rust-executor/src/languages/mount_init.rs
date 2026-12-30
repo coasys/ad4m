@@ -66,7 +66,7 @@ impl InFlight {
     fn begin(flights: &MountFlights, language: &str) -> Result<Self> {
         let mut reads = flights.reads.lock().unwrap();
         if let Some(started) = reads.get(language) {
-            log::warn!(
+            log::debug!(
                 "mount read for {language} is still running after {} ms; no second read started",
                 started.elapsed().as_millis()
             );
