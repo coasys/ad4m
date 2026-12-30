@@ -26,7 +26,7 @@ export const LOCAL_LANGUAGES = [
     {
         role: "serverLinkLanguage",
         file: "server-link-language.js",
-        // Its template parameters are those of the language (WE offers a template that has `SERVER_URL`
+        // Its template parameters are those of the language (an app offers a template that has `SERVER_URL`
         // as a server link language).
         meta: {
             name: "Server Link Language",

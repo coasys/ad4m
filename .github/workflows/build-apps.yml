@@ -6,9 +6,8 @@
 # The apps are the Coasys browser (coasys/coasys-browser at browser.ref), built by
 # scripts/build-browser.sh.
 #
-# Known gap: there is no phone app. The browser has no phone build yet; the Android job, which
-# built WE's Coasys app, was removed with WE. The phone app returns when the browser has a phone
-# build. The repository secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
+# Known gap: there is no phone app. The browser has no phone build yet. The phone app returns when the browser
+# has one. The repository secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
 # ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD stay in GitHub and no workflow reads them.
 name: Build apps
 

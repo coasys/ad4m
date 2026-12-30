@@ -184,7 +184,7 @@ release; push to `staging`: a published prerelease) calls
   the Coasys web app's deploy to Netlify (`--prod` to the site of the universe: `main`
   or `staging`). A push to `dev` deploys the web app too (`web.yml`).
 
-There is no phone app: the Android job went with WE, and the browser has no phone build yet.
+There is no phone app: the browser has no phone build yet.
 The secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
 `ANDROID_KEY_PASSWORD` stay in GitHub, unused, and no job asks for them.
 
@@ -215,7 +215,7 @@ to GitHub Pages without a release. A repository admin sets up once:
   allowing `main` and the branch that runs `docs.yml` by hand. With the source on a branch
   folder, the deploy fails and the site has no `docs/` to serve. Until the next push to `main`
   deploys, run `docs.yml` by hand once after the switch;
-- one Netlify site of the Coasys app per universe (not WE's `coasys-we`): production's id as the
+- one Netlify site of the Coasys app per universe: production's id as the
   secret `NETLIFY_SITE_ID`, staging's as `NETLIFY_STAGING_SITE_ID`, dev's (`coasys-app-dev`) as
   `NETLIFY_DEV_SITE_ID`. `web.yml` holds the web steps in two jobs. The job `build` runs the
   repository's code and holds no secret. The job `deploy` runs no repository code: it downloads
