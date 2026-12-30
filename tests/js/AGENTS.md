@@ -58,10 +58,10 @@ from all evidence. Not in any CI job (it needs real models); the unit tests
 ## Port Conflicts
 
 Sometimes an executor that an earlier run of yours started is still running and holds a port.
-End only the executors that your own runs started:
+End only the executors that your own runs started. From `tests/js` (from the repository root, use `node tests/js/scripts/cleanup.js`; the script finds its registry by its own path):
 
 ```bash
-cd tests/js && node scripts/cleanup.js   # ends the executors listed in tst-tmp/active-ports.json, by port
+node scripts/cleanup.js   # from tests/js; ends the executors listed in tst-tmp/active-ports.json, by port
 ```
 
 If a port is still in use, find the owner with `ss -ltnp 'sport = :<port>'` and end that one process by its pid, after you check that your run started it.
