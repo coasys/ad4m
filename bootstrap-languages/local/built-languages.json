@@ -1,0 +1,18 @@
+{
+  "server-link-language.js": {
+    "sources": "343e33481fa316ae6a5206ca21760ba58bc135e6f53c9c04884aca2f596af9d9",
+    "bundle": "db8b52b7702fdb8a15698204a79ff1b743398dc602bd52deda997b4a5f7bac76"
+  },
+  "gateway-neighbourhood-language.js": {
+    "sources": "7e2974e9e02524c9a0ba063bc4dc1c9e8256559a923da122fabab97e67aa26c8",
+    "bundle": "d8c79753c9fecf7cc96b948a7050bac9103254ce9b30f9c4dd9e72c879d41922"
+  },
+  "gateway-language-language.js": {
+    "sources": "1c2cea3d460b093bef5a024e773efa0722ab3faf82ff4ecd3f5d669779c56f89",
+    "bundle": "2919bb13a1acd7d42ff1bed84e97311474e29143357ab913130d4222c69fc7ee"
+  },
+  "gateway-file-storage-language.js": {
+    "sources": "8ceff7ccc2f23f325fc11a3df162d1cf32914812bf5397b5c80dbcbd0bc7978d",
+    "bundle": "556fbbf3ba5fed3dd857376567593594567ca0c81fbe35ea9536d725724c9b7f"
+  }
+}

@@ -39,8 +39,17 @@ fails on a seed that shares a language with another. The build refuses an unknow
 and a service URL that is not https (only `local` may use loopback http); `deno test --allow-read
 --allow-env bootstrap-languages/universe-build.test.ts` pins both.
 
-`local/` holds the plain-JS languages of the `local` universe: `languages.mjs` computes their
+`local/` holds the languages of the `local` universe: `languages.mjs` computes their
 addresses, `scripts/build-universe-seeds.mjs local` writes `seeds/local.json` from them.
+`local/server-link-language.js`, `gateway-language-language.js`, `gateway-neighbourhood-language.js` and
+`gateway-file-storage-language.js` are not plain JS written by hand: they are the builds of
+`server-link-language`, `language-language`, `neighbourhood-language` and `centralized-file-storage` for the `local`
+universe (its URLs are in `universes.json` `local`; the last three keep their data in the local gateway, as the
+other universes' do in theirs, and `pnpm local up` puts the seed's languages in it).
+After you change one of those four, `universe-build.ts`, `ad4m-ldk/js` or a URL they name, rebuild it, record it
+(`node bootstrap-languages/local/languages.mjs record-builds`) and rerun the seed script
+(`bootstrap-languages/local/README.md`). The seed script, and so `deploy-scripts` in CI, refuses a
+bundle built from sources that have changed since.
 `local/agent-language.js` serves the identity interface by `httpFetch` to the `storeUrl` setting,
 like `centralized-agent-language`; after you change it, rerun the seed script (its address changes)
 and `node --test local/tests/*.test.mjs`.

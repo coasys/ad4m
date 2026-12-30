@@ -131,6 +131,14 @@ pub enum SiteChange {
     },
     /// A browser the person linked.
     Browser { key_id: KeyId, name: String },
+    /// A desktop app the person linked. The change sets the name, the kind and that it runs an
+    /// executor. A new entry has no address, so a page does not offer it as a host. A listed
+    /// entry keeps its place, address and operator. A key with the sign-in mark is no app
+    /// (`NotAnApp`).
+    App { key_id: KeyId, name: String },
+    /// A bot the person added: the entry the desktop app writes for one. Only a key with the bot
+    /// mark is one (`NotABot`), and such a key takes no other change (`NotListed`).
+    Bot { key_id: KeyId, name: String },
 }
 
 /// A host of the person that a page can offer for a sign-in.
@@ -600,15 +608,31 @@ fn place_of(kind: DeviceKind) -> Option<Place> {
 /// Puts `change` into `record`. A listed entry keeps what the change does not say, its word on
 /// the master key above all.
 fn apply(record: &mut PrivateRecord, chain: &KelChain, change: &SiteChange) -> Result<(), Failure> {
-    let (SiteChange::Host { key_id, .. } | SiteChange::Browser { key_id, .. }) = change;
+    let (SiteChange::Host { key_id, .. }
+    | SiteChange::Browser { key_id, .. }
+    | SiteChange::App { key_id, .. }
+    | SiteChange::Bot { key_id, .. }) = change;
     let state = chain.state();
+    let bot = matches!(change, SiteChange::Bot { .. });
     if !state.keys.contains_key(key_id)
-        || state.is_bot(key_id)
+        || (state.is_bot(key_id) && !bot)
         || !state.key_valid_at(key_id, chain.head().seq)
     {
         return Err(refused(
             "NotListed",
             format!("{key_id} is no device key of the log at its head"),
+        ));
+    }
+    if bot && !state.is_bot(key_id) {
+        return Err(refused(
+            "NotABot",
+            format!("{key_id} is a key without the bot mark"),
+        ));
+    }
+    if matches!(change, SiteChange::App { .. }) && state.is_sign_in(key_id) {
+        return Err(refused(
+            "NotAnApp",
+            format!("{key_id} is a sign-in key, which no app has"),
         ));
     }
     let entry = record
@@ -619,6 +643,20 @@ fn apply(record: &mut PrivateRecord, chain: &KelChain, change: &SiteChange) -> R
         SiteChange::Browser { name, .. } => {
             entry.name = name_or(name, key_id);
             entry.kind = DeviceKind::Browser;
+        }
+        SiteChange::App { name, .. } => {
+            entry.name = name_or(name, key_id);
+            entry.kind = DeviceKind::DesktopApp;
+            entry.runs_executor = true;
+        }
+        SiteChange::Bot { name, .. } => {
+            entry.name = name_or(name, key_id);
+            entry.kind = DeviceKind::Bot;
+            // Another writer can have called the key a host, which a bot never is.
+            entry.place = None;
+            entry.address = None;
+            entry.runs_executor = false;
+            entry.operator = None;
         }
         SiteChange::Host {
             name,
@@ -661,7 +699,7 @@ fn keep_valid(record: &mut PrivateRecord, chain: &KelChain) {
 }
 
 /// The entries of `record` that run an executor at an address [`host_url`] takes, under a key
-/// still valid in the log, in key id order.
+/// still valid in the log and without the bot mark, in key id order.
 fn hosts(record: &PrivateRecord, chain: &KelChain) -> Vec<Host> {
     let state = chain.state();
     let head = chain.head().seq;
@@ -669,7 +707,10 @@ fn hosts(record: &PrivateRecord, chain: &KelChain) -> Vec<Host> {
         .devices
         .iter()
         .filter(|(id, d)| {
-            d.runs_executor && state.keys.contains_key(*id) && state.key_valid_at(id, head)
+            d.runs_executor
+                && state.keys.contains_key(*id)
+                && !state.is_bot(id)
+                && state.key_valid_at(id, head)
         })
         .filter_map(|(id, d)| {
             let (url, loopback) = host_url(d.address.as_deref()?)?;

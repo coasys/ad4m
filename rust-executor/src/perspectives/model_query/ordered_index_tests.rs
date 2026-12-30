@@ -1358,6 +1358,61 @@ async fn a_private_store_merges_into_the_answer() {
     );
 }
 
+/// A message whose flag is Shared and whose only parent edge is a `Local` link in the reader's
+/// private store: for each parent form of a model query, the reader's page and total from the
+/// index include it, as the plain path does, and another reader's do not.
+#[tokio::test]
+async fn a_local_parent_edge_of_a_shared_member_is_in_the_readers_page() {
+    let world = World::empty();
+    let (author, reader) = (TestSigner::generate(), TestSigner::generate());
+    let ch = world.channels[0].clone();
+    world.add(&signed(&author, &ch, TYPE, CHANNEL, T0));
+    for i in 0..5u64 {
+        let id = format!("si://m/{i}");
+        world.add(&flag_link(&author, &id, T0 + i));
+        world.add(&channel_link(&author, &ch, &id, T0 + i));
+    }
+    // Shared flag, no shared parent edge: the reader's edge below is the only one.
+    let hidden = "si://m/hidden";
+    world.add(&flag_link(&author, hidden, T0 + 10));
+    world.index();
+    let parents = [
+        json!({"id": ch, "predicate": IN_CHANNEL}),
+        json!({"model": "Channel", "id": ch, "field": IN_CHANNEL}),
+        json!({"id": ch}),
+    ];
+    for (n, parent) in parents.iter().enumerate() {
+        let predicate = if n == 2 { HAS_CHILD } else { IN_CHANNEL };
+        let mut edge = signed(&reader, &ch, predicate, hidden, T0 + 10);
+        edge.status = Some(crate::types::LinkStatus::Local);
+        world.add(&edge);
+        let q = query(json!({"limit": 20, "order": {"timestamp": "DESC"}, "parent": parent}));
+        for (who, view) in [
+            ("reader", world.indexed.view_for(&reader.did)),
+            ("other", world.indexed.view_for("did:key:other")),
+        ] {
+            let before = pages_served();
+            let fast = world.run(&view, &q).await;
+            let served = pages_served() > before;
+            INDEX_OFF.store(true, Ordering::SeqCst);
+            let slow = world.run(&view, &q).await;
+            INDEX_OFF.store(false, Ordering::SeqCst);
+            assert_eq!(
+                ids(&slow).contains(&hidden.to_string()),
+                who == "reader",
+                "{who}, parent {parent}: only the reader's dataset holds the edge"
+            );
+            assert_eq!(ids(&fast), ids(&slow), "{who}, parent {parent}: ids");
+            assert_eq!(
+                fast.total_count, slow.total_count,
+                "{who}, parent {parent}: total"
+            );
+            assert!(served, "{who}, parent {parent}: the index answers");
+        }
+        world.remove(&edge);
+    }
+}
+
 /// A query whose dataset holds the links that are not admitted, or the private store alone,
 /// is not answered from the index (it lists admitted links of the shared store), and gives what
 /// the plain path gives.
