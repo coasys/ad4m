@@ -64,8 +64,8 @@ The seed lists two known link languages, in this order:
    universe. It syncs a space through the link server of the universe (`linkServer` in `universes.json`,
    `http://127.0.0.1:3456`), so two executors on the universe share a space (they find each other's
    neighbourhoods and languages in the gateway). Its meta declares the template
-   parameters `SERVER_URL` and `UID`. WE offers a template with `SERVER_URL` first, and fills `SERVER_URL` from
-   `runtime.info`.
+   parameters `SERVER_URL` and `UID`. An app offers a template with `SERVER_URL` first, and fills `SERVER_URL`
+   from `runtime.info`.
 2. `link-language.js`: the plain-JS link language. It keeps links in one executor. It needs no link server,
    so a space of one executor works with `--no-link-server`.
 

@@ -8,7 +8,7 @@ The store of a universe's language bundles, language metas, neighbourhood expres
 | `GET /?key=<key>` | `200 {"url": "<gateway>/object/<key>"}` |
 | `GET /object/<key>` | `200` the value as `text/plain;charset=UTF-8`, or `404` |
 
-A key is 1 to 256 characters of `A-Z a-z 0-9 . _ -` and does not start with `.`. A value is at most 10 MiB (`MAX_VALUE_BYTES`): WE lets a person attach a file of up to 7 MiB, and file storage stores it as base64 (x 4/3, about 9.33 MiB) inside JSON; the largest bootstrap language bundle is 1,444,938 bytes. A body larger than 6 x `MAX_VALUE_BYTES` + 2 KiB (JSON can escape each byte of the value as `\u00XX`, 6 bytes) is `413`. The binding `STORE` is the R2 bucket.
+A key is 1 to 256 characters of `A-Z a-z 0-9 . _ -` and does not start with `.`. A value is at most 10 MiB (`MAX_VALUE_BYTES`): an app lets a person attach a file of up to 7 MiB, and file storage stores it as base64 (x 4/3, about 9.33 MiB) inside JSON; the largest bootstrap language bundle is 1,444,938 bytes. A body larger than 6 x `MAX_VALUE_BYTES` + 2 KiB (JSON can escape each byte of the value as `\u00XX`, 6 bytes) is `413`. The binding `STORE` is the R2 bucket.
 
 ### The membrane
 

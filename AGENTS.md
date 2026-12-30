@@ -50,8 +50,7 @@ checkout's executor and `ad4m-custody`; it checks the result (`scripts/check-bro
 copies it to `target/browser/<target>/`. The release workflows, the PR check
 (`build-browser.yml`) and CircleCI's `browser-live` job run it; its header lists the environment it
 reads. Change the browser in coasys/coasys-browser, then move the pin (`bump-browser.yml` does so
-daily). There is no phone app until the browser has a phone build. WE (coasys/we) is no longer
-built by the release; the `coasys-spaces` and `feed-scale` nightlies test it at a fixed commit.
+daily). There is no phone app until the browser has a phone build.
 
 There is no `executor/` package any more: ignore references to it in older docs.
 

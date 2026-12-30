@@ -1109,7 +1109,7 @@ Notes:
       "Subscribe to new children under a specific parent — messages in a channel, blocks in a call, " +
       "or whatever items this space's ontology hangs under that container, whatever their class. " +
       "Creates a live waker subscription on the parent's children (the built-in Container: its " +
-      "ad4m://has_child links, and its class's own children relation such as a block's we://child) " +
+      "ad4m://has_child links, and its class's own children relation such as a block's own child predicate) " +
       "and wakes you when one is added. Call this to monitor one container for everything added to it.",
     parameters: {
       type: "object",
