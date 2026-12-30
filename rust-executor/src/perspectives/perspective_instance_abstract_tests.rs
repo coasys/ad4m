@@ -1409,6 +1409,53 @@ async fn an_invalid_or_local_flag_does_not_classify_in_the_shared_store() {
     assert_eq!(index(&p, "ad4m://shared"), chat);
 }
 
+/// A `local` handle classifies a subject only with a `Local` link that matches the class's own
+/// patterns: a `Local` link with the flag's predicate but another value is no evidence, even
+/// when the `Shared` links prove the class.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_handle_classifies_only_by_a_local_link_with_the_flag_value() {
+    use crate::perspectives::sparql_store::EvalStop;
+    let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
+    put(
+        &p,
+        "ad4m://shared-chat",
+        "ns://type",
+        "ns://chat",
+        LinkStatus::Shared,
+        false,
+    );
+    // Both `Local` links are one author's, in that author's private store.
+    let signer = TestSigner::generate();
+    let mut author = String::new();
+    for (s, t) in [
+        ("ad4m://shared-chat", "ns://other"),
+        ("ad4m://local-chat", "ns://chat"),
+    ] {
+        let mut le = LinkExpression::from(signer.sign(link(s, "ns://type", t).normalize()));
+        le.status = Some(LinkStatus::Local);
+        p.sparql_store.view_for(&le.author).add_link(&le).unwrap();
+        author = le.author;
+    }
+    let local = p.sparql_store.view_for(&author).private_only();
+    let classes = crate::perspectives::subject_classes_of::subject_class_iris_of_with_pending(
+        &EvalStop::none(),
+        &local,
+        &p.shape_resolver(),
+        &[
+            "ad4m://shared-chat".to_string(),
+            "ad4m://local-chat".to_string(),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(classes.get("ad4m://shared-chat"), None, "{classes:?}");
+    assert_eq!(
+        classes.get("ad4m://local-chat").map(Vec::as_slice),
+        Some(["ns://Chat".to_string()].as_slice()),
+        "{classes:?}"
+    );
+}
+
 /// Containment and class-less members are no classified instances: a parent and a child with
 /// no class flag have no class, yet a query over `Container` still returns the parent.
 #[tokio::test(flavor = "multi_thread")]
