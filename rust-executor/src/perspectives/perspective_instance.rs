@@ -6429,10 +6429,7 @@ impl PerspectiveInstance {
         // Each `collectionSetter`, run after the merged commands with the
         // members as its parameters (as in `update_subject`).
         let mut collection_runs = Vec::new();
-        let mut interaction_groups: BTreeMap<
-            (String, String),
-            interaction_commands::LanguageInteractionGroup,
-        > = BTreeMap::new();
+        let mut interactions: Vec<interaction_commands::LanguageInteractionRun> = Vec::new();
 
         // Handle initial values if provided
         if let Some(serde_json::Value::Object(obj)) = initial_values {
@@ -6440,6 +6437,10 @@ impl PerspectiveInstance {
 
             {
                 let mut link_setters = Vec::new();
+                let mut interaction_groups: BTreeMap<
+                    (String, String),
+                    interaction_commands::LanguageInteractionGroup,
+                > = BTreeMap::new();
                 for (prop, value) in obj.iter() {
                     //let prop_start = std::time::Instant::now();
                     if let Some(setter_commands) =
@@ -6489,6 +6490,16 @@ impl PerspectiveInstance {
                 }
                 if !interaction_groups.is_empty() {
                     Self::check_language_interaction_admission(batch_id.as_deref())?;
+                    // Refuse an unheld call before any link value resolves:
+                    // a custom resolver's `expression_create` cannot be
+                    // undone (M1d). Dispatch re-checks in
+                    // `run_interaction_commands`.
+                    interactions = interaction_groups
+                        .into_values()
+                        .map(interaction_commands::LanguageInteractionGroup::into_run)
+                        .collect();
+                    self.authorise_language_interaction_sources(&interactions)
+                        .await?;
                 }
                 for (prop, setter_commands, value) in link_setters {
                     let (collection, setter_commands): (Vec<_>, Vec<_>) = setter_commands
@@ -6585,10 +6596,6 @@ impl PerspectiveInstance {
         //let execute_start = std::time::Instant::now();
         //log::info!("🎯 CREATE SUBJECT: Executing {} commands...", commands.len());
         // The interactions run before the constructor's links, outside any batch.
-        let interactions: Vec<interaction_commands::LanguageInteractionRun> = interaction_groups
-            .into_values()
-            .map(interaction_commands::LanguageInteractionGroup::into_run)
-            .collect();
         self.run_interaction_commands(&interactions, batch_id.as_deref(), context)
             .await?;
         // Execute the merged commands, then each collection setter

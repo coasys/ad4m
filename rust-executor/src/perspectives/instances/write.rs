@@ -407,11 +407,19 @@ pub(crate) async fn create_with(
                 .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
         }
     }
-    // Admission before create_subject_raw: that step can expression_create, and
-    // discarding the batch does not remove the expression. Link-only creates
-    // (no interaction adder) stay batchable.
+    // Refuse the adder calls before create_subject_raw: that step resolves
+    // values, and a custom resolver's expression_create cannot be undone.
+    // Dispatch in run_collection_language_interactions checks again.
+    // Link-only creates (no interaction adder) stay batchable.
     if !interaction_adders.is_empty() {
-        PerspectiveInstance::check_language_interaction_admission(params.batch_id.as_deref())
+        perspective
+            .authorise_collection_language_interactions(
+                interaction_adders.clone(),
+                "ad4m://adder",
+                &base_uri,
+                params.batch_id.as_deref(),
+            )
+            .await
             .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
     }
     let batch = params.batch_id;

@@ -341,6 +341,45 @@ impl PerspectiveInstance {
         batch: Option<&str>,
         agent: &AgentContext,
     ) -> Result<(), AnyError> {
+        let interactions = self
+            .collection_language_interaction_runs(targets, action, base)
+            .await?;
+        self.run_interaction_commands(&interactions, batch, agent)
+            .await?;
+        Ok(())
+    }
+
+    /// The refusal `run_collection_language_interactions` applies at
+    /// dispatch, run early: before the op resolves link values, so an
+    /// unheld call does not leave behind expressions a custom
+    /// `resolve_language` created (they cannot be rolled back, M1d).
+    /// Dispatch groups and authorises again.
+    pub(crate) async fn authorise_collection_language_interactions(
+        &self,
+        targets: Vec<(String, String, Vec<Value>)>,
+        action: &str,
+        base: &str,
+        batch: Option<&str>,
+    ) -> Result<(), AnyError> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        Self::check_language_interaction_admission(batch)?;
+        let interactions = self
+            .collection_language_interaction_runs(targets, action, base)
+            .await?;
+        self.authorise_language_interaction_sources(&interactions)
+            .await
+    }
+
+    /// The `LanguageInteractionRun`s `targets` group to: every target's
+    /// interaction commands keyed by (resolved source, interaction name).
+    async fn collection_language_interaction_runs(
+        &self,
+        targets: Vec<(String, String, Vec<Value>)>,
+        action: &str,
+        base: &str,
+    ) -> Result<Vec<LanguageInteractionRun>, AnyError> {
         let mut groups = BTreeMap::new();
         for (class, property, members) in targets {
             let actions = self
@@ -370,13 +409,10 @@ impl PerspectiveInstance {
                 )?;
             }
         }
-        let interactions: Vec<_> = groups
+        Ok(groups
             .into_values()
             .map(LanguageInteractionGroup::into_run)
-            .collect();
-        self.run_interaction_commands(&interactions, batch, agent)
-            .await?;
-        Ok(())
+            .collect())
     }
 
     /// Split `commands` into interaction commands and link actions. A list that

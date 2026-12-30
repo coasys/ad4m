@@ -1206,3 +1206,187 @@ async fn an_abstract_write_refuses_an_unheld_call_before_resolving_link_values()
         "the refused write resolved a link value"
     );
 }
+
+/// `mounted` without holding any purpose: every interact source the shape
+/// names is unheld, so each of its interactions must be refused.
+async fn mounted_unheld(class_name: &str, shape: String) -> (PerspectiveInstance, AgentContext) {
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let target: Value = serde_json::from_str(&shape).unwrap();
+    assert!(
+        target["target_class"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/{class_name}")),
+        "{class_name} is not the target class name"
+    );
+    p.register_shape_json(&shape, &ctx).await.unwrap();
+    (p, ctx)
+}
+
+/// The counting resolver's `expressionCreate` invocations so far.
+async fn resolved_count(resolver: &str) -> Value {
+    interact(&format!("{resolver}://project"), "count", json!({}))
+        .await
+        .unwrap()
+}
+
+/// `thing_shape` with a plain-link constructor: a create then reaches the
+/// setter path instead of `create_through_language_interaction`.
+async fn link_constructed_shape(lang: &str) -> Value {
+    let mut shape: Value = serde_json::from_str(&thing_shape(lang).await).unwrap();
+    shape["constructor_actions"] = json!([{
+        "action": "addLink",
+        "source": "this",
+        "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "target": "mounttest://MountThing"
+    }]);
+    shape
+}
+
+/// A concrete create's setter interactions are refused before any link
+/// value resolves: an unheld call must not leave behind expressions a
+/// custom resolve language created (they cannot be rolled back).
+#[tokio::test]
+async fn a_create_refuses_an_unheld_setter_call_before_resolving_link_values() {
+    let lang = load_mount_test_language().await;
+    let resolver = load_counting_resolve_language().await;
+    let mut shape = link_constructed_shape(&lang).await;
+    // `title` interacts on a static record address; `done` resolves through
+    // the counting language.
+    shape["properties"][1]["setter"] = json!([{
+        "action": "interact",
+        "source": format!("{lang}://t1"),
+        "predicate": "update",
+        "target": "{}"
+    }]);
+    shape["properties"][2]["setter"] = json!([{
+        "action": "setSingleTarget",
+        "source": "this",
+        "predicate": "mounttest://done",
+        "target": "value"
+    }]);
+    shape["properties"][2]["resolve_language"] = json!(resolver);
+    let (mut p, ctx) = mounted_unheld("MountThing", shape.to_string()).await;
+
+    let err = p
+        .create_subject_raw(
+            class("MountThing"),
+            "ignored".to_string(),
+            Some(json!({"title": "a", "done": true})),
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no purpose in force"), "{err}");
+    assert_eq!(
+        resolved_count(&resolver).await,
+        json!(0),
+        "the refused create resolved a link value"
+    );
+}
+
+/// The same refusal before a create's collection adders: an unheld call
+/// must not let `create_subject_raw` resolve the create's scalar values.
+#[tokio::test]
+async fn a_create_refuses_an_unheld_adder_call_before_resolving_link_values() {
+    let lang = load_mount_test_language().await;
+    let resolver = load_counting_resolve_language().await;
+    let mut shape = link_constructed_shape(&lang).await;
+    shape["properties"][2]["setter"] = json!([{
+        "action": "setSingleTarget",
+        "source": "this",
+        "predicate": "mounttest://done",
+        "target": "value"
+    }]);
+    shape["properties"][2]["resolve_language"] = json!(resolver);
+    shape["properties"][4]["adder"] = json!([{
+        "action": "interact",
+        "source": format!("{lang}://t1"),
+        "predicate": "update",
+        "target": "{}"
+    }]);
+    let (mut p, _ctx) = mounted_unheld("MountThing", shape.to_string()).await;
+
+    let mut properties = Map::new();
+    properties.insert("done".to_string(), json!(true));
+    properties.insert("children".to_string(), json!([format!("{lang}://k1")]));
+    let err = crate::perspectives::instances::create(
+        &mut p,
+        &AgentContext::main_agent(),
+        crate::perspectives::instances::InstanceCreate {
+            class_name: "MountThing".into(),
+            properties: Some(properties),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    let crate::perspectives::instances::InstanceError::Failed { error, .. } = err else {
+        panic!("expected a store failure: {err:?}");
+    };
+    assert!(error.to_string().contains("no purpose in force"), "{error}");
+    assert_eq!(
+        resolved_count(&resolver).await,
+        json!(0),
+        "the refused create resolved a link value"
+    );
+}
+
+/// A mixed update (`set` scalars beside collection interactions): the
+/// collections are authorized before the scalar setters resolve, so an
+/// unheld call leaves no resolver expression behind.
+#[tokio::test]
+async fn an_update_refuses_an_unheld_adder_call_before_resolving_link_values() {
+    let lang = load_mount_test_language().await;
+    let resolver = load_counting_resolve_language().await;
+    let mut shape = link_constructed_shape(&lang).await;
+    shape["properties"][2]["setter"] = json!([{
+        "action": "setSingleTarget",
+        "source": "this",
+        "predicate": "mounttest://done",
+        "target": "value"
+    }]);
+    shape["properties"][2]["resolve_language"] = json!(resolver);
+    shape["properties"][4]["adder"] = json!([{
+        "action": "interact",
+        "source": format!("{lang}://t1"),
+        "predicate": "update",
+        "target": "{}"
+    }]);
+    let (mut p, ctx) = mounted_unheld("MountThing", shape.to_string()).await;
+    // The instance the update names, created through the plain-link
+    // constructor: no interaction ran for it.
+    let base = "test://thing1".to_string();
+    p.create_subject_raw(class("MountThing"), base.clone(), None, None, &ctx)
+        .await
+        .unwrap();
+
+    let failure = match crate::perspectives::instances::mutate(
+        &mut p,
+        &ctx,
+        serde_json::from_value(json!([
+            {"op":"update","class":"MountThing","id":base,
+             "set":{"done":true},"add":{"children":[format!("{lang}://k1")]}}
+        ]))
+        .unwrap(),
+        None,
+    )
+    .await
+    {
+        Err(failure) => failure,
+        Ok(_) => panic!("an unheld call updated the instance"),
+    };
+    let crate::perspectives::instances::InstanceError::Failed { error, .. } = failure.error
+    else {
+        panic!("expected a store failure: {failure:?}");
+    };
+    assert!(error.to_string().contains("no purpose in force"), "{error}");
+    assert_eq!(
+        resolved_count(&resolver).await,
+        json!(0),
+        "the refused update resolved a link value"
+    );
+}

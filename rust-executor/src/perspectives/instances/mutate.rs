@@ -991,6 +991,15 @@ async fn run_op(
             )
             .await?;
             let mut details = WriteDetails::default();
+            // Refuse the collections' calls before `set` can resolve values:
+            // a custom resolver's expression_create cannot be undone. The
+            // interactions still dispatch at their own `run`, in order.
+            remove_interactions
+                .authorise(perspective, batch.as_deref())
+                .await?;
+            add_interactions
+                .authorise(perspective, batch.as_deref())
+                .await?;
             if !set.is_empty() {
                 let updated = update_with(
                     perspective,
