@@ -91,6 +91,24 @@ pub struct BootstrapSeed {
 }
 
 impl BootstrapSeed {
+    /// The URLs of the universe's own services that a language may write to: the bootstrap store
+    /// gateway, the link server, the hosting index, the identity store, and the identity-services
+    /// and relay-login services when the seed names them. A write to one of them carries the
+    /// membrane (`identity::membrane`). A new service URL of the seed goes into this list. The
+    /// Holochain and Unyt URLs name network infrastructure, not services of the universe.
+    pub fn service_urls(&self) -> impl Iterator<Item = &str> {
+        [
+            Some(self.bootstrap_store_gateway.as_str()),
+            Some(self.link_server.as_str()),
+            Some(self.hosting_index.as_str()),
+            Some(self.identity_store.url.as_str()),
+            self.identity_services.as_deref(),
+            self.relay_login.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     /// The seed's Unyt transport URLs, per field: each one fills only the field a
     /// provision's `network_config` leaves out, so a seed may set only `unytAuthUrl`.
     /// Bootstrap and relay stay required for a join (`unyt_join::authenticate_provision`

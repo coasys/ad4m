@@ -99,7 +99,7 @@ impl TurnGrants {
         let url = format!("{}{LOGIN_PATH}", base.trim_end_matches('/'));
         let header = match sign(url.clone()).await {
             Membrane::Header(header) => header,
-            Membrane::Refused(reason) if reason == STORE_UNREACHABLE => {
+            Membrane::Bare(reason) if reason == STORE_UNREACHABLE => {
                 // No decision about the agent: the membrane backs off, and the next call asks.
                 log::warn!("sfu: no TURN login: no pass, the identity store is unreachable");
                 return Vec::new();
@@ -538,8 +538,8 @@ mod tests {
     #[tokio::test]
     async fn a_refused_or_unsigned_agent_asks_nobody_and_is_asked_again_after_a_minute() {
         for membrane in [
-            Membrane::Refused("not-vouched".into()),
-            Membrane::Refused("denied".into()),
+            Membrane::Bare("not-vouched".into()),
+            Membrane::Bare("denied".into()),
             Membrane::Unsigned,
         ] {
             let service = Service::granting(&grant_expiring(100_000, "x")).await;
@@ -567,7 +567,7 @@ mod tests {
     #[tokio::test]
     async fn a_pass_that_could_not_be_asked_for_is_not_kept() {
         let service = Service::granting(&grant_expiring(100_000, "x")).await;
-        let signer = Signer::answering(Membrane::Refused(STORE_UNREACHABLE.into()));
+        let signer = Signer::answering(Membrane::Bare(STORE_UNREACHABLE.into()));
         let grants = TurnGrants::default();
         for calls in 1..=2 {
             assert!(ask(&grants, Some(&service.base), &signer, at(1_000))

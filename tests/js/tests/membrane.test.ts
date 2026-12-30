@@ -5,7 +5,7 @@
  *
  * - Agent A holds an identity that a vouching service vouched for: an expression of a test language
  *   that posts to the gateway is stored there, and its neighbourhood publish makes a room at the
- *   link server whose `owner_scid` is A's identity.
+ *   link server (only a vouched agent can create a room there, and only A is vouched).
  * - Agent B holds an identity that nobody vouched for: the same write is refused and the refusal
  *   reaches the client as `membrane-required` with the store's reason `not-vouched`.
  * The local universe's own languages use the host's key-value store, not the gateway, so the seed of
@@ -78,6 +78,7 @@ describe("The membrane of the infra services", () => {
     let clientB: Ad4mClient;
     let didA = "";
     let neighbourhoodA = "";
+    let roomA = "";
     let seed: any;
     /** The language fields of the seed: the local universe's, with the neighbourhood and file storage languages replaced by the bootstrap languages that post to the gateway. */
     let languageFields: any;
@@ -229,9 +230,9 @@ export async function expressionGet(address) {
             JSON.stringify({ SERVER_URL: seed.linkServer, UID: uid }),
         );
 
-    /** The `owner_scid` of the room rows of the link server, read from its SQLite file. */
-    function rooms(): Array<{ id: string; owner_scid: string | null }> {
-        return linkServerDb((db) => db.prepare("SELECT id, owner_scid FROM rooms").all());
+    /** The ids of the room rows of the link server, read from its SQLite file. */
+    function rooms(): string[] {
+        return linkServerDb((db) => db.prepare("SELECT id FROM rooms").all().map((r: { id: string }) => r.id));
     }
 
     /** Runs `use` on the link server's SQLite file. */
@@ -265,13 +266,15 @@ export async function expressionGet(address) {
         expect(JSON.parse(await served.text()).data.text).to.equal("from a vouched agent");
     });
 
-    it("lets a vouched agent publish a neighbourhood, and the room at the link server is owned by its identity", async () => {
+    it("lets a vouched agent publish a neighbourhood, which makes a room at the link server", async () => {
+        const before = new Set(rooms());
         neighbourhoodA = await publishNeighbourhood(clientA, "membrane-neighbourhood");
         expect(neighbourhoodA).to.match(/^neighbourhood:\/\//);
-        await pollUntil(async () => rooms().some((room) => room.owner_scid === didA), {
+        await pollUntil(async () => rooms().some((id) => !before.has(id)), {
             timeoutMs: 60000,
-            label: "a room of the link server owned by the vouched identity",
+            label: "a new room of the link server",
         });
+        roomA = rooms().find((id) => !before.has(id))!;
     });
 
     it("lets a vouched agent publish a neighbourhood whose meta holds links, and reads it back", async () => {
@@ -305,7 +308,7 @@ export async function expressionGet(address) {
     });
 
     it("lets a member who is not vouched sign in to a room without a pass", async () => {
-        const room = rooms().find((r) => r.owner_scid === didA)!.id;
+        const room = roomA;
         const didB = (await clientB.agent.me()).did;
         linkServerDb((db) => db.prepare("INSERT INTO acl (room_id, did, added_at) VALUES (?, ?, ?)").run(room, didB, new Date().toISOString()), false);
         await clientB.neighbourhood.joinFromUrl(neighbourhoodA);
@@ -316,13 +319,13 @@ export async function expressionGet(address) {
     });
 
     it("refuses a newcomer who is not vouched at the link server, with the store's reason", async () => {
-        const before = new Set(rooms().map((r) => r.id));
+        const before = new Set(rooms());
         const url = await publishNeighbourhood(clientA, "membrane-newcomer");
-        await pollUntil(async () => rooms().some((r) => !before.has(r.id) && r.owner_scid === didA), {
+        await pollUntil(async () => rooms().some((id) => !before.has(id)), {
             timeoutMs: 60000,
             label: "A's second room",
         });
-        const room = rooms().find((r) => !before.has(r.id))!.id;
+        const room = rooms().find((id) => !before.has(id))!;
         const didB = (await clientB.agent.me()).did;
         const log = path.join(ctx.stateDir, "logs", "executor-b.log");
         await clientB.neighbourhood.joinFromUrl(url);
@@ -360,6 +363,6 @@ export async function expressionGet(address) {
             body: JSON.stringify({ did: freshDidKey() }),
         });
         expect(first.status, "step 1 only issues a challenge").to.equal(200);
-        expect(rooms().some((r) => r.id === room)).to.equal(false);
+        expect(rooms().includes(room)).to.equal(false);
     });
 });

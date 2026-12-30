@@ -286,20 +286,18 @@ fn agent() -> Result<Agent, AnyhowWrapperError> {
 
 /// What the fetch of a language does with a write (`identity::membrane`): `header` is the
 /// `X-Coasys-Membrane` value to send, `authorization` the `Authorization` value to send (the
-/// gateway's operator credential), `refused` the identity store's reason for no pass (the
-/// write does not go out), `bare` that reason for a write that goes out without a header (the
-/// service decides, and its `membrane-required` answer gets the reason). All absent: send the
-/// write as it is.
+/// gateway's operator credential), `bare` the identity store's reason for no pass: the write
+/// goes out without a header, the service decides, and its `membrane-required` answer gets the
+/// reason. All absent: send the write as it is.
 #[derive(serde::Serialize, Default)]
 struct MembraneAnswer {
     header: Option<String>,
     authorization: Option<String>,
-    refused: Option<String>,
     bare: Option<String>,
 }
 
 /// The membrane header of a write the language's fetch is about to send to `url`: signed for
-/// the agent the call runs for, and only for the seed's own services. A call with no token
+/// the agent the call runs for, and only for the seed's own services (any write to one). A call with no token
 /// gets no header.
 // nofast: a fast op cannot keep the call token borrowed across its awaits.
 #[op2(async(lazy), nofast)]
@@ -321,10 +319,6 @@ async fn agent_membrane(
         },
         Membrane::Authorization(value) => MembraneAnswer {
             authorization: Some(value),
-            ..Default::default()
-        },
-        Membrane::Refused(reason) => MembraneAnswer {
-            refused: Some(reason),
             ..Default::default()
         },
         Membrane::Bare(reason) => MembraneAnswer {
