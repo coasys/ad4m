@@ -388,6 +388,55 @@ async fn stamp_source_a_non_counting_entry_does_not_move_the_next_save() {
     );
 }
 
+/// An ordering entry whose proof does not count cannot move the stamp of a
+/// save on the widened handle. #2237 mounts run `perspective.mutate` with
+/// `includeUnverified`, so the write handle is the widened one. That
+/// `get_links` returns the entry, and `counts()` is what leaves its pid out
+/// of the stamp. The order check stays on the admitted read.
+#[tokio::test]
+async fn stamp_source_a_widened_save_ignores_a_non_counting_pid() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/forged-stamp-wide";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let future_ms =
+        (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_add(86_400_000);
+    let ahead = ahead_entry(future_ms);
+    let planted_pid = ahead.pid.clone();
+    plant_ordering_entry(&perspective, parent, &ahead, false);
+    assert!(
+        !planted_counts(&perspective, parent, &planted_pid).await,
+        "the planted ordering entry must not count"
+    );
+
+    let mut wide = perspective.with_unadmitted();
+    let steps = add_then_set(&mut wide, parent, &planted_pid).await;
+    let slack = 5_000;
+    for (which, millis) in [("add*", &steps.add), ("setter", &steps.set)] {
+        assert!(
+            !millis.is_empty(),
+            "{which} wrote no ordering entry, so the stamp was not observed"
+        );
+        for ms in millis {
+            assert!(
+                ms.saturating_add(slack) >= steps.before && *ms <= steps.after.saturating_add(slack),
+                "{which} stamp {ms} is not near the wall clock [{}, {}]; a non-counting pid {future_ms} must not move it",
+                steps.before,
+                steps.after
+            );
+            assert_ne!(
+                *ms,
+                future_ms.saturating_add(1),
+                "{which} stamp is one millisecond past the non-counting pid {future_ms}"
+            );
+        }
+    }
+    assert_eq!(
+        read_ordered_children(&perspective, parent).await,
+        vec!["we://a", "we://b"]
+    );
+}
+
 /// A counting entry whose pid is ahead of the wall clock is what the next
 /// stamp follows. The save is not clamped back to the clock: a clamped
 /// stamp would lose the tie against this entry, and a reader would ignore
