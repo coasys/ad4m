@@ -5,8 +5,9 @@
 #   2. type-checks the browser's page against this checkout's @coasys/ad4m and @coasys/connect (`tsc
 #      --noEmit`; the rest of what the browser's own CI runs does not depend on ad4m and stays there),
 #   3. starts two executors of this checkout (target/release/ad4m-executor, from the job's
-#      `restore_binaries`) and a link server between them (scripts/browser-live-world.mjs: local
-#      universe, a space shared over the link server, a token that may read and one that may write),
+#      `restore_binaries`), the local universe's bootstrap store gateway and a link server between
+#      them (scripts/browser-live-world.mjs: local universe, a space shared over the link server, a
+#      token that may read and one that may write),
 #   4. opens the page headless against the first executor (scripts/browser-smoke.mjs): with the read
 #      token it connects and is answered; with the write token it makes a record, shows it again
 #      after a reload, and the second executor, which joined the shared space, gets it too.
@@ -19,6 +20,9 @@
 #   AD4M_EXECUTOR   the executor to start (default: target/release/ad4m-executor)
 #   AD4M_PORT       the first of the five ports of the two executors and the link server (default 14180)
 #   PORT            the port to serve the page on (default 4177; a port in use is an error)
+#   AD4M_LOCAL_IDENTITY_SERVICES  the coasys/identity-services checkout whose wrangler runs the
+#                   gateway (default ../identity-services); the gateway takes the fixed port of
+#                   universes.json (8787), which must be free
 #   CHROME          the Chrome the smoke test uses (default /usr/bin/chromium; the browser's
 #                   scripts/lib.mjs names that path itself)
 set -euo pipefail
@@ -61,7 +65,7 @@ cleanup() {
   # configurations: those hold the world's credentials.
   if [ "$status" -ne 0 ] && [ -n "${TEST_ARTIFACTS:-}" ]; then
     mkdir -p "$TEST_ARTIFACTS/browser-live"
-    cp -r "$world"/*.log "$world"/*-log "$TEST_ARTIFACTS/browser-live/" 2>/dev/null || true
+    cp -r "$world"/*.log "$world"/*-log "$world"/gateway/logs "$TEST_ARTIFACTS/browser-live/" 2>/dev/null || true
   fi
   rm -rf "$world"
   exit "$status"

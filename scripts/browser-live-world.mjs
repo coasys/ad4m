@@ -1,7 +1,9 @@
 /**
  * The throwaway world of scripts/browser-live.sh: two executors of this checkout that share their
- * languages, neighbourhoods and profiles through folders (as tests/js/utils/sharedStores.ts does), and
- * a link server between them, on 127.0.0.1, with their data in one folder. The browser's own
+ * profiles through a folder (as tests/js/utils/sharedStores.ts does), the local universe's bootstrap
+ * store gateway, which holds their languages and neighbourhoods (startGateway of
+ * scripts/local-universe/stack.mjs, on the fixed port of universes.json: one world at a time per
+ * machine), and a link server between them, on 127.0.0.1, with their data in one folder. The browser's own
  * scripts/ad4m-world.mjs starts one executor and cannot share a store with a second, so the two
  * executors are started here. The browser's scripts/world-write.mjs fills its spaces with the first
  * known link language and the template parameters `uid` and `name`, which the seed's server link
@@ -12,6 +14,8 @@
  *   AD4M_EXECUTOR  the built ad4m-executor
  *   AD4M_LINKS     the built link server, link-server/dist/index.js
  *   BROWSER_DIR    the browser checkout, whose web/ has @coasys/ad4m installed
+ *   AD4M_LOCAL_IDENTITY_SERVICES  the coasys/identity-services checkout whose wrangler runs the gateway
+ *                  (default: ../identity-services of this checkout; see scripts/local-universe/README.md)
  *   AD4M_PORT      the first of five ports (default 14180): the first executor, its SFU port, the second
  *                  executor, its SFU port, the link server (the fifth)
  *
@@ -20,17 +24,22 @@
  * `start` writes world.json into the folder, in the shape ad4m-world.mjs gives it: `url`, `admin`,
  * `token` (a token that may only read), `write` (one that may write), `me` of the first executor (the
  * page's), `spaces.live` (`uuid`, `url`: a space with a Topic, shared over the link server); and `two`
- * (`url`, `admin`, `me`) of the second, and `linkUrl`. `stop` ends what `start` started, by pid and start time.
+ * (`url`, `admin`, `me`) of the second, and `linkUrl`. `stop` ends what `start` started, by pid and start time,
+ * and the gateway through the state record of its folder (`gateway/`).
  */
 import { spawn, execFileSync } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 
+import { isPortFree, portOwner } from './local-universe/processes.mjs'
+import { createContext, readState, startGateway, stopFromState } from './local-universe/stack.mjs'
+
 const dir = process.env.AD4M_WORLD
 if (!dir) throw new Error('AD4M_WORLD names the folder for the throwaway world')
 const file = path.join(dir, 'world.json')
+const gatewayState = path.join(dir, 'gateway')
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 /** When a process started, in the kernel's ticks: a pid can be another process by now, its start time then is another too. */
 const startOf = (pid) => (existsSync(`/proc/${pid}/stat`) ? readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1].split(' ')[19] : undefined)
@@ -45,6 +54,9 @@ if (process.argv[2] === 'stop') {
   for (const [pid] of alive()) process.kill(pid, 'SIGKILL')
   for (const end = Date.now() + 5_000; alive().length && Date.now() < end; ) await wait(100)
   if (alive().length) throw new Error(`these processes of the world did not end: ${alive().map(([pid]) => pid).join(' ')}`)
+  const gateway = readState(gatewayState)
+  const held = gateway ? await stopFromState(gateway) : []
+  if (held.length) throw new Error(`the gateway did not free its port: ${JSON.stringify(held)}`)
   process.exit(0)
 }
 if (process.argv[2] !== 'start') throw new Error('usage: browser-live-world.mjs start | stop')
@@ -68,27 +80,16 @@ const poll = async (f, ms) => {
   return false
 }
 
-// ---- what the executors share: languages, neighbourhoods and profiles, as folders ----
+// ---- what the executors share: profiles, as a folder (languages and neighbourhoods are in the gateway) ----
 
-const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
-function base58(bytes) {
-  let n = BigInt(`0x${bytes.toString('hex')}`)
-  let out = ''
-  for (; n; n /= 58n) out = BASE58[Number(n % 58n)] + out
-  return out
-}
-/** The address the executor gives the language language of its seed (the bundle's text hashed). */
-const bundled = (text) => `Qmz${base58(Buffer.concat([Buffer.from([1, 0, 0x12, 0x20]), createHash('sha256').update(text, 'utf8').digest()]))}`
-/** The settings file an executor reads when it loads a language: a `storagePath` makes the local languages keep their records in a folder. */
+/** The settings file an executor reads when it loads a language: a `storagePath` makes the local agent language keep its records in a folder. */
 function share(data) {
-  const seed = JSON.parse(readFileSync(path.join(data, 'mainnet_seed.seed'), 'utf8'))
-  for (const [address, what] of [[bundled(seed.languageLanguageBundle), 'languages'], [seed.neighbourhoodLanguage, 'neighbourhoods'], [seed.agentLanguage, 'profiles']]) {
-    const shared = path.join(dir, 'shared', what)
-    mkdirSync(shared, { recursive: true })
-    const at = path.join(data, 'ad4m', 'languages', address)
-    mkdirSync(at, { recursive: true })
-    writeFileSync(path.join(at, 'settings.json'), JSON.stringify({ storagePath: shared }))
-  }
+  const { agentLanguage } = JSON.parse(readFileSync(path.join(data, 'mainnet_seed.seed'), 'utf8'))
+  const shared = path.join(dir, 'shared', 'profiles')
+  mkdirSync(shared, { recursive: true })
+  const at = path.join(data, 'ad4m', 'languages', agentLanguage)
+  mkdirSync(at, { recursive: true })
+  writeFileSync(path.join(at, 'settings.json'), JSON.stringify({ storagePath: shared }))
 }
 
 async function executor(name, port) {
@@ -113,7 +114,15 @@ async function executor(name, port) {
   return { url, admin, client, pid: child.pid, me: (await client.agent.me()).did }
 }
 
-// ---- the link server, then the two executors ----
+// ---- the gateway, the link server, then the two executors ----
+
+// The gateway's port is that of universes.json; a gateway already there would answer for this one.
+const ctx = createContext({ stateDir: gatewayState, skip: ['hosting-index'] })
+if (!(await isPortFree(ctx.ports.gateway))) throw new Error(`port ${ctx.ports.gateway} (the gateway) is held by ${portOwner(ctx.ports.gateway) ?? 'a process this user cannot see'}`)
+mkdirSync(gatewayState, { recursive: true, mode: 0o700 })
+await startGateway(ctx)
+// From here on world.json exists, so the caller's `stop` runs and stops the gateway too.
+save()
 
 const linkUrl = `http://127.0.0.1:${first + 4}`
 if (await fetch(`${linkUrl}/health`).then((r) => r.ok, () => false)) throw new Error(`something answers at ${linkUrl} already`)

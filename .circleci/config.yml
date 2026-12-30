@@ -560,6 +560,26 @@ commands:
             mkdir -p test-artifacts
             echo "export TEST_ARTIFACTS=\"$PWD/test-artifacts\"" >> "$BASH_ENV"
 
+  checkout_identity_services:
+    description: "Check out coasys/identity-services at the commit of .circleci/identity-services.ref into .ci/identity-services, installed (the local universe's Worker and the wrangler that runs its gateway)"
+    steps:
+      - run:
+          # In this job's own folder: `..` is shared by every job slot of the runner.
+          # The commit is pinned in .circleci/identity-services.ref, so a bad push to identity-services `dev` cannot
+          # stop every ad4m workflow (`fail_fast`). To move it: write a newer `dev` commit that passes the
+          # integration-tests-local-universe and browser-live jobs there.
+          name: Check out coasys/identity-services at the pinned commit
+          command: |
+            IDENTITY_SERVICES_SHA="$(tr -d '[:space:]' < .circleci/identity-services.ref)"
+            [[ "$IDENTITY_SERVICES_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo ".circleci/identity-services.ref must hold one 40-character sha"; exit 1; }
+            rm -rf .ci/identity-services
+            mkdir -p .ci/identity-services
+            cd .ci/identity-services
+            git init --quiet
+            git fetch --depth 1 https://github.com/coasys/identity-services.git "$IDENTITY_SERVICES_SHA"
+            git checkout --force FETCH_HEAD
+            pnpm install --frozen-lockfile --ignore-workspace
+
   # Performance history of the nightly jobs (scripts/perf/, see the header of
   # scripts/perf/perf.mjs). perf_setup goes right before a job's test steps,
   # perf_finish after them. A job that halts or fails before perf_setup has no
@@ -1402,7 +1422,8 @@ jobs:
   # The Coasys browser (the commit of browser.ref) against this commit, in scripts/browser-live.sh:
   # its web app built by scripts/build-browser.sh with this commit's SDK, a typecheck of the page against
   # that SDK (the browser's own CI runs its other checks), and a live test that opens the built
-  # page headless against two executors `build` made and a link server (scripts/browser-smoke.mjs,
+  # page headless against two executors `build` made, the local universe's bootstrap store gateway
+  # (its wrangler from the identity-services checkout) and a link server (scripts/browser-smoke.mjs,
   # in the world of scripts/browser-live-world.mjs): it connects, writes, shows the write after a
   # reload, and the second executor gets it.
   browser-live:
@@ -1415,6 +1436,7 @@ jobs:
       - setup_env
       - restore_binaries
       - test_artifacts_dir
+      - checkout_identity_services
       - run:
           # The runner persists across jobs: a checkout left by an earlier run may be at another
           # commit. scripts/build-browser.sh clones the commit of browser.ref into the empty folder.
@@ -1422,7 +1444,7 @@ jobs:
           command: rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/coasys-browser"
       - run:
           name: Browser live checks
-          command: scripts/browser-live.sh
+          command: AD4M_LOCAL_IDENTITY_SERVICES="$PWD/.ci/identity-services" scripts/browser-live.sh
           no_output_timeout: 30m
       - store_artifacts:
           when: always
@@ -1721,21 +1743,7 @@ jobs:
     steps:
       - setup_integration_test_environment:
           local: true
-      - run:
-          # In this job's own folder: `..` is shared by every job slot of the runner.
-          # The commit is pinned in .circleci/identity-services.ref, so a bad push to identity-services `dev` cannot
-          # stop every ad4m workflow (`fail_fast`). To move it: write a newer `dev` commit that passes this job there.
-          name: Check out coasys/identity-services at the pinned commit
-          command: |
-            IDENTITY_SERVICES_SHA="$(tr -d '[:space:]' < .circleci/identity-services.ref)"
-            [[ "$IDENTITY_SERVICES_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo ".circleci/identity-services.ref must hold one 40-character sha"; exit 1; }
-            rm -rf .ci/identity-services
-            mkdir -p .ci/identity-services
-            cd .ci/identity-services
-            git init --quiet
-            git fetch --depth 1 https://github.com/coasys/identity-services.git "$IDENTITY_SERVICES_SHA"
-            git checkout --force FETCH_HEAD
-            pnpm install --frozen-lockfile --ignore-workspace
+      - checkout_identity_services
       - run:
           # ad4m-custody links ad4m-client, which takes `ad4m-client/vendored`: no system OpenSSL here.
           name: Build ad4m-custody
@@ -2717,9 +2725,10 @@ workflows:
       - browser-live:
           requires:
             - build
-          # One at a time: the job clears and removes the shared ~/.cache/coasys-browser, and its
-          # page and world take fixed ports (4177, 14180 to 14184).
-          serial-group: << pipeline.project.slug >>/browser-live
+          # One at a time, and not beside integration-tests-local-universe: the job clears and removes
+          # the shared ~/.cache/coasys-browser, its page and world take fixed ports (4177, 14180 to
+          # 14184), and its gateway takes the seed's 127.0.0.1:8787, as that job's does.
+          serial-group: << pipeline.project.slug >>/local-universe
       # On a PR unless every changed file is on its skip list (the job's path gate).
       - integration-tests-sfu-e2e:
           requires:
@@ -2733,7 +2742,8 @@ workflows:
       - integration-tests-local-universe:
           requires:
             - build
-          # The seed names the gateway at 127.0.0.1:8787, so two runs on one host would clash on that port.
+          # The seed names the gateway at 127.0.0.1:8787, so two runs on one host would clash on that
+          # port; browser-live's gateway takes it too, so that job is in this group.
           serial-group: << pipeline.project.slug >>/local-universe
       - integration-tests-host-tenants:
           requires:

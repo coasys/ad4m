@@ -42,10 +42,12 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   and cannot be retried in the config. Re-run the job from failed. The runner's owner fixes
   it: one agent install directory per runner instance, or the agent version pinned and
   updated while the runners are idle.
-- In the PR pipeline only `browser-live` has a serial group, so two pipelines can run any other
-  job on one host at once (two PRs, or a PR and a dev push). Suites that bind fixed ports clash
-  then; the nightly jobs have serial groups for this reason. `browser-live` has one because it
-  clears and removes the shared `~/.cache/coasys-browser` and binds fixed ports.
+- In the PR pipeline only `browser-live` and `integration-tests-local-universe` have a serial
+  group (one group, `local-universe`, for both), so two pipelines can run any other job on one
+  host at once (two PRs, or a PR and a dev push). Suites that bind fixed ports clash then; the
+  nightly jobs have serial groups for this reason. Both start the local universe's gateway on the
+  seed's fixed `127.0.0.1:8787`; `browser-live` also clears and removes the shared
+  `~/.cache/coasys-browser` and binds fixed ports.
 - `integration-tests-agent-harness` needs Docker. No workflow runs it now, because no
   runner host has Docker; to run it again, put it back in `nightly-llm-e2e`. A resource class does not provide Docker:
   every `coasys/marvin` host that can take the job must have Docker Engine, and each
@@ -125,10 +127,12 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   runs in the browser's CI), (3) builds the link server (`link-server/dist`; `build` stashes it for other jobs, this
   job does not restore it) and starts two executors of this checkout
   (`target/release/ad4m-executor`, restored by `restore_binaries`) with it
-  (`scripts/browser-live-world.mjs`, local universe: the executors share their languages,
-  neighbourhoods and profiles through folders, and a space `Live` is shared over the link server
-  with the seed's server link language; the browser's `scripts/ad4m-world.mjs` starts one
-  executor only), and (4) opens the page headless against the first one
+  (`scripts/browser-live-world.mjs`, local universe: the executors share their profiles through a
+  folder and their languages and neighbourhoods through the bootstrap store gateway, which it
+  starts with `startGateway` of `scripts/local-universe/stack.mjs` and the wrangler of the
+  `.ci/identity-services` checkout, as `integration-tests-local-universe` does; a space `Live` is
+  shared over the link server with the seed's server link language; the browser's
+  `scripts/ad4m-world.mjs` starts one executor only), and (4) opens the page headless against the first one
   (`scripts/browser-smoke.mjs`, through the `#ad4m=<url>&token=<token>` link of the browser's
   `web/src/ad4m/door.ts`, with the browser's `scripts/lib.mjs`). With a read token it passes when
   the page settles, its connection to the executor carries frames both ways, the executor answers
@@ -136,7 +140,7 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   in `Live` the way the browser's `check-write.mjs` does, and it passes when the executor has the
   record, the page shows it again after a reload, and the second executor (which joined `Live`
   by its neighbourhood URL) has it too (the write reached it over the link server). Ports: five
-  from `AD4M_PORT` (default 14180). The runner needs Chrome at `/usr/bin/chromium` (the browser's `scripts/lib.mjs` names that
+  from `AD4M_PORT` (default 14180), and the gateway's 8787. The runner needs Chrome at `/usr/bin/chromium` (the browser's `scripts/lib.mjs` names that
   path; `CHROME` overrides it) and Rust with `wasm32-unknown-unknown`.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on

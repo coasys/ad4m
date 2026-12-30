@@ -127,7 +127,7 @@ The identity needs `AD4M_EXECUTOR` and `AD4M_CUSTODY` (or `AD4M_TARGET_DIR`, or 
 `pnpm local:test` runs the unit tests (no network, no sibling checkout).
 
 CI runs `--captcha off,local --api-only` (with the sync phase and the gateway) in `integration-tests-local-universe` and the unit tests in `deploy-scripts`. The job installs `better-sqlite3` for the link server with `pnpm --filter @coasys/link-server install`.
-The job checks out the public `coasys/identity-services` at the commit in `.circleci/identity-services.ref` (a `dev` commit; write a newer one there when it passes the job) into `.ci/identity-services` of its own working folder, passes it with `--identity-services`, and passes `--no-hosting-index`, because
+The job checks out the public `coasys/identity-services` at the commit in `.circleci/identity-services.ref` (a `dev` commit; write a newer one there when it passes the job and `browser-live`, whose world starts the gateway with `startGateway` and that checkout's wrangler) into `.ci/identity-services` of its own working folder, passes it with `--identity-services`, and passes `--no-hosting-index`, because
 `adam-executor-index` is private. A job with a read token for that repository clones it beside this one and drops the flag.
 
 ## Use as a module
