@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 import { alive, bootTime, ensureNativeModule, freePort, groupAlive, healthy, isListening, isPortFree, ownsGroup, portOwner, processStart, sameBoot, sleep, spawnService, stopGroup, until } from './processes.mjs';
 import { rpcCall } from './rpc.mjs';
+import { publishLocalLanguages } from '../../bootstrap-languages/local/languages.mjs';
 import { ROOT, readLocalUniverse } from './universe.mjs';
 
 /** Turnstile's public test keys: the widget always passes and its server check takes any token. */
@@ -535,8 +536,25 @@ export async function startLinkServer(ctx) {
   return launch(ctx, 'link-server', { port, started, health: `${url(port)}/health` });
 }
 
-/** The bootstrap store gateway (`bootstrap-store-gateway/`) under `wrangler dev --local`, its R2 bucket in the state folder. */
+/**
+ * The bootstrap store gateway (`bootstrap-store-gateway/`) under `wrangler dev --local`, its R2 bucket in the state folder,
+ * with the local universe's languages in it: the executors' language-language and neighbourhood language keep their data here.
+ * The languages' bundles name the gateway of `universes.json`, so an executor reaches this one only on that port.
+ */
 export async function startGateway(ctx) {
+  const service = await startWrangler(ctx);
+  try {
+    await publishLocalLanguages(service.url);
+  } catch (error) {
+    await service.stop().catch(() => {});
+    delete ctx.running.gateway;
+    writeState(ctx);
+    throw new Error(`gateway: cannot put the local languages in it: ${error.message}`);
+  }
+  return service;
+}
+
+async function startWrangler(ctx) {
   const dir = dirOf(ctx, 'gateway');
   const wrangler = wranglerBinary(ctx);
   const port = ctx.ports.gateway;
@@ -614,33 +632,18 @@ export async function startHolochainBootstrap(ctx) {
 
 // ───────────────────────────── executor ─────────────────────────────
 
-/** The address of a language bundle: the executor's, a CID of the bundle's SHA-256 in base58 (a seed gives the text, not the address). */
-function languageAddress(bundle) {
-  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-  const cid = Buffer.concat([Buffer.from([1, 0, 0x12, 0x20]), createHash('sha256').update(bundle).digest()]);
-  let text = '';
-  for (let rest = BigInt(`0x${cid.toString('hex')}`); rest > 0n; rest /= 58n) text = alphabet[Number(rest % 58n)] + text;
-  return `Qmz${text}`;
-}
-
 /**
- * The local universe's own languages keep their files in a folder their `settings.json` names. Each executor on the
- * universe gets the same folders (under `shared`), which is how one finds what another published.
+ * The local universe's agent language keeps its files in a folder its `settings.json` names. Each executor on the
+ * universe gets the same folder (under `shared`), which is how one finds the profiles of the others. Neighbourhoods and
+ * languages are not here: they are in the gateway.
  */
 function writeLanguageSettings(dataDir, seedFile, shared) {
   const seed = JSON.parse(readFileSync(seedFile, 'utf8'));
-  const folders = {
-    [languageAddress(seed.languageLanguageBundle)]: 'languages',
-    [seed.neighbourhoodLanguage]: 'neighbourhoods',
-    [seed.agentLanguage]: 'agents',
-  };
-  for (const [address, name] of Object.entries(folders)) {
-    const storagePath = path.join(shared, name);
-    mkdirSync(storagePath, { recursive: true });
-    const language = path.join(dataDir, 'ad4m', 'languages', address);
-    mkdirSync(language, { recursive: true });
-    writeFileSync(path.join(language, 'settings.json'), JSON.stringify({ storagePath }));
-  }
+  const storagePath = path.join(shared, 'agents');
+  mkdirSync(storagePath, { recursive: true });
+  const language = path.join(dataDir, 'ad4m', 'languages', seed.agentLanguage);
+  mkdirSync(language, { recursive: true });
+  writeFileSync(path.join(language, 'settings.json'), JSON.stringify({ storagePath }));
 }
 
 /**
@@ -697,6 +700,11 @@ export async function startExecutor(ctx, { name = 'executor', port = ctx.executo
   }
   if (!existsSync(path.join(data, 'ad4m'))) {
     runStep(ctx, 'executor: init with the universe seed', binary, ['init', '--data-path', data, '--universe', 'local', '--bootstrap-seed', seedFile], { cwd: dir, logFile });
+  }
+  // The executor's language-language and neighbourhood language call the seed's gateway: it must be this universe's.
+  const seedGateway = JSON.parse(readFileSync(seedFile, 'utf8')).bootstrapStoreGateway;
+  if (!ctx.running.gateway || url(ctx.running.gateway.port) !== seedGateway.replace(/\/+$/, '')) {
+    throw new Error(`An executor needs the universe's bootstrap store gateway at ${seedGateway} (do not use --no-gateway, and leave the gateway port at its default): its languages are in it.`);
   }
   writeLanguageSettings(data, seedFile, path.join(dirOf(ctx, 'executor'), 'shared'));
   const storageSecret = path.join(dir, 'storage-secret');
