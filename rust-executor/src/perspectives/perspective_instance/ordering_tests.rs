@@ -688,14 +688,15 @@ async fn a_shared_add_keeps_the_earlier_timestamp_of_a_duplicate_member() {
 }
 
 /// A link that does not count can name the same member as a counting Shared
-/// link, and `get_links` lists the earlier timestamp first. That link must
-/// not move the member: B stays at its counting Shared timestamp, 2022.
+/// link. It is stored in the unadmitted graph, so the append's ordinary
+/// read leaves it out. A widened read lists the earlier timestamp first.
+/// That link must not move the member: B stays at its counting Shared
+/// timestamp, 2022.
 ///
 /// A@2019 is the only member with an ordering entry, at the head. C@2021 and
 /// B@2022 are counting and Shared. B@2018 is Shared and its signature does
-/// not hold (`proof.valid` is not `Some(true)`), and it is the first link
-/// for B that the append reads. Counting B@2018 would write [A, B, C, N].
-/// The append of N writes [A, C, B, N].
+/// not hold (`proof.valid` is not `Some(true)`). Counting B@2018 would write
+/// [A, B, C, N]. The append of N writes [A, C, B, N].
 #[tokio::test]
 async fn a_shared_add_ignores_an_earlier_non_counting_link_of_the_same_member() {
     let chain = shared_chain_with_an_earlier_link_for_b(
@@ -751,9 +752,10 @@ async fn a_shared_add_ignores_an_earlier_local_link_of_the_same_member() {
 /// and an ordering entry only for A at the head. Returns the Shared chain
 /// after appending N.
 ///
-/// `get_links` sorts by timestamp, so the earlier link is before B@2022 in
-/// the list the append reads. `earlier_counts` is false when that link's
-/// signature does not hold.
+/// The widened read sorts by timestamp, so the earlier link is before
+/// B@2022. The append reads admitted links only, so a link whose signature
+/// does not hold is not in that list. `earlier_counts` is false when that
+/// link's signature does not hold.
 async fn shared_chain_with_an_earlier_link_for_b(
     parent: &str,
     earlier_status: LinkStatus,
@@ -826,14 +828,17 @@ async fn shared_chain_with_an_earlier_link_for_b(
         .await
         .expect("plant A's ordering entry at the head");
 
+    // The append reads admitted links (`get_links`). A link that does not
+    // count is in the unadmitted graph, so this check uses the widened handle.
     let seen = perspective
+        .with_unadmitted()
         .get_links(&LinkQuery {
             source: Some(parent.to_string()),
             predicate: Some("we://children".to_string()),
             ..Default::default()
         })
         .await
-        .expect("members the append sees");
+        .expect("both member links, admitted or not");
     let b_links: Vec<_> = seen
         .iter()
         .filter(|link| link.data.target == "we://b")
@@ -845,7 +850,7 @@ async fn shared_chain_with_an_earlier_link_for_b(
     );
     assert!(
         b_links[0].timestamp.as_str() < b_links[1].timestamp.as_str(),
-        "the earlier link is first in the input: {:?}",
+        "the earlier link is first on the widened read: {:?}",
         b_links
             .iter()
             .map(|link| &link.timestamp)
