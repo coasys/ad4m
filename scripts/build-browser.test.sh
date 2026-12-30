@@ -47,6 +47,9 @@ echo '{"name":"fixture","version":"1.2.3"}' >"$root/package.json"
 touch "$root/pnpm-lock.yaml"
 printf '#!/bin/sh\nexit 0\n' >"$TMP/bin/pnpm"
 chmod +x "$TMP/bin/pnpm"
+# The wasm-bindgen CLI at the version of the fixture's Cargo.lock.
+printf '#!/bin/sh\necho "wasm-bindgen 0.2.127"\n' >"$TMP/bin/wasm-bindgen"
+chmod +x "$TMP/bin/wasm-bindgen"
 export PATH="$TMP/bin:$PATH"
 
 # An executor of a universe: all three seeds compiled in, and the default marker of the universe.
@@ -65,10 +68,12 @@ make_browser() {
   local dir="$1"
   mkdir -p "$dir/web" "$dir/scripts"
   echo '{"packageManager":"pnpm@10.18.3"}' >"$dir/web/package.json"
+  printf '[[package]]\nname = "wasm-bindgen"\nversion = "0.2.127"\n' >"$dir/Cargo.lock"
   cat >"$dir/scripts/release.sh" <<'E'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "$COASYS_UNIVERSE|$AD4M_DIR|$VERSION|${AD4M_EXECUTOR:-}|${AD4M_CUSTODY:-}|$1" >"$PWD/release.env"
+wasm-bindgen --version >"$PWD/bindgen.txt"
 case "$COASYS_UNIVERSE" in development) site=dev.coasys.id ;; staging) site=staging.coasys.id ;; *) site=coasys.id ;; esac
 site="${FIXTURE_SITE:-$site}"
 mkdir -p "out/$1"
@@ -137,6 +142,24 @@ if out="$(build web 2>&1)"; then
 else
   fail "web build: $out"
 fi
+
+echo "the wasm-bindgen CLI"
+[ "$(cat "$browser/bindgen.txt")" = "wasm-bindgen 0.2.127" ] && ok "a CLI on PATH at the version of Cargo.lock is used" || fail "release.sh saw '$(cat "$browser/bindgen.txt")'"
+# A CLI on PATH at another version: the build takes the pinned one from the cache.
+mkdir -p "$TMP/old-bin" "$TMP/xdg/wasm-bindgen-0.2.127"
+printf '#!/bin/sh\necho "wasm-bindgen 0.2.118"\n' >"$TMP/old-bin/wasm-bindgen"
+printf '#!/bin/sh\necho "wasm-bindgen 0.2.127 (cached)"\n' >"$TMP/xdg/wasm-bindgen-0.2.127/wasm-bindgen"
+chmod +x "$TMP/old-bin/wasm-bindgen" "$TMP/xdg/wasm-bindgen-0.2.127/wasm-bindgen"
+if out="$(cd "$TMP" && env -u COASYS_UNIVERSE CI= PATH="$TMP/old-bin:$PATH" XDG_CACHE_HOME="$TMP/xdg" BROWSER_DIR="$browser" "$root/scripts/build-browser.sh" web 2>&1)"; then
+  [ "$(cat "$browser/bindgen.txt")" = "wasm-bindgen 0.2.127 (cached)" ] && ok "a CLI at another version gives way to the cached release" || fail "release.sh saw '$(cat "$browser/bindgen.txt")'"
+else
+  fail "web build with an old CLI: $out"
+fi
+nolock="$TMP/nolock"
+make_browser "$nolock"
+git -C "$nolock" rm -q Cargo.lock
+git -C "$nolock" -c user.name=t -c user.email=t@t commit -qm "no lock"
+expect_fail "a browser whose Cargo.lock names no wasm-bindgen" "names no wasm-bindgen" bash -c "cd '$TMP' && env -u COASYS_UNIVERSE CI= BROWSER_DIR='$nolock' '$root/scripts/build-browser.sh' web"
 
 echo "an electron build checks the executor first"
 if [ "$(uname -s)" = Linux ]; then

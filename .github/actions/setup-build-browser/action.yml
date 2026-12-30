@@ -1,7 +1,7 @@
 name: Set up a Coasys browser build
 description: >-
-  The coasys-browser checkout at the commit of browser.ref, Node, pnpm and the Rust toolchain and
-  wasm-bindgen CLI that its wasm engine needs, for scripts/build-browser.sh. The checkout is
+  The coasys-browser checkout at the commit of browser.ref, Node, pnpm and the Rust toolchain that
+  its wasm engine needs, for scripts/build-browser.sh (which fetches the wasm-bindgen CLI itself). The checkout is
   outside the workspace (BROWSER_DIR). Sets VERSION (the version of this checkout) for the later
   steps.
 
@@ -39,28 +39,15 @@ runs:
       with:
         node-version: 24
 
-    # The browser compiles its engine to wasm: the toolchain is the one its rust-toolchain.toml
-    # pins, the wasm-bindgen CLI the release its Cargo.lock pins (as scripts/netlify-build.sh of
-    # the browser does).
-    - name: Install the browser's Rust toolchain and wasm-bindgen
+    # The browser compiles its engine to wasm with the toolchain its rust-toolchain.toml pins.
+    # scripts/build-browser.sh fetches the wasm-bindgen CLI that its Cargo.lock pins.
+    - name: Install the browser's Rust toolchain
       shell: bash
       working-directory: ${{ env.BROWSER_DIR }}
       run: |
         toolchain=$(sed -n 's/^channel = "\([^" ]*\)"$/\1/p' rust-toolchain.toml)
         test -n "$toolchain"
         rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
-        version=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/[^0-9.]/,"",$3); print $3; exit}' Cargo.lock)
-        test -n "$version"
-        case "$(uname -sm)" in
-          "Linux x86_64") triple=x86_64-unknown-linux-musl ;;
-          "Darwin arm64") triple=aarch64-apple-darwin ;;
-          *) echo "::error::no wasm-bindgen release for $(uname -sm)"; exit 1 ;;
-        esac
-        dir="$RUNNER_TEMP/wasm-bindgen-$version"
-        mkdir -p "$dir"
-        curl -fsSL "https://github.com/rustwasm/wasm-bindgen/releases/download/$version/wasm-bindgen-$version-$triple.tar.gz" |
-          tar xz -C "$dir" --strip-components=1
-        echo "$dir" >> "$GITHUB_PATH"
 
     - name: Read the version
       shell: bash

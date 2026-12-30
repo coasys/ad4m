@@ -25,6 +25,10 @@
 # app does not hold the universe's seed, or when what was built is not the universe's
 # (scripts/check-browser-build.sh).
 #
+# The browser's wasm engine needs the wasm-bindgen CLI of the version its Cargo.lock pins. One on PATH
+# at that version is used; otherwise the release is downloaded once into
+# ${XDG_CACHE_HOME:-~/.cache}/wasm-bindgen-<version>.
+#
 # The files to release are copied to target/browser/<target>/.
 #
 # Environment:
@@ -94,6 +98,30 @@ if [ "$browser_head" != "$pin" ]; then
   echo "build-browser: warning: $browser is at ${browser_head:-no commit}, but browser.ref pins $pin" >&2
 fi
 [ -f "$browser/scripts/release.sh" ] || fail "$browser has no scripts/release.sh"
+
+# The browser's engine needs the wasm-bindgen CLI of the release its Cargo.lock pins: the CLI refuses
+# a wasm file of another schema version. A CLI on PATH at that version is used; otherwise the release
+# is downloaded once into the cache.
+bindgen="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/[^0-9.]/,"",$3); print $3; exit}' "$browser/Cargo.lock" 2>/dev/null || true)"
+[ -n "$bindgen" ] || fail "$browser/Cargo.lock names no wasm-bindgen"
+if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $bindgen" ]; then
+  bindgen_dir="${XDG_CACHE_HOME:-$HOME/.cache}/wasm-bindgen-$bindgen"
+  if [ ! -x "$bindgen_dir/wasm-bindgen" ]; then
+    case "$(uname -sm)" in
+      "Linux x86_64") triple=x86_64-unknown-linux-musl ;;
+      "Darwin arm64") triple=aarch64-apple-darwin ;;
+      *) fail "no wasm-bindgen $bindgen release for $(uname -sm): install wasm-bindgen-cli $bindgen" ;;
+    esac
+    echo "── build-browser: download wasm-bindgen $bindgen"
+    rm -rf "$bindgen_dir.part"
+    mkdir -p "$bindgen_dir.part"
+    curl -fsSL "https://github.com/rustwasm/wasm-bindgen/releases/download/$bindgen/wasm-bindgen-$bindgen-$triple.tar.gz" |
+      tar xz -C "$bindgen_dir.part" --strip-components=1
+    rm -rf "$bindgen_dir"
+    mv "$bindgen_dir.part" "$bindgen_dir"
+  fi
+  export PATH="$bindgen_dir:$PATH"
+fi
 
 cargo_target="${CARGO_TARGET_DIR:-$root/target}"
 case "$cargo_target" in
