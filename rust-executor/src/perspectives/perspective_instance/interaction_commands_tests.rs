@@ -1389,3 +1389,72 @@ async fn an_update_refuses_an_unheld_adder_call_before_resolving_link_values() {
         "the refused update resolved a link value"
     );
 }
+
+/// An update that names an interaction-backed collection with no members runs
+/// no interaction, so a caller's batch admits it: the admission check waits for
+/// the grouped runs. A non-empty add in the same batch is still refused.
+#[tokio::test]
+async fn a_caller_batch_admits_a_scalar_set_beside_empty_interaction_collections() {
+    let lang = load_mount_test_language().await;
+    let mut shape = link_constructed_shape(&lang).await;
+    shape["properties"][2]["setter"] = json!([{
+        "action": "setSingleTarget",
+        "source": "this",
+        "predicate": "mounttest://done",
+        "target": "value"
+    }]);
+    shape["properties"][4]["adder"] = json!([{
+        "action": "interact",
+        "source": format!("{lang}://t1"),
+        "predicate": "update",
+        "target": "{}"
+    }]);
+    shape["properties"][4]["remover"] = shape["properties"][4]["adder"].clone();
+    let (mut p, ctx) = mounted("MountThing", shape.to_string()).await;
+    // The instance the update names, created through the plain-link
+    // constructor: no interaction ran for it.
+    let base = "test://thing1".to_string();
+    p.create_subject_raw(class("MountThing"), base.clone(), None, None, &ctx)
+        .await
+        .unwrap();
+
+    let batch = p.create_batch().await;
+    crate::perspectives::instances::mutate(
+        &mut p,
+        &ctx,
+        serde_json::from_value(json!([
+            {"op":"update","class":"MountThing","id":base,
+             "set":{"done":true},"add":{"children":[]}},
+            {"op":"update","class":"MountThing","id":base,
+             "set":{"done":false},"remove":{"children":[]}}
+        ]))
+        .unwrap(),
+        Some(batch.clone()),
+    )
+    .await
+    .unwrap();
+
+    let failure = match crate::perspectives::instances::mutate(
+        &mut p,
+        &ctx,
+        serde_json::from_value(json!([
+            {"op":"update","class":"MountThing","id":base,
+             "add":{"children":[format!("{lang}://k1")]}}
+        ]))
+        .unwrap(),
+        Some(batch.clone()),
+    )
+    .await
+    {
+        Err(failure) => failure,
+        Ok(_) => panic!("a batched interaction ran"),
+    };
+    let crate::perspectives::instances::InstanceError::Failed { error, .. } = failure.error else {
+        panic!("expected a store failure: {failure:?}");
+    };
+    assert!(
+        error.to_string().contains("cannot run inside a batch"),
+        "{error}"
+    );
+    p.discard_batch(&batch).await;
+}

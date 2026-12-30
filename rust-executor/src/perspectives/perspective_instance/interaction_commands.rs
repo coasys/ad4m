@@ -361,13 +361,13 @@ impl PerspectiveInstance {
         base: &str,
         batch: Option<&str>,
     ) -> Result<(), AnyError> {
-        if targets.is_empty() {
-            return Ok(());
-        }
-        Self::check_language_interaction_admission(batch)?;
         let interactions = self
             .collection_language_interaction_runs(targets, action, base)
             .await?;
+        if interactions.is_empty() {
+            return Ok(());
+        }
+        Self::check_language_interaction_admission(batch)?;
         self.authorise_language_interaction_sources(&interactions)
             .await
     }
