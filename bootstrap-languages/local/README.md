@@ -27,7 +27,9 @@ the spaces, languages and files another published. Only the agent language still
 
 The executor reads every system language through its language-language, so the gateway must hold them: `pnpm local up`
 starts it and then puts them there (`publishLocalLanguages` in `languages.mjs`: each bundle under its address, its meta
-under `meta-<address>`). An executor on `--universe local` therefore needs `pnpm local up` (or a gateway on that address
+under `meta-<address>`). The local gateway checks a membrane (`STORE_KEYS` is the local identity store's key), as the deployed
+ones do, so `up` writes with the gateway's `REPLACE_TOKEN`, which it keeps in the state folder's `secrets.json`; an executor's
+write (a neighbourhood, a language, a file) needs a pass of that store, which only a vouched identity gets. An executor on `--universe local` therefore needs `pnpm local up` (or a gateway on that address
 that holds these keys). The plain-JS `language-language.js`, `neighbourhood-language.js` and `file-storage-language.js` stay
 for the integration tests (`tests/js`), which run without a gateway.
 

@@ -2,10 +2,11 @@
 //! (section 5.8 of `docs-src/language-interface-spec.md`). The one implementation,
 //! [`AgentLanguageBackend`], calls the
 //! language at `system_addresses.agent_language` through
-//! `LanguageController::agent_language_for`, which refuses any other language. Nothing in the
-//! executor calls the store's HTTP routes directly, so a deployment can swap
-//! the store behind the language. (A foreign `src` host is not the store: the resolver reads
-//! it itself, `src_fetch.rs`.)
+//! `LanguageController::agent_language_for`, which refuses any other language. Two things in the
+//! executor call the store's HTTP routes directly: the health probe (`store_protocol.rs`) and
+//! the pass request of the membrane (`membrane.rs`, `POST /v1/pass`). Every identity
+//! flow goes through the language, so a deployment can swap the store behind it. (A foreign
+//! `src` host is not the store: the resolver reads it itself, `src_fetch.rs`.)
 
 use std::time::Duration;
 

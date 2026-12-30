@@ -44,12 +44,12 @@ function classParams(className: string | string[]): { class_name: string } | { c
     return Array.isArray(className) ? { class_names: className } : { class_name: className }
 }
 
-type LiveQueryText = { sparql: string } | { className: string | string[], queryJson: string }
+type LiveQueryText = { sparql: string, includeUnverified?: boolean } | { className: string | string[], queryJson: string }
 
 /** What a live query sends to open, besides the perspective and the subscription id: its key's params. */
 function subscribeWire(query: LiveQueryText) {
     return 'sparql' in query
-        ? { sparql: query.sparql }
+        ? { sparql: query.sparql, includeUnverified: query.includeUnverified }
         : { model: { ...(Array.isArray(query.className) ? { classNames: query.className } : { className: query.className }), queryJson: query.queryJson } }
 }
 
@@ -162,9 +162,28 @@ export class PerspectiveClient {
         if (query.fromDate) params.fromDate = query.fromDate instanceof Date ? query.fromDate.toISOString() : String(query.fromDate)
         if (query.untilDate) params.untilDate = query.untilDate instanceof Date ? query.untilDate.toISOString() : String(query.untilDate)
         if (query.limit !== undefined) params.limit = query.limit
-        if (query.includeUnverified) params.includeUnverified = true
+        if (query.includeUnverified !== undefined) params.includeUnverified = query.includeUnverified
         const links = await this.#apiClient.call('perspective.queryLinks', params, options)
         return links.map(LinkExpression.fromWire)
+    }
+
+    async getIncludeUnverifiedByDefault(uuid: string): Promise<boolean> {
+        return this.#apiClient.call('perspective.getIncludeUnverifiedByDefault', { uuid });
+    }
+
+    /**
+     * A write (`#wrote`): reads that omit `includeUnverified` follow the setting, so their
+     * results change. The executor runs the live queries that follow it again and sends
+     * every client the new results. It also starts a new admission generation for this
+     * client (`#mirrorKey`): a re-check that began before the change can still send an update
+     * computed under the old setting, and that update must not answer a later read.
+     */
+    async setIncludeUnverifiedByDefault(uuid: string, enabled: boolean): Promise<boolean> {
+        try {
+            return await this.#wrote(uuid, this.#apiClient.call('perspective.setIncludeUnverifiedByDefault', { uuid, enabled }));
+        } finally {
+            this.#admission.set(uuid, (this.#admission.get(uuid) ?? 0) + 1)
+        }
     }
 
     /**
@@ -174,10 +193,10 @@ export class PerspectiveClient {
      * a new RPC. So does a call made after a write through this client settled: the shared
      * RPC may have been answered before the write (see `#wrote`).
      */
-    async querySparql<T = any>(uuid: string, query: string, options?: CallOptions): Promise<T> {
-        const live = options?.signal?.aborted ? undefined : this.#liveAnswer(uuid, { sparql: query })
+    async querySparql<T = any>(uuid: string, query: string, options?: CallOptions & { includeUnverified?: boolean }): Promise<T> {
+        const live = options?.includeUnverified !== undefined || options?.signal?.aborted ? undefined : this.#liveAnswer(uuid, { sparql: query })
         if (live) return live.result as T
-        const params = { uuid, engine: 'sparql' as const, query }
+        const params = { uuid, engine: 'sparql' as const, query, includeUnverified: options?.includeUnverified }
         if (options) return JSON.parse(await this.#apiClient.call('perspective.querySparql', params, options)) as T
         return JSON.parse(await this.#apiClient.mirror.oneShot({
             perspective: uuid,
@@ -212,7 +231,7 @@ export class PerspectiveClient {
         return this.#apiClient.mirror.live<T>({
             perspective: uuid,
             method: 'perspective.subscribe',
-            params: subscribeWire(query),
+            params: this.#mirrorKey(uuid, query),
             keepAliveMs: options.keepAliveMs,
             open: () => new LiveSubscription(
                 this, uuid,
@@ -220,6 +239,17 @@ export class PerspectiveClient {
             ),
             project,
         })
+    }
+
+    /** Per perspective, how many changes of `includeUnverifiedByDefault` this client made. */
+    #admission = new Map<string, number>()
+
+    /**
+     * The mirror's key of a live query: its wire params and the admission generation, so a
+     * subscription opened before a change of the setting answers no read made after it.
+     */
+    #mirrorKey(uuid: string, query: LiveQueryText) {
+        return { ...subscribeWire(query), admission: this.#admission.get(uuid) ?? 0 }
     }
 
     /**
@@ -231,7 +261,7 @@ export class PerspectiveClient {
      */
     #liveAnswer(uuid: string, query: LiveQueryText): { result: any } | undefined {
         return this.#apiClient.mirror.liveResult({
-            perspective: uuid, method: 'perspective.subscribe', params: subscribeWire(query),
+            perspective: uuid, method: 'perspective.subscribe', params: this.#mirrorKey(uuid, query),
         })
     }
 

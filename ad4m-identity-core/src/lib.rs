@@ -25,9 +25,12 @@ pub mod domain;
 pub mod inbox;
 pub mod key_log_file;
 pub mod link;
+pub mod membrane;
 pub mod pow;
 pub mod record;
 pub mod requests;
+#[cfg(feature = "turn")]
+pub mod turn;
 pub mod vouch;
 
 #[cfg(feature = "build")]
@@ -57,12 +60,17 @@ pub use document::{
 };
 pub use domain::{
     signing_bytes, verify_signed, DomainError, HeadStatement, AGENT_RECORD_DOMAIN, HEAD_DOMAIN,
-    LINK_DOMAIN, REQUEST_DOMAIN, SESSION_DOMAIN,
+    LINK_DOMAIN, MEMBRANE_PASS_DOMAIN, MEMBRANE_REQUEST_DOMAIN, REQUEST_DOMAIN, SESSION_DOMAIN,
 };
 pub use event::{DeviceKey, Event, KeyLife, Kind, Op};
 pub use keys::{
     decode_x25519_multikey, encode_x25519_multikey, is_ed25519_multikey, is_usable_x25519_multikey,
     is_x25519_multikey, x25519_multikey_of, x25519_secret_of_ed25519, X25519Secret,
+};
+pub use membrane::{
+    percent_decode, sign_pass, sign_request, verify_header, Expected, MembraneError,
+    MembraneHeader, MembranePass, MembraneRequest, MEMBRANE_HEADER, PASS_MAX_TTL_S,
+    REQUEST_MAX_TTL_S,
 };
 pub use policy::{newer_format_message, FoldError, FormatError, KelPolicy};
 pub use state::{KeyRecord, KeyState};

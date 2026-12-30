@@ -31,6 +31,7 @@ pub mod inbox;
 pub mod limits;
 pub mod log;
 pub mod offers;
+pub mod pass;
 pub mod private;
 pub mod request;
 pub mod request_box;
@@ -102,6 +103,15 @@ pub struct Settings {
     /// `VOUCH_REQUIRED`: a new log needs a vouching token (`403 vouch-required` without one; a
     /// proof of work does not replace it). Off: a proof of work admits.
     pub vouch_required: bool,
+    /// `DENY_DIDS`: comma-separated `did:scid`s that get no membrane pass (`403 denied`). The
+    /// only deny list of the infra membranes: a service holds none.
+    pub deny_dids: Vec<String>,
+    /// `MEMBRANE_AUD`: the store's own authority (`host` or `host:port` of its public URL, as a
+    /// client computes it for `aud`). Set: `PUT /v1/agents/{did}` of a `did:key` needs a
+    /// membrane of this store's pass for this `aud` (`401 membrane-required`), so a fresh key
+    /// cannot write records on its own. None (default): no membrane is asked, as for a
+    /// self-hosted or test store.
+    pub membrane_aud: Option<String>,
 }
 
 impl Default for Settings {
@@ -118,6 +128,8 @@ impl Default for Settings {
             vouch_credential: None,
             vouch_keys: Vec::new(),
             vouch_required: false,
+            deny_dids: Vec::new(),
+            membrane_aud: None,
         }
     }
 }

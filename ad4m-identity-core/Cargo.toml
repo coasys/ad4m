@@ -24,9 +24,12 @@ words = [
 # `fold_stored`: the replay of a host's own stored, already-verified log, without the signature
 # checks. Only the identity store enables it; never a client, an executor or a wallet.
 stored-fold = []
+# `turn_credential` and `TurnGrant`: the TURN REST API login (HMAC-SHA1) the executor mints and reads,
+# and the relay-login service mints through the `wasm` export.
+turn = ["dep:hmac", "dep:sha1"]
 # wasm-bindgen exports: the `KelChain` class with `fold` and `import`, `KelHandle.didDocument` and
 # the master key holder's steps (`holder`: the coasys.id site).
-wasm = ["dep:wasm-bindgen", "dep:js-sys", "build", "words", "rand_core/getrandom"]
+wasm = ["dep:wasm-bindgen", "dep:js-sys", "build", "words", "turn", "rand_core/getrandom"]
 
 [dependencies]
 ad4m-hash-chain = { path = "../ad4m-hash-chain" }
@@ -38,6 +41,7 @@ ed25519-dalek = "2.2.0"
 thiserror = "2.0.12"
 bip39 = { version = "3.0.0", default-features = false, features = ["alloc", "zeroize"], optional = true }
 hmac = { version = "0.12.1", optional = true }
+sha1 = { version = "0.10", optional = true }
 hkdf = { version = "0.12.4", optional = true }
 # Secrets held in memory (the words, the seed, a record key, a master key from the inbox).
 zeroize = "1.8"
