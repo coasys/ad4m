@@ -2,7 +2,7 @@
  * Bounded traversal — client ↔ executor round-trip.
  *
  * Bounded traversal is a new shape for the `parent` field that `findAll`,
- * `findOne`, `count` and `findAllAndCount` already take. Nothing else about them
+ * `findOne`, `count` and `findPage` already take. Nothing else about them
  * changes; what changes is that the scope can name several anchors and say how
  * far to walk from them:
  *
@@ -151,12 +151,14 @@ describe("Ad4mModel — bounded traversal round-trip", function () {
 
   it("totals a walk by the walk, whether or not rows were asked for", async () => {
     // `count()` is `limit: 0`, which takes a different path through the
-    // executor than `findAllAndCount`. Both are asked the same question here,
-    // because a walk that reports two rows and a total of three is a client
-    // paging for a row that does not exist.
-    const { results, totalCount } = await TestComment.findAllAndCount(perspective, {
+    // executor than a `findPage` that reads rows. Both are asked the same
+    // question here, because a walk that reports two rows and a total of three
+    // is a client paging for a row that does not exist.
+    const { results, totalCount } = await TestComment.findPage(perspective, {
       parent: { ids: post.id, predicate: PREDICATE, levels: [1, 1] },
       order: { body: "ASC" },
+      limit: 10,
+      count: true,
     });
     const counted = await TestComment.count(perspective, {
       parent: { ids: post.id, predicate: PREDICATE, levels: [1, 1] },

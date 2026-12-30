@@ -133,7 +133,7 @@ describe("Ad4mModel — unverified links do not select instances", function () {
     const b = await grant("sgt://grant/b");
     await perspective.add(new Link({ source: b, predicate: "sgt://name", target: Literal.from("x").toUrl() }));
 
-    const first = await SelectionGrant.findAllAndCount(perspective, { where: { name: "x" }, limit: 2 });
+    const first = await SelectionGrant.findPage(perspective, { where: { name: "x" }, limit: 2, count: true });
     expect(first.results.map((g) => g.id)).to.deep.equal([a, b]);
     expect(first.totalCount).to.equal(2);
   });

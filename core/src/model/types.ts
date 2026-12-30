@@ -391,7 +391,7 @@ export type Query = {
    */
   includeAll?: boolean;
   /**
-   * For a query over several classes (`Ad4mModel.findAllOf` / `queryOf`):
+   * For a query over several classes (`Ad4mModel.of(A, B)`):
    * the class names a record that conforms to several of them is read as,
    * most wanted first. Without it the most specific requested class wins.
    * Ranks, never excludes. Ignored by a single-class query.
@@ -750,10 +750,6 @@ export type AllInstancesResult = { AllInstances: Ad4mModel[]; TotalCount?: numbe
  * (`count: true`).
  */
 export type Page<T> = { results: T[]; totalCount?: number };
-/** The result of `findAllAndCount()`, which always asks for the count. */
-export type ResultsWithTotalCount<T> = { results: T[]; totalCount: number };
-/** The result of `paginate()`, which always asks for the count. */
-export type PaginationResult<T> = { results: T[]; totalCount: number; pageSize: number; pageNumber: number };
 
 // ---------------------------------------------------------------------------
 // Internal value transport

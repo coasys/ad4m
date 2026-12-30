@@ -8,6 +8,7 @@
 
 export * from "./types";
 export * from "./Ad4mModel";
+export * from "./ModelSet";
 export * from "./decorators";
 export * from "./query-common";
 export * from "./json-schema";

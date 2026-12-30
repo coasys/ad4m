@@ -77,7 +77,7 @@ describe("Ad4mModel — where author: nested per link, side by side both", funct
   async function idsFor(where: any): Promise<string[]> {
     const rows = await TestRoleGrant.findAll(perspective, { where });
     const count = await TestRoleGrant.count(perspective, { where });
-    const paged = await TestRoleGrant.findAllAndCount(perspective, { where, limit: 10 });
+    const paged = await TestRoleGrant.findPage(perspective, { where, limit: 10, count: true });
     const ids = rows.map((r) => r.id).sort();
     expect(count, `count for ${JSON.stringify(where)}`).to.equal(ids.length);
     expect(paged.results.map((r) => r.id).sort(), `paged rows for ${JSON.stringify(where)}`).to.deep.equal(ids);

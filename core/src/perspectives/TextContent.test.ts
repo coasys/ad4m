@@ -43,7 +43,7 @@ describe("TextContent", () => {
       @Property({ through: "app://peer" })
       peer: string = "";
     }
-    expect(Ad4mModel.prepareUnionQueryParams([TextContent, UnionPeer] as any, {}).classNames).toEqual([
+    expect(Ad4mModel.prepareUnionQueryParams([TextContent, UnionPeer] as any, {}).className).toEqual([
       "ad4m://TextContent",
       "app://UnionPeer",
     ]);
@@ -54,7 +54,7 @@ describe("TextContent", () => {
         throw new Error("classNames: 'ad4m://TextContent' is an abstract class.");
       },
     };
-    await expect(Ad4mModel.findAllOf(perspective, [TextContent, UnionPeer] as any)).rejects.toThrow("abstract class");
+    await expect(Ad4mModel.of(TextContent as any, UnionPeer).findAll(perspective)).rejects.toThrow("abstract class");
     expect(sent).toEqual([["ad4m://TextContent", "app://UnionPeer"]]);
   });
 

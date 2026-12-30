@@ -1,36 +1,10 @@
 /**
- * Type test: the results of the calls that always ask for the count
- * (`findAllAndCount()`, `paginate()`) have a required
- * `totalCount`, so a consumer under `strictNullChecks` does not see
- * "possibly undefined". ts-jest type-checks this file; the optional modifier
- * is visible to `IsRequired` with or without `strictNullChecks`.
- *
- * At run time those calls, and `count()`, throw when the executor's answer has
- * no `totalCount` instead of reporting zero matches.
+ * `count()` asks for the count, so it throws when the executor's answer has no
+ * `totalCount` instead of reporting zero matches.
  */
 import { Ad4mModel } from './Ad4mModel';
 import { Model, Property } from './decorators';
 import { PerspectiveProxy } from '../perspectives/PerspectiveProxy';
-import type { PaginationResult, ResultsWithTotalCount } from './types';
-
-type IsRequired<T, K extends keyof T> = {} extends Pick<T, K> ? false : true;
-
-class Note extends Ad4mModel {}
-
-type FindAllAndCount = Awaited<ReturnType<typeof Note.findAllAndCount<Note>>>;
-type StaticPaginate = Awaited<ReturnType<typeof Note.paginate<Note>>>;
-
-describe('count results type', () => {
-  it('totalCount is required where the call always asks for the count', () => {
-    const required: [
-      IsRequired<ResultsWithTotalCount<Note>, 'totalCount'>,
-      IsRequired<PaginationResult<Note>, 'totalCount'>,
-      IsRequired<FindAllAndCount, 'totalCount'>,
-      IsRequired<StaticPaginate, 'totalCount'>,
-    ] = [true, true, true, true];
-    expect(required.every(Boolean)).toBe(true);
-  });
-});
 
 describe('an answer without the count that was asked for', () => {
   @Model({ name: 'CountedNote' })
@@ -55,8 +29,8 @@ describe('an answer without the count that was asked for', () => {
 
   it.each([
     ['Model.count', () => CountedNote.count(perspective)],
-    ['Model.findAllAndCount', () => CountedNote.findAllAndCount(perspective)],
-    ['Model.paginate', () => CountedNote.paginate(perspective, 10, 1)],
+    ['Ad4mModel.of(Model).count', () => Ad4mModel.of(CountedNote).count(perspective)],
+    ['Ad4mModel.of(name).count', () => Ad4mModel.of('CountedNote').count(perspective)],
   ])('%s throws naming totalCount', async (_name, call) => {
     await expect(call()).rejects.toThrow(/totalCount/);
   });

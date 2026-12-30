@@ -822,12 +822,15 @@ const cakes = await Recipe.findAll(perspective, { where: { category: "Dessert" }
 const recipe = await Recipe.findOne(perspective, { where: { name: "Chocolate Cake" } });
 
 // Count
-const { results, totalCount } = await Recipe.findAllAndCount(perspective, {
-  where: { category: "Dessert" }
-});
+const desserts = await Recipe.count(perspective, { where: { category: "Dessert" } });
 
-// Pagination
-const page = await Recipe.paginate(perspective, 10, 1, { where: { category: "Dessert" } });
+// One page, with the total
+const { results, totalCount } = await Recipe.findPage(perspective, {
+  where: { category: "Dessert" },
+  limit: 10,
+  offset: 0,
+  count: true,
+});
 ```
 
 ### What a Query Returns
@@ -847,16 +850,16 @@ This default is a contract, not an optimisation that may change. Two options cha
 
 ### Paging by Offset
 
-`paginate(pageSize, pageNumber)` pages by `offset` and returns the total with each page. Any offset is served. On a class with a flag, or under a `parent`, in timestamp order, the executor reads a page at an offset up to 1,000 from its ordered index; a deeper page is a full query. A row added while you page shifts every later page, so a row can repeat or be skipped; re-read from the start when that matters.
+`findPage` reads `limit` rows after `offset` and returns a `Page`: `{ results, totalCount? }`. `totalCount` (the matches before `limit` and `offset`) is set only when the query sets `count: true`; `count(perspective, query)` is the same total without the rows. Any offset is served. On a class with a flag, or under a `parent`, in timestamp order, the executor reads a page at an offset up to 1,000 from its ordered index; a deeper page is a full query. A row added while you page shifts every later page, so a row can repeat or be skipped; re-read from the start when that matters.
 
 ```typescript
-const page = await Message.paginate(perspective, 50, 3, { order: { createdAt: "DESC" } });
+const page = await Message.findPage(perspective, { order: { createdAt: "DESC" }, limit: 50, offset: 100, count: true });
 render(page.results, page.totalCount);
 ```
 
 ### Sorting and Limiting
 
-`findAll`, `findOne`, `count` and `paginate` take the same query object:
+`findAll`, `findOne`, `findPage` and `count` take the same query object:
 
 ```typescript
 const recipes = await Recipe.findAll(perspective, {
@@ -1071,10 +1074,10 @@ const comments = await Comment.findAll(perspective, {
 
 ### Querying Several Classes at Once
 
-`Ad4mModel.findAllOf` (read once) and `Ad4mModel.queryOf` (live) run one query over several classes. Use them for a view that shows records of mixed types, such as a canvas holding placements and edge routes, or a feed of several kinds. One query and one subscription replace one per class, and `limit` / `offset` page over all of them together.
+`Ad4mModel.of(A, B)` is a class set: its `findAll`, `findOne`, `findPage`, `count` and `query` (live) run one query over several classes. Use it for a view that shows records of mixed types, such as a canvas holding placements and edge routes, or a feed of several kinds. One query and one subscription replace one per class, and `limit` / `offset` page over all of them together.
 
 ```typescript
-const items = await Ad4mModel.findAllOf(perspective, [Placement, EdgeRoute], {
+const items = await Ad4mModel.of(Placement, EdgeRoute).findAll(perspective, {
   parent: { id: canvas.id, predicate: "canvas://item" },
   order: { zIndex: "ASC" },
   limit: 50,
@@ -1084,7 +1087,7 @@ for (const item of items) {
 }
 
 // Live form: one subscription for every class
-const live = Ad4mModel.queryOf(perspective, [Placement, EdgeRoute], {
+const live = Ad4mModel.of(Placement, EdgeRoute).query(perspective, {
   parent: { id: canvas.id, predicate: "canvas://item" },
 });
 live.subscribe(({ data }) => data && render(data.results));
@@ -1099,9 +1102,11 @@ Each result is an instance of the class it was read as, and carries `__subjectCl
 | `order` on a property a class does not declare, or a record with no value | Those rows sort last in both directions. Ties are broken by id. |
 | `limit` / `offset` | Applied once, over the union, after `where` and `order`. `totalCount` counts the union after `where`. Without `order`, paging uses `createdAt` ascending, then id. |
 | `include` or a `$` projection over a relation a class does not declare | Skipped for that class's rows. |
-| `Ad4mModel.queryOf(...)` | One executor subscription per handle, over all the classes. It re-runs when a write could change the record of any of the classes, and sends the change as an update. The same classes in another order give the same result; each handle still holds its own subscription. |
+| `Ad4mModel.of(...).query(...)` | One executor subscription per handle, over all the classes. It re-runs when a write could change the record of any of the classes, and sends the change as an update. The same classes in another order give the same result; each handle still holds its own subscription. |
 
 These are refused with an error rather than approximated: a `parent` scope with `limitPerAnchor` or `levels` (each class would slice its own rows per anchor), and an `order` key on a related record (`"author.name"`), which needs every class to declare the relation. A `parent` given as a model class must resolve to the same predicate for every class; otherwise pass the predicate itself. Likewise a `$` projection that two classes declare over relations to different target classes is refused; query those classes separately.
+
+To read classes registered on the executor without their TypeScript classes, give their names: `Ad4mModel.of("Placement", "EdgeRoute")`, or `Ad4mModel.of("Card")` for one class. Its rows are plain `Ad4mModel` instances, and `includeAll` is not available: list the relations in `include`.
 
 The raw RPC takes the classes as an array: `perspective.modelQuery(["Placement", "EdgeRoute"], { limit: 50 })`.
 
@@ -1127,7 +1132,7 @@ const everything = await Readable.findAll(perspective);
 const mentions = await Readable.findAll(perspective, { where: { text: { contains: "@data" } } });
 ```
 
-A query over an abstract class is a [union query](#querying-several-classes-at-once) over the classes it matches, with the same rules and limits. `modelQuery("Readable", …)` and `Ad4mModel.query(perspective, …, { className: "Readable" })` work the same way.
+A query over an abstract class is a [union query](#querying-several-classes-at-once) over the classes it matches, with the same rules and limits. `modelQuery("Readable", …)` and `Ad4mModel.of("Readable").findAll(perspective, …)` work the same way.
 
 | Rule | Detail |
 |---|---|
@@ -1320,7 +1325,7 @@ properties, so `post.comments` updates when one does, with or without
 nothing: creating a `Note` does not re-run a `Post` subscription, even when both
 classes use the same flag predicate (a predicate that both classes require can
 still re-run it, and then nothing is sent). Writes within 100 ms of the first
-one are read by the same run. A query over several classes (`Ad4mModel.queryOf`) is one
+one are read by the same run. A query over several classes (`Ad4mModel.of(A, B).query`) is one
 subscription that re-runs on a write any of its classes would re-run on. When
 the result changes, the executor sends only the change (the records added,
 updated and removed, with the new `totalCount` when the query set `count: true`), and the `LiveQuery` applies it to
@@ -1381,12 +1386,12 @@ For lower-level batch control, see the [Batch Operations Guide](/developer-guide
 | `delete` | `delete(perspective, id)` | Delete by ID with incoming link cleanup |
 | `findAll` | `findAll(perspective, query?)` | Query all matching instances |
 | `findOne` | `findOne(perspective, query?)` | First matching instance or `null` |
-| `findAllAndCount` | `findAllAndCount(perspective, query?)` | Results + total count |
-| `paginate` | `paginate(perspective, pageSize, page, query?)` | Paginated results (by offset) |
+| `findPage` | `findPage(perspective, query)` | One page: `limit` rows after `offset`; `totalCount` when `count: true` |
+| `count` | `count(perspective, query?)` | The number of matching instances |
 | `register` | `register(perspective)` | Install the SHACL schema in the perspective |
 | `transaction` | `transaction(perspective, fn)` | Atomic batch operation |
 | `query` | `query(perspective, query?, options?)` | A live query: a `LiveQuery` of the current page, updated on each change |
-| `queryOf` | `queryOf(perspective, classes, query?, options?)` | A live query over several classes |
+| `of` | `Ad4mModel.of(...classes)`, `Ad4mModel.of(...names)` | A class set: `findAll`, `findOne`, `findPage`, `count` and `query` over the union of the classes |
 | `getModelMetadata` | `getModelMetadata()` | Introspect property & relation metadata |
 | `generateSHACL` | `generateSHACL()` | Returns the generated SHACL shape graph (injected by `@Model`) |
 
