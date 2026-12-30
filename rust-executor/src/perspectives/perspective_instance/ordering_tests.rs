@@ -1155,6 +1155,82 @@ async fn a_shared_add_places_a_restaged_local_member_before_the_new_one() {
     );
 }
 
+/// A counting Local membership for `a` is stored, with no ordering entry.
+/// The same expression is staged as Shared and then as Local in one batch.
+/// Both copies stay. Commit publishes the Shared one, so a Shared add of
+/// `b` in that batch must place `a` before `b`.
+#[tokio::test]
+async fn a_shared_add_places_a_member_staged_shared_then_local_before_the_new_one() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/staged-shared-then-local";
+    create_ordered_parent(&mut perspective, parent).await;
+    let signer = TestSigner::generate();
+    let mut stored: LinkExpression = signer
+        .sign_at(
+            Link {
+                source: parent.to_string(),
+                predicate: Some("we://children".to_string()),
+                target: "we://a".to_string(),
+            }
+            .normalize(),
+            at("2020-04-02T00:00:00.000Z"),
+        )
+        .into();
+    stored.status = Some(LinkStatus::Local);
+    perspective
+        .sparql_store
+        .add_link(&stored)
+        .expect("store the Local membership");
+    assert_counting(&perspective, parent, "we://a", LinkStatus::Local).await;
+    assert!(
+        ordering_entries(&perspective, parent).await.is_empty(),
+        "a has no ordering entry yet"
+    );
+
+    let batch = perspective.create_batch().await;
+    perspective
+        .add_link_expression(stored.clone(), LinkStatus::Shared, Some(batch.clone()))
+        .await
+        .expect("stage the same expression as Shared");
+    perspective
+        .add_link_expression(stored, LinkStatus::Local, Some(batch.clone()))
+        .await
+        .expect("stage the same expression as Local");
+    {
+        let batches = perspective.batch_store.read().await;
+        let additions = &batches
+            .get(&batch)
+            .expect("batch is still open")
+            .diff
+            .additions;
+        assert_eq!(
+            additions
+                .iter()
+                .map(|link| link.status.clone())
+                .collect::<Vec<_>>(),
+            vec![Some(LinkStatus::Shared), Some(LinkStatus::Local)],
+            "the batch keeps both staged copies: {additions:?}"
+        );
+    }
+
+    let added =
+        add_ordered_member_in(&mut perspective, parent, "we://b", Some(batch.clone())).await;
+    assert_eq!(added.links_added, 1, "b is a new member: {added:?}");
+    perspective
+        .commit_batch(batch, &AgentContext::main_agent())
+        .await
+        .expect("commit the append");
+
+    assert_counting(&perspective, parent, "we://a", LinkStatus::Shared).await;
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let chain = shared_chain(&links);
+    assert_eq!(
+        chain,
+        vec!["we://a".to_string(), "we://b".to_string()],
+        "a Shared copy staged before a Local copy stays on the chain. links={links:?}"
+    );
+}
+
 /// The local signer's key, listed in a log the store confirmed longer ago than
 /// `ADMIT_FRESHNESS`. Drop restores whatever the key map held for that key.
 fn stale_local_head() -> StaleHeadGuard {
