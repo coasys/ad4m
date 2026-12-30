@@ -308,3 +308,57 @@ async fn unmount_in_the_millisecond_of_the_entry_in_force_wins() {
     run.await.unwrap().unwrap();
     assert_eq!(p.purpose_of(&lang).await.unwrap(), None);
 }
+
+/// The replay judges the entry where the log lands it, but the entry is
+/// signed on a worker with a fresh clock, later than that position. A
+/// stored claim dated in the gap — after the judged position, before the
+/// signing — with its release dated after the signing, lets the judged
+/// candidate pass while the signed entry itself lands refused, its
+/// shapes already written. Freeze the mount clock in the past so the
+/// signing falls between the stored claim and the stored release: the
+/// refused mount must write nothing.
+#[tokio::test]
+async fn a_mount_signed_across_a_stored_claim_writes_nothing() {
+    use super::super::mount_entry::SharedMount;
+    use crate::agent::signatures::TestSigner;
+    let lang = load_mount_test_language().await;
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let frozen = chrono::Utc::now() - chrono::Duration::seconds(10);
+    let _frozen_clock = gates::freeze_mount_clock(frozen);
+    // The claim is dated after the position the replay judges at (the
+    // frozen clock) but before the signing for real; the release of the
+    // class is dated after it. Between them the class is held by "a".
+    p.hold_purpose_at(
+        "a",
+        "lang://other",
+        vec!["mounttest://MountThing".to_string()],
+        frozen + chrono::Duration::seconds(1),
+    )
+    .await;
+    let release = SharedMount::empty("a").to_link().unwrap();
+    let mut release = LinkExpression::from(
+        TestSigner::generate().sign_at(release, frozen + chrono::Duration::minutes(2)),
+    );
+    release.status = Some(LinkStatus::Shared);
+    assert!(release.compute_proof_valid());
+    p.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(vec![release]))
+        .unwrap();
+    let before = p.get_links(&LinkQuery::default()).await.unwrap().len();
+
+    let error = p
+        .mount_purpose_by(&lang, Some("b"), &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("refused"), "{error}");
+    assert_eq!(
+        p.get_links(&LinkQuery::default()).await.unwrap().len(),
+        before,
+        "the refused mount wrote links"
+    );
+    assert!(
+        p.get_shape("mounttest://MountThing").is_err(),
+        "the refused mount left its class shapes behind"
+    );
+}

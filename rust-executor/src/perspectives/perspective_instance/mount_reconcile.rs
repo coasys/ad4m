@@ -4,6 +4,8 @@
 //! deactivating every language nothing in force names. `restore_mounts` is
 //! the startup pass; `mount_resync_loop` the periodic one.
 use super::*;
+use crate::perspectives::perspective_instance::sign_link_batch;
+use crate::types::LinkStatus;
 
 impl PerspectiveInstance {
     /// Make this node follow the mount entries in force (design §4.1): each
@@ -450,42 +452,42 @@ impl PerspectiveInstance {
             .await?;
         pause(lang_address, MountPoint::OwnershipChecked).await;
         // The diff commits the shapes and the entry together, so the entry
-        // must also go in only where the log rule accepts it: replay the
-        // entries with this one where it lands — its millisecond, or the
-        // next when the wait above moved it past the entry in force's. A
-        // tie in its millisecond goes to the greater hash; judge both ends
-        // of it.
-        let author = crate::agent::did_for_context(context)?;
-        let mut position = chrono::DateTime::from_timestamp_millis(now.timestamp_millis()).unwrap();
-        if let Some(dated) = current.map(|e| e.timestamp) {
-            position = position.max(dated + chrono::Duration::milliseconds(1));
-        }
-        for hash in ["0".repeat(64), "f".repeat(64)] {
-            let candidate = EntryLink {
-                entry: entry.clone(),
-                author: author.clone(),
-                timestamp: position,
-                hash,
-            };
-            let mut log = entries.clone();
-            log.push(candidate.clone());
-            let judged = mounts_in_force(log, now);
-            let in_force = judged.get(purpose).and_then(|p| p.entry.as_ref());
-            if in_force != Some(&candidate) {
-                let why = judged
-                    .get(purpose)
-                    .and_then(|p| {
-                        p.refused
-                            .iter()
-                            .find(|(e, _)| e.hash == candidate.hash)
-                            .map(|(_, r)| r.to_string())
-                    })
-                    .unwrap_or_else(|| "a newer entry owns the purpose".to_string());
-                return Err(anyhow!(
-                    "cannot mount {lang_address} in purpose {purpose}: the entry would be \
-                     refused: {why}"
-                ));
-            }
+        // must also go in only where the log rule accepts it. Sign it now
+        // and replay the entries with the signed expression — its real
+        // timestamp and hash decide where the log lands it, and a stored
+        // claim or release dated between a guessed position and the
+        // signing cannot refuse an entry the replay passed after its
+        // shapes were written. Refused: write nothing.
+        let link = entry.to_link()?;
+        link.validate()?;
+        let anchor = crate::identity::anchor_for(&crate::agent::did_for_context(context)?);
+        let signed = sign_link_batch(vec![link], context, anchor)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        let candidate = EntryLink::from_link(&DecoratedLinkExpression::from((
+            signed.clone(),
+            LinkStatus::Shared,
+        )))
+        .ok_or_else(|| anyhow!("the mount entry does not read back"))?;
+        let mut log = entries.clone();
+        log.push(candidate.clone());
+        let judged = mounts_in_force(log, now);
+        if judged.get(purpose).and_then(|p| p.entry.as_ref()) != Some(&candidate) {
+            let why = judged
+                .get(purpose)
+                .and_then(|p| {
+                    p.refused
+                        .iter()
+                        .find(|(e, _)| e.hash == candidate.hash)
+                        .map(|(_, r)| r.to_string())
+                })
+                .unwrap_or_else(|| "a newer entry owns the purpose".to_string());
+            return Err(anyhow!(
+                "cannot mount {lang_address} in purpose {purpose}: the entry would be \
+                 refused: {why}"
+            ));
         }
         let dropped: Vec<String> = in_force
             .get(purpose)
@@ -497,11 +499,8 @@ impl PerspectiveInstance {
                     .collect()
             })
             .unwrap_or_default();
-        let extra = LinkMutations {
-            additions: vec![entry.to_link()?.into()],
-            removals: Vec::new(),
-        };
-        self.register_shapes_holding_sdna_lock(parsed, extra, &dropped, context)
+        let extra = LinkMutations::default();
+        self.register_shapes_holding_sdna_lock(parsed, extra, vec![signed], &dropped, context)
             .await?;
         drop(sdna_changing);
         self.purposes_in_force()

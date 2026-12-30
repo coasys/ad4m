@@ -2716,7 +2716,24 @@ impl PerspectiveInstance {
         status: LinkStatus,
         context: &AgentContext,
     ) -> Result<DecoratedPerspectiveDiff, AnyError> {
-        if !mutations.additions.is_empty() {
+        self.link_mutations_presigned(mutations, Vec::new(), status, context)
+            .await
+    }
+
+    /// [`Self::link_mutations`], with `presigned`: already signed
+    /// expressions committed among the additions as they are — the
+    /// caller's signature stands, none is made again. A mount's shape
+    /// install signs its entry before the write so the log rule can
+    /// refuse it before anything is committed; the diff then commits the
+    /// same expression.
+    pub(crate) async fn link_mutations_presigned(
+        &mut self,
+        mutations: LinkMutations,
+        presigned: Vec<LinkExpression>,
+        status: LinkStatus,
+        context: &AgentContext,
+    ) -> Result<DecoratedPerspectiveDiff, AnyError> {
+        if !mutations.additions.is_empty() || !presigned.is_empty() {
             if let Some(agent_did) = context.managed_did() {
                 crate::billing::check_compute_credits(agent_did)?;
             }
@@ -2777,6 +2794,7 @@ impl PerspectiveInstance {
         }
         let additions: Vec<LinkExpression> = additions
             .into_iter()
+            .chain(presigned)
             .map(|mut l| {
                 l.status = Some(status.clone());
                 l

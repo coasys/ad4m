@@ -29,7 +29,7 @@ use crate::perspectives::shacl_parser::{
 };
 use crate::perspectives::sparql_store::canonical_target;
 use crate::perspectives::sparql_store::EvalStop;
-use crate::types::{DecoratedLinkExpression, Link, LinkMutations, LinkStatus};
+use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkMutations, LinkStatus};
 
 /// What `register_shapes` did, by target class IRI (two classes may share a
 /// name), each sorted.
@@ -320,21 +320,25 @@ impl PerspectiveInstance {
         drop_classes: &[String],
         context: &AgentContext,
     ) -> Result<RegisterResult, AnyError> {
-        self.register_shapes_inner(shapes, extra, drop_classes, context, false)
+        self.register_shapes_inner(shapes, extra, Vec::new(), drop_classes, context, false)
             .await
     }
 
     /// [`Self::register_shapes_with`] for a caller that already holds
     /// `sdna_change_mutex` (a mount checks its classes and writes them under
-    /// one hold, so no other registration lands in between).
+    /// one hold, so no other registration lands in between). `presigned`
+    /// are already signed additions committed in the same diff — a mount
+    /// signs its entry itself so the log rule can judge its real timestamp
+    /// and hash before the diff commits it.
     pub(crate) async fn register_shapes_holding_sdna_lock(
         &mut self,
         shapes: Vec<SHACLShape>,
         extra: LinkMutations,
+        presigned: Vec<LinkExpression>,
         drop_classes: &[String],
         context: &AgentContext,
     ) -> Result<RegisterResult, AnyError> {
-        self.register_shapes_inner(shapes, extra, drop_classes, context, true)
+        self.register_shapes_inner(shapes, extra, presigned, drop_classes, context, true)
             .await
     }
 
@@ -342,12 +346,15 @@ impl PerspectiveInstance {
         &mut self,
         shapes: Vec<SHACLShape>,
         extra: LinkMutations,
+        presigned: Vec<LinkExpression>,
         drop_classes: &[String],
         context: &AgentContext,
         sdna_held: bool,
     ) -> Result<RegisterResult, AnyError> {
-        let has_extra =
-            !extra.additions.is_empty() || !extra.removals.is_empty() || !drop_classes.is_empty();
+        let has_extra = !extra.additions.is_empty()
+            || !extra.removals.is_empty()
+            || !presigned.is_empty()
+            || !drop_classes.is_empty();
         let mut expected: BTreeMap<String, Vec<Link>> = BTreeMap::new();
         for shape in shapes {
             let target_class = shape.target_class.clone();
@@ -506,9 +513,12 @@ impl PerspectiveInstance {
             );
         }
 
-        if !written.is_empty() || !mutations.additions.is_empty() || !mutations.removals.is_empty()
+        if !written.is_empty()
+            || !mutations.additions.is_empty()
+            || !mutations.removals.is_empty()
+            || !presigned.is_empty()
         {
-            self.link_mutations(mutations, LinkStatus::Shared, context)
+            self.link_mutations_presigned(mutations, presigned, LinkStatus::Shared, context)
                 .await?;
             // The write dropped every cached shape (`write_link_diff`): the
             // cache is keyed by what readers ask for, a class's IRI and its

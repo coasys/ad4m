@@ -437,7 +437,7 @@ impl PerspectiveInstance {
             additions: vec![entry.to_link()?.into()],
             removals: Vec::new(),
         };
-        self.register_shapes_holding_sdna_lock(Vec::new(), extra, &classes, caller)
+        self.register_shapes_holding_sdna_lock(Vec::new(), extra, Vec::new(), &classes, caller)
             .await?;
         drop(sdna_changing);
         // Check that the empty entry won: an entry dated up to
