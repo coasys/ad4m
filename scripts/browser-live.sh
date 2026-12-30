@@ -51,7 +51,11 @@ export BROWSER_DIR="$browser"
 world="$(mktemp -d)"
 cleanup() {
   local status=$?
-  AD4M_WORLD="$world" node "$root/scripts/browser-live-world.mjs" stop 2>/dev/null || true
+  # A process of the world that outlives stop would hold its ports on the runner: the job fails.
+  if [ -f "$world/world.json" ] && ! AD4M_WORLD="$world" node "$root/scripts/browser-live-world.mjs" stop; then
+    echo "browser-live: the world did not stop" >&2
+    status=1
+  fi
   (cd "$browser" && bash scripts/serve.sh stop) || true
   # A failed run keeps the logs of the world (TEST_ARTIFACTS in CI), but not world.json or the
   # configurations: those hold the world's credentials.
@@ -60,6 +64,7 @@ cleanup() {
     cp -r "$world"/*.log "$world"/*-log "$TEST_ARTIFACTS/browser-live/" 2>/dev/null || true
   fi
   rm -rf "$world"
+  exit "$status"
 }
 trap cleanup EXIT
 
