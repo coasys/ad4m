@@ -1335,10 +1335,7 @@ async fn registering_a_shape_again_reclassifies_the_subjects() {
     );
     let chat = ["ns://Chat"];
     assert_eq!(index(&p, "ad4m://c1"), chat);
-    assert!(
-        index(&p, "ad4m://m1").is_empty(),
-        "no Message class yet"
-    );
+    assert!(index(&p, "ad4m://m1").is_empty(), "no Message class yet");
 
     // A new class takes the subjects that already carry its flag.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
@@ -1476,7 +1473,7 @@ async fn a_class_read_under_a_parent_is_plain_sparql_over_the_links() {
 
     let sparql = String::from(
         "SELECT ?s WHERE { ?s <ns://type> <ns://chat> . \
-         <ns://root> <ns://reply>+ ?s } ORDER BY ?s"
+         <ns://root> <ns://reply>+ ?s } ORDER BY ?s",
     );
     let rows = p
         .sparql_store

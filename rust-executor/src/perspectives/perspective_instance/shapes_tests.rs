@@ -1937,9 +1937,8 @@ async fn registering_a_stricter_shape_changes_membership_at_once() {
             status: Some(LinkStatus::Shared),
         })
         .unwrap();
-    let classes = |p: &PerspectiveInstance| {
-        p.subject_class_iris_with_pending("ns://s1", &[]).unwrap()
-    };
+    let classes =
+        |p: &PerspectiveInstance| p.subject_class_iris_with_pending("ns://s1", &[]).unwrap();
     assert_eq!(classes(&perspective), vec!["ns://Note"]);
 
     let changed = perspective

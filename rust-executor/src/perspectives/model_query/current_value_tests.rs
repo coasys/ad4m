@@ -48,14 +48,10 @@ fn link(
 
 /// The value of `property` of each instance the read hydrates, by id.
 async fn values(store: &SparqlStore, property: &str) -> Vec<(String, Option<String>)> {
-    let result = super::query::execute_model_query(
-        store,
-        &task(),
-        &ModelQueryInput::default(),
-        &resolver(),
-    )
-    .await
-    .unwrap();
+    let result =
+        super::query::execute_model_query(store, &task(), &ModelQueryInput::default(), &resolver())
+            .await
+            .unwrap();
     let mut out: Vec<_> = result
         .instances
         .iter()

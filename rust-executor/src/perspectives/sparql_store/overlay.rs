@@ -47,7 +47,9 @@ pub(super) fn admitted_only(dataset: &mut QueryDataset) {
     let named = match dataset.available_named_graphs() {
         Some(asked) => asked
             .iter()
-            .filter(|g| !matches!(g, NamedOrBlankNode::NamedNode(n) if n.as_str() == UNADMITTED_GRAPH))
+            .filter(
+                |g| !matches!(g, NamedOrBlankNode::NamedNode(n) if n.as_str() == UNADMITTED_GRAPH),
+            )
             .cloned()
             .collect(),
         None => vec![NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(

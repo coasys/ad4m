@@ -22,18 +22,14 @@ use crate::agent::AgentContext;
 use crate::perspectives::model_query::abstract_classes::{
     self, AbstractIndex, Resolution, ViewResolver,
 };
-use crate::perspectives::model_query::builtin_classes::{
-    builtin, CONTAINER_URI,
-};
+use crate::perspectives::model_query::builtin_classes::{builtin, CONTAINER_URI};
 use crate::perspectives::model_query::containment::{self, ContainmentEdges};
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::model_query::{ModelQueryInput, QueryClasses};
 use crate::perspectives::perspective_instance::SubjectClassOption;
 use crate::perspectives::shacl_parser::class_name_of;
 use crate::perspectives::sparql_store::EvalStop;
-use crate::perspectives::subject_classes_of::{
-    subject_class_iris_of_with_pending,
-};
+use crate::perspectives::subject_classes_of::subject_class_iris_of_with_pending;
 use serde_json::Value;
 
 /// What the installed shapes say about abstract classes, and how many times

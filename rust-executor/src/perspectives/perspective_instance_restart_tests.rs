@@ -89,7 +89,11 @@ fn tasks_among<'a>(p: &PerspectiveInstance, bases: &[&'a str]) -> Vec<&'a str> {
     let classes = p.subject_classes_of(&uris).unwrap();
     bases
         .iter()
-        .filter(|b| classes.get(**b).is_some_and(|c| c.contains(&"Task".to_string())))
+        .filter(|b| {
+            classes
+                .get(**b)
+                .is_some_and(|c| c.contains(&"Task".to_string()))
+        })
         .copied()
         .collect()
 }

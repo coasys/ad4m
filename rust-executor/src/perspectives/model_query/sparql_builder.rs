@@ -912,7 +912,9 @@ pub(super) fn class_member(shape: &ModelShape, subject: &str, allow_scan: bool) 
     // query (a holder and the class read), and their flags must not share a variable.
     let var = format!(
         "{}_{}",
-        shape.target_class.replace(|c: char| !c.is_alphanumeric(), "_"),
+        shape
+            .target_class
+            .replace(|c: char| !c.is_alphanumeric(), "_"),
         subject.replace(|c: char| !c.is_alphanumeric(), "_")
     );
     let mut body = String::new();

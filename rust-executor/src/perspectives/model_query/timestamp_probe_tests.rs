@@ -112,8 +112,7 @@ fn the_paged_id_phase_starts_with_the_probe_plain_triple() {
         "the probe's plain triple must open the WHERE: {sub}"
     );
     assert!(
-        position(&sub, "<<( ?source <pt://type> <pt://Space> )>>")
-            < position(&sub, "?_member_"),
+        position(&sub, "<<( ?source <pt://type> <pt://Space> )>>") < position(&sub, "?_member_"),
         "the probe must come before the membership triple: {sub}"
     );
 }
