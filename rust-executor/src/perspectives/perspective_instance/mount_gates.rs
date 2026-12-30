@@ -36,6 +36,10 @@ pub(crate) enum MountPoint {
     /// sleep.
     #[cfg(test)]
     SameMsWait,
+    /// `mount_purpose`, after the caller's authorise and before the
+    /// membership lock the owner check holds.
+    #[cfg(test)]
+    BeforeMembershipLock,
 }
 
 /// Stop here if a test armed a gate for `(lang, point)`.

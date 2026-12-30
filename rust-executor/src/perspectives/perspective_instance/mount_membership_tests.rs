@@ -154,3 +154,24 @@ async fn joining_after_failed_mount_cleanup_refuses_residual_ledger_data() {
     assert_eq!(stored, vec![alice]);
     assert!(after_cleanup.is_ok(), "{:?}", after_cleanup.err());
 }
+/// The owner check belongs under `mount_membership_lock`: an owner joining
+/// between the caller's authorise and the lock must be seen.
+#[tokio::test]
+async fn a_mount_refuses_when_ownership_changed_before_the_membership_lock() {
+    let lang = load_mount_test_language().await;
+    let (p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let gate = gates::arm(&lang, MountPoint::BeforeMembershipLock);
+    let mut mounting = p.clone();
+    let (l, c) = (lang.clone(), ctx.clone());
+    let run = tokio::spawn(async move { mounting.mount_purpose_by(&l, Some("tasks"), &c).await });
+    tokio::time::timeout(Duration::from_secs(5), gate.arrived())
+        .await
+        .expect("the mount did not reach the membership check");
+    let alice = crate::test_utils::create_test_user("owner-during-mount@mount.test");
+    p.persisted.update(|h| h.add_owner(&alice)).await;
+    gate.release();
+    let error = run.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("only the owner"), "{error}");
+    assert!(p.mounts().await.unwrap().is_empty());
+}

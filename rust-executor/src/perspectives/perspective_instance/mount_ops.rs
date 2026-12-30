@@ -32,14 +32,8 @@ impl PerspectiveInstance {
         };
         self.authorise_mount_change(caller, &SharedMount::empty(purpose.clone()))
             .await?;
-        let owner = self.mount_owner().await?;
-        if &owner != caller {
-            return Err(anyhow!(
-                "only the owner of perspective {} may mount {lang_address} in it",
-                self.uuid
-            ));
-        }
-        self.mount_purpose(lang_address, &purpose).await
+        self.mount_purpose(lang_address, &purpose, Some(caller))
+            .await
     }
 
     /// Mount a language as this perspective's single owner, in the purpose that
@@ -50,7 +44,7 @@ impl PerspectiveInstance {
             Some(purpose) => purpose,
             None => default_purpose(lang_address).await,
         };
-        self.mount_purpose(lang_address, &purpose).await
+        self.mount_purpose(lang_address, &purpose, None).await
     }
 
     /// [`Self::mount`] in `purpose`: read the language as this
@@ -59,18 +53,31 @@ impl PerspectiveInstance {
     /// the entry in one diff, then mirror the snapshot it read. While it
     /// runs the mount is `Mounting`: no sync or delta applies, and an
     /// `unmount` meanwhile wins. A dropped `mount` future is cleaned up like
-    /// a failed mount (`AbandonedMount`).
+    /// a failed mount (`AbandonedMount`). `caller`, when given, must still
+    /// be the single owner when the membership lock is taken: an owner that
+    /// joins after the caller was authorised refuses the mount.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn mount_purpose(
         &mut self,
         lang_address: &str,
         purpose: &str,
+        caller: Option<&AgentContext>,
     ) -> Result<(), AnyError> {
-        let generation = {
+        #[cfg(test)]
+        pause(lang_address, MountPoint::BeforeMembershipLock).await;
+        let (generation, owner) = {
             let _membership = self.mount_membership_lock().await;
-            self.mount_owner().await?;
+            let owner = self.mount_owner().await?;
+            if let Some(caller) = caller {
+                if &owner != caller {
+                    return Err(anyhow!(
+                        "only the owner of perspective {} may mount {lang_address} in it",
+                        self.uuid
+                    ));
+                }
+            }
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
-            match slot.phase {
+            let generation = match slot.phase {
                 MountPhase::Active => None,
                 MountPhase::Mounting => {
                     return Err(anyhow!("{lang_address} is already being mounted"))
@@ -78,7 +85,8 @@ impl PerspectiveInstance {
                 MountPhase::Inactive => {
                     Some(self.mount_lifecycles.enter(&mut slot, MountPhase::Mounting))
                 }
-            }
+            };
+            (generation, owner)
         };
         if generation.is_some() {
             // Deltas reach a `Mounting` slot and queue (review finding 5).
@@ -98,7 +106,9 @@ impl PerspectiveInstance {
             lang_address: lang_address.to_string(),
             generation,
         };
-        let result = self.mount_as(lang_address, purpose, generation).await;
+        let result = self
+            .mount_as(lang_address, purpose, generation, &owner)
+            .await;
         abandoned.perspective = None;
         if result.is_err() {
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
@@ -190,18 +200,19 @@ impl PerspectiveInstance {
             .map(|_| ())
     }
 
-    /// `mount`'s work for the mount `generation` names (design §2.5).
+    /// `mount`'s work for the mount `generation` names (design §2.5), as
+    /// the `owner` the membership lock read.
     #[cfg(not(target_arch = "wasm32"))]
     async fn mount_as(
         &mut self,
         lang_address: &str,
         purpose: &str,
         generation: u64,
+        owner: &AgentContext,
     ) -> Result<(), AnyError> {
         let seq = next_mount_seq();
-        let owner = self.mount_owner().await?;
         // Only preparation is retried: never replay local writes or user actions.
-        let (shapes, snapshot) = read_language(lang_address, &owner).await?;
+        let (shapes, snapshot) = read_language(lang_address, owner).await?;
         pause(lang_address, MountPoint::InitialSnapshotFetched).await;
 
         let mut slot = self.mount_lifecycles.lock(lang_address).await;
@@ -213,7 +224,7 @@ impl PerspectiveInstance {
         slot.note_observed_shapes(seq, &shapes.version);
         // From here the mount is in force: the entry is written.
         let entry = self
-            .install_mount_shapes(lang_address, purpose, &shapes, &owner, None)
+            .install_mount_shapes(lang_address, purpose, &shapes, owner, None)
             .await?;
         slot.entry_revision = Some(entry.hash.clone());
         match self
