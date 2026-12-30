@@ -244,12 +244,20 @@ pub fn tail(dir: &Path, lines: usize) -> io::Result<Vec<String>> {
         }
         chunks.push(bytes);
     }
-    chunks.reverse();
-    let window = chunks.concat();
-    let text = String::from_utf8_lossy(&window);
-    let all: Vec<&str> = text.lines().collect();
+    // Each file is split on its own: a file that a crash left without a final
+    // line break keeps its last line apart from the next file's first.
+    let all: Vec<String> = chunks
+        .iter()
+        .rev()
+        .flat_map(|bytes| {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let from = all.len().saturating_sub(lines);
-    Ok(all[from..].iter().map(|line| line.to_string()).collect())
+    Ok(all[from..].to_vec())
 }
 
 #[cfg(test)]
@@ -321,6 +329,20 @@ mod tests {
         assert_eq!(
             tail(dir.path(), 5).unwrap(),
             vec!["line 4", "line 5", "line 6", "line 7", "line 8"]
+        );
+    }
+
+    /// A run that stopped in the middle of a write leaves a file without a final
+    /// line break: its last line stays apart from the next run's first.
+    #[test]
+    fn a_file_without_a_final_line_break_keeps_its_last_line_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(log_file(dir.path(), 0), "old record").unwrap();
+        let mut file = LogFile::open(dir.path()).unwrap();
+        writeln!(file, "new record").unwrap();
+        assert_eq!(
+            tail(dir.path(), 5).unwrap(),
+            vec!["old record", "new record"]
         );
     }
 
