@@ -3,7 +3,8 @@
 # Multi-stage build: full toolchain → minimal runtime
 #
 # Build args:
-#   INCLUDE_WE=true       — bundle WE web frontend (served on port 8081)
+#   INCLUDE_FLUX=true     — bundle the Flux web app (served at /apps/flux/ on port 8080,
+#                           beside the executor API)
 #   INCLUDE_MODELS=false  — ship local AI in the image: the llama-server and nemo-speech
 #                           runtimes and the models `ai.localInstall` picks (several GB),
 #                           started with the executor, no download at run time
@@ -26,7 +27,7 @@
 ARG RUST_VERSION=1.92
 ARG NODE_MAJOR=24
 ARG GO_VERSION=1.24.6
-ARG INCLUDE_WE=true
+ARG INCLUDE_FLUX=true
 ARG INCLUDE_MODELS=false
 ARG LOCAL_AI_DEVICE=cpu
 
@@ -261,18 +262,16 @@ RUN node --input-type=module -e \
     > /home/builder/ad4m/local-file-storage-hash.txt
 
 # =============================================================================
-# Stage 2a: WE web frontend (conditional)
+# Stage 2a: Flux web app (conditional)
 # =============================================================================
-FROM ubuntu:24.04 AS we-builder
+FROM ubuntu:24.04 AS flux-builder
 
 ARG NODE_MAJOR
-ARG INCLUDE_WE
+ARG INCLUDE_FLUX
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN if [ "${INCLUDE_WE}" != "true" ]; then \
-      mkdir -p /we-dist && echo "WE build skipped" > /we-dist/SKIPPED && exit 0; \
-    fi && \
+RUN if [ "${INCLUDE_FLUX}" != "true" ]; then exit 0; fi && \
     apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git nodejs && \
     curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - && \
@@ -280,51 +279,13 @@ RUN if [ "${INCLUDE_WE}" != "true" ]; then \
     npm install -g pnpm@9.15.0 && \
     rm -rf /var/lib/apt/lists/*
 
-RUN if [ "${INCLUDE_WE}" != "true" ]; then exit 0; fi && \
-    git clone --depth 1 --single-branch --branch dev \
-      https://github.com/coasys/we.git /we
-
-WORKDIR /we
-
-RUN if [ "${INCLUDE_WE}" != "true" ]; then exit 0; fi && \
-    HOSTING_FILE=$(find apps/we-web/src/platform -name 'ad4mConnector.ts' -o -name 'webAdapter.ts' 2>/dev/null | head -1) && \
-    if [ -n "${HOSTING_FILE}" ]; then \
-      sed -i 's/hosting: true,/hosting: true,\n      remoteUrl: window.location.origin,/' "${HOSTING_FILE}"; \
-      sed -i 's/const { core, client }/const { core, client: clientP }/' "${HOSTING_FILE}"; \
-      sed -i '/return {/i\    const client = await clientP;' "${HOSTING_FILE}"; \
-    fi && \
-    sed -i 's|"globalSpaceUrl": "neighbourhood://[^"]*"|"globalSpaceUrl": ""|' we-seed.json && \
-    sed -i 's|"marketplaceUrl": "neighbourhood://[^"]*"|"marketplaceUrl": ""|' we-seed.json && \
-    sed -i 's|"webUrl": "https://fluxsocial-dev.netlify.app"|"webUrl": "/apps/flux/"|' we-seed.json && \
-    BRIDGE_FILE=$(find packages/app-shell/src -name 'appBridge.ts' 2>/dev/null | head -1) && \
-    if [ -n "${BRIDGE_FILE}" ]; then \
-      sed -i 's/= deps\.isDesktop$/= deps.isDesktop || url/' "${BRIDGE_FILE}"; \
-    fi && \
-    if [ -f apps/we-web/src/index.tsx ]; then \
-      sed -i '/import weSeed from/a\if (typeof window !== "undefined" && (window as any).__WE_HOSTING_CONFIG?.globalSpaceUrl) { (weSeed as any).globalSpaceUrl = (window as any).__WE_HOSTING_CONFIG.globalSpaceUrl; }' apps/we-web/src/index.tsx; \
-    elif [ -f packages/app-framework/src/frameworks/solid/stores/AdamStore.tsx ]; then \
-      sed -i '/import weSeedFile from/a\if (typeof window !== "undefined" && (window as any).__WE_HOSTING_CONFIG?.globalSpaceUrl) { (weSeedFile as any).globalSpaceUrl = (window as any).__WE_HOSTING_CONFIG.globalSpaceUrl; }' packages/app-framework/src/frameworks/solid/stores/AdamStore.tsx; \
-    fi && \
-    pnpm install --no-frozen-lockfile && \
-    pnpm --filter "@we/app-web..." --workspace-concurrency=1 run build
-
-# WE names the file-storage language by the system alias `file-storage`, so its bundle needs
-# no patch. The file-storage hash is read below for Flux.
 COPY --from=builder /home/builder/ad4m/local-file-storage-hash.txt /tmp/file-storage-hash.txt
 
-RUN mkdir -p /we-dist && \
-    if [ "${INCLUDE_WE}" = "true" ] && [ -d /we/apps/we-web/dist ]; then \
-      cp -r /we/apps/we-web/dist/* /we-dist/; \
-    fi
-
-# ── Flux app build (served alongside WE at /apps/flux/) ──────────────────────
-RUN if [ "${INCLUDE_WE}" != "true" ]; then \
-      mkdir -p /flux-dist && exit 0; \
-    fi && \
+RUN if [ "${INCLUDE_FLUX}" != "true" ]; then exit 0; fi && \
     git clone --depth 1 --single-branch --branch dev \
       https://github.com/coasys/flux.git /flux
 
-RUN if [ "${INCLUDE_WE}" != "true" ]; then exit 0; fi && \
+RUN if [ "${INCLUDE_FLUX}" != "true" ]; then exit 0; fi && \
     cd /flux && \
     LOCAL_FS_HASH=$(cat /tmp/file-storage-hash.txt) && \
     sed -i "s/QmzSYwddqhm49PrRMzSrJf3AvmmreXMKtr1u56nbTjBFVmCzS8N/${LOCAL_FS_HASH}/g" \
@@ -334,7 +295,7 @@ RUN if [ "${INCLUDE_WE}" != "true" ]; then exit 0; fi && \
     VITE_ALLOWED_ORIGINS="" VITE_BASE=/apps/flux/ NODE_OPTIONS='--max-old-space-size=4096' pnpm run build
 
 RUN mkdir -p /flux-dist && \
-    if [ "${INCLUDE_WE}" = "true" ] && [ -d /flux/app/dist ]; then \
+    if [ "${INCLUDE_FLUX}" = "true" ] && [ -d /flux/app/dist ]; then \
       cp -r /flux/app/dist/* /flux-dist/; \
     fi
 
@@ -406,14 +367,10 @@ RUN ARCH=$(dpkg --print-architecture) && \
 COPY --from=builder /home/builder/ad4m-bin /usr/local/bin/ad4m
 COPY --from=builder /home/builder/ad4m-executor-bin /usr/local/bin/ad4m-executor
 
-# WE web frontend (empty dir if INCLUDE_WE=false)
-COPY --from=we-builder /we-dist/ /opt/ad4m/we-dist/
-
-# Flux app (served at /apps/flux/ alongside WE; empty dir if INCLUDE_WE=false)
-COPY --from=we-builder /flux-dist/ /opt/ad4m/flux-dist/
+# Flux web app (served at /apps/flux/; empty dir if INCLUDE_FLUX=false)
+COPY --from=flux-builder /flux-dist/ /opt/ad4m/flux-dist/
 
 RUN useradd -m -s /bin/bash ad4m && mkdir -p /data && chown ad4m:ad4m /data \
-    && chown -R ad4m:ad4m /opt/ad4m/we-dist/ \
     && chown -R ad4m:ad4m /opt/ad4m/flux-dist/
 
 # Local AI runtimes, models and their selection (empty dirs if INCLUDE_MODELS=false);
@@ -428,7 +385,7 @@ COPY --chmod=644 docker/ai-env.sh /usr/local/lib/ad4m/ai-env.sh
 
 WORKDIR /data
 
-# Caddy reverse proxy (WE frontend + executor API)
+# Caddy reverse proxy (Flux web app + executor API)
 EXPOSE 8080
 # WS-RPC API (direct, for non-browser clients)
 EXPOSE 12000
