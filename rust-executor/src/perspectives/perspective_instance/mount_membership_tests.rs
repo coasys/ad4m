@@ -154,6 +154,23 @@ async fn joining_after_failed_mount_cleanup_refuses_residual_ledger_data() {
     assert_eq!(stored, vec![alice]);
     assert!(after_cleanup.is_ok(), "{:?}", after_cleanup.err());
 }
+
+/// A space with several owners and a mount binding in force: an owner who
+/// rejoins adds no owner — it is not the second owner the single-owner rule
+/// refuses.
+#[tokio::test]
+async fn an_existing_owner_rejoins_a_mounted_space() {
+    let (p, _lang, url, alice) = mounted_neighbourhood().await;
+    let bob = "did:key:z6MkBobCoOwner".to_string();
+    p.persisted.update(|h| h.add_owner(&bob)).await;
+    let joined =
+        install_neighbourhood_with_context(url, &AgentContext::managed(alice.clone())).await;
+    crate::perspectives::remove_perspective(&p.uuid).await;
+    let handle = joined.unwrap_or_else(|e| panic!("an existing owner was refused: {e}"));
+    assert!(handle.get_owners().contains(&alice));
+    assert!(handle.get_owners().contains(&bob));
+}
+
 /// The owner check belongs under `mount_membership_lock`: an owner joining
 /// between the caller's authorise and the lock must be seen.
 #[tokio::test]
