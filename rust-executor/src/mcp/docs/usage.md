@@ -217,8 +217,9 @@ A read that admits unverified links (`include_unverified`) gives no facts, and
 `query_links` gives them only on links with a valid proof: the `author` of any other
 link is only its claim.
 
-In the `instance_*` reads and the transcript, `author` is always who signed the
-instance's earliest link, whatever a class computes under that name.
+In the `instance_*` reads and the transcript, `author` is the author of the instance's
+earliest link, whatever a class computes under that name. It is who signed only when
+that link verifies: with `include_unverified` it is what the link claims.
 
 | Where | How |
 | --- | --- |

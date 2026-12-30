@@ -85,7 +85,12 @@ impl Ad4mMcpHandler {
         }
 
         match run_model_query_stopped(&gate.stop(), &perspective, &class_name, &query).await {
-            Ok((instances, total)) => {
+            Ok((mut instances, total)) => {
+                // `__author` is the executor's word on `instance_get`; a class's property of
+                // that name never reads as it here either.
+                for instance in instances.iter_mut().filter_map(Value::as_object_mut) {
+                    instance.remove("__author");
+                }
                 // The query ends here: the author lookups are no query time.
                 drop(gate);
                 let answer = json!({

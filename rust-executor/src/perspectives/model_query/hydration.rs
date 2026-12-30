@@ -343,11 +343,6 @@ pub(super) fn hydrate_one(shape: &ModelShape, inst: &InstanceLinks) -> Option<Va
         obj.insert("timestamp".to_string(), Value::String(ts.to_string()));
     }
 
-    // No property of the class stands in for the instance's id.
-    for key in ALWAYS_KEPT {
-        obj.insert(key.to_string(), Value::String(inst.source.clone()));
-    }
-
     Some(Value::Object(obj))
 }
 

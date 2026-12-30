@@ -14,6 +14,7 @@
 //! the integration test suite, which builds shapes from JSON fixtures
 //! without going through the SHACL writer.
 
+use super::hydration::ALWAYS_KEPT;
 use super::sparql_builder::shown_link_join;
 use super::types::{ModelShape, ShapeProperty, ShapeRelation, WhereCondition};
 use super::utils::escape_sparql_string;
@@ -295,6 +296,17 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
                     .unwrap_or("unknown")
                     .to_string()
             });
+
+        // Registration refuses these names, but a shape can also arrive by sync. A getter
+        // or transform of one of them would replace the instance's own key after
+        // hydration, and readers tell whose record it is by its `id`.
+        if ALWAYS_KEPT.contains(&name.as_str()) || name == "__links" {
+            log::warn!(
+                "SHACL shape for class '{class_name}': property '{prop_uri}' takes a key every \
+                 instance carries; it is left out"
+            );
+            continue;
+        }
 
         // Flags are detected structurally: sh:hasValue + sh:minCount >= 1
         // (canonical SHACL representation, written by shacl-gen for @Flag).

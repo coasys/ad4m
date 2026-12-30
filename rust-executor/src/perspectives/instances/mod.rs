@@ -432,7 +432,7 @@ pub(crate) async fn run_model_query_stopped(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    // `author` is who signed the instance's earliest link, whatever a class's getter named
+    // `author` is the earliest link's (its signer, when the read is verified), whatever a getter named
     // `author` answers: a peer writes the classes, and readers attribute by this field.
     let signers = parsed.get("signers");
     let instances = instances
