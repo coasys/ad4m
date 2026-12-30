@@ -53,7 +53,6 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `ai_sessions/` | AI chat sessions (`ai.session*`): transcripts in `db/ai_sessions.rs` (`ai_sessions`/`ai_messages`, owner-DID scoped), one detached turn per session through `ai_service::harness`, `ai-session-changed` events | — |
 | `prolog_service/` | Scryer Prolog engine pools. **Disabled by default** (`PROLOG_MODE`), kept as an option | `src/prolog_service/AGENTS.md` |
 | `languages/` + `js_core/` | Language runtime: one Deno isolate per Language on its own thread; install, templates, expressions | `src/languages/AGENTS.md`, `src/js_core/AGENTS.md` |
-| `tool_bundles/` | Tool bundles: an app's JS for its agents' tools, one bare `JsRuntime` per bundle with two ops (random bytes, a log line); time limit on load and every call, memory cap on heap and ArrayBuffers. `builtin.rs` compiles in WE's template tools (`template_read` / `template_update` in `mcp/`), downloaded from a WE release by `build.rs` (version and sha256 pinned there) | `src/tool_bundles/AGENTS.md` |
 | `holochain_service/` | Embedded Holochain conductor behind an actor channel; signal fan-in | `src/holochain_service/AGENTS.md` |
 | `agent/` | Agent keys/DID, signing, multi-user (managed agents by DID; a user's email is only the login name), `capabilities/` (auth tokens, capability defs) | — |
 | `identity/` | `did:scid:coasys:1` on the executor: `KelCache` (key logs on `ad4m-hash-chain`'s `SqliteChainStore` in `ad4m_db.sqlite`), the agent-language backend, the operator record and first-link rule, `ClaimService`, the `identity.*` calls (handlers in `api/identity_ws.rs`), the device inbox, the private record and the request box, the `identity-fork`, `link-ticket` and `inbox-message` events | `src/identity/AGENTS.md` |
@@ -126,9 +125,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   (`js_core/agent_extension.rs`, "The agent a call acts as"). No token means no agent: the op
   refuses. Host code that enters language JS goes through the token machinery
   (`__ad4mRunCall` via `LanguageRuntime::execute_as_host` for scripts, `__ad4mEnterCallAgent`
-  via `JsCore::load_module_from_source` for the bundle's `mod_evaluate`), never a bare `execute`. The one
-  other kind of JS runtime is a tool bundle's (`tool_bundles/sandbox.rs`), and it gets none of
-  them: only its own `tool_bundle_host` extension. Never register a `js_core` extension there.
+  via `JsCore::load_module_from_source` for the bundle's `mod_evaluate`), never a bare `execute`.
   Languages are called by building JS source strings and evaluating them (`languages/mod.rs`).
 - **Agents and sessions**: an executor hosts N agents, and **an agent is its DID**.
   `AgentContext` (`agent/mod.rs`) is `main_agent()` (agent #0, `is_main_agent()`) or

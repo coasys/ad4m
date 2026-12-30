@@ -2,6 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -17,7 +18,7 @@ import {
   seedPath,
   seedText,
 } from './build-universe-seeds.mjs'
-import { SERVER_LINK_SOURCES, checkServerLinkBuild, localLanguageFields, readLocalLanguages, serverLinkBuild } from '../bootstrap-languages/local/languages.mjs'
+import { BUILT_LANGUAGES, checkLanguageBuilds, languageBuilds, localLanguageFields, publishLocalLanguages, readLocalLanguages } from '../bootstrap-languages/local/languages.mjs'
 
 const manifest = JSON.parse(fs.readFileSync(UNIVERSES_FILE, 'utf8'))
 const seed = (n) => JSON.parse(fs.readFileSync(seedPath(n), 'utf8'))
@@ -28,14 +29,50 @@ test('the committed seeds are what universes.json and each universe\'s own langu
   assert.deepStrictEqual(buildSeeds({ manifest, languages: languagesOf, check: true }), [])
 })
 
-test('the local seed holds exactly the plain-JS languages of bootstrap-languages/local', () => {
+test('the local seed holds exactly the languages of bootstrap-languages/local', () => {
   const fields = localLanguageFields()
   for (const field of LANGUAGE_FIELDS) assert.deepStrictEqual(committed.local[field], fields[field], field)
-  // The language-language bundle carries the other languages, so a fresh executor needs no store.
-  const { addresses } = readLocalLanguages()
-  for (const role of ['agentLanguage', 'neighbourhoodLanguage', 'perspectiveLanguage', 'linkLanguage', 'fileStorageLanguage']) {
-    for (const key of ['bundle', 'meta']) assert.ok(committed.local.languageLanguageBundle.includes(`"${key}-${addresses[role]}"`), `${role} ${key}`)
+})
+
+test('the local seed keeps neighbourhoods and languages in the local gateway, as the other universes do', () => {
+  const gateway = manifest.universes.local.bootstrapStoreGateway.replace(/\/+$/, '')
+  const { bundles } = readLocalLanguages()
+  for (const role of ['languageLanguage', 'neighbourhoodLanguage']) {
+    assert.ok(bundles[role].startsWith('// ad4m-universe: local\n'), role)
+    assert.ok(bundles[role].includes(`"${gateway}`), `${role} names ${gateway}`)
+    assert.ok(!bundles[role].includes('@ad4m-universe:'), role)
   }
+  assert.strictEqual(committed.local.languageLanguageBundle, bundles.languageLanguage)
+})
+
+test('the local languages are published as the language-language reads them: the bundle under its address, its meta under meta-<address>', async () => {
+  const { addresses, bundles, entries } = readLocalLanguages()
+  const stored = new Map()
+  const server = http.createServer((request, response) => {
+    let body = ''
+    request.on('data', (chunk) => (body += chunk)).on('end', () => {
+      const { key, value } = JSON.parse(body)
+      if (stored.has(key)) response.writeHead(400).end('Key already exists')
+      else response.writeHead(200).end(stored.set(key, value) && 'Stored')
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const url = `http://127.0.0.1:${server.address().port}/`
+  try {
+    await publishLocalLanguages(url)
+    await publishLocalLanguages(url) // a second run finds every key stored: no failure
+  } finally {
+    server.close()
+  }
+  assert.strictEqual(stored.size, entries.length)
+  for (const [role, address] of Object.entries(addresses)) {
+    assert.strictEqual(stored.get(address), bundles[role], role)
+    const meta = JSON.parse(stored.get(`meta-${address}`))
+    assert.strictEqual(meta.data.address, address, role)
+  }
+  const serverLinkMeta = JSON.parse(stored.get(`meta-${addresses.serverLinkLanguage}`))
+  // An app lists a template that declares SERVER_URL as a server language.
+  assert.deepStrictEqual(serverLinkMeta.data.possibleTemplateParams, ['SERVER_URL', 'UID'])
 })
 
 test('the local seed\'s first link language is the server link language, built for the local link server', () => {
@@ -45,11 +82,6 @@ test('the local seed\'s first link language is the server link language, built f
   assert.ok(bundles.serverLinkLanguage.startsWith('// ad4m-universe: local\n'))
   assert.ok(bundles.serverLinkLanguage.includes(`"${linkServer}"`))
   assert.ok(!bundles.serverLinkLanguage.includes('@ad4m-universe:'))
-  // The meta in the language-language table is a JSON string inside JSON: WE lists a template that declares SERVER_URL as a server language.
-  const table = committed.local.languageLanguageBundle
-  const at = table.indexOf(`"meta-${addresses.serverLinkLanguage}"`)
-  assert.ok(at > 0)
-  assert.ok(table.slice(at, at + 700).includes('\\"possibleTemplateParams\\":[\\"SERVER_URL\\",\\"UID\\"]'))
 })
 
 test('a local seed whose server link language names another link server is refused', () => {
@@ -140,6 +172,23 @@ test("identityServices is each deployed universe's own https base URL, the loopb
   assert.throws(() => buildSeed('development', { ...dev, identityServices: 'https://dev.coasys.id/api' }, languages), /identityServices has a path/)
 })
 
+test("relayLogin is the https base URL of the development and staging relay login, and production and local have none", () => {
+  assert.deepStrictEqual(
+    ['development', 'staging', 'production', 'local'].map((n) => committed[n].relayLogin),
+    ['https://relay-dev.coasys.app', 'https://relay-staging.coasys.app', undefined, undefined],
+  )
+  const dev = manifest.universes.development
+  const languages = languagesOf('development')
+  assert.strictEqual(buildSeed('development', dev, languages).relayLogin, 'https://relay-dev.coasys.app')
+  assert.ok(!('relayLogin' in buildSeed('development', { ...dev, relayLogin: undefined }, languages)))
+  assert.throws(() => buildSeed('development', { ...dev, relayLogin: 'http://relay-dev.coasys.app' }, languages), /relayLogin is not https/)
+  assert.throws(() => buildSeed('development', { ...dev, relayLogin: 'relay-dev.coasys.app' }, languages), /relayLogin is not a URL/)
+  assert.throws(() => buildSeed('development', { ...dev, relayLogin: 'https://relay-dev.coasys.app/v1' }, languages), /relayLogin has a path/)
+  const local = manifest.universes.local
+  assert.strictEqual(buildSeed('local', { ...local, relayLogin: 'http://127.0.0.1:8788' }, languagesOf('local')).relayLogin, 'http://127.0.0.1:8788')
+  assert.throws(() => buildSeed('local', { ...local, relayLogin: 'http://relay.example' }, languagesOf('local')), /local.relayLogin is not a loopback URL/)
+})
+
 test('build writes one universe into a folder and --check reports what differs', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'universe-seeds-'))
   const staging = languagesOf('staging')
@@ -158,29 +207,38 @@ test('a branch publishes for its own universe; any other branch is refused', () 
   for (const b of ['feat/universe-seeds', 'toString', '', undefined]) assert.throws(() => universeOfBranch(b), /no universe/)
 })
 
-test('the committed server link build is the recorded one, built from the sources as they are now', () => {
-  checkServerLinkBuild(path.join(import.meta.dirname, '..'))
+test('the committed builds are the recorded ones, built from the sources as they are now', () => {
+  checkLanguageBuilds(path.join(import.meta.dirname, '..'))
 })
 
-test('a changed source or a changed build makes the server link build old', () => {
+test('a changed source or a changed build makes a committed build old', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'server-link-build-'))
   try {
-    for (const source of SERVER_LINK_SOURCES) {
+    for (const source of Object.values(BUILT_LANGUAGES).flat()) {
       const file = path.extname(source) ? path.join(root, source) : path.join(root, source, 'a.ts')
       fs.mkdirSync(path.dirname(file), { recursive: true })
       fs.writeFileSync(file, `// ${source}\n`)
     }
+    const universes = (local, development) => fs.writeFileSync(path.join(root, 'universes.json'), JSON.stringify({ universes: { local, development } }))
+    universes({ bootstrapStoreGateway: 'http://127.0.0.1:8787' }, { bootstrapStoreGateway: 'https://dev.example' })
     const dir = path.join(root, 'local')
     fs.mkdirSync(dir)
-    fs.writeFileSync(path.join(dir, 'server-link-language.js'), '// build\n')
+    for (const file of Object.keys(BUILT_LANGUAGES)) fs.writeFileSync(path.join(dir, file), '// build\n')
     const record = path.join(dir, 'record.json')
-    fs.writeFileSync(record, JSON.stringify(serverLinkBuild(root, dir)))
-    checkServerLinkBuild(root, dir, record)
-    fs.writeFileSync(path.join(root, 'bootstrap-languages/server-link-language/src/b.ts'), 'export {}\n')
-    assert.throws(() => checkServerLinkBuild(root, dir, record), /sources changed/)
-    fs.writeFileSync(record, JSON.stringify(serverLinkBuild(root, dir)))
-    fs.writeFileSync(path.join(dir, 'server-link-language.js'), '// another build\n')
-    assert.throws(() => checkServerLinkBuild(root, dir, record), /not the recorded build/)
+    fs.writeFileSync(record, JSON.stringify(languageBuilds(root, dir)))
+    checkLanguageBuilds(root, dir, record)
+    universes({ bootstrapStoreGateway: 'http://127.0.0.1:8787' }, { bootstrapStoreGateway: 'https://other.example' })
+    assert.doesNotThrow(() => checkLanguageBuilds(root, dir, record), "another universe's URLs change nothing")
+    universes({ bootstrapStoreGateway: 'http://127.0.0.1:9999' }, { bootstrapStoreGateway: 'https://other.example' })
+    assert.throws(() => checkLanguageBuilds(root, dir, record), /changed since it was built/, "the local universe's URLs are a source of the builds")
+    universes({ bootstrapStoreGateway: 'http://127.0.0.1:8787' }, { bootstrapStoreGateway: 'https://other.example' })
+    fs.writeFileSync(path.join(root, 'bootstrap-languages/neighbourhood-language/other.ts'), 'export {}\n')
+    assert.doesNotThrow(() => checkLanguageBuilds(root, dir, record), 'a file the build is not made from changes nothing')
+    fs.writeFileSync(path.join(root, 'bootstrap-languages/language-language/index.ts'), 'export {}\n')
+    assert.throws(() => checkLanguageBuilds(root, dir, record), /gateway-language-language.js changed since it was built/)
+    fs.writeFileSync(record, JSON.stringify(languageBuilds(root, dir)))
+    fs.writeFileSync(path.join(dir, 'gateway-neighbourhood-language.js'), '// another build\n')
+    assert.throws(() => checkLanguageBuilds(root, dir, record), /gateway-neighbourhood-language.js is not the recorded build/)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

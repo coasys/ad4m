@@ -1,10 +1,9 @@
 // The local bootstrap languages and their addresses, read by
-// scripts/build-universe-seeds.mjs (the `local` universe's seed holds exactly these) and by the
-// Dockerfile (the file-storage language's address).
+// scripts/build-universe-seeds.mjs (the `local` universe's seed holds exactly these).
 //
 // The address algorithm is the executor's legacy_content_hash() (ad4m-legacy-hash-v0):
 // SHA-256 -> multihash -> CIDv1 (codec 0x00) -> base58btc multibase -> "Qm" prefix. No npm
-// dependencies: Docker builds run this without `pnpm install`.
+// dependencies.
 
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -15,15 +14,18 @@ export const LOCAL_DIR = dirname(fileURLToPath(import.meta.url));
 
 /** The local languages: the role in the seed and the file that holds the bundle. */
 export const LOCAL_LANGUAGES = [
-    { role: "languageLanguage", file: "language-language.js" },
+    // The real language-language, neighbourhood language and file storage language, built for the local universe: they
+    // keep their data in the universe's bootstrap store gateway, so every executor of the universe finds the spaces,
+    // languages and files of the others (see README, "Stores").
+    { role: "languageLanguage", file: "gateway-language-language.js" },
     { role: "agentLanguage", file: "agent-language.js" },
-    { role: "neighbourhoodLanguage", file: "neighbourhood-language.js" },
+    { role: "neighbourhoodLanguage", file: "gateway-neighbourhood-language.js" },
     { role: "perspectiveLanguage", file: "perspective-language.js" },
     { role: "linkLanguage", file: "link-language.js" },
     {
         role: "serverLinkLanguage",
         file: "server-link-language.js",
-        // Its template parameters are those of the language (WE offers a template that has `SERVER_URL`
+        // Its template parameters are those of the language (an app offers a template that has `SERVER_URL`
         // as a server link language).
         meta: {
             name: "Server Link Language",
@@ -31,11 +33,8 @@ export const LOCAL_LANGUAGES = [
             possibleTemplateParams: ["SERVER_URL", "UID"],
         },
     },
-    { role: "fileStorageLanguage", file: "file-storage-language.js" },
+    { role: "fileStorageLanguage", file: "gateway-file-storage-language.js" },
 ];
-
-/** The empty table in language-language.js that `readLocalLanguages` fills. */
-const BOOTSTRAP_TABLE = "/*bootstrap*/{}";
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -67,10 +66,10 @@ export function legacyAddress(bundle) {
 }
 
 /**
- * `{ addresses, bundles }` by role, read from `dir` (default: this directory). The language-language
- * bundle is the file with the other languages' store entries put in its `BOOTSTRAP` table
- * (language-language.js), so a fresh executor of the local universe finds every system language
- * with no store to fill.
+ * `{ addresses, bundles, entries }` by role, read from `dir` (default: this directory). `entries` are the
+ * `{ key, value }` pairs the language-language keeps in the gateway for every one of these languages, as
+ * a publish writes them: the bundle under its address and its meta under `meta-<address>`.
+ * `publishLocalLanguages` puts them there.
  */
 export function readLocalLanguages(dir = LOCAL_DIR) {
     const addresses = {};
@@ -81,36 +80,53 @@ export function readLocalLanguages(dir = LOCAL_DIR) {
         bundles[role] = readFileSync(path, "utf8");
         addresses[role] = legacyAddress(bundles[role]);
     }
-    const store = {};
+    const entries = [];
     for (const { role, meta } of LOCAL_LANGUAGES) {
-        if (role === "languageLanguage") continue;
         const address = addresses[role];
-        store[`bundle-${address}`] = bundles[role];
-        store[`meta-${address}`] = JSON.stringify({
-            author: "",
-            timestamp: "1970-01-01T00:00:00.000Z",
-            data: {
-                address,
+        entries.push({ key: address, value: bundles[role] });
+        entries.push({
+            key: `meta-${address}`,
+            value: JSON.stringify({
                 author: "",
-                name: meta?.name ?? role,
-                description: meta?.description ?? `Bootstrap ${role}`,
-                possibleTemplateParams: meta?.possibleTemplateParams ?? ["uid", "name"],
-                templateAppliedParams: null,
-                templateSourceLanguageAddress: null,
-                templated: false,
-            },
-            proof: { key: "", signature: "" },
+                timestamp: "1970-01-01T00:00:00.000Z",
+                data: {
+                    address,
+                    author: "",
+                    name: meta?.name ?? role,
+                    description: meta?.description ?? `Bootstrap ${role}`,
+                    possibleTemplateParams: meta?.possibleTemplateParams ?? ["uid", "name"],
+                    templateAppliedParams: null,
+                    templateSourceLanguageAddress: null,
+                    templated: false,
+                },
+                proof: { key: "", signature: "" },
+            }),
         });
     }
-    if (!bundles.languageLanguage.includes(BOOTSTRAP_TABLE)) {
-        throw new Error(`language-language.js has no ${BOOTSTRAP_TABLE}`);
+    return { addresses, bundles, entries };
+}
+
+/**
+ * Puts the local languages in the gateway at `gatewayUrl` (the universe's `bootstrapStoreGateway`), so an
+ * executor that has the seed finds every system language through its language-language. A key the gateway
+ * holds already is the same content (the key is its hash), so that is no failure; any other answer throws.
+ * A gateway that checks a membrane (`STORE_KEYS`) takes the write only with its `replaceToken` (its `REPLACE_TOKEN`),
+ * as the deployed bootstrap publish sends its operator token.
+ */
+export async function publishLocalLanguages(gatewayUrl, dir = LOCAL_DIR, replaceToken = undefined) {
+    for (const { key, value } of readLocalLanguages(dir).entries) {
+        const response = await fetch(gatewayUrl, {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                ...(replaceToken ? { authorization: `Bearer ${replaceToken}` } : {}),
+            },
+            body: JSON.stringify({ key, value }),
+        });
+        const answer = await response.text();
+        if (response.status === 400 && answer.includes("Key already exists")) continue;
+        if (!response.ok) throw new Error(`The gateway ${gatewayUrl} refused ${key}: ${response.status} ${answer}`);
     }
-    bundles.languageLanguage = bundles.languageLanguage.replace(
-        BOOTSTRAP_TABLE,
-        () => `/*bootstrap*/${JSON.stringify(store)}`,
-    );
-    addresses.languageLanguage = legacyAddress(bundles.languageLanguage);
-    return { addresses, bundles };
 }
 
 /** The language fields of the `local` universe's seed, in `{ field: value }` form. */
@@ -118,8 +134,8 @@ export function localLanguageFields(dir = LOCAL_DIR) {
     const { addresses, bundles } = readLocalLanguages(dir);
     return {
         // The server link language first: it syncs through the local link server, so two executors that
-        // also share the neighbourhood and language stores (`storagePath`, see README) share a space. The
-        // plain-JS one keeps its links in one executor.
+        // find each other's neighbourhoods and languages in the local gateway share a space. The plain-JS
+        // one keeps its links in one executor.
         knownLinkLanguages: [addresses.serverLinkLanguage, addresses.linkLanguage],
         directMessageLanguage: "",
         agentLanguage: addresses.agentLanguage,
@@ -130,58 +146,64 @@ export function localLanguageFields(dir = LOCAL_DIR) {
     };
 }
 
-/**
- * The files `server-link-language.js` is built from, relative to the repository root. A change to one of
- * them makes the committed build old: `checkServerLinkBuild` then fails until it is rebuilt.
- */
-export const SERVER_LINK_SOURCES = [
-    "bootstrap-languages/server-link-language/index.ts",
-    "bootstrap-languages/server-link-language/esbuild.ts",
-    "bootstrap-languages/server-link-language/package.json",
-    "bootstrap-languages/server-link-language/src",
-    // `esbuild.ts` builds through it: it writes the universe header and replaces the `@ad4m-universe:` tokens.
-    // `universes.json` is not listed: the seed check compares the link server the build names with the seed's.
-    "bootstrap-languages/universe-build.ts",
-    "ad4m-ldk/js/package.json",
-    "ad4m-ldk/js/src",
-];
+// The files each build below is made from (`AD4M_UNIVERSE=local`), relative to the repository root. A change to one
+// of them makes the committed build old: `checkLanguageBuilds` then fails until it is rebuilt.
+// `universe-build.ts` is what every `esbuild.ts` builds through: it writes the universe header and replaces the
+// `@ad4m-universe:` tokens. Of `universes.json`, the `local` entry counts (`buildSourceHash`): the build writes its
+// URLs into every bundle.
+const BUILD_COMMON = ["bootstrap-languages/universe-build.ts", "ad4m-ldk/js/package.json", "ad4m-ldk/js/src"];
+const buildSources = (folder) => [`${folder}/index.ts`, `${folder}/esbuild.ts`, `${folder}/package.json`, ...BUILD_COMMON];
+export const BUILT_LANGUAGES = {
+    "server-link-language.js": [...buildSources("bootstrap-languages/server-link-language"), "bootstrap-languages/server-link-language/src"],
+    "gateway-neighbourhood-language.js": buildSources("bootstrap-languages/neighbourhood-language"),
+    "gateway-language-language.js": buildSources("bootstrap-languages/language-language"),
+    "gateway-file-storage-language.js": buildSources("bootstrap-languages/centralized-file-storage"),
+};
 
-/** The record of what the committed `server-link-language.js` was built from. */
-export const SERVER_LINK_RECORD = join(LOCAL_DIR, "server-link-language.sources.json");
+/** The record of what each committed build was built from. */
+export const BUILD_RECORD = join(LOCAL_DIR, "built-languages.json");
 
-/** SHA-256 over every file of `SERVER_LINK_SOURCES` (folders walked), each as its path and its bytes, in path order. */
-export function serverLinkSourceHash(root) {
+/** SHA-256 over every source of the build `file` (folders walked), each as its path and its bytes, in path order. */
+export function buildSourceHash(root, file) {
     const files = [];
     const walk = (path) => {
         if (statSync(path).isDirectory()) for (const name of readdirSync(path)) walk(join(path, name));
         else files.push(relative(root, path).split("\\").join("/"));
     };
-    for (const source of SERVER_LINK_SOURCES) walk(join(root, source));
+    for (const source of BUILT_LANGUAGES[file]) walk(join(root, source));
     const hash = createHash("sha256");
-    for (const file of files.sort()) hash.update(`${file}\0`).update(readFileSync(join(root, file))).update("\0");
+    for (const name of files.sort()) hash.update(`${name}\0`).update(readFileSync(join(root, name))).update("\0");
+    // The build writes the local universe's URLs (gateway, link server) into the bundle, so they count as a source.
+    hash.update(JSON.stringify(JSON.parse(readFileSync(join(root, "universes.json"), "utf8")).universes.local));
     return hash.digest("hex");
 }
 
-/** `{ sources, bundle }`: the hashes of the sources and of the committed build, as they are now. */
-export function serverLinkBuild(root, dir = LOCAL_DIR) {
-    const bundle = readFileSync(join(dir, "server-link-language.js"));
-    return { sources: serverLinkSourceHash(root), bundle: createHash("sha256").update(bundle).digest("hex") };
+/** `{ file: { sources, bundle } }`: the hashes of the sources and of each committed build, as they are now. */
+export function languageBuilds(root, dir = LOCAL_DIR) {
+    return Object.fromEntries(
+        Object.keys(BUILT_LANGUAGES).map((file) => [
+            file,
+            { sources: buildSourceHash(root, file), bundle: createHash("sha256").update(readFileSync(join(dir, file))).digest("hex") },
+        ]),
+    );
 }
 
 /**
- * Throws unless the committed `server-link-language.js` is the one recorded in `SERVER_LINK_RECORD` and
- * was built from the sources as they are now. The rebuild steps are in this folder's README.
+ * Throws unless every committed build (`BUILT_LANGUAGES`) is the one recorded in `BUILD_RECORD` and was built from
+ * the sources as they are now. The rebuild steps are in this folder's README.
  */
-export function checkServerLinkBuild(root, dir = LOCAL_DIR, record = SERVER_LINK_RECORD) {
+export function checkLanguageBuilds(root, dir = LOCAL_DIR, record = BUILD_RECORD) {
     const recorded = JSON.parse(readFileSync(record, "utf8"));
-    const now = serverLinkBuild(root, dir);
-    const rebuild = "rebuild it (bootstrap-languages/local/README.md, \"Link languages of the seed\")";
-    if (recorded.bundle !== now.bundle) throw new Error(`bootstrap-languages/local/server-link-language.js is not the recorded build: ${rebuild}`);
-    if (recorded.sources !== now.sources) throw new Error(`the server link language's sources changed since bootstrap-languages/local/server-link-language.js was built: ${rebuild}`);
+    const now = languageBuilds(root, dir);
+    const rebuild = "rebuild it (bootstrap-languages/local/README.md, \"Built languages\")";
+    for (const file of Object.keys(BUILT_LANGUAGES)) {
+        if (recorded[file]?.bundle !== now[file].bundle) throw new Error(`bootstrap-languages/local/${file} is not the recorded build: ${rebuild}`);
+        if (recorded[file].sources !== now[file].sources) throw new Error(`the sources of bootstrap-languages/local/${file} changed since it was built: ${rebuild}`);
+    }
 }
 
-// `node bootstrap-languages/local/languages.mjs record-server-link` writes the record after a rebuild.
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv[2] === "record-server-link") {
-    writeFileSync(SERVER_LINK_RECORD, `${JSON.stringify(serverLinkBuild(join(LOCAL_DIR, "..", "..")), null, 2)}\n`);
-    console.log(`wrote ${SERVER_LINK_RECORD}`);
+// `node bootstrap-languages/local/languages.mjs record-builds` writes the record after a rebuild.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv[2] === "record-builds") {
+    writeFileSync(BUILD_RECORD, `${JSON.stringify(languageBuilds(join(LOCAL_DIR, "..", "..")), null, 2)}\n`);
+    console.log(`wrote ${BUILD_RECORD}`);
 }

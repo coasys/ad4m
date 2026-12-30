@@ -30,8 +30,8 @@ use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::{register_perspective, unregister_perspective};
 use crate::test_utils::setup_wallet;
 use crate::types::{
-    ExpressionProof, Link, LinkExpression, LinkStatus, Notification, NotificationInput,
-    PerspectiveHandle, PerspectiveState, RequestContext,
+    Link, LinkExpression, LinkStatus, Notification, NotificationInput, PerspectiveHandle,
+    PerspectiveState, RequestContext,
 };
 
 const TRIGGER: &str = "SELECT ?source ?target WHERE { ?source <test://notify> ?target }";
@@ -178,26 +178,20 @@ fn store(perspective_ids: &[&str], user_email: Option<&str>, granted: bool) -> S
 }
 
 async fn add_matching_link(perspective: &mut PerspectiveInstance) {
+    // Signed, so the store admits it: a notification trigger reads admitted links only.
+    let mut link = LinkExpression::from(
+        crate::agent::signatures::TestSigner::generate().sign(
+            Link {
+                source: "test://source".to_string(),
+                predicate: Some("test://notify".to_string()),
+                target: "test://target".to_string(),
+            }
+            .normalize(),
+        ),
+    );
+    link.status = Some(LinkStatus::Shared);
     perspective
-        .add_link_expression(
-            LinkExpression {
-                author: "did:key:test".to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                data: Link {
-                    source: "test://source".to_string(),
-                    predicate: Some("test://notify".to_string()),
-                    target: "test://target".to_string(),
-                },
-                proof: ExpressionProof {
-                    key: "test-key".to_string(),
-                    signature: "test-signature".to_string(),
-                    anchor: None,
-                },
-                status: Some(LinkStatus::Local),
-            },
-            LinkStatus::Local,
-            None,
-        )
+        .add_link_expression(link, LinkStatus::Shared, None)
         .await
         .expect("add link");
 }

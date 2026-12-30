@@ -1,8 +1,14 @@
 # Every release artefact, built and, when `publish` is set, released. release.yml
-# calls it with a release to upload to; build-we.yml calls it without, for a pull
+# calls it with a release to upload to; build-browser.yml calls it without, for a pull
 # request: unsigned, unpublished builds. PRs reuse CircleCI's Linux executor when available.
 # The executor and the custody
 # binary are built once per platform and handed to the desktop app's job as a run artefact.
+# The apps are the Coasys browser (coasys/coasys-browser at browser.ref), built by
+# scripts/build-browser.sh.
+#
+# Known gap: there is no phone app. The browser has no phone build yet. The phone app returns when the browser
+# has one. The repository secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
+# ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD stay in GitHub and no workflow reads them.
 name: Build apps
 
 on:
@@ -332,7 +338,7 @@ jobs:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
-      - uses: ./.github/actions/setup-build-we
+      - uses: ./.github/actions/setup-build-browser
 
       # electron-builder's AppImage tooling runs from an AppImage itself.
       - name: Install libfuse2 (hosted runner)
@@ -363,13 +369,13 @@ jobs:
           if [ -f "$RUNNER_TEMP/executor/ad4m-custody" ]; then
             export AD4M_CUSTODY="$RUNNER_TEMP/executor/ad4m-custody"
           fi
-          WE_VERSION_NAME="$VERSION" scripts/build-we.sh electron-linux
+          scripts/build-browser.sh electron-linux
 
       - name: Release the AppImage
         if: inputs.publish
         uses: ./.github/actions/upload-release-file
         with:
-          file: target/we/electron-linux/Coasys.AppImage
+          file: target/browser/electron-linux/Coasys.AppImage
           name: Coasys-${{ env.VERSION }}-linux-x64.AppImage
           upload_url: ${{ inputs.upload_url }}
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -407,7 +413,7 @@ jobs:
         with:
           names: APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
 
-      - uses: ./.github/actions/setup-build-we
+      - uses: ./.github/actions/setup-build-browser
 
       - uses: actions/download-artifact@v4
         with:
@@ -427,15 +433,18 @@ jobs:
         # and fails with "not a file": an unsigned build must leave it unset.
         run: |
           [ -n "$CSC_LINK" ] || unset CSC_LINK CSC_KEY_PASSWORD
-          WE_VERSION_NAME="$VERSION" scripts/build-we.sh electron-mac
+          scripts/build-browser.sh electron-mac
 
       # electron-builder only warns when it skips notarising: check what was made.
       - name: Check the signature and the notarisation
         if: inputs.publish
         run: |
-          # The app is named for the universe ("Coasys Staging.app"): the one electron-builder made.
-          apps=(we/apps/we-electron/dist-electron/mac-arm64/*.app)
-          [ "${#apps[@]}" -eq 1 ] && [ -d "${apps[0]}" ] || { echo "::error::expected one app in dist-electron/mac-arm64, found: ${apps[*]}"; exit 1; }
+          # The app is named for the universe ("Coasys Staging.app"): the one in Coasys.zip.
+          unpacked="$RUNNER_TEMP/signed-app"
+          rm -rf "$unpacked" && mkdir "$unpacked"
+          ditto -x -k target/browser/electron-mac/Coasys.zip "$unpacked"
+          apps=("$unpacked"/*.app)
+          [ "${#apps[@]}" -eq 1 ] && [ -d "${apps[0]}" ] || { echo "::error::expected one app in Coasys.zip, found: ${apps[*]}"; exit 1; }
           app="${apps[0]}"
           codesign --verify --deep --strict --verbose=2 "$app"
           xcrun stapler validate "$app"
@@ -444,112 +453,10 @@ jobs:
         if: inputs.publish
         uses: ./.github/actions/upload-release-file
         with:
-          file: target/we/electron-mac/Coasys.dmg
+          file: target/browser/electron-mac/Coasys.dmg
           name: Coasys-${{ env.VERSION }}-macos-aarch64.dmg
           upload_url: ${{ inputs.upload_url }}
           token: ${{ secrets.GITHUB_TOKEN }}
-
-  android:
-    runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          clean: true
-          persist-credentials: ${{ runner.environment != 'self-hosted' }}
-
-      - uses: ./.github/actions/setup-we-runner
-        if: runner.environment == 'self-hosted'
-
-      - uses: actions/setup-node@v4
-        if: runner.environment == 'self-hosted'
-        with:
-          node-version: 24
-
-      - name: Install slot-local Rust toolchain
-        if: runner.environment == 'self-hosted'
-        shell: bash
-        run: |
-          toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
-          test -n "$toolchain"
-          rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
-
-      # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-universe
-        with:
-          channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
-          production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
-          production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
-
-      - name: Require the signing secrets
-        if: inputs.publish
-        uses: ./.github/actions/require-secrets
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        with:
-          names: ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
-
-      - uses: ./.github/actions/setup-build-we
-
-      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c
-        with:
-          allow-snapshots: false
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 21
-
-      - uses: android-actions/setup-android@v3
-        if: runner.environment == 'self-hosted'
-        with:
-          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018'
-          log-accepted-android-sdk-licenses: false
-
-      - name: Select slot-local Android NDK
-        if: runner.environment == 'self-hosted'
-        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-
-      - name: Install cargo-ndk without global mutations
-        shell: bash
-        run: |
-          tools="${WE_RUNNER_CACHE:-$RUNNER_TEMP}/cargo-tools"
-          if [ ! -x "$tools/bin/cargo-ndk" ] || [ "$("$tools/bin/cargo-ndk" --version)" != 'cargo-ndk 4.1.2' ]; then
-            cargo install cargo-ndk --version 4.1.2 --locked --root "$tools"
-          fi
-          echo "$tools/bin" >> "$GITHUB_PATH"
-
-      - name: Decode the upload keystore
-        if: inputs.publish
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/upload.keystore"
-          echo "WE_RELEASE_STORE_FILE=$RUNNER_TEMP/upload.keystore" >> "$GITHUB_ENV"
-
-      - name: Build the APK
-        env:
-          WE_RELEASE_STORE_PASSWORD: ${{ inputs.publish && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
-          WE_RELEASE_KEY_ALIAS: ${{ inputs.publish && secrets.ANDROID_KEY_ALIAS || '' }}
-          WE_RELEASE_KEY_PASSWORD: ${{ inputs.publish && secrets.ANDROID_KEY_PASSWORD || '' }}
-        run: WE_VERSION_NAME="$VERSION" scripts/build-we.sh android
-
-      - name: Release the APK
-        if: inputs.publish
-        uses: ./.github/actions/upload-release-file
-        with:
-          file: target/we/android/Coasys.apk
-          name: Coasys-${{ env.VERSION }}-android.apk
-          upload_url: ${{ inputs.upload_url }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Clean persistent checkout
-        if: ${{ always() && runner.environment == 'self-hosted' }}
-        shell: bash
-        run: git clean -ffdx
 
   # The steps live in web.yml, which a push to dev also runs.
   web:

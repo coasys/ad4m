@@ -17,6 +17,7 @@ pub mod device;
 pub mod head;
 pub mod inbox;
 pub mod key_login;
+pub mod membrane;
 pub mod operator;
 pub mod person;
 pub mod record;

@@ -7,6 +7,19 @@ mod write;
 pub use read::*;
 pub use write::*;
 
+/// Interpretation reads and writes shared links only, so that no `Local` link reaches the
+/// model: it refuses a property or collection that `class` declares `Local`.
+pub(crate) fn require_shared_property(class: &str, property: &ShapeProperty) -> anyhow::Result<()> {
+    if property.local {
+        anyhow::bail!(
+            "interpretation refuses class `{class}`: its property `{}` is Local, \
+             and interpretation reads and writes shared links only",
+            property.name
+        );
+    }
+    Ok(())
+}
+
 /// Group existing instances by class local name for the per-class reasoning
 /// the prompt and dedup paths do. Each class's instances are sorted by `id` so
 /// the prompt text and the semantic-embedding batch order are deterministic

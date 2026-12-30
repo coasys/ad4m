@@ -1,5 +1,7 @@
 # Querying
 
+Link, model and SPARQL queries default to admitted links. Omit `includeUnverified` to inherit the persisted perspective setting `includeUnverifiedByDefault` (initially false); pass true to include all evidence or false to require admission. A subscription that omits `includeUnverified` follows the setting on every run: a change of the setting runs it again and sends the new result to every client (`PerspectiveInstance::set_include_unverified_by_default`). A subscription that passes it keeps that choice. Interpretation and auto-processing follow the setting on shared data only. Provenance and governance never follow it.
+
 The executor answers four kinds of read over one perspective's Oxigraph store. **Link queries** match source, predicate, target and a time range. **SPARQL queries** are read-only and take any graph pattern. **Model queries** return instances of subject classes, built from their SHACL shapes. **Live queries** re-run a SPARQL or model query and push the changes to the caller.
 
 **Why:** Because queries run in the executor, one implementation serves the SDK, MCP tools, the CLI and languages, and only results cross the socket. Model queries run there too, not in the TypeScript SDK, so filtering, relations and paging run next to the data.
@@ -17,7 +19,7 @@ The executor answers four kinds of read over one perspective's Oxigraph store. *
 
 | RPC method | Engine | Code |
 |---|---|---|
-| `perspective.queryLinks` | link pattern on the store | `PerspectiveInstance::get_links_shown` → `SparqlStore` |
+| `perspective.queryLinks` | link pattern on the store | `PerspectiveInstance::get_links` → `SparqlStore` |
 | `perspective.querySparql` | SPARQL (`engine: "sparql"`) | `sparql_query_cancellable` → `query_arbitrary` |
 | `perspective.modelQuery` | model query | `model_query` → `execute_model_query` |
 | `perspective.subjectClassesOf` | type index | `indexed_subject_classes_of` |
@@ -25,8 +27,7 @@ The executor answers four kinds of read over one perspective's Oxigraph store. *
 
 Every method checks the perspective query capability and owner access first (see [Capabilities](../../agents/access/capabilities.md) and [Access checks](../../agents/access/checks.md)).
 
-The reads are layered by [link verdict](../links/verdicts.md). A model query reads only `valid` links (`proof_valid_filter` in [sparql_builder.rs](../../../rust-executor/src/perspectives/model_query/sparql_builder.rs)), unless the query sets `includeUnverified`.
-`perspective.queryLinks` and `perspective.snapshot` leave out `invalid` links (`get_links_shown`); `queryLinks` returns them with `includeUnverified`. SPARQL is the raw read: it returns every link. Each link carries its verdict (`verdict`, or `ad4m:linkVerdict` in SPARQL).
+Every read runs on a dataset whose default graph holds the admitted links ([link verdict](../links/verdicts.md), [Oxigraph store](../links/oxigraph-store.md)). Widening adds unadmitted links to the default graph without exposing their graph by name. Each link carries its verdict (`verdict`, or `ad4m://ontology/linkVerdict` in SPARQL).
 
 The executor contains a disabled Prolog engine; it is not supported. Queries use SPARQL and model queries.
 
