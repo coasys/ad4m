@@ -223,8 +223,8 @@ async fn a_forgotten_learned_key_ends_its_notes_in_the_running_store_and_a_fresh
         sorted(vec![old.clone(), new.clone()])
     );
     assert!(run_cli(&t, &["forget-vouch-key", &old]).0);
-    // A key the store does not hold: the command fails.
-    assert!(!run_cli(&t, &["forget-vouch-key", &old]).0);
+    // A key the store no longer holds: the command still records it as forgotten.
+    assert!(run_cli(&t, &["forget-vouch-key", &old]).0);
     let (_, out) = run_cli(&t, &["vouch-keys"]);
     assert_eq!(out.lines().collect::<Vec<_>>(), vec![new.as_str()]);
 
@@ -246,6 +246,39 @@ async fn a_forgotten_learned_key_ends_its_notes_in_the_running_store_and_a_fresh
     assert_eq!(read.note.unwrap().voucher, voucher(&new));
     assert_passes(&ask_pass(&t, &alice).await);
     assert_eq!(t.count("notes"), 2);
+}
+
+/// A forgotten key is never learned again: not even when the service answers it once more, as a
+/// fetch that was in flight during the forget would.
+#[tokio::test]
+async fn a_forgotten_key_is_not_learned_again_when_the_service_answers_it() {
+    let server = VouchServer::start(NOTE_TIME).await;
+    let t = TestStore::with_settings(TestStore::vouch_settings(&server.url()));
+    let old = vouching_multikey();
+    vouched(&t, &server, "alice").await;
+    let new = server.rotate_key(ROTATED);
+    vouched(&t, &server, "bob").await;
+    assert!(run_cli(&t, &["forget-vouch-key", &old]).0);
+
+    // The service signs under the old key again: the store fetches it, does not learn it, and
+    // refuses the note.
+    assert_eq!(server.rotate_key("test vouching key"), old);
+    let carol = Person::new("carol");
+    server.give("t-carol", "carol@example.org");
+    let body = json!({
+        "events": [serde_json::to_value(&carol.events[0]).unwrap()],
+        "vouch": "t-carol",
+    });
+    let created = t
+        .post(&format!("/v1/logs/{}/events", carol.scid()), &body)
+        .await;
+    assert_error(
+        &created,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "vouch-unavailable",
+    );
+    let (_, out) = run_cli(&t, &["vouch-keys"]);
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec![new.as_str()]);
 }
 
 /// Two fresh notes for one log whose note no longer passes: both redeems reach the service,

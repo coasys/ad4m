@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS vouch_keys (
     key        TEXT PRIMARY KEY,
     learned_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS forgotten_vouch_keys (
+    key          TEXT PRIMARY KEY,
+    forgotten_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS agents (
     did       TEXT PRIMARY KEY,
     record    TEXT NOT NULL,

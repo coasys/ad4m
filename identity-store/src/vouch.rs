@@ -18,7 +18,8 @@
 //! when a redeemed note does not verify under the keys it knows (the service rotated its key).
 //! A new key joins the old ones, so the notes the old key signed still pass. A key stops
 //! passing only when the operator removes it: from `VOUCH_KEYS`, or a learned key with
-//! `identity-store forget-vouch-key` ([`forget_key`]). The store reads the keys from the
+//! `identity-store forget-vouch-key` ([`forget_key`]), which also keeps the store from learning it
+//! again. The store reads the keys from the
 //! database at every check, so a running store stops trusting a forgotten key at once.
 
 use std::time::Duration;
@@ -122,20 +123,27 @@ pub fn learned_keys(conn: &Connection) -> Result<Vec<String>, ApiError> {
     Ok(keys)
 }
 
-/// Keeps `key` among the learned keys (a key it already holds keeps its first time).
+/// Keeps `key` among the learned keys (a key it already holds keeps its first time). A key the
+/// operator forgot is never learned again ([`forget_key`]).
 fn learn_key(conn: &Connection, key: &str, now: u64) -> Result<(), ApiError> {
     conn.execute(
-        "INSERT OR IGNORE INTO vouch_keys (key, learned_at) VALUES (?1, ?2)",
+        "INSERT OR IGNORE INTO vouch_keys (key, learned_at)
+         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM forgotten_vouch_keys WHERE key = ?1)",
         params![key, to_sql(now)?],
     )?;
     Ok(())
 }
 
-/// Drops `key` from the learned keys: the notes it signed stop passing, and each such identity
-/// may take a fresh note. True when the store held it. The operator runs it
-/// (`identity-store forget-vouch-key`) after the service stopped answering the key: a store
-/// that fetches the key again learns it again.
-pub fn forget_key(conn: &Connection, key: &str) -> Result<bool, ApiError> {
+/// Drops `key` from the learned keys and records it as forgotten, so the store never learns it
+/// again: not from a fetch that was in flight, and not from a service that still answers it. The
+/// notes it signed stop passing, and each such identity may take a fresh note. True when the
+/// store held it. The operator runs it (`identity-store forget-vouch-key`); `VOUCH_KEYS` can
+/// still list the key, because the operator's list alone decides when it is set.
+pub fn forget_key(conn: &Connection, key: &str, now: u64) -> Result<bool, ApiError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO forgotten_vouch_keys (key, forgotten_at) VALUES (?1, ?2)",
+        params![key, to_sql(now)?],
+    )?;
     Ok(conn.execute("DELETE FROM vouch_keys WHERE key = ?1", params![key])? > 0)
 }
 

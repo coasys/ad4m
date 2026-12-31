@@ -780,7 +780,8 @@ would otherwise be taken. A token the service refuses is `403 vouch`; a service 
 answers a note that does not verify, is `503 vouch-unavailable`. A host trusts the service's
 keys from its configuration (old and new during a rotation), or fetches the key from the
 service (`GET /key`) and keeps every key it fetched, so the notes of a key the service rotated
-away still verify. A key stops being trusted only when the host's operator removes it.
+away still verify. A key stops being trusted only when the host's operator removes it, and a
+removed key is never fetched into trust again.
 
 A host may require a note for every new log: without a `vouch`, a new log is `403
 vouch-required`, a proof of work included. `POST /notes/{scid} {token}`, signed by a device key

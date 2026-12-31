@@ -9,7 +9,8 @@
 //!
 //! `identity-store vouch-keys [--db <file>]` prints the vouching keys the store learned from
 //! the service, one per line; `identity-store forget-vouch-key <multikey> [--db <file>]` drops
-//! one, so the notes it signed stop passing (`vouch.rs`). Both work on the file of a running
+//! one for good, so the notes it signed stop passing and the store never learns it again
+//! (`vouch.rs`). Both work on the file of a running
 //! store, which reads the keys at every check.
 //!
 //! Configuration (environment):
@@ -261,22 +262,26 @@ fn vouch_keys(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `forget-vouch-key <multikey>`: drops a learned vouching key. Fails when the store held none.
+/// `forget-vouch-key <multikey>`: drops a learned vouching key and keeps the store from learning
+/// it again. A key the store has not learned yet is recorded as forgotten too.
 fn forget_vouch_key(args: &[String]) -> Result<ExitCode, String> {
     let Some((key, rest)) = args.split_first() else {
         return Err("forget-vouch-key needs the multikey".into());
     };
     let db = Db::open(db_path(rest)?).map_err(|e| format!("{:?}", e.body))?;
     let conn = db.lock().map_err(|e| format!("{:?}", e.body))?;
-    if vouch::forget_key(&conn, key).map_err(|e| format!("{:?}", e.body))? {
-        eprintln!(
-            "identity-store: removed the learned vouching key {key}. This does not change \
-             VOUCH_KEYS: when VOUCH_KEYS is set, it alone decides which keys pass"
-        );
-        Ok(ExitCode::SUCCESS)
+    let held = vouch::forget_key(&conn, key, identity_store::system_clock()())
+        .map_err(|e| format!("{:?}", e.body))?;
+    let what = if held {
+        "removed the learned vouching key"
     } else {
-        Err(format!("the store learned no vouching key {key}"))
-    }
+        "the store had not learned the vouching key"
+    };
+    eprintln!(
+        "identity-store: {what} {key}; it is forgotten and never learned again. This does not \
+         change VOUCH_KEYS: when VOUCH_KEYS is set, it alone decides which keys pass"
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 #[tokio::main]
