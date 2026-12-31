@@ -1,8 +1,11 @@
 //! WebSocket RPC endpoint: GET /api/v1/ws
 //!
-//! Single WebSocket connection per client. Auth happens once on connection
-//! upgrade (token in query param). All SDK operations are dispatched directly
-//! to handler functions — no HTTP proxy layer.
+//! Single WebSocket connection per client. Auth happens once, before the
+//! upgrade. The token is `?token=`, or the suffix of one offered subprotocol
+//! `ad4m.token.<token>`. The reply names only `ad4m.auth`, and only when the
+//! client offered it. A query token and a protocol token together are refused
+//! with the same close as a token that opens no session. All SDK operations
+//! are dispatched directly to handler functions — no HTTP proxy layer.
 //!
 //! **Request:**  `{ "id": "<correlation-id>", "type": "<operation>", "params": {...} }`
 //! **Response:** `{ "id": "<correlation-id>", "result": ... }` or
@@ -51,6 +54,45 @@ pub struct WsAuthQuery {
     token: Option<String>,
 }
 
+/// The only subprotocol the upgrade reply names. The client offers it beside the token protocol.
+const AUTH_PROTOCOL: &str = "ad4m.auth";
+/// `ad4m.token.<token>`. The suffix is the token. The reply never names this protocol.
+const TOKEN_PROTOCOL_PREFIX: &str = "ad4m.token.";
+
+/// Protocols the client offered: one `Sec-WebSocket-Protocol` header or several, comma-separated.
+fn offered_protocols(headers: &axum::http::HeaderMap) -> Vec<String> {
+    headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// One token, from one place.
+///
+/// A non-empty query token together with any `ad4m.token.*` offer is two tokens, and so
+/// are two `ad4m.token.*` offers. An empty query is not a token. The upgrade still
+/// completes and the socket closes with [`CLOSE_TOKEN_ENDED`]: a browser cannot read an
+/// HTTP status on a refused upgrade, which is the same answer a bad token gets. The
+/// reason names neither token.
+fn socket_token(query: &str, protocols: &[String]) -> Result<String, &'static str> {
+    let from_protocol: Vec<&str> = protocols
+        .iter()
+        .filter_map(|protocol| protocol.strip_prefix(TOKEN_PROTOCOL_PREFIX))
+        .collect();
+    if from_protocol.len() > 1 || (!query.is_empty() && !from_protocol.is_empty()) {
+        return Err("the token is given twice");
+    }
+    Ok(from_protocol
+        .first()
+        .map(|token| (*token).to_string())
+        .unwrap_or_else(|| query.to_string()))
+}
+
 // ── Entry point ─────────────────────────────────────────────────────────────
 
 /// Socket peer recorded by `into_make_service_with_connect_info`.
@@ -83,7 +125,21 @@ pub async fn ws_rpc(
         .get("origin")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let token = query.token.unwrap_or_default();
+    // Name `ad4m.auth` only when the client offered it. Never echo `ad4m.token.*`.
+    let offered = offered_protocols(&headers);
+    let ws = if offered.iter().any(|protocol| protocol == AUTH_PROTOCOL) {
+        ws.protocols([AUTH_PROTOCOL])
+    } else {
+        ws
+    };
+    let token = match socket_token(&query.token.unwrap_or_default(), &offered) {
+        Ok(token) => token,
+        Err(reason) => {
+            return ws.on_upgrade(move |socket| {
+                close_refused(socket, CLOSE_TOKEN_ENDED, reason.to_string())
+            });
+        }
+    };
     // The socket's own peer: `user.sessionChallenge` budgets by it.
     let peer = connect.as_ref().map(|info| info.0 .0.ip());
     let remote = match connect {
@@ -1669,10 +1725,15 @@ mod socket_tests {
             true
         }
         fn log(&self, record: &log::Record<'_>) {
+            // The in-process test client traces the request bytes it sends
+            // (`tungstenite::handshake::client`). That line is not the executor's.
+            if record.target() == "tungstenite::handshake::client" {
+                return;
+            }
             LOG_LINES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(record.args().to_string());
+                .push(format!("{} {}", record.target(), record.args()));
         }
         fn flush(&self) {}
     }
