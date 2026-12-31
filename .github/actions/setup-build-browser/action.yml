@@ -1,0 +1,54 @@
+name: Set up a Coasys browser build
+description: >-
+  The coasys-browser checkout at the commit of browser.ref, Node, pnpm and the Rust toolchain that
+  its wasm engine needs, for scripts/build-browser.sh (which fetches the wasm-bindgen CLI itself). The checkout is
+  outside the workspace (BROWSER_DIR). Sets VERSION (the version of this checkout) for the later
+  steps.
+
+runs:
+  using: composite
+  steps:
+    - name: Read the browser pin
+      id: pin
+      shell: bash
+      run: echo "ref=$(tr -d '[:space:]' < browser.ref)" >> "$GITHUB_OUTPUT"
+
+    # Outside the workspace: pnpm looks upward for a workspace file, and inside this checkout it
+    # would install ad4m's workspace instead of the browser's. A repository that needs a token is
+    # cloned by scripts/fetch-browser.sh: that is where a token goes.
+    - name: Fetch the Coasys browser
+      id: browser
+      shell: bash
+      run: |
+        dir="$RUNNER_TEMP/coasys-browser"
+        rm -rf "$dir"
+        scripts/fetch-browser.sh "$dir" "${{ steps.pin.outputs.ref }}"
+        echo "BROWSER_DIR=$dir" >> "$GITHUB_ENV"
+        # The browser's page is built with the pnpm its web/package.json names.
+        # pnpm/action-setup joins package_json_file to the workspace, so it gets a relative path.
+        # A `version` input instead fails: the action also reads ad4m's package.json, whose
+        # packageManager names another pnpm.
+        echo "package_json=$(realpath --relative-to="$GITHUB_WORKSPACE" "$dir/web/package.json")" >> "$GITHUB_OUTPUT"
+
+    - uses: pnpm/action-setup@v4
+      with:
+        package_json_file: ${{ steps.browser.outputs.package_json }}
+        dest: ${{ runner.temp }}/setup-pnpm
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+
+    # The browser compiles its engine to wasm with the toolchain its rust-toolchain.toml pins.
+    # scripts/build-browser.sh fetches the wasm-bindgen CLI that its Cargo.lock pins.
+    - name: Install the browser's Rust toolchain
+      shell: bash
+      working-directory: ${{ env.BROWSER_DIR }}
+      run: |
+        toolchain=$(sed -n 's/^channel = "\([^" ]*\)"$/\1/p' rust-toolchain.toml)
+        test -n "$toolchain"
+        rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
+
+    - name: Read the version
+      shell: bash
+      run: echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"

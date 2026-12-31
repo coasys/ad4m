@@ -1,7 +1,7 @@
 import {ApiClient, CallOptions } from '../apiClient'
 import { Perspective, PerspectiveExpression } from "../perspectives/Perspective"
 import { RuntimeInfo, SentMessage, NotificationInput, NotificationUpdate, Notification, ImportResult, UserStatistics } from "./RuntimeTypes"
-import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
+import type { HostRate, LogFilter, PayoutConfig, PayoutLogEntry, PayoutLogParams, PayoutStatus, SetPayoutConfigParams, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
 import { LanguageMeta } from "../language/LanguageMeta"
 import type { JsonValue } from "../generated/api/serde_json/JsonValue"
 import type { SfuStatus } from "../generated/api/SfuStatus"
@@ -43,7 +43,7 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.restart', {})
     }
 
-    /** The newest lines (at most 2000) of the executor's log file (`--log-dir`). */
+    /** The newest lines (at most 2000) of the executor's log files (`--log-dir`). */
     async logTail(lines: number): Promise<LogTail> {
         return this.#apiClient.call('runtime.logTail', { lines })
     }
@@ -203,9 +203,14 @@ export class RuntimeClient {
      * whole file is refused (nothing committed) when a link's reifier
      * already stands in the store, a reifier appears twice in the file,
      * or a valid tombstone in the file ends a stored or in-file link.
+     *
+     * `owner` is the agent whose `local` links the file holds: the agent
+     * that exported it. The file does not name it, so a file with a
+     * `local` link and no `owner` is refused, as is an `owner` that is not
+     * an agent of this executor.
      */
-    async importPerspective(uuid: string, filePath: string): Promise<RuntimeImportPerspectiveResult> {
-        const result = await this.#apiClient.call('runtime.importData', { type: "perspective", perspectiveUuid: uuid, filePath })
+    async importPerspective(uuid: string, filePath: string, owner?: string): Promise<RuntimeImportPerspectiveResult> {
+        const result = await this.#apiClient.call('runtime.importData', { type: "perspective", perspectiveUuid: uuid, filePath, owner })
         if ('imported' in result) return result
         throw new Error('runtime.importData answered a db import for type "perspective"')
     }
@@ -279,6 +284,32 @@ export class RuntimeClient {
 
     async unytReinstallDna(): Promise<boolean> {
         return this.#apiClient.call('runtime.unytReinstallDna', {})
+    }
+
+    /** Automatic HoloFuel payout to the host owner's Unyt address (`hostingAutoPayout`
+     *  in `info().features`). */
+    async hostingPayoutConfig(): Promise<PayoutConfig> {
+        return this.#apiClient.call('hosting.payoutConfig', {})
+    }
+
+    /** Omitted fields keep their value. A new address pauses automatic payouts until one
+     *  `hostingPayoutNow()` succeeds. Needs the admin credential. */
+    async hostingSetPayoutConfig(params: SetPayoutConfigParams): Promise<PayoutConfig> {
+        return this.#apiClient.call('hosting.setPayoutConfig', params)
+    }
+
+    async hostingPayoutStatus(): Promise<PayoutStatus> {
+        return this.#apiClient.call('hosting.payoutStatus', {})
+    }
+
+    /** Payout attempts, newest first. */
+    async hostingPayoutLog(params: PayoutLogParams = {}): Promise<PayoutLogEntry[]> {
+        return this.#apiClient.call('hosting.payoutLog', params)
+    }
+
+    /** Pays out now, ignoring the threshold and the cap. Needs the admin credential. */
+    async hostingPayoutNow(): Promise<PayoutLogEntry> {
+        return this.#apiClient.call('hosting.payoutNow', {})
     }
 
     /** Returns the proposal hash of the transfer. */

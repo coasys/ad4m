@@ -92,16 +92,16 @@ async fn each_collection_member_carries_its_own_author_timestamp_and_verdict() {
         .signature;
     store.add_link(&forged).unwrap();
 
-    // The unverified row is withheld by default (#1113); opt in to read its
-    // verdict. `proof_valid_tests.rs` pins the default.
+    // A query's dataset holds no unadmitted link; read through the handle that does,
+    // to check the verdict on its row. `proof_valid_tests.rs` pins what a query reads.
     let query = ModelQueryInput {
         links: Some(vec!["members".to_string()]),
-        include_unverified: Some(true),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Team", &query, TEAM_SHAPE_JSON)
-        .await
-        .unwrap();
+    let result =
+        execute_model_query_from_json(&store.with_unadmitted(), "Team", &query, TEAM_SHAPE_JSON)
+            .await
+            .unwrap();
 
     // The plain array stays as it is.
     let inst = &result.instances[0];
@@ -196,16 +196,15 @@ async fn an_unsigned_member_reads_as_not_valid() {
     unsigned.proof.signature = String::new();
     store.add_link(&unsigned).unwrap();
 
-    // The unverified row is withheld by default (#1113); opt in to read its
-    // verdict. `proof_valid_tests.rs` pins the default.
+    // Read through the handle that holds the unadmitted links.
     let query = ModelQueryInput {
         links: Some(vec!["members".to_string()]),
-        include_unverified: Some(true),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Team", &query, TEAM_SHAPE_JSON)
-        .await
-        .unwrap();
+    let result =
+        execute_model_query_from_json(&store.with_unadmitted(), "Team", &query, TEAM_SHAPE_JSON)
+            .await
+            .unwrap();
     let rows = members_rows(&result);
     assert_eq!(rows.len(), 1);
     assert_eq!(
@@ -217,7 +216,7 @@ async fn an_unsigned_member_reads_as_not_valid() {
 /// The anchor is part of the signed bytes when a proof carries one, so a
 /// `__links` row must carry it too: without it the row cannot be re-verified
 /// or forwarded. The signature itself is not the point here (the row is read
-/// with `include_unverified`); the round trip of the stored annotation is.
+/// through `with_unadmitted`); the round trip of the stored annotation is.
 #[tokio::test]
 async fn a_member_row_carries_the_proof_anchor() {
     let store = SparqlStore::new(None).unwrap();
@@ -231,12 +230,12 @@ async fn a_member_row_carries_the_proof_anchor() {
 
     let query = ModelQueryInput {
         links: Some(vec!["members".to_string()]),
-        include_unverified: Some(true),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Team", &query, TEAM_SHAPE_JSON)
-        .await
-        .unwrap();
+    let result =
+        execute_model_query_from_json(&store.with_unadmitted(), "Team", &query, TEAM_SHAPE_JSON)
+            .await
+            .unwrap();
     let rows = members_rows(&result);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["proof"]["anchor"], json!(3));

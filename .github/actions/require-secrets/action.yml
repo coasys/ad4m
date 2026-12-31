@@ -7,6 +7,9 @@ inputs:
   names:
     description: The secret names, space separated.
     required: true
+  environment:
+    description: The GitHub environment that holds the secrets. Empty means repository secrets.
+    default: ''
 
 runs:
   using: composite
@@ -15,11 +18,16 @@ runs:
       shell: bash
       env:
         NAMES: ${{ inputs.names }}
+        ENVIRONMENT: ${{ inputs.environment }}
       run: |
         missing=0
         for name in $NAMES; do
           if [ -z "${!name:-}" ]; then
-            echo "::error::The repository secret $name is not set. A repository admin has to add it before this job can release."
+            if [ -n "$ENVIRONMENT" ]; then
+              echo "::error::The secret $name of the GitHub environment $ENVIRONMENT is not set. A repository admin has to add it before this job can run."
+            else
+              echo "::error::The repository secret $name is not set. A repository admin has to add it before this job can release."
+            fi
             missing=1
           fi
         done

@@ -16,7 +16,6 @@ const {
   seedText,
   checkBuilt,
 } = require('./universe-seed.cjs')
-const { storeConfig } = require('./we-store-config.cjs')
 
 const seedsDir = SEEDS_DIR
 const universeSeed = (n) => JSON.parse(fs.readFileSync(path.join(seedsDir, `${n}.json`), 'utf8'))
@@ -79,15 +78,6 @@ test('a production universe seed is sealed only to the store universes.json name
   assert.deepStrictEqual(sealUniverseSeed(universeSeed('staging'), 'staging', {}, stagingKeys), universeSeed('staging'))
   assert.throws(() => sealUniverseSeed(universeSeed('staging'), 'production', production, stagingKeys), /names the universe "staging"/)
   assert.throws(() => sealUniverseSeed(universeSeed('staging'), 'testnet', production, stagingKeys), /names the universe "staging"/)
-})
-
-test('an environment store override works on a development seed and is refused on a production one', () => {
-  const env = { AD4M_IDENTITY_STORE_URL: 'http://localhost:8787', AD4M_IDENTITY_STORE_KEYS: 'zLocal' }
-  assert.deepStrictEqual(storeConfig(committed, env), { url: 'http://localhost:8787', keys: 'zLocal' })
-  const sealed = sealUniverseSeed(universeSeed('production'), 'production', production, stagingKeys)
-  assert.throws(() => storeConfig(sealed, env), /production seed/)
-  assert.throws(() => storeConfig(sealed, { AD4M_IDENTITY_STORE_URL: 'http://localhost:8787' }), /production seed/)
-  assert.deepStrictEqual(storeConfig(sealed, {}), { url: 'https://store.coasys.id', keys: 'zProdKey,zNext' })
 })
 
 /** A fake build: all three seeds compiled in, and the default marker of `universe`. */

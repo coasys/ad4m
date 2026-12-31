@@ -13,7 +13,7 @@ signing iframe: browsers partition a frame's storage by the top-level site.
 1. Make `codeVerifier` (32 random bytes, `src/pkce.ts`); `codeChallenge` = base64url SHA-256 of
    the verifier (RFC 7636 S256).
 2. `signer.begin()` first, synchronously (the popup opens inside the click), then
-   `signer.connect({app, origin, capabilities, state, codeChallenge, signal})` (types in
+   `signer.connect({app, origin, capabilities, state, codeChallenge, host?, signal})` (types in
    `src/signer.ts`). The default signer is `PopupSigner(authDomain)`: it opens
    `{authDomain}/connect`, waits for `ready`, posts the request to the auth origin only (again on
    each later `ready`, so a reload of the window does not strand the sign-in) and takes
@@ -37,19 +37,23 @@ signing iframe: browsers partition a frame's storage by the top-level site.
 
 ## Rules
 
-- The token lives in the object's memory. Never write it to storage. Leave the keys of the
+- The token lives in the object's memory. Never write it to storage. The one thing kept in
+  `localStorage` is the executor of the last sign-in (`coasys-connect/executor`, `grant.executor` as
+  the signer answered it): an address, not a secret. The next sign-in names it as `host`, so the
+  site signs there without a picker. `disconnect()` removes it; an expired session or a failed
+  renewal keeps it. Leave the keys of the
   deprecated `@coasys/ad4m-connect` (`<version>/ad4m-token`) alone: both packages can run on one
   origin.
 - The verifier goes to no signer call: a signer cannot redeem a code it was given.
 - The signer is the app's code, but trust nothing in its answer beyond its shape: the executor URL
   is checked for its scheme, and the executor checks the code, the statement and the origin.
-- The message types in `src/messages.ts` are the contract with the coasys.id Connect page (WE
-  `apps/identity-site`, which imports them); the signer types (`ConnectSigner`, `SignInRequest`,
+- The message types in `src/messages.ts` are the contract with the coasys.id Connect page (the
+  identity site, which imports them); the signer types (`ConnectSigner`, `SignInRequest`,
   `ConnectGrant`, `RenewRequest`, `RenewProof`, `ConnectApp`) are the contract with an app's own
   signer. Change them only together with those.
 - Post to the auth origin only (never `*`), and take a message only through `isSiteMessage`.
 - Entry points `@coasys/connect`, `/core` (default export `Ad4mConnect`) and `/utils`
-  (`getLocal`, `setLocal`) are used by WE. Keep them.
+  (`getLocal`, `setLocal`) are used by apps. Keep them.
 
 ## Commands
 

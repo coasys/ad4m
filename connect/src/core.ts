@@ -151,7 +151,7 @@ export default class Ad4mConnect extends EventTarget {
         // (the user may take several minutes to complete the auth flow).
         const ackTimeout = setTimeout(() => {
           window.removeEventListener('message', handleAck);
-          reject(new Error('Timeout waiting for AD4M_CONFIG_ACK from parent window (is the app running inside we-web?)'));
+          reject(new Error('Timeout waiting for AD4M_CONFIG_ACK from parent window (is the app running inside a host app?)'));
         }, 30000);
 
         const handleAck = (event: MessageEvent) => {
@@ -651,7 +651,7 @@ export default class Ad4mConnect extends EventTarget {
     // REQUEST_AD4M_CONFIG carries no sensitive data — it is a pure handshake
     // signal asking the parent to respond with credentials. We use '*' because
     // at this point we don't yet know which of the allowedOrigins the parent is
-    // actually at (e.g. WE dev:web and dev:electron run on different ports, both
+    // actually at (e.g. a host's web and desktop builds run on different ports, both
     // listed in allowedOrigins). Security is enforced on the *incoming* side:
     // the AD4M_CONFIG listener below validates event.origin against
     // allowedOrigins before accepting any credentials.

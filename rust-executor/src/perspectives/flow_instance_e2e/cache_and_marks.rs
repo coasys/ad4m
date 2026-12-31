@@ -180,7 +180,7 @@ async fn pre_1424_local_bookkeeping_links_are_dead_data() {
         &instance,
         LEGACY_FLOW_CURRENT_STATE_PREDICATE,
         &literal("scoped"),
-        LinkStatus::Local,
+        LinkStatus::Shared,
     )
     .await;
     let minted = f.mint_one().await;
@@ -188,7 +188,7 @@ async fn pre_1424_local_bookkeeping_links_are_dead_data() {
         &minted,
         LEGACY_RESOLVED_AS_PREDICATE,
         &literal("fired"),
-        LinkStatus::Local,
+        LinkStatus::Shared,
     )
     .await;
 
@@ -565,7 +565,7 @@ async fn after_an_upgrade_the_first_pass_is_a_silent_catch_up() {
         &instance,
         LEGACY_FLOW_CURRENT_STATE_PREDICATE,
         &literal("review"),
-        LinkStatus::Local,
+        LinkStatus::Shared,
     )
     .await;
     for h in [&h1, &h2] {
@@ -573,7 +573,7 @@ async fn after_an_upgrade_the_first_pass_is_a_silent_catch_up() {
             h,
             LEGACY_RESOLVED_AS_PREDICATE,
             &literal("fired"),
-            LinkStatus::Local,
+            LinkStatus::Shared,
         )
         .await;
     }

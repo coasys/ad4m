@@ -16,7 +16,9 @@ use crate::runtime_service::notification_access::{
 };
 use crate::runtime_service::RuntimeService;
 use crate::types::domain::{ComputeLogEntry, ImportResult};
-use crate::types::{LanguageMeta, PerspectiveExpression, RequestContext, RuntimeInfo, SentMessage};
+use crate::types::{
+    LanguageMeta, PerspectiveExpression, RequestContext, RuntimeInfo, SentMessage, RUNTIME_FEATURES,
+};
 use crate::types::{Notification, NotificationView};
 
 use super::guards::Guard;
@@ -40,6 +42,7 @@ async fn get_runtime_info(_params: Value, _ctx: Arc<RequestContext>) -> Result<V
             is_unlocked: agent_service.is_unlocked(),
             ad4m_executor_version: AD4M_VERSION.clone(),
             ad4m_executor_commit: AD4M_COMMIT.clone(),
+            features: RUNTIME_FEATURES.iter().map(|f| f.to_string()).collect(),
             universe,
         })
     })?;
@@ -87,7 +90,7 @@ async fn log_filter(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
     Ok(serde_json::to_value(LogFilter::from(status))?)
 }
 
-/// `runtime.logTail { lines }`: the newest lines of this run's log file (at most 2000).
+/// `runtime.logTail { lines }`: the newest lines of the log files (at most 2000).
 async fn log_tail(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: LogTailParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -179,16 +182,14 @@ async fn export_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             // perspectives: the rule `Guard::Owns` applies (a "db" export names none).
             let perspective =
                 super::perspectives_ws::get_perspective_with_access(uuid, &ctx).await?;
+            // The export is the caller's backup of the perspective: their own `Local`
+            // links go with it, and the links that wait for a check or failed one,
+            // each with its verdict. The file does not name the caller: a restore names
+            // them as the `owner` of the `Local` links.
             let links = perspective
-                .get_links(&crate::types::LinkQuery {
-                    source: None,
-                    target: None,
-                    predicate: None,
-                    from_date: None,
-                    until_date: None,
-                    limit: None,
-                    include_unverified: None,
-                })
+                .for_caller(&ctx.acts_as())
+                .with_unadmitted()
+                .get_links(&crate::types::LinkQuery::default())
                 .await
                 .map_err(|e| WsRpcError::internal(e.to_string()))?;
             let snapshot = crate::types::domain::Perspective { links };
@@ -233,8 +234,17 @@ async fn import_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             // so `get_perspective_with_access` admits it unconditionally.
             let perspective =
                 super::perspectives_ws::get_perspective_with_access(uuid, &ctx).await?;
+            // The `local` links go to the private store of the owner the operator names: an
+            // agent of this executor.
+            if let Some(owner) = body.owner.as_deref() {
+                if !crate::identity::is_local_agent(owner) {
+                    return Err(WsRpcError::bad_request(format!(
+                        "owner {owner} is not an agent of this executor"
+                    )));
+                }
+            }
             let stats = perspective
-                .import_links_file(std::path::Path::new(&body.file_path))
+                .import_links_file(std::path::Path::new(&body.file_path), body.owner.as_deref())
                 .await
                 .map_err(|e| {
                     // A file the store refuses is the caller's input: 400. A failure of
@@ -917,7 +927,7 @@ async fn unyt_hot_agent_pubkey(
 /// The funds-moving and wallet-removing calls (A1): registered `.local_only()`, and here the
 /// tokenless loopback operator (an executor without an admin credential, where any local
 /// process or web page is the operator) is refused too. Only the admin credential may.
-fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
+pub(crate) fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
     match ctx.session.operator_source() {
         Some(crate::agent::session::OperatorSource::Credential) => Ok(()),
         _ => Err(WsRpcError::forbidden(
@@ -945,7 +955,7 @@ async fn unyt_send_hot(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
             "'recipient' is not a Holochain agent key (uhCAk…)",
         ));
     }
-    let hash = crate::unyt_service::send_hot(&body.recipient, &body.amount, None)
+    let hash = crate::hosting_payout::send_one(body.recipient, body.amount)
         .await
         .map_err(unyt_err)?;
     Ok(Value::String(hash))
@@ -978,7 +988,7 @@ async fn unyt_commit(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             "'proposal' is not an action hash (uhCkk…)",
         ));
     }
-    let hash = crate::unyt_service::commit_to_proposal(&body.proposal)
+    let hash = crate::hosting_payout::commit_one(body.proposal)
         .await
         .map_err(|e| {
             if e.to_string().contains("waits for this wallet") {
@@ -1239,6 +1249,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 
 /// `runtime.unytJoin` params: the hosting index's `request-membrane-proof` answer as it came.
 #[derive(Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct UnytJoinParams {
     #[ts(type = "Record<string, unknown>")]
@@ -1275,7 +1286,7 @@ pub struct UnytStatus {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeUnytWalletHistoryParams {
     #[ts(optional)]
@@ -1286,7 +1297,7 @@ pub struct RuntimeUnytWalletHistoryParams {
 
 /// `runtime.unytCommit` params.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeUnytCommitParams {
     /// The action hash of the incoming proposal, as `runtime.unytIncomingProposals` lists it.
@@ -1294,7 +1305,7 @@ pub struct RuntimeUnytCommitParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeUnytSendHotParams {
     pub recipient: String,
@@ -1303,6 +1314,7 @@ pub struct RuntimeUnytSendHotParams {
 
 /// `runtime.logTail` params.
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct LogTailParams {
     /// How many of the newest lines; at most 2000 are returned.
@@ -1311,7 +1323,7 @@ pub struct LogTailParams {
 
 /// `runtime.setLogFilter` params.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SetLogFilterParams {
     /// Directives like `ws_rpc=debug,sfu=debug`: a name matches whole module path segments
@@ -1347,7 +1359,7 @@ impl From<crate::log_filter::FilterStatus> for LogFilter {
     }
 }
 
-/// `runtime.logTail` result: the newest lines of this run's log file, oldest first.
+/// `runtime.logTail` result: the newest lines of the log files, oldest first.
 #[derive(serde::Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct LogTail {
@@ -1355,7 +1367,7 @@ pub struct LogTail {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeComputeLogParams {
     /// Defaults to the caller's own DID.
@@ -1370,14 +1382,14 @@ pub struct RuntimeComputeLogParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeFriendStatusParams {
     pub did: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeSendFriendMessageParams {
     pub did: String,
@@ -1397,7 +1409,7 @@ pub struct RuntimeUpdateNotificationParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeGrantNotificationParams {
     pub id: String,
@@ -1405,14 +1417,14 @@ pub struct RuntimeGrantNotificationParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeNotificationIdParams {
     pub id: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeSetFreeHostingEnabledParams {
     pub enabled: bool,

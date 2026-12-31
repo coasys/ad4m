@@ -27,13 +27,10 @@
 
 use super::builtin_classes::CONTAINER_URI;
 use super::links::{decorated_link, sort_link_rows, LINKS_KEY};
-use super::sparql_builder::{
-    has_marker, link_status_filter, member_pattern, proof_valid_filter, LinkGuard,
-};
+use super::sparql_builder::{class_member, has_marker};
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, Scope, WhereCondition};
 use super::utils::{validate_iri, values_or_str_filter};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
-use crate::types::LinkStatus;
 use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -125,35 +122,34 @@ pub fn edges(
     out
 }
 
-/// One edge's patterns: `holder <p> child`, the link guarded, and when the edge
-/// has a holder class, that class's conformance on `holder`. `holder` and
-/// `child` are terms (`<iri>` or a variable); `n` keeps the helper variables
-/// of two edges apart.
+/// One edge's patterns: `holder <p> child`, and when the edge has a holder class, that class's
+/// conformance on `holder`. `holder` and `child` are terms (`<iri>` or a variable). `local_read`:
+/// the read is of `linkStatus: local` ([`class_member`]).
 pub(super) fn edge_patterns(
     edge: &ContainmentEdge,
-    n: usize,
     holder: &str,
     child: &str,
-    guard: LinkGuard,
+    local_read: bool,
 ) -> String {
     let pred = format!("<{}>", edge.predicate);
     format!(
-        "{holder} {pred} {child} .{}{}",
-        guard.join(&format!("?_ce{n}r"), holder, &pred, child),
-        holder_check(edge, holder, guard)
+        "{holder} {pred} {child} .{}",
+        holder_check(edge, holder, local_read)
     )
 }
 
 /// The edge's holder class's membership of `holder`; empty for an edge any node holds through.
-// Edges are cached across rule publications; never assume a usable index here.
-fn holder_check(edge: &ContainmentEdge, holder: &str, guard: LinkGuard) -> String {
+/// An existence test, so a holder with two values of a required property still holds each
+/// child once.
+fn holder_check(edge: &ContainmentEdge, holder: &str, local_read: bool) -> String {
     let Some(h) = &edge.holder else {
         return String::new();
     };
-    format!(
-        " {}",
-        member_pattern(&h.shape, guard, holder, false, false).trim()
-    )
+    let member = class_member(&h.shape, holder, false, local_read);
+    match member.trim() {
+        "" => String::new(),
+        member => format!(" FILTER EXISTS {{ {member} }}"),
+    }
 }
 
 /// "`holder` contains `child`" over every edge of `edges`: one `UNION` branch
@@ -162,12 +158,11 @@ pub(super) fn contains_patterns(
     edges: &[ContainmentEdge],
     holder: &str,
     child: &str,
-    guard: LinkGuard,
+    local_read: bool,
 ) -> String {
     let branches: Vec<String> = edges
         .iter()
-        .enumerate()
-        .map(|(n, e)| edge_patterns(e, n, holder, child, guard))
+        .map(|e| edge_patterns(e, holder, child, local_read))
         .collect();
     match branches.as_slice() {
         [one] => format!("    {one}"),
@@ -349,20 +344,19 @@ fn visit_children(
 }
 
 /// The nodes that hold one of `children` (anything, when `None`) over
-/// `edges`, under `guard`.
+/// `edges`, in the dataset of `store`.
 async fn holders_of(
     stop: &EvalStop,
     store: &SparqlStore,
     edges: &[ContainmentEdge],
     children: Option<&[String]>,
-    guard: LinkGuard<'_>,
 ) -> Result<Vec<String>, Error> {
     if children.is_some_and(|c| c.is_empty()) {
         return Ok(vec![]);
     }
     let sparql = format!(
         "SELECT DISTINCT ?_holder WHERE {{\n{}\n    {}\n}}",
-        contains_patterns(edges, "?_holder", "?_held", guard),
+        contains_patterns(edges, "?_holder", "?_held", store.reads_private_only()),
         children
             .map(|c| values_or_str_filter("_held", c))
             .unwrap_or_default(),
@@ -445,18 +439,13 @@ pub async fn resolve_children_where(
     if asked.is_empty() {
         return Ok(());
     }
-    let guard = LinkGuard {
-        status: query.link_status.as_ref(),
-        include_unverified: query.include_unverified,
-    };
     let mut replacements: Vec<Clause> = Vec::new();
     for holds in &asked {
         let (children, negated) = match holds {
             Holds::AnyOf(ids) => (Some(ids.as_slice()), false),
             Holds::Anything { negated } => (None, *negated),
         };
-        let ids =
-            WhereCondition::StringArray(holders_of(stop, store, edges, children, guard).await?);
+        let ids = WhereCondition::StringArray(holders_of(stop, store, edges, children).await?);
         let in_holders = BTreeMap::from([("id".to_string(), ids)]);
         replacements.push(if negated {
             BTreeMap::from([("NOT".to_string(), WhereCondition::SubClause(in_holders))])
@@ -487,8 +476,6 @@ pub async fn fill_container_rows(
     rows: &mut [Value],
     edges: &[ContainmentEdge],
     selected: bool,
-    link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
 ) -> Result<(), Error> {
     let wants = |row: &Value| {
         selected || row.get("children").is_some() || row[LINKS_KEY].get("children").is_some()
@@ -501,22 +488,16 @@ pub async fn fill_container_rows(
     if ids.is_empty() {
         return Ok(());
     }
-    let guard = LinkGuard {
-        status: link_status,
-        include_unverified,
-    };
     let branches: Vec<String> = edges
         .iter()
         .map(|edge| {
             format!(
                 "VALUES ?predicate {{ <{}> }} ?source ?predicate ?target .{}",
                 edge.predicate,
-                holder_check(edge, "?source", guard)
+                holder_check(edge, "?source", store.reads_private_only())
             )
         })
         .collect();
-    let link_status = link_status_filter(link_status);
-    let proof_valid = proof_valid_filter(include_unverified);
     // Required patterns before the first OPTIONAL (see `links::attach_links`): after it,
     // oxigraph leaves the joins before the OPTIONALs unkeyed, a cartesian product.
     let sparql = format!(
@@ -526,7 +507,7 @@ pub async fn fill_container_rows(
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
     ?_reifier <ad4m://ontology/author> ?author .
     ?_reifier <ad4m://ontology/timestamp> ?timestamp .
-{link_status}{proof_valid}    OPTIONAL {{ ?_reifier <ad4m://ontology/proofKey> ?proofKey . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/proofKey> ?proofKey . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofSignature> ?proofSig . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofValid> ?proofValid . }}
@@ -594,11 +575,10 @@ pub async fn fill_container_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::LinkStatus;
 
     /// The `children` read of `Container` rows stays keyed on a large
-    /// perspective. With `{link_status}{proof_valid}` after the `OPTIONAL`s,
-    /// oxigraph joined its patterns without keys: seconds on a few thousand
-    /// links. Both required filters triggered it, so both are checked.
+    /// perspective, under each dataset a query can select.
     #[tokio::test]
     async fn container_children_stay_fast_on_a_large_perspective() {
         use super::super::test_helpers::{flag, shape};
@@ -656,15 +636,8 @@ mod tests {
                 }),
             },
         ];
-        // The holder test reads the type index: give the bare store the Block rule.
-        let holders: Vec<&ModelShape> = edges
-            .iter()
-            .filter_map(|e| e.holder.as_ref().map(|h| h.shape.as_ref()))
-            .collect();
-        let resolver = super::super::test_helpers::StaticShapeResolver::new();
-        super::super::test_helpers::ensure_type_rules(&store, &holders, &resolver, false);
-
-        for (status, include_unverified) in [(None, None), (Some(LinkStatus::Shared), Some(true))] {
+        for status in [None, Some(LinkStatus::Shared)] {
+            let store = store.for_query(status.as_ref());
             let mut rows = vec![
                 json!({ "id": "we://s7", LINKS_KEY: { "children": [] } }),
                 json!({ "id": "we://s8", "children": [] }),
@@ -676,8 +649,6 @@ mod tests {
                 &mut rows,
                 &edges,
                 true,
-                status.as_ref(),
-                include_unverified,
             )
             .await
             .unwrap();
@@ -712,5 +683,96 @@ mod tests {
                 vec![(HAS_CHILD, "we://c1"), ("we://items", "we://c2")]
             );
         }
+    }
+
+    /// A holder with two values of a required property of its class still holds each child
+    /// once: the holder check tests membership, it does not join one row per value.
+    #[tokio::test]
+    async fn a_holder_with_two_required_values_lists_each_child_link_once() {
+        use super::super::test_helpers::{flag, prop, shape, signed_link};
+        use serde_json::json;
+
+        let store = SparqlStore::new(None).unwrap();
+        for (p, t) in [
+            ("ad4m://type", "we://Block"),
+            ("we://title", "literal:string:a"),
+            ("we://title", "literal:string:b"),
+            ("we://items", "we://c1"),
+        ] {
+            store.add_link(&signed_link("we://s1", p, t, "1")).unwrap();
+        }
+        let mut title = prop("title", "we://title");
+        title.is_required = true;
+        let edges = vec![ContainmentEdge {
+            predicate: "we://items".into(),
+            holder: Some(Holder {
+                class: "Block".into(),
+                shape: Arc::new(shape(
+                    "we://Block",
+                    vec![flag("type", "ad4m://type", "we://Block"), title],
+                )),
+            }),
+        }];
+        let mut rows = vec![json!({ "id": "we://s1", LINKS_KEY: { "children": [] } })];
+        fill_container_rows(&EvalStop::none(), &store, &mut rows, &edges, true)
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["children"], json!(["we://c1"]), "{rows:?}");
+        let links = rows[0][LINKS_KEY]["children"].as_array().unwrap();
+        assert_eq!(links.len(), 1, "{links:?}");
+    }
+
+    /// Two classes whose IRIs differ in punctuation alone (`A-B`, `A_B`) are two membership
+    /// tests on one subject. An inward step with no predicate tests the holder class and the
+    /// class read, both on `?source`, so a node that is an instance of both is returned.
+    #[tokio::test]
+    async fn a_holder_class_and_the_read_class_keep_their_own_flags() {
+        use super::super::test_helpers::{flag, shape, signed_link, StaticShapeResolver};
+        use serde_json::json;
+
+        let store = SparqlStore::new(None).unwrap();
+        for (p, t) in [
+            ("ns://kind", "ns://dash"),
+            ("ns://kind", "ns://underscore"),
+            ("ns://items", "ns://child/1"),
+        ] {
+            store.add_link(&signed_link("ns://n/1", p, t, "1")).unwrap();
+        }
+        let holder = Arc::new(shape(
+            "ns://models/A-B",
+            vec![flag("kind", "ns://kind", "ns://dash")],
+        ));
+        let read = shape(
+            "ns://models/A_B",
+            vec![flag("kind", "ns://kind", "ns://underscore")],
+        );
+        let mut query: ModelQueryInput = serde_json::from_value(json!({
+            "parent": { "ids": ["ns://child/1"], "direction": "in" }
+        }))
+        .unwrap();
+        query.containment = Some(Arc::new(vec![
+            ContainmentEdge::has_child(),
+            ContainmentEdge {
+                predicate: "ns://items".into(),
+                holder: Some(Holder {
+                    class: "ns://models/A-B".into(),
+                    shape: holder,
+                }),
+            },
+        ]));
+        let result = super::super::query::execute_model_query(
+            &store,
+            &read,
+            &query,
+            &StaticShapeResolver::new(),
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = result
+            .instances
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["ns://n/1"], "{:?}", result.instances);
     }
 }

@@ -103,7 +103,7 @@ instead of connecting to the operator's defeats the point of the scenario — ev
 to be on the *same* executor to share accounts and neighbourhood state — and in `managed`
 mode it collides with the plugin's own executor exactly as described in Scenario 1.
 
-**⚠️ A browser app (WE, Flux) REQUIRES TLS for non-localhost.** Browsers block mixed content and WebSocket connections to insecure origins. The operator MUST use one of:
+**⚠️ A browser app (e.g. Flux) REQUIRES TLS for non-localhost.** Browsers block mixed content and WebSocket connections to insecure origins. The operator MUST use one of:
 
 - Caddy/nginx reverse proxy with TLS cert
 - Cloudflare Tunnel

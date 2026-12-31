@@ -417,10 +417,15 @@ fn wrong_type_fails() {
 }
 
 #[test]
-fn extra_fields_ignored() {
-    let json = json!({"passphrase": "secret", "extraField": "ignored"});
-    let req: GenerateAgentRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.passphrase, "secret");
+fn extra_fields_refused_naming_the_field() {
+    let json = json!({"passphrase": "secret", "extraField": "refused"});
+    let Err(err) = serde_json::from_value::<GenerateAgentRequest>(json) else {
+        panic!("a field GenerateAgentRequest does not name must be refused");
+    };
+    assert!(
+        err.to_string().contains("unknown field `extraField`"),
+        "{err}"
+    );
 }
 
 // ── camelCase enforcement ──
