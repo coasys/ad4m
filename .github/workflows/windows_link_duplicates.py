@@ -1,15 +1,14 @@
-"""Fail the Windows link when a duplicated symbol is outside std::exception_ptr.
+"""Fail the Windows link when /FORCE is in use or any symbol is duplicated.
 
-link.exe with /FORCE:MULTIPLE warns LNK4006 for each duplicate. The object
-named after "already defined in" is the first copy in link order: the linker
-keeps that one and ignores the later copy (the object named before the warning).
+V8's libc++ exception.obj is removed before the link, and RUSTFLAGS does not
+pass /FORCE:MULTIPLE. A clean link has no LNK4006. Any LNK4006 means the
+linker ignored a second definition, so this step fails whether or not the
+symbol is in the std::exception_ptr family.
 
-A symbol is in the family when it is std::exception_ptr, an
-__ExceptionPtr helper, or std::rethrow_exception / std::current_exception
-(the functions in the same header). MSVC writes a repeated `std` as a
-backref, so std::rethrow_exception(std::exception_ptr) is
-`?rethrow_exception@std@@YAXVexception_ptr@1@@Z` and does not contain the
-literal `exception_ptr@std@@`. Anything else fails the run.
+The object the old /FORCE link kept was oxrocksdb-sys backup_engine.o. That
+is the copy that remains from the clash. The wrapper records force-scan lines
+and refuses to start link.exe when /FORCE is on the command line or in a
+response file.
 """
 
 import os
@@ -20,6 +19,9 @@ LINE = re.compile(
     r"LNK4006:\s*(?P<sym>.*?)\s+already defined in\s+(?P<winner>.+?);\s*second definition ignored",
     re.IGNORECASE,
 )
+SCAN = re.compile(r"^force-scan argv=(\d+) response=(\d+)$")
+EXPECTED_RUSTFLAGS = "-C target-feature=+crt-static"
+EXPECTED_MEMBER = "obj/buildtools/third_party/libc++/libc++/exception.obj"
 
 
 def in_family(symbol):
@@ -52,9 +54,19 @@ def parse(text):
                 "symbol": match.group("sym").strip(),
                 "winner": match.group("winner").strip(),
                 "loser": loser_of(line),
+                "family": in_family(match.group("sym").strip()),
             }
         )
     return found, unparsed
+
+
+def field(text, name):
+    prefix = name + "="
+    values = []
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            values.append(line[len(prefix) :].strip())
+    return values
 
 
 def main(argv):
@@ -80,47 +92,79 @@ def main(argv):
 
     path = argv[1]
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
-        text = handle.read()
+        text = handle.read().replace("\r\n", "\n").replace("\r", "\n")
+
+    rustflags = field(text, "RUSTFLAGS")
+    archive = field(text, "RUSTY_V8_ARCHIVE")
+    print(f"RUSTFLAGS={rustflags[-1] if rustflags else '<missing>'}")
+    print(f"RUSTY_V8_ARCHIVE={archive[-1] if archive else '<missing>'}")
+    if rustflags != [EXPECTED_RUSTFLAGS]:
+        print(
+            f"ERROR: RUSTFLAGS must be exactly {EXPECTED_RUSTFLAGS}",
+            file=sys.stderr,
+        )
+        return 1
+    if "FORCE" in rustflags[0].upper():
+        print("ERROR: RUSTFLAGS still passes /FORCE", file=sys.stderr)
+        return 1
+    if len(archive) != 1 or not archive[0].replace("\\", "/").endswith(".v8-stripped/rusty_v8.lib"):
+        print("ERROR: RUSTY_V8_ARCHIVE is not the stripped V8 library", file=sys.stderr)
+        return 1
+
+    scans = []
+    scan_errors = 0
+    for line in text.splitlines():
+        if line == "force-scan error":
+            scan_errors += 1
+            continue
+        match = SCAN.match(line)
+        if match:
+            scans.append((int(match.group(1)), int(match.group(2))))
+    markers = text.count("===== link.exe =====")
+    print(f"force-scan lines: {len(scans)} errors: {scan_errors}")
+    print(f"link.exe invocations: {markers}")
+    if scan_errors or len(scans) < 2 or any(argv_bit or response_bit for argv_bit, response_bit in scans):
+        print("ERROR: link.exe saw /FORCE, or the link log did not record both binaries", file=sys.stderr)
+        return 1
+    if markers < 2:
+        print("ERROR: link log is missing the link.exe capture", file=sys.stderr)
+        return 1
+
     found, unparsed = parse(text)
     print(f"LNK4006 duplicates: {len(found)}")
     winners = {}
-    bad = []
     for item in found:
-        ok = in_family(item["symbol"])
-        mark = "OK" if ok else "BAD"
+        mark = "IN-FAMILY" if item["family"] else "OUT-OF-FAMILY"
         print(f"DUP {mark} line {item['line']}")
         print(f"  winner (first in link order, kept): {item['winner']}")
         print(f"  ignored (later copy): {item['loser']}")
         print(f"  symbol: {item['symbol']}")
         winners.setdefault(item["winner"], set()).add(item["symbol"])
-        if not ok:
-            bad.append(item)
-    print("--- which copy won, by object (first definition in link order) ---")
-    if not winners:
-        print("(none)")
-    for winner, symbols in sorted(winners.items()):
-        print(f"{len(symbols)} symbol(s) kept from {winner}")
+    if winners:
+        print("--- which copy won, by object (first definition in link order) ---")
+        for winner, symbols in sorted(winners.items()):
+            print(f"{len(symbols)} symbol(s) kept from {winner}")
     for lineno, line in unparsed:
         print(f"UNPARSED LNK4006 line {lineno}: {line}")
     if unparsed:
+        print(f"ERROR: {len(unparsed)} LNK4006 line(s) had no symbol and winner", file=sys.stderr)
+        return 1
+    for code in ("LNK2005", "LNK1169", "LNK2019"):
+        if code in text:
+            print(f"ERROR: link log contains {code}", file=sys.stderr)
+            return 1
+    if found:
         print(
-            f"ERROR: {len(unparsed)} LNK4006 line(s) had no symbol and winner",
+            "ERROR: /FORCE is off, so any duplicated symbol fails the build",
             file=sys.stderr,
         )
         return 1
-    if not found:
-        print(
-            "ERROR: link log lists no LNK4006 duplicates, so the check cannot see what /FORCE kept",
-            file=sys.stderr,
-        )
-        return 1
-    if bad:
-        print(
-            f"ERROR: {len(bad)} duplicated symbol(s) outside the std::exception_ptr family",
-            file=sys.stderr,
-        )
-        return 1
-    print("every duplicated symbol is in the std::exception_ptr family")
+    print("no duplicated symbols. /FORCE:MULTIPLE was not passed to link.exe.")
+    print(f"V8 member removed before the link: {EXPECTED_MEMBER}")
+    print(
+        "which copy remains: oxrocksdb-sys backup_engine.o "
+        "(the copy the /FORCE link kept). The V8 exception.obj copy is not in the link."
+    )
     return 0
 
 

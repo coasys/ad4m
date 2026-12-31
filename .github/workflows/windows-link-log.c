@@ -47,6 +47,65 @@ static int needs_quote(const wchar_t *s) {
     return 0;
 }
 
+/* /FORCE in a response file is either ASCII or UTF-16LE (link.exe accepts a BOM). */
+static int bytes_have_force(const unsigned char *p, size_t n) {
+    size_t i;
+    for (i = 0; i + 6 <= n; i++) {
+        if ((p[i] == '/' || p[i] == '-') && p[i + 1] == 'F' && p[i + 2] == 'O' &&
+            p[i + 3] == 'R' && p[i + 4] == 'C' && p[i + 5] == 'E') {
+            return 1;
+        }
+    }
+    for (i = 0; i + 12 <= n; i++) {
+        if ((p[i] == '/' || p[i] == '-') && p[i + 1] == 0 && p[i + 2] == 'F' && p[i + 3] == 0 &&
+            p[i + 4] == 'O' && p[i + 5] == 0 && p[i + 6] == 'R' && p[i + 7] == 0 &&
+            p[i + 8] == 'C' && p[i + 9] == 0 && p[i + 10] == 'E' && p[i + 11] == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int file_has_force(const wchar_t *path, int *err) {
+    FILE *f = _wfopen(path, L"rb");
+    long sz;
+    size_t n;
+    unsigned char *buf;
+    int found;
+    *err = 0;
+    if (!f) {
+        *err = 1;
+        return 0;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        *err = 1;
+        return 0;
+    }
+    sz = ftell(f);
+    if (sz < 0 || sz > 64L * 1024 * 1024) {
+        fclose(f);
+        *err = 1;
+        return 0;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        *err = 1;
+        return 0;
+    }
+    buf = (unsigned char *)malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(f);
+        *err = 1;
+        return 0;
+    }
+    n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    found = bytes_have_force(buf, n);
+    free(buf);
+    return found;
+}
+
 static void append_arg(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *arg) {
     const wchar_t *p;
     if (*len > 0) {
@@ -77,6 +136,10 @@ int main(void) {
     size_t cap = 0;
     int argc = 0;
     int i;
+    int argv_force = 0;
+    int response_force = 0;
+    int scan_error = 0;
+    const char *scan_line = "force-scan argv=0 response=0\r\n";
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     SECURITY_ATTRIBUTES sa;
     HANDLE log;
@@ -108,6 +171,45 @@ int main(void) {
                       &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (log == INVALID_HANDLE_VALUE) {
         fwprintf(stderr, L"link-log: cannot open %ls (%lu)\n", log_path, GetLastError());
+        free(cmd);
+        LocalFree(argv);
+        return 2;
+    }
+    for (i = 1; i < argc; i++) {
+        int err = 0;
+        if (wcsstr(argv[i], L"/FORCE") != NULL || wcsstr(argv[i], L"-FORCE") != NULL) {
+            argv_force = 1;
+        }
+        if (argv[i][0] == L'@' && argv[i][1] != L'\0') {
+            if (file_has_force(argv[i] + 1, &err)) {
+                response_force = 1;
+            }
+            if (err) {
+                scan_error = 1;
+            }
+        }
+    }
+    if (scan_error) {
+        const char *err_line = "force-scan error\r\n";
+        WriteFile(log, err_line, (DWORD)strlen(err_line), &wrote, NULL);
+        fwprintf(stderr, L"link-log: could not read a link response file\n");
+        CloseHandle(log);
+        free(cmd);
+        LocalFree(argv);
+        return 2;
+    }
+    if (argv_force && response_force) {
+        scan_line = "force-scan argv=1 response=1\r\n";
+    } else if (argv_force) {
+        scan_line = "force-scan argv=1 response=0\r\n";
+    } else if (response_force) {
+        scan_line = "force-scan argv=0 response=1\r\n";
+    }
+    WriteFile(log, scan_line, (DWORD)strlen(scan_line), &wrote, NULL);
+    /* A second definition must fail the link (LNK2005). /FORCE would hide it. */
+    if (argv_force || response_force) {
+        fwprintf(stderr, L"link-log: refusing to link because /FORCE was passed\n");
+        CloseHandle(log);
         free(cmd);
         LocalFree(argv);
         return 2;
