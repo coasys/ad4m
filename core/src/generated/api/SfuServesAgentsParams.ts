@@ -5,6 +5,7 @@
  */
 export type SfuServesAgentsParams = { uuid: string, 
 /**
- * The agents in one call, the caller among them. None is `false`.
+ * The agents in one call. List the caller too: the answer is about these
+ * alone, and the executor does not add the caller. An empty list is `false`.
  */
 dids: Array<string>, };

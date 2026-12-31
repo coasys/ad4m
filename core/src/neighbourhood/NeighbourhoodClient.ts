@@ -452,7 +452,8 @@ export class NeighbourhoodClient {
      * when somebody comes, and take them all to mesh.
      *
      * @param perspectiveId  The neighbourhood's perspective handle UUID.
-     * @param dids  The agents in the call, the caller among them.
+     * @param dids  The agents in the call. List the caller too: the answer is
+     *              about these alone, and the executor does not add the caller.
      */
     async sfuServesAgents(perspectiveId: string, dids: string[]): Promise<boolean> {
         return this.#apiClient.call("sfu.servesAgents", { uuid: perspectiveId, dids })

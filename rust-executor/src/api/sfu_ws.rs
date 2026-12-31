@@ -796,11 +796,12 @@ pub struct SfuPerspectiveParams {
 
 /// `sfu.servesAgents`: the neighbourhood, and the agents asked about.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuServesAgentsParams {
     pub uuid: String,
-    /// The agents in one call, the caller among them. None is `false`.
+    /// The agents in one call. List the caller too: the answer is about these
+    /// alone, and the executor does not add the caller. An empty list is `false`.
     pub dids: Vec<String>,
 }
 
@@ -976,11 +977,23 @@ mod tests {
                     .await
             }
         };
+        // A user of this executor who has not joined the neighbourhood.
+        let hosted = format!("did:key:hosted-{}", registered.0);
+        crate::db_backend::db_backend()
+            .add_user(
+                &hosted,
+                Some(&format!("{}@example.com", registered.0)),
+                Some("pw"),
+            )
+            .unwrap();
+
         for (dids, served) in [
             (json!(["did:key:alice"]), true),
             (json!(["did:key:alice", "did:key:bob"]), true),
             // One who is not at this node: the call can not go by its SFU.
             (json!(["did:key:alice", "did:key:data"]), false),
+            // Hosted here is not enough: `sfu.callJoin` admits members.
+            (json!(["did:key:alice", hosted]), false),
             (json!([]), false),
         ] {
             let got = ask("did:key:alice", dids.clone()).await;
