@@ -647,14 +647,14 @@ fn neighbourhood_read(_: Vec<String>) -> crate::agent::capabilities::Capability 
 // ── Contracts ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuNeighbourhoodParams {
     pub neighbourhood_url: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuRoomParams {
     pub neighbourhood_url: String,
@@ -662,7 +662,7 @@ pub struct SfuRoomParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuCallJoinParams {
     pub neighbourhood_url: String,
@@ -687,7 +687,7 @@ pub struct SfuCallJoinParams {
 
 /// `sfu.callLeave`: the session to leave, as its join returned it.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuCallLeaveParams {
     pub neighbourhood_url: String,
@@ -698,7 +698,7 @@ pub struct SfuCallLeaveParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuQualityPreferenceParams {
     pub neighbourhood_url: String,
@@ -711,7 +711,7 @@ pub struct SfuQualityPreferenceParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuAnswerServerOfferParams {
     pub neighbourhood_url: String,
@@ -726,7 +726,7 @@ pub struct SfuAnswerServerOfferParams {
 
 /// `sfu.callRestartIce`: the session whose ICE to restart.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuRestartIceParams {
     pub neighbourhood_url: String,
@@ -738,7 +738,7 @@ pub struct SfuRestartIceParams {
 
 /// `sfu.callResume`: the session whose pending offer and roster to send again.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuResumeParams {
     pub neighbourhood_url: String,
@@ -752,7 +752,7 @@ pub struct SfuResumeParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuSetConfigParams {
     pub neighbourhood_url: String,
@@ -760,7 +760,7 @@ pub struct SfuSetConfigParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuAddIceCandidateParams {
     pub neighbourhood_url: String,
@@ -772,7 +772,7 @@ pub struct SfuAddIceCandidateParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuSendDataParams {
     pub neighbourhood_url: String,
@@ -788,7 +788,7 @@ pub struct SfuSendDataParams {
 
 /// A neighbourhood by its perspective's UUID.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuPerspectiveParams {
     pub uuid: String,
@@ -805,7 +805,7 @@ pub struct SfuServesAgentsParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SfuEnsureMembershipParams {
     pub neighbourhood_url: String,
@@ -1094,17 +1094,16 @@ mod tests {
         assert_eq!(caller_did(&alice).unwrap(), "did:alice");
     }
 
-    /// A browser ends trickle with an empty candidate and null line index.
-    /// The RPC keeps `candidate` a string. The classifier drops that string.
+    /// A browser ends trickle with an empty candidate. The RPC keeps
+    /// `candidate` a string, without the browser's line fields. The
+    /// classifier drops that string.
     #[test]
     fn an_empty_end_of_candidates_trickle_is_accepted() {
         let params: SfuAddIceCandidateParams = serde_json::from_value(json!({
             "neighbourhoodUrl": "n",
             "roomName": "r",
             "participantId": "P1",
-            "candidate": "",
-            "sdpMid": null,
-            "sdpMLineIndex": null
+            "candidate": ""
         }))
         .unwrap();
         assert_eq!(params.candidate, "");

@@ -74,7 +74,7 @@ pub struct AiSessionSendStarted {
 
 /// What `ai.sessionCreate` takes.
 #[derive(Debug, Clone, Default, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, rename = "AISessionCreate")]
 pub struct AiSessionCreate {
     pub title: Option<String>,

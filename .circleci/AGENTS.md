@@ -11,6 +11,14 @@ PR that passes `heavy_gate`, except one whose changed files are all on
 push. The `full-ci` label or `[full-ci]` makes `heavy_gate` answer `force:` and
 write `CI_FULL_CI` to `$BASH_ENV`, so the path gate runs the job too.
 
+A push to `staging` or `main` runs the light jobs only: `heavy_gate` halts the heavy
+suites there (rust-tests, rust-client-tests, the integration suites, browser-live). Those
+branches carry their universe's seal in `seeds/default-universe.txt`, the suites test the
+development universe, and the same code passed them on dev. `[full-ci]` in the head
+commit's message still runs them there. The nightly is a separate workflow that runs against
+dev. Of these suites it runs only the timing sets (`integration-tests-sfu-e2e` with `set: timing`,
+and `rust-tests-timing`), so it does not replace the skipped suites on staging or main.
+
 The jobs that end with the `dev_red_report` command (parameter `workflow`).
 On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when
 it is open, with the first-parent commits since the job's last green run (from
@@ -237,6 +245,7 @@ keeps one PR moving the browser pin (`browser.ref`) to the head of coasys-browse
 and `link-server` images as `:<commit sha>`, then deploys their digests over SSH with a per-environment
 deploy key (`staging` branch to staging, `main` branch to production, after its reviewers approve;
 `deploy/services/README.md`). A pull request runs the tests and image builds only.
+`gateway.yml` runs on a push to `staging` or `main` that touches the bootstrap store gateway or identity-wasm: it tests the gateway and runs `wrangler deploy` for the branch's universe (`bootstrap-store-gateway/README.md`, "Deploy").
 The `deploy-scripts` job runs `scripts/release-checksum.test.sh`, `deploy/services/test/ssh-command.test.sh` and
 `deploy/services/test/http-ok.test.sh`,
 and shellchecks `deploy/services/`; it does not run

@@ -848,8 +848,9 @@ fn entanglement_proof() -> Value {
 }
 
 /// The params of `method` naming `target` (the id of a perspective, task, grant or request):
-/// as the `uuid` param of a perspective method, and wherever its [`EXTRA_PARAMS`] put
-/// [`TARGET`], inside a string too.
+/// wherever its [`EXTRA_PARAMS`] put [`TARGET`], inside a string too, else as the `uuid`
+/// param of a perspective method. Params refuse a field their method does not take, so a
+/// method that names its perspective otherwise (`neighbourhood.publish`) gets no `uuid`.
 fn params(method: &str, target: Option<&str>, uuid_param: bool) -> Value {
     fn replace(value: &mut Value, target: &str) {
         match value {
@@ -864,8 +865,9 @@ fn params(method: &str, target: Option<&str>, uuid_param: bool) -> Value {
         .find(|(name, _)| *name == method)
         .map_or_else(|| json!({}), |(_, extra)| extra());
     if let Some(target) = target {
+        let names_target = params.to_string().contains(TARGET);
         replace(&mut params, target);
-        if uuid_param {
+        if uuid_param && !names_target {
             params["uuid"] = json!(target);
         }
     }
@@ -1404,6 +1406,98 @@ async fn every_method_admits_exactly_the_callers_its_guard_names() {
     // reached them all.
     let least = 3 * 6 + 4 * 7 + 2 * perspective_rows().len() + agent_resource_rows().len();
     assert!(checked >= least, "only {checked} rows checked");
+}
+
+/// The methods whose params `#[serde(flatten)]` another type: serde cannot refuse an unknown
+/// field there, so they accept one.
+const FLATTENED_PARAMS: &[&str] = &[
+    "ai.sessionUpdate",
+    "perspective.addLink",
+    "perspective.addLinkExpression",
+    "perspective.addLinks",
+    "perspective.commitBatch",
+    "perspective.discardBatch",
+    "perspective.getSubjectData",
+    "perspective.linkMutations",
+    "perspective.removeLink",
+    "perspective.removeLinks",
+    "perspective.update",
+    "perspective.updateLink",
+    "runtime.updateNotification",
+];
+
+/// Every method refuses a top-level param field it does not take: 400, naming the field (an
+/// untagged enum's 400 names none, see below). The
+/// exceptions accept it: the methods of [`FLATTENED_PARAMS`], and every method whose params
+/// are [`NoParams`] (read from the map's contracts, so a new one needs no list). An exception
+/// that refuses the field fails too, so the list stays true. The caller is the operator, which
+/// every guard admits (on a perspective or resource of the main agent for `Guard::Owns`), so an
+/// exception's call is admitted.
+#[tokio::test]
+async fn every_method_refuses_a_param_field_it_does_not_take() {
+    let world = World::new().await;
+    let map = build_handler_map();
+    let cfg = ts_rs::Config::from_env();
+    let no_params = <NoParams as TS>::name(&cfg);
+    let takes_no_params: Vec<&str> = map
+        .specs()
+        .into_iter()
+        .filter(|spec| spec.params.name == no_params)
+        .map(|spec| spec.name.as_str())
+        .collect();
+    let methods: Vec<&str> = map.guards().into_iter().map(|(name, _)| name).collect();
+    let mut failures = Vec::new();
+    for name in FLATTENED_PARAMS {
+        if !methods.contains(name) {
+            failures.push(format!("{name} is in FLATTENED_PARAMS but is no method"));
+        }
+    }
+    // Serde's error for params that are an untagged enum (`ai.discoverModels`) names no
+    // field: each variant refused the params, and serde reports only that none matched.
+    let names_the_field = |message: &str| {
+        message.contains("noSuchField")
+            || message.contains("did not match any variant of untagged enum")
+    };
+    let (mut refused, mut accepted) = (0, 0);
+    for (method, guard) in map.guards() {
+        let Some(guard) = guard else {
+            failures.push(format!("{method} has no guard"));
+            continue;
+        };
+        let owner = match guard {
+            Guard::Owns { owner, .. } => Some(*owner),
+            _ => None,
+        };
+        let target = owner.map(|owner| world.id(owner, Target::MainAgents));
+        let mut params = params(method, target.as_deref(), owner == Some(Owner::Perspective));
+        let Some(fields) = params.as_object_mut() else {
+            failures.push(format!(
+                "{method}: its params are not a JSON object: {params}"
+            ));
+            continue;
+        };
+        fields.insert("noSuchField".to_string(), json!(true));
+        let ctx = context(Caller::Operator, guard.capability("*"));
+        let got = map.admit(method, &params, &ctx).await;
+        let exception = FLATTENED_PARAMS.contains(&method) || takes_no_params.contains(&method);
+        match (exception, got) {
+            (false, Err(e)) if e.code == 400 && names_the_field(&e.message) => refused += 1,
+            (false, got) => failures.push(format!(
+                "{method} took the field noSuchField: expected a 400 naming it, got {:?}",
+                got.map_err(|e| e.to_string())
+            )),
+            (true, Ok(())) => accepted += 1,
+            (true, Err(e)) => failures.push(format!(
+                "{method} is an exception, so it takes noSuchField, but answered {e}"
+            )),
+        }
+    }
+    world.remove().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(
+        refused > 0 && accepted > 0,
+        "{refused} refused, {accepted} accepted"
+    );
 }
 
 /// An app the user approved acts as the user's agent, but with only what it was granted: one

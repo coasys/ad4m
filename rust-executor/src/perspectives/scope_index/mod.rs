@@ -12,8 +12,8 @@
 //! `<s> flux://entry_type flux://post`. A class without a flag (see
 //! [`writer::ClassRule::from_shape`]) is not indexed. A node is in
 //! `Under(C, X, R)` when it is an instance of C and a link with a verified
-//! signature asserts `<X> <R> <node>`. For a class whose type index rule is
-//! the flag triple alone, these are the instances the type index holds.
+//! signature asserts `<X> <R> <node>`. A class is served from the index only
+//! when its membership rule (`membership_triples`) is the flag triple alone.
 //!
 //! **The member key** is `(t_ms << 20) | seq` ([`MemberKey`]): `t_ms` is the
 //! time of the member's earliest verified flag link and `seq` is a store-wide

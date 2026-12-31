@@ -202,7 +202,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 // ── Contracts ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct UsersSetCreditsParams {
     /// The managed agent's DID.
@@ -211,7 +211,7 @@ pub struct UsersSetCreditsParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct UsersDidParams {
     /// The managed agent's DID.
@@ -219,7 +219,7 @@ pub struct UsersDidParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct UsersRevokeAllSessionsParams {
     /// The user whose sessions to revoke. A user may leave it out or name themselves; the

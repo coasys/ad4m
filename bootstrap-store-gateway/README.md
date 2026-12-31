@@ -31,7 +31,41 @@ The bootstrap publish (`.github/workflows/bootstrap-publish.yml`, `ad4m-executor
 
 Staging spaces made before this worker stored their languages and neighbourhoods in the earlier gateway, `https://bootstrap-store-gateway.perspect3vism.workers.dev`. The staging worker sets `FALLBACK_GATEWAY` to it: `GET /object/<key>` for a key the bucket does not hold reads the key from the earlier gateway, stores it in the bucket, and answers it. Those spaces still open. Executors of earlier releases keep the earlier gateway until they update, so that gateway stays up. The earlier gateway is open to writes too. So read-through refuses a value under a content address (`bafk…`, `Qmz…`) that is not the content of that address, as a direct write would be refused. A key of an older form (a classic `Qm…` hash) is taken as it is, because the earlier gateway is write-once and no new write uses such a key. A wrong value that the bucket keeps is repaired with the replace token. Read-through is a bridge, not a feature: when staging no longer needs spaces made before the move, delete the `vars` line of `[env.staging]` in `wrangler.toml` and deploy staging again. From then on, a key the bucket lacks answers `404`.
 
-## Deploy (a human with the Cloudflare account)
+## Deploy
+
+A push to `staging` or `main` that changes this folder, `identity-wasm/`, `ad4m-identity-core/` or `Cargo.lock` deploys the gateway (`.github/workflows/gateway.yml`). `staging` deploys the staging universe. `main` deploys the production universe. To deploy a branch again with no change, run the workflow by hand (Run workflow) on `staging` or `main`. No workflow deploys the development gateway: no workflow deploys dev services (`deploy/dev/README.md`). A human deploys it with the first-time steps below.
+
+The workflow does these steps:
+
+1. It builds `identity-wasm` and runs both test files (Test, below).
+2. It stops when `STORE_KEYS` of `[env.<universe>]` in `wrangler.toml` is empty (`scripts/require-store-keys.mjs`). A gateway with no store key refuses every write. So production deploys only after its `STORE_KEYS` holds the production store's keys.
+3. It runs `wrangler deploy --env <universe>` with this folder's `wrangler`. The version message names the branch, the commit and the run.
+4. It checks the gateway. A write with no pass must get `401 membrane-required` (it tries for one minute, while the edge takes up the new version). Each language of `seeds/<universe>.json` must read from the gateway (`.github/actions/check-seed-published`).
+5. When a check fails after the upload, it runs `wrangler rollback --env <universe>`: the version before this deploy serves again, and the run stays red. To go back by hand, run `npx wrangler deployments list --env <universe>` in this folder, then `npx wrangler rollback <version id> --env <universe>`.
+
+### First-time setup (a human with the Cloudflare account)
+
+Build `@coasys/identity-wasm` first, before every deploy. The worker imports its `pkg/` (`src/index.js`), and git does not keep it, so without the build `wrangler deploy` stops with `Could not resolve "../../identity-wasm/pkg/identity.js"`. From the repo root:
+
+```bash
+pnpm install
+cargo install wasm-bindgen-cli --version <the wasm-bindgen version in Cargo.lock> --locked --root ~/.local/share/wasm-bindgen-<version>
+WASM_BINDGEN_BIN=~/.local/share/wasm-bindgen-<version>/bin/wasm-bindgen node identity-wasm/scripts/build.mjs
+(cd bootstrap-store-gateway && npx wrangler deploy --env <universe> --dry-run)
+```
+
+The CLI must be the version that `Cargo.lock` pins for the `wasm-bindgen` crate; the build refuses another. Its own `--root` keeps a different global `wasm-bindgen` as it is. The dry run lists the bindings (`STORE`, `STORE_KEYS`) without a deploy.
+
+Build `@coasys/identity-wasm` first, before every deploy. The worker imports its `pkg/` (`src/index.js`), and git does not keep it, so without the build `wrangler deploy` stops with `Could not resolve "../../identity-wasm/pkg/identity.js"`. From the repo root:
+
+```bash
+pnpm install
+cargo install wasm-bindgen-cli --version <the wasm-bindgen version in Cargo.lock> --locked --root ~/.local/share/wasm-bindgen-<version>
+WASM_BINDGEN_BIN=~/.local/share/wasm-bindgen-<version>/bin/wasm-bindgen node identity-wasm/scripts/build.mjs
+(cd bootstrap-store-gateway && npx wrangler deploy --env <universe> --dry-run)
+```
+
+The CLI must be the version that `Cargo.lock` pins for the `wasm-bindgen` crate; the build refuses another. Its own `--root` keeps a different global `wasm-bindgen` as it is. The dry run lists the bindings (`STORE`, `STORE_KEYS`) without a deploy.
 
 Do these steps once per universe. `<universe>` is `development`, `staging` or `production`.
 
@@ -45,11 +79,46 @@ npx wrangler secret put REPLACE_TOKEN --env <universe>   # optional: paste a lon
 
 The custom domain needs the `coasys.app` zone in the same Cloudflare account. Wrangler makes its DNS record and certificate.
 
-Check (replace `G` with the universe's gateway):
+For `staging` and `production`, then give the workflow its credentials. Make a Cloudflare account API token with two permissions: Account, Workers Scripts, Edit; and Zone `coasys.app`, Workers Routes, Edit. Put it and the account id in the GitHub environment `gateway-<universe>`. That environment holds only these two secrets. Its branch policy allows only the universe's branch: `staging` for `gateway-staging`, `main` for `gateway-production`.
+
+```bash
+gh api -X PUT repos/coasys/ad4m/environments/gateway-<universe> \
+  -F 'deployment_branch_policy[protected_branches]=false' -F 'deployment_branch_policy[custom_branch_policies]=true'
+gh api -X POST repos/coasys/ad4m/environments/gateway-<universe>/deployment-branch-policies -f name=<staging|main> -f type=branch
+gh secret set CLOUDFLARE_API_TOKEN --repo coasys/ad4m --env gateway-<universe>    # paste the token
+gh secret set CLOUDFLARE_ACCOUNT_ID --repo coasys/ad4m --env gateway-<universe>   # paste the account id
+```
+
+`gateway-production` also gets required reviewers, so a push to `main` waits for a person:
+
+```bash
+gh api -X PUT repos/coasys/ad4m/environments/gateway-production \
+  -F 'reviewers[][type]=User' -F 'reviewers[][id]=<GitHub user id>' \
+  -F 'deployment_branch_policy[protected_branches]=false' -F 'deployment_branch_policy[custom_branch_policies]=true'
+```
+
+Before approving the first production deploy with `STORE_KEYS`, the reviewer checks that the production identity store issues passes (`POST /v1/pass`) and that an executor release that sends them is out. From that deploy on, an executor or app that sends no pass cannot write to the production gateway.
+
+The token reaches every Worker of its Cloudflare account. When staging and production share one account, the token in `gateway-staging` can also change production's Workers, so a merge to `staging` is as trusted as one to `main`. A separate Cloudflare account for production removes that reach.
+
+A deploy with a secret missing fails and names the environment and the secret.
+
+### Check by hand
+
+Build `identity-wasm` first (Test, below). Then check the bundle and the bindings with no upload:
+
+```bash
+cd bootstrap-store-gateway
+pnpm install
+node scripts/require-store-keys.mjs <universe>   # fails when the universe has no store key
+npx wrangler deploy --env <universe> --dry-run
+```
+
+Check a deployed gateway (replace `G` with the universe's gateway). The first line sends a write with no pass and no key. This worker refuses it before it reads the body.
 
 ```bash
 G=https://bootstrap-dev.coasys.app
-curl -s -X POST $G/ -H 'content-type: application/json' -d '{"key":"x","value":"hello"}'   # {"error":"membrane-required","reason":"missing"}
+curl -s -X POST $G/ -H 'content-type: application/json' -d '{}'   # {"error":"membrane-required","reason":"missing"}
 curl -s "$G/?key=<key>"                                       # {"url":".../object/<key>"}
 curl -s "$G/object/<key>"                                     # the value of a key that an executor stored
 ```
@@ -71,4 +140,4 @@ Then push the merge to the universe's branch (`dev`; a release to `staging` or `
 
 ## Test
 
-`pnpm test` in this folder (`node --test src/gateway.test.mjs`) checks the contract against an in-memory bucket, with a stand-in verifier. It needs no build. `node --test src/wasm.test.mjs` checks the real `@coasys/identity-wasm` verifier against the shared membrane vectors. Build that package first: `pnpm --filter @coasys/identity-wasm build`. CI runs it in `integration-tests-identity`, after that build.
+`pnpm test` in this folder (`node --test src/gateway.test.mjs`) checks the contract against an in-memory bucket, with a stand-in verifier. It needs no build. `node --test src/wasm.test.mjs` checks the real `@coasys/identity-wasm` verifier against the shared membrane vectors. Build that package first: `pnpm --filter @coasys/identity-wasm build`. CI runs it in `integration-tests-identity`, after that build. `node --test scripts/require-store-keys.test.mjs` checks the deploy's store-key guard against `wrangler.toml`. It needs this folder's `wrangler` (`pnpm install`). CI runs it in `integration-tests-identity` too.

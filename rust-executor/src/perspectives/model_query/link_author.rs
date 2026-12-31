@@ -399,7 +399,7 @@ pub(super) fn refuse_unanswerable_link_author(
     let Some(ref wc) = query.where_clause else {
         return Ok(());
     };
-    let compiled = compile_where_clause(wc, shape, Some(resolver));
+    let compiled = compile_where_clause(wc, shape, Some(resolver), query.reads_local());
     if let Some(error) = compiled.link_author_error {
         return Err(anyhow!("where: {error}"));
     }
