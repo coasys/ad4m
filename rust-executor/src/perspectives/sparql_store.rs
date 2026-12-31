@@ -9809,7 +9809,7 @@ mod tests {
         // Every quad of the reifier — mark included — is in the
         // unadmitted graph alone, and a plain read does not return it.
         let private = svc.private.get(&link.author).unwrap();
-        let graphs_of = |store: &Store| -> BTreeSet<String> {
+        let graphs_of = |store: &Store| -> std::collections::BTreeSet<String> {
             store
                 .quads_for_pattern(
                     Some(make_reifier_iri(&link).as_ref().into()),
@@ -9859,7 +9859,7 @@ mod tests {
             graphs_of(&private.store),
             [UNADMITTED_GRAPH.to_string()]
                 .into_iter()
-                .collect::<BTreeSet<_>>(),
+                .collect::<std::collections::BTreeSet<_>>(),
         );
         assert!(visible(&owner).is_empty());
         assert_eq!(visible(&owner.with_unadmitted()).len(), 1);
