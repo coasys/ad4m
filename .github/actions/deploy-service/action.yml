@@ -1,16 +1,18 @@
 # Deploys one service image to one environment's host over SSH, then checks the public health URL.
 # The key can run only the host's forced command (deploy/services/ssh-command.sh), which calls
 # deploy.sh there; the host's health gate and rollback run before this step sees the result.
+# A secret the service's config needs (coturn's shared secret) goes over the same SSH channel on
+# stdin: never an argument, so neither the runner's nor the host's process list or logs show it.
 
 name: Deploy a service over SSH
 description: Runs `deploy <service> <image>` on the environment's host with its deploy key, then polls the public health URL.
 
 inputs:
   service:
-    description: identity-store or link-server.
+    description: identity-store, link-server or coturn.
     required: true
   image:
-    description: The image by digest, ghcr.io/coasys/<service>@sha256:...
+    description: The image by digest, ghcr.io/coasys/<service>@sha256:... (coturn's is docker.io/coturn/coturn@sha256:...).
     required: true
   ssh-key:
     description: The environment's deploy key (private, OpenSSH format).
@@ -22,8 +24,13 @@ inputs:
     description: The host's public key lines, as ssh-keyscan prints them.
     required: true
   health-url:
-    description: The public URL that must answer 2xx after the deploy.
-    required: true
+    description: The public URL that must answer 2xx after the deploy; empty for a service with no HTTP face (coturn), whose workflow runs its own public check.
+    required: false
+    default: ''
+  stdin:
+    description: A secret sent to deploy.sh on stdin (coturn's shared secret); empty sends nothing.
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -36,6 +43,7 @@ runs:
         SSH_KEY: ${{ inputs.ssh-key }}
         TARGET: ${{ inputs.ssh-target }}
         KNOWN_HOSTS: ${{ inputs.known-hosts }}
+        DEPLOY_STDIN: ${{ inputs.stdin }}
       run: |
         set -euo pipefail
         for name in SSH_KEY TARGET KNOWN_HOSTS; do
@@ -49,10 +57,17 @@ runs:
         printf '%s\n' "$SSH_KEY" >"$dir/key"
         chmod 600 "$dir/key"
         printf '%s\n' "$KNOWN_HOSTS" >"$dir/known_hosts"
+        if [ -n "$DEPLOY_STDIN" ]; then
+          printf '%s\n' "$DEPLOY_STDIN" >"$dir/stdin"
+        else
+          : >"$dir/stdin"
+        fi
+        unset DEPLOY_STDIN
         ssh -i "$dir/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
           -o UserKnownHostsFile="$dir/known_hosts" -o ConnectTimeout=20 \
-          "$TARGET" deploy "$SERVICE" "$IMAGE"
+          "$TARGET" deploy "$SERVICE" "$IMAGE" <"$dir/stdin"
     - name: Public health check
+      if: inputs.health-url != ''
       shell: bash
       env:
         URL: ${{ inputs.health-url }}

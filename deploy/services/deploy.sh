@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Deploys a service image, named by digest, to this host: the identity store, the link
-# server or the hosting index, in one environment (staging or production). The Services workflow reaches it
-# over SSH through the deploy key's forced command (ssh-command.sh); setup, files and rollback
-# by hand:
+# server, the hosting index or the TURN relay (coturn), in one environment (staging or
+# production). The Services and Relay workflows reach it over SSH through the deploy key's
+# forced command (ssh-command.sh); setup, files and rollback by hand:
 # deploy/services/README.md.
 #
 #   deploy.sh <service> <environment> <image@sha256:digest>   deploy that image
@@ -27,7 +27,12 @@
 # the image only: the stores have no migrations and no snapshot is taken (see the README).
 #
 # The container's environment is the environment's env file; its DEPLOY_* lines are for this
-# script and are not passed on. The script reads no secret value itself.
+# script and are not passed on. The script reads no secret value itself, but for coturn's: a
+# coturn deploy reads the relay's shared secret on stdin (the Relay workflow sends it over SSH)
+# and renders the relay's config with it (coturn/render-config.sh) into the state dir, mode 600.
+# The config is part of what runs: a deploy of the running image with a changed config (a new
+# secret, or a new template or env file) restarts the relay, and a failed gate goes back to the
+# last good image with the config it ran with. A rollback keeps the current config.
 #
 # Environment of the script (defaults in brackets):
 #   COASYS_DEPLOY_CONFIG        dir of the env files <service>-<environment>.env [~/.config/coasys-deploy]
@@ -40,6 +45,12 @@
 #   DEPLOY_PORT          required; the host port, bound to DEPLOY_BIND
 #   DEPLOY_BIND          the host address to bind [127.0.0.1]; the tunnel or Caddy reaches it
 #   DEPLOY_SECRETS_DIR   optional; a host dir mounted read-only at /secrets in the container
+# and for coturn (DEPLOY_PORT is the host port of its metrics, the health check):
+#   DEPLOY_TURN_EXTERNAL_IP  required; the host's public IPv4, which clients reach
+#   DEPLOY_TURN_TLS_DIR      required; a host dir with fullchain.pem and privkey.pem of the relay's
+#                            name, readable by this user, mounted read-only at /tls
+#   DEPLOY_TURN_TLS_PORT     the public port of `turns:` [443]
+#   DEPLOY_TURN_PORTS        the relay port range, published one to one [49152-49407]
 set -euo pipefail
 umask 077
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -49,15 +60,20 @@ declare -A IMAGE_REPO=(
   [identity-store]=ghcr.io/coasys/identity-store
   [link-server]=ghcr.io/coasys/link-server
   [hosting-index]=ghcr.io/coasys/hosting-index
+  [coturn]=docker.io/coturn/coturn
 )
-declare -A CONTAINER_PORT=([identity-store]=8080 [link-server]=3456 [hosting-index]=3000)
-declare -A HEALTH_PATH=([identity-store]=/v1/health [link-server]=/health [hosting-index]=/hosts)
+declare -A CONTAINER_PORT=([identity-store]=8080 [link-server]=3456 [hosting-index]=3000 [coturn]=9641)
+declare -A HEALTH_PATH=([identity-store]=/v1/health [link-server]=/health [hosting-index]=/hosts [coturn]=/metrics)
 declare -A FIXED_ENV=(
   [identity-store]="IDENTITY_STORE_LISTEN=0.0.0.0:8080 IDENTITY_STORE_DB=/data/identity-store.sqlite IDENTITY_STORE_KEY=/data/store-key"
   [link-server]="PORT=3456 HOST=0.0.0.0 DATA_DIR=/data"
   # The index keeps ./data of its working directory, which is / in its image: that is /data.
   [hosting-index]="PORT=3000"
+  # coturn takes its settings from its config file only.
+  [coturn]=""
 )
+# Where the data volume goes in the container.
+declare -A DATA_DIR=([identity-store]=/data [link-server]=/data [hosting-index]=/data [coturn]=/var/lib/coturn)
 
 CONFIG=${COASYS_DEPLOY_CONFIG:-$HOME/.config/coasys-deploy}
 STATE_ROOT=${COASYS_DEPLOY_STATE:-$HOME/.local/share/coasys-deploy}
@@ -83,7 +99,7 @@ SERVICE=$1
 ENVIRONMENT=$2
 IMAGE_ARG=${3:-}
 
-[[ -v IMAGE_REPO[$SERVICE] ]] || die "unknown service '$SERVICE' (identity-store, link-server or hosting-index)"
+[[ -v IMAGE_REPO[$SERVICE] ]] || die "unknown service '$SERVICE' (identity-store, link-server, hosting-index or coturn)"
 [[ $ENVIRONMENT =~ ^(staging|production)$ ]] || die "unknown environment '$ENVIRONMENT' (staging or production)"
 REPO=${COASYS_DEPLOY_IMAGE_REPO:-${IMAGE_REPO[$SERVICE]}}
 
@@ -168,6 +184,50 @@ read_env_file() {
   # sed, not grep -v: a file of only DEPLOY_ lines is fine, and any read error stops the deploy
   # before the running container is touched.
   sed '/^DEPLOY_/d' "$ENV_FILE" >"$CONTAINER_ENV"
+  [[ $SERVICE == coturn ]] && read_turn_settings
+  return 0
+}
+
+# --- coturn: its host settings, and its config rendered with the secret from stdin.
+TURN_CONF=$STATE/turnserver.conf
+CONFIG_CHANGED=false
+
+read_turn_settings() {
+  TURN_IP=$(sed -n 's/^DEPLOY_TURN_EXTERNAL_IP=//p' "$ENV_FILE" | tail -1)
+  TURN_TLS_DIR=$(sed -n 's/^DEPLOY_TURN_TLS_DIR=//p' "$ENV_FILE" | tail -1)
+  TURN_TLS_PORT=$(sed -n 's/^DEPLOY_TURN_TLS_PORT=//p' "$ENV_FILE" | tail -1)
+  TURN_PORTS=$(sed -n 's/^DEPLOY_TURN_PORTS=//p' "$ENV_FILE" | tail -1)
+  TURN_TLS_PORT=${TURN_TLS_PORT:-443}
+  TURN_PORTS=${TURN_PORTS:-49152-49407}
+  [[ -n $TURN_IP ]] || die "$ENV_FILE: DEPLOY_TURN_EXTERNAL_IP must be the host's public IPv4 (deploy/services/README.md)"
+  [[ $TURN_TLS_DIR == /* ]] || die "$ENV_FILE: DEPLOY_TURN_TLS_DIR must be the absolute path of the relay's certificate dir"
+  [[ -r $TURN_TLS_DIR/fullchain.pem && -r $TURN_TLS_DIR/privkey.pem ]] \
+    || die "$TURN_TLS_DIR must hold fullchain.pem and privkey.pem, readable by $(id -un)"
+  [[ $TURN_TLS_PORT =~ ^[0-9]{1,5}$ ]] || die "$ENV_FILE: DEPLOY_TURN_TLS_PORT must be a port number"
+  # render-config.sh checks the range itself; the published ports must be the same.
+  [[ $TURN_PORTS =~ ^[0-9]+-[0-9]+$ ]] || die "$ENV_FILE: DEPLOY_TURN_PORTS must be <min>-<max>"
+}
+
+# render_turn_config: the config of this deploy, from the secret on stdin, as $TURN_CONF.next;
+# CONFIG_CHANGED tells whether it differs from the one in place.
+render_turn_config() {
+  rm -f "$TURN_CONF.next"
+  [[ -t 0 ]] && die "a coturn deploy reads the relay's shared secret on stdin"
+  "$HERE/coturn/render-config.sh" "$TURN_IP" "$TURN_PORTS" >"$TURN_CONF.next" \
+    || { rm -f "$TURN_CONF.next"; die "no config rendered; the running relay is untouched"; }
+  if ! cmp -s "$TURN_CONF.next" "$TURN_CONF"; then CONFIG_CHANGED=true; fi
+}
+
+# use_next_config / use_good_config: the swap of the config with the image. The config the
+# container last ran with stays as .good until the new one has passed its gate.
+use_next_config() {
+  [[ -f $TURN_CONF.next ]] || return 0
+  if [[ -f $TURN_CONF ]]; then cp -p "$TURN_CONF" "$TURN_CONF.good"; fi
+  mv "$TURN_CONF.next" "$TURN_CONF"
+}
+use_good_config() {
+  [[ -f $TURN_CONF.good ]] || return 0
+  cp -p "$TURN_CONF.good" "$TURN_CONF"
 }
 
 # start <image>: removes the container of this service and environment, then runs <image>.
@@ -178,12 +238,27 @@ start() {
     --security-opt no-new-privileges
     --log-opt max-size=10m --log-opt max-file=5
     -p "$BIND:$PORT:${CONTAINER_PORT[$SERVICE]}"
-    -v "$VOLUME:/data"
+    -v "$VOLUME:${DATA_DIR[$SERVICE]}"
     --env-file "$CONTAINER_ENV")
+  if [[ $SERVICE == coturn ]]; then
+    [[ -f $TURN_CONF ]] || { log "no relay config $TURN_CONF: deploy with the secret first"; return 1; }
+    # As this user, so it reads its config (mode 600) and the certificate as this user does. The
+    # public ports listen on every address; Docker opens them ahead of ufw (README, host setup).
+    args+=(--user "$(id -u):$(id -g)"
+      -v "$TURN_CONF:/etc/coturn/turnserver.conf:ro"
+      -v "$TURN_TLS_DIR:/tls:ro"
+      -p "$TURN_TLS_PORT:5349/tcp"
+      -p 3478:3478/udp
+      -p "$TURN_PORTS:$TURN_PORTS/udp")
+  fi
   # Fixed container settings come after the env file, so a line in it cannot move them.
   for kv in ${FIXED_ENV[$SERVICE]}; do args+=(-e "$kv"); done
   [[ -n $SECRETS_DIR ]] && args+=(-v "$SECRETS_DIR:/secrets:ro")
-  docker "${args[@]}" "$image" >/dev/null
+  if [[ $SERVICE == coturn ]]; then
+    docker "${args[@]}" "$image" -c /etc/coturn/turnserver.conf >/dev/null
+  else
+    docker "${args[@]}" "$image" >/dev/null
+  fi
 }
 
 # answers: the health URL answers 2xx in full (http-ok.sh).
@@ -213,6 +288,7 @@ gate() {
 
 # running <image>: this image runs in the container, and answers.
 running() {
+  [[ $CONFIG_CHANGED == false ]] || return 1
   [[ $(timeout 5 docker inspect -f '{{.Config.Image}} {{.State.Running}}' "$NAME" 2>/dev/null || true) == "$1 true" ]] \
     && answers
 }
@@ -246,6 +322,8 @@ move_to() {
   fi
 
   log "starting $target as $NAME on $BIND:$PORT"
+  [[ $CONFIG_CHANGED == true ]] && log "with a changed config"
+  use_next_config
   if start "$target" && gate; then
     # Repairing the recorded image (it was not running) keeps the previous one as it was.
     [[ $good == "$target" ]] && good=$previous
@@ -258,6 +336,7 @@ move_to() {
   docker logs --tail 20 "$NAME" 2>&1 | sed 's/^/    /' || true
   if [[ -n $last_good && $last_good != "$target" ]]; then
     log "going back to $last_good"
+    use_good_config
     if start "$last_good" && gate; then
       set_status last_result failed last_failed_image "$target" last_failed_at "$(now)" message "the new image failed its gate; $last_good runs again"
       return 1
@@ -284,8 +363,11 @@ if [[ $COMMAND == rollback ]]; then
   target=$(field previous_image)
   [[ -n $target ]] || die "no previous image recorded for $SERVICE $ENVIRONMENT" 1
   valid_image "$target" || die "the recorded previous image is not valid: $target" 1
+  # A rollback runs with the config in place, never one a broken deploy left behind.
+  rm -f "$TURN_CONF.next"
   move_to "$target" rolled_back
 else
   valid_image "$IMAGE_ARG" || die "not an image of $REPO by digest: '$IMAGE_ARG'"
+  [[ $SERVICE == coturn ]] && render_turn_config
   move_to "$IMAGE_ARG" deployed
 fi
