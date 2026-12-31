@@ -213,6 +213,11 @@ async fn set_online_status(params: Value, ctx: Arc<RequestContext>) -> Result<Va
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
 
+    // The operator's presence beat — the host's own client reaches its node
+    // with the admin credential, an operator session that holds no grant, so
+    // this call is the only request of its that counts as the main agent's
+    // activity. After the `?`: a refused or failed call never counts.
+    crate::presence::note_operator_status_beat(ctx.session.as_ref());
     Ok(Value::Bool(true))
 }
 

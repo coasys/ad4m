@@ -17,8 +17,10 @@
 //! ```
 //!
 //! The main agent has no `users` row, so no `last_seen`: its activity is the
-//! in-memory [`MAIN_AGENT_LAST_ACTIVE`] `note_main_agent_activity` records,
-//! read through the same [`is_online`] window by `online_agents`.
+//! in-memory [`MAIN_AGENT_LAST_ACTIVE`], which `note_main_agent_activity`
+//! records for a session with a grant on it and `note_operator_status_beat`
+//! for the operator's `setOnlineStatus` beat, read through the same
+//! [`is_online`] window by `online_agents`.
 //!
 //! An active user's `last_seen` is at most `throttle + request gap` old, so
 //! they stay online as long as they send a request at least every
@@ -64,9 +66,10 @@ pub fn is_online(last_seen: Option<i64>, now: i64) -> bool {
 }
 
 /// The main agent's last activity, the counterpart of `users.last_seen` for a
-/// managed user: the newest request [`note_main_agent_activity`] recorded.
-/// In memory only — after a restart the main agent is offline until its next
-/// request, as `hosted_status` is empty then too. `i64::MIN` marks "never".
+/// managed user: the newest request [`note_main_agent_activity`] or
+/// [`note_operator_status_beat`] recorded. In memory only — after a restart
+/// the main agent is offline until its next counted call, as `hosted_status`
+/// is empty then too. `i64::MIN` marks "never".
 static MAIN_AGENT_LAST_ACTIVE: AtomicI64 = AtomicI64::new(i64::MIN);
 
 /// Store `now` as the main agent's last activity. A stamp never moves
@@ -88,7 +91,8 @@ fn stamp_main_agent_active(now: i64) {
 /// Record the request `session` made as its agent's activity: for a session
 /// acting as the main agent, the current time. Only
 /// a session holding a grant counts — an app's session on the main agent, the
-/// same caller `track_last_seen` tracks for a managed agent. The operator, the
+/// same caller `track_last_seen` tracks for a managed agent. The operator's
+/// one counted call is its status beat ([`note_operator_status_beat`]). The
 /// custody service and an anonymous caller are not the agent's activity, and
 /// `Session::in_process` carries no grant: the executor's own work (the
 /// auto-processor's pass, which acts as the main agent) never keeps it online.
@@ -97,6 +101,20 @@ pub fn note_main_agent_activity(session: &crate::agent::session::Session) {
     if session.grant().is_some()
         && matches!(&session.principal, Principal::Agent(agent) if agent.is_main_agent())
     {
+        stamp_main_agent_active(chrono::Utc::now().timestamp());
+    }
+}
+
+/// The operator's `neighbourhood.setOnlineStatus` beat: the one request of
+/// its that counts as the main agent's activity. The host's own client
+/// reaches its node with the admin credential — an operator session, which
+/// holds no grant, so `note_main_agent_activity` never sees it — and this
+/// call is the presence beat it sends while it is in a call. Its other
+/// requests must not count, or any script holding the credential would keep
+/// the host online for ever. The handler calls it after the status is set,
+/// so a refused or failed call never counts.
+pub fn note_operator_status_beat(session: &crate::agent::session::Session) {
+    if session.is_operator() {
         stamp_main_agent_active(chrono::Utc::now().timestamp());
     }
 }
@@ -235,11 +253,12 @@ mod tests {
         }
     }
 
-    /// Only a grant on the main agent counts as its activity: the operator,
-    /// an anonymous caller and the executor's own `Session::in_process` do
-    /// not — an in-process pass acting as the main agent (the
-    /// auto-processor's) must not keep it online, nor may a request any
-    /// caller sends.
+    /// Only a grant on the main agent counts every request as its activity:
+    /// the operator, an anonymous caller and the executor's own
+    /// `Session::in_process` do not — an in-process pass acting as the main
+    /// agent (the auto-processor's) must not keep it online, nor may a
+    /// request any caller sends. The operator's one counted call is its
+    /// status beat, and no other session's beat counts.
     #[test]
     fn main_agent_activity_counts_a_granted_session_only() {
         use crate::agent::capabilities::{AuthInfo, ListenerReach};
@@ -277,6 +296,20 @@ mod tests {
                 session.principal
             );
         }
+        for session in [&app, &anonymous, &in_process] {
+            note_operator_status_beat(session);
+            assert_eq!(
+                main_agent_last_active(),
+                Some(10),
+                "the status beat of {:?} must not count",
+                session.principal
+            );
+        }
+        note_operator_status_beat(&operator);
+        assert!(
+            main_agent_last_active().unwrap() > 10,
+            "the operator's status beat counts"
+        );
         note_main_agent_activity(&app);
         assert!(
             main_agent_last_active().unwrap() > 10,

@@ -5445,11 +5445,12 @@ impl PerspectiveInstance {
             // unowned perspective. It has no `last_seen` (it is not a
             // managed user): its online signal is the last-active
             // `note_main_agent_activity` records for a grant on it — an
-            // app's session — read through the same `is_online` window;
-            // its status is the one it announced on this executor
-            // (`hosted_status`). A member active within the window with a
-            // status here is online, with that status — the same entry
-            // remote nodes unpack from the bundle.
+            // app's session — and `note_operator_status_beat` for the
+            // operator's `setOnlineStatus` call, read through the same
+            // `is_online` window; its status is the one it announced on
+            // this executor (`hosted_status`). A member active within the
+            // window with a status here is online, with that status — the
+            // same entry remote nodes unpack from the bundle.
             if let Ok(main_did) = did_for_context(&AgentContext::main_agent()) {
                 if super::event_recipients(&handle).contains(&main_did)
                     && crate::presence::is_online(
@@ -8455,6 +8456,116 @@ mod tests {
             elect_author(&["did:key:outsider".to_string()], &online, &user_did),
             AuthorElection::NoneOnline
         );
+    }
+
+    /// `setOnlineStatus` is the operator's presence beat (#2443): the host's
+    /// own client reaches its node with the admin credential — an operator
+    /// session, which holds no grant — and that one request counts as the
+    /// main agent's activity, so the host shows online for the agents it
+    /// hosts. Its other requests must not count, or a monitor holding the
+    /// credential would keep the host online for ever; nor may a refused
+    /// call, nor an in-process session's beat.
+    #[tokio::test]
+    async fn online_agents_counts_the_operators_status_beat_only() {
+        use crate::api::ws_handler::build_handler_map;
+        use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+        use crate::perspectives::{register_perspective, unregister_perspective};
+        use crate::presence::{
+            main_agent_last_active, note_main_agent_activity_at, MANAGED_USER_ONLINE_WINDOW_S,
+        };
+        use crate::types::domain::RequestContext;
+
+        let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&[]).await;
+        let main_did = did_for_context(&AgentContext::main_agent()).unwrap();
+        let url = format!("neighbourhood://{}", Uuid::new_v4());
+        perspective
+            .persisted
+            .update(|h| {
+                h.shared_url = Some(url.clone());
+                h.owners = Some(vec![main_did.clone()]);
+            })
+            .await;
+        // A link-language address nothing loaded: its capability set is
+        // empty, so `set_online_status` and `online_agents` answer `Ok`
+        // without a runtime.
+        *perspective.link_language.write().await =
+            Some(Language::new(format!("QmStub{}", Uuid::new_v4().simple())));
+        register_perspective(perspective.uuid.clone(), perspective.clone());
+
+        let map = build_handler_map();
+        let operator = std::sync::Arc::new(RequestContext::operator_for_test());
+        let status_beat = |uuid: &str| {
+            serde_json::json!({
+                "uuid": uuid,
+                "signed": false,
+                "status": { "links": [{
+                    "source": "ad4m://session",
+                    "predicate": "ad4m://session/in-call",
+                    "target": "room-1",
+                }] },
+            })
+        };
+
+        // The host has been quiet too long to be online.
+        let then = chrono::Utc::now().timestamp() - MANAGED_USER_ONLINE_WINDOW_S - 5;
+        note_main_agent_activity_at(then);
+
+        // Another request of the operator's is not counted ...
+        map.dispatch(
+            "neighbourhood.onlineAgents",
+            serde_json::json!({ "uuid": perspective.uuid }),
+            operator.clone(),
+        )
+        .await
+        .expect("onlineAgents");
+        assert_eq!(main_agent_last_active(), Some(then));
+
+        // ... nor a refused status beat ...
+        map.dispatch(
+            "neighbourhood.setOnlineStatus",
+            status_beat("no-such-perspective"),
+            operator.clone(),
+        )
+        .await
+        .expect_err("a missing perspective refuses the call");
+        assert_eq!(main_agent_last_active(), Some(then));
+
+        // ... nor the executor's own in-process beat.
+        let in_process = std::sync::Arc::new(RequestContext::for_session(
+            crate::agent::session::Session::in_process(
+                AgentContext::main_agent(),
+                vec![crate::agent::capabilities::ALL_CAPABILITY.clone()],
+            ),
+        ));
+        map.dispatch(
+            "neighbourhood.setOnlineStatus",
+            status_beat(&perspective.uuid),
+            in_process,
+        )
+        .await
+        .expect("setOnlineStatus");
+        assert_eq!(main_agent_last_active(), Some(then));
+
+        // The operator's status beat is the one request that counts.
+        map.dispatch(
+            "neighbourhood.setOnlineStatus",
+            status_beat(&perspective.uuid),
+            operator,
+        )
+        .await
+        .expect("setOnlineStatus");
+        assert!(
+            main_agent_last_active().unwrap() > then,
+            "the operator's setOnlineStatus counts as the main agent's activity"
+        );
+        let agents = perspective.online_agents().await.expect("a roster");
+        assert!(
+            agents.iter().any(|a| a.did == main_did),
+            "the host is online for the agents it hosts: {agents:?}"
+        );
+
+        unregister_perspective(&perspective.uuid);
+        note_main_agent_activity_at(i64::MIN);
     }
 
     pub(super) async fn setup() -> PerspectiveInstance {

@@ -532,11 +532,12 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
 
                     // Both sides need to see the peer's status. Polling avoids
                     // racing propagation (fixed sleep here was Holochain-tuned).
-                    // The roster's one member is the remote agent: the link
-                    // language never reports its own node, and this suite's
-                    // clients are loopback operators, which do not count as
-                    // the main agent's activity on their own executor — so
-                    // each node's own agent is not listed for its caller.
+                    // The roster is self-inclusive: this suite's clients are
+                    // loopback operators, and the operator's `setOnlineStatus`
+                    // beat counts as the main agent's activity on its own
+                    // executor — so each node lists its own agent beside the
+                    // remote one (the link language itself never reports its
+                    // own node).
                     let aliceOnline = await aliceNH!.onlineAgents()
                     let bobOnline = await bobNH!.onlineAgents()
                     const bobOnAlice = () => aliceOnline.find(a => a.did === bobDID)
@@ -548,11 +549,11 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                             (aliceOnBob()?.status?.data?.links?.length ?? 0) >= 1
                     }, { label: "alice + bob see each other's online status" })
 
-                    expect(aliceOnline.map(a => a.did)).to.have.members([bobDID!])
+                    expect(aliceOnline.map(a => a.did)).to.have.members([aliceDID!, bobDID!])
                     console.log(bobOnAlice()!.status);
                     expect(bobOnAlice()!.status.data.links).to.deep.equal(testPerspective.links)
 
-                    expect(bobOnline.map(a => a.did)).to.have.members([aliceDID!])
+                    expect(bobOnline.map(a => a.did)).to.have.members([aliceDID!, bobDID!])
                     expect(aliceOnBob()!.status.data.links).to.deep.equal(testPerspective.links)
 
 
@@ -569,7 +570,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                         return aliceOnBob2()?.status?.data?.links?.[0]?.data?.source === "test://source"
                     }, { label: "bob sees alice's updated online status" })
 
-                    expect(bobOnline2.map(a => a.did)).to.have.members([aliceDID!])
+                    expect(bobOnline2.map(a => a.did)).to.have.members([aliceDID!, bobDID!])
                     expect(aliceOnBob2()!.status.data.links[0].data.source).to.equal("test://source")
                     expect(aliceOnBob2()!.status.data.links[0].data.target).to.equal("test://target")
                     expect(aliceOnBob2()!.status.data.links[0].proof.valid).to.be.true
