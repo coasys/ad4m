@@ -2466,6 +2466,7 @@ jobs:
               deploy/services/deploy.sh deploy/services/ssh-command.sh deploy/services/test/deploy.test.sh \
               deploy/services/test/ssh-command.test.sh deploy/services/http-ok.sh deploy/services/test/http-ok.test.sh \
               deploy/services/coturn/render-config.sh deploy/services/coturn/check-relay.sh \
+              deploy/services/coturn/scripts-id.sh \
               deploy/services/test/coturn-config.test.sh deploy/services/test/coturn.test.sh \
               scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-browser.sh \
               scripts/check-browser-build.sh scripts/browser-live.sh \

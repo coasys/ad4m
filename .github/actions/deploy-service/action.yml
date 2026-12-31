@@ -32,10 +32,16 @@ inputs:
     required: false
     default: ''
 
+outputs:
+  scripts:
+    description: "The id of the relay's scripts on the host, from deploy.sh's `deploy: scripts <id>` line (coturn only); empty when it printed none."
+    value: ${{ steps.deploy.outputs.scripts }}
+
 runs:
   using: composite
   steps:
     - name: Deploy on the host
+      id: deploy
       shell: bash
       env:
         SERVICE: ${{ inputs.service }}
@@ -63,9 +69,13 @@ runs:
           : >"$dir/stdin"
         fi
         unset DEPLOY_STDIN
+        rc=0
         ssh -i "$dir/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
           -o UserKnownHostsFile="$dir/known_hosts" -o ConnectTimeout=20 \
-          "$TARGET" deploy "$SERVICE" "$IMAGE" <"$dir/stdin"
+          "$TARGET" deploy "$SERVICE" "$IMAGE" <"$dir/stdin" | tee "$dir/out" || rc=$?
+        # Also after a failed deploy: the host's scripts may be why it failed.
+        echo "scripts=$(sed -n 's/^deploy: scripts \([0-9a-f]\{64\}\)$/\1/p' "$dir/out" | tail -1)" >> "$GITHUB_OUTPUT"
+        exit "$rc"
     - name: Public health check
       if: inputs.health-url != ''
       shell: bash

@@ -7,18 +7,19 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 RENDER=$HERE/../coturn/render-config.sh
 SECRET=$(printf 'k%.0s' {1..64})
+RELAY=172.31.254.2
 fails=0
 ok() { echo "ok - $1"; }
 not_ok() { echo "not ok - $1"; fails=$((fails + 1)); }
 
-# renders <description> <secret input> <ip> <ports>: exit 0; the config is in $out.
+# renders <description> <secret input> <ip> <ports> [relay ip]: exit 0; the config is in $out.
 renders() {
-  if out=$(printf '%s' "$2" | "$RENDER" "$3" "$4" 2>&1); then ok "$1"; else not_ok "$1: '$out'"; out=; fi
+  if out=$(printf '%s' "$2" | "$RENDER" "$3" "$4" "${5-$RELAY}" 2>&1); then ok "$1"; else not_ok "$1: '$out'"; out=; fi
 }
-# refuses <description> <secret input> <ip> <ports>: exit 2, nothing on stdout.
+# refuses <description> <secret input> <ip> <ports> [relay ip]: exit 2, nothing on stdout.
 refuses() {
   local stdout rc=0
-  stdout=$(printf '%s' "$2" | "$RENDER" "$3" "$4" 2>/dev/null) || rc=$?
+  stdout=$(printf '%s' "$2" | "$RENDER" "$3" "$4" "${5-$RELAY}" 2>/dev/null) || rc=$?
   if ((rc == 2)) && [[ -z $stdout ]]; then ok "$1 refused"; else not_ok "$1: exit $rc, printed '${stdout:0:60}'"; fi
 }
 # has <line>: the last rendered config holds that exact line.
@@ -33,8 +34,13 @@ lacks() {
 renders "a public address and a range" "$SECRET"$'\n' 203.0.113.7 49400-49409
 has "static-auth-secret=$SECRET"
 has "use-auth-secret"
-has "external-ip=203.0.113.7"
-has "denied-peer-ip=203.0.113.7"
+# Relay to relay: the public address maps to the container's own, which is the one allowed peer.
+has "external-ip=203.0.113.7/$RELAY"
+has "relay-ip=$RELAY"
+has "allowed-peer-ip=$RELAY"
+lacks '^allowed-peer-ip=.*-'
+lacks '^denied-peer-ip=203\.0\.113\.7$'
+if [[ $(grep -c '^allowed-peer-ip=' <<<"$out") == 1 ]]; then ok "one allowed peer"; else not_ok "allowed-peer-ip lines: $(grep -c '^allowed-peer-ip=' <<<"$out")"; fi
 has "min-port=49400"
 has "max-port=49409"
 has "total-quota=10"
@@ -59,9 +65,10 @@ renders "a base64 secret" "abcDEF012+/=abcDEF012+/=abcDEF012+/=" 198.51.99.1 500
 # A `&` in the template's replacement stays literal: a secret has none, an address neither, but
 # the swap must not mangle `&` either way (bash 5.2 patsub_replacement).
 TEMPLATE=$(mktemp)
-trap 'rm -f "$TEMPLATE"' EXIT
+COPY=$(mktemp -d)
+trap 'rm -rf "$TEMPLATE" "$COPY"' EXIT
 printf 'a=@SECRET@\nb=@EXTERNAL_IP@&\n' >"$TEMPLATE"
-if out=$(printf '%s' "$SECRET" | COASYS_COTURN_TEMPLATE=$TEMPLATE "$RENDER" 198.51.99.1 50000-50001) \
+if out=$(printf '%s' "$SECRET" | COASYS_COTURN_TEMPLATE=$TEMPLATE "$RENDER" 198.51.99.1 50000-50001 "$RELAY") \
   && [[ $out == "a=$SECRET"$'\n'"b=198.51.99.1&" ]]; then
   ok "replacement is literal"
 else
@@ -69,7 +76,7 @@ else
 fi
 printf 'a=@SECRET@\nb=@UNKNOWN@\n' >"$TEMPLATE"
 rc=0
-out=$(printf '%s' "$SECRET" | COASYS_COTURN_TEMPLATE=$TEMPLATE "$RENDER" 198.51.99.1 50000-50001 2>/dev/null) || rc=$?
+out=$(printf '%s' "$SECRET" | COASYS_COTURN_TEMPLATE=$TEMPLATE "$RENDER" 198.51.99.1 50000-50001 "$RELAY" 2>/dev/null) || rc=$?
 if ((rc == 2)) && [[ -z $out ]]; then ok "a value the script does not fill refused"; else not_ok "unknown placeholder: exit $rc"; fi
 
 # The secret: one line of 32 to 512 safe characters.
@@ -93,6 +100,38 @@ refuses "an octet over 255" "$SECRET" 203.0.113.256 49400-49409
 refuses "a host name" "$SECRET" turn.example.com 49400-49409
 refuses "an address with a newline" "$SECRET" $'203.0.113.7\nno-auth' 49400-49409
 refuses "an IPv6 address" "$SECRET" 2001:db8::1 49400-49409
+
+# The relay address: a host of a private network.
+renders "a 10/8 relay address" "$SECRET" 203.0.113.7 49400-49409 10.200.0.9
+has "allowed-peer-ip=10.200.0.9"
+renders "a 192.168/16 relay address" "$SECRET" 203.0.113.7 49400-49409 192.168.77.254
+refuses "a public relay address" "$SECRET" 203.0.113.7 49400-49409 198.51.99.1
+refuses "a relay address on 172.32" "$SECRET" 203.0.113.7 49400-49409 172.32.0.2
+refuses "a loopback relay address" "$SECRET" 203.0.113.7 49400-49409 127.0.0.2
+refuses "the gateway as relay address" "$SECRET" 203.0.113.7 49400-49409 172.31.254.1
+refuses "a network address as relay address" "$SECRET" 203.0.113.7 49400-49409 172.31.254.0
+refuses "a broadcast address as relay address" "$SECRET" 203.0.113.7 49400-49409 172.31.254.255
+refuses "a relay address over 255" "$SECRET" 203.0.113.7 49400-49409 172.31.256.2
+refuses "a relay range" "$SECRET" 203.0.113.7 49400-49409 172.31.254.2-172.31.254.9
+refuses "a relay address with a newline" "$SECRET" 203.0.113.7 49400-49409 $'172.31.254.2\nno-auth'
+refuses "no relay address" "$SECRET" 203.0.113.7 49400-49409 ""
+
+# The id of the relay's scripts (scripts-id.sh): the same files give the same id wherever they
+# are, and a change of any of them gives another.
+ID=$HERE/../coturn/scripts-id.sh
+mkdir -p "$COPY/coturn"
+for f in ssh-command.sh deploy.sh http-ok.sh coturn/render-config.sh coturn/turnserver.conf coturn/scripts-id.sh; do
+  cp "$HERE/../$f" "$COPY/$f"
+done
+id=$("$ID")
+if [[ $id =~ ^[0-9a-f]{64}$ ]]; then ok "the id is a SHA-256"; else not_ok "the id is '$id'"; fi
+if [[ $("$COPY/coturn/scripts-id.sh") == "$id" ]]; then ok "a copy of the scripts has the same id"; else not_ok "a copy has another id"; fi
+for f in coturn/turnserver.conf deploy.sh ssh-command.sh; do
+  cp "$COPY/$f" "$COPY/$f.orig"
+  echo '# changed' >>"$COPY/$f"
+  if [[ $("$COPY/coturn/scripts-id.sh") != "$id" ]]; then ok "a change of $f changes the id"; else not_ok "a change of $f keeps the id"; fi
+  mv "$COPY/$f.orig" "$COPY/$f"
+done
 
 # The range.
 refuses "a reversed range" "$SECRET" 203.0.113.7 49409-49400

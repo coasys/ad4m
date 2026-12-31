@@ -453,21 +453,37 @@ the state dir, mode 600, and the secret is in no argument, container setting or 
 | Image | `docker.io/coturn/coturn@sha256:…` (`coturn/image`), public |
 | Ports | `3478/udp` (`turn:`), the TLS port `DEPLOY_TURN_TLS_PORT` (443 by default) to the container's 5349 (`turns:`), the relay range `DEPLOY_TURN_PORTS` one to one (UDP), all on every address; the metrics on `127.0.0.1:DEPLOY_PORT` |
 | Health path | `/metrics` (coturn's Prometheus endpoint) |
-| Config | `~coasys-deploy/.local/share/coasys-deploy/coturn-<env>/turnserver.conf`, mode 600, from the template of the host's checkout and the secret of the last deploy |
+| Config | `~coasys-deploy/.local/share/coasys-deploy/coturn-<env>/turnserver.conf`, mode 600, from the template of the host's checkout and the secret of the last deploy; `turnserver.conf.good` beside it, the last config that passed a gate |
+| Network | the Docker network `coasys-coturn-<env>` (made by `deploy.sh`), a `/24` with the container at `DEPLOY_TURN_RELAY_IP` |
 | Data | the volume `coasys-coturn-<env>-data`, at `/var/lib/coturn` (coturn's own files; no state of ours) |
 | User | the deploy user (`--user <uid>:<gid>`), so it reads its config and certificate |
 
-The config takes logins only from the shared secret, refuses peers on this host's address and on
-every private, loopback, link-local, shared, documentation and reserved range (IPv4 and IPv6), runs no
-TCP relay, no CLI and no web admin, and caps 12 allocations per login, one per relay port in all, and
-1 MB/s per session. A deploy of the running image with a changed config (a new secret, a new template
-after a `git pull` of the checkout, a new env file) restarts the relay; the same image and config do
-nothing. A failed gate goes back to the last good image with the config it ran with.
-`deploy.sh rollback coturn <env>` changes the image only and keeps the config, so it needs no secret.
+The config takes logins only from the shared secret, refuses peers on every private, loopback,
+link-local, shared, documentation and reserved range (IPv4 and IPv6), runs no TCP relay, no CLI and
+no web admin, and caps 12 allocations per login, one per relay port in all, and 1 MB/s per session.
+It allows one peer address: its own. Two clients that both need the relay meet relay to relay, each
+sending to the other's relay address on this host's public address; coturn maps that address to the
+container's (`external-ip=<public>/<DEPLOY_TURN_RELAY_IP>`) before it checks the peer, and
+`allowed-peer-ip=<DEPLOY_TURN_RELAY_IP>` wins over the denied ranges. That traffic stays in the
+container; the host's other addresses (its Docker gateway, loopback) stay denied.
+
+A deploy of the running image with a changed config (a new secret, a new template after a
+`git pull` of the checkout, a new env file) restarts the relay; the same image and config do
+nothing. A failed gate goes back to the last good image with the last config that passed a gate,
+also when the image is the same and only the config changed; a config that failed never becomes the
+one to go back to. `deploy.sh rollback coturn <env>` changes the image only and keeps the config,
+so it needs no secret.
 To deploy with the secret by hand, run the Relay workflow (Actions → Relay → Run workflow on the
 branch of the universe).
 
-After `deploy.sh` passes its gate, the workflow checks the relay from outside
+`deploy.sh` runs the template and scripts of the host's checkout, not those of the push. It prints
+`deploy: scripts <id>` ([`coturn/scripts-id.sh`](coturn/scripts-id.sh): one SHA-256 over
+`ssh-command.sh`, `deploy.sh`, `http-ok.sh` and `coturn/`'s template, renderer and itself), and the
+workflow fails the job when it is not the id at its commit: `the relay host's checkout is at <x>,
+this push needs <y>: run git pull there`. The deploy has run by then with the host's older scripts,
+and the relay login is not deployed; pull the checkout (step 2), then Run workflow.
+
+After `deploy.sh` passes its gate and the scripts match, the workflow checks the relay from outside
 ([`coturn/check-relay.sh`](coturn/check-relay.sh)): TLS on the `turns:` port of `TURN_URLS`
 (`relay-login/wrangler.toml`) with a certificate valid for the relay's name, then a TURN allocation
 with a login made from `TURN_SECRET`, as the relay login makes one, and a channel to a denied peer,
@@ -511,7 +527,9 @@ The relay needs ports no other service of this README uses, and the public ones 
   Expect `ls ~coasys-deploy/turn-tls` to list both files. A restart drops the calls that run over
   the relay; they reconnect.
 
-Then steps 1 and 2 above (Docker, the deploy user, its checkout), and the env file
+Then steps 1 and 2 above (Docker, the deploy user, its checkout), with the checkout on the branch of
+the universe (`--branch staging` or `--branch main`, not `dev`), so that its relay scripts are the
+ones the Relay workflow deploys from; then the env file
 `~coasys-deploy/.config/coasys-deploy/coturn-<env>.env`, mode 600, made like the files of step 3:
 
 ```
@@ -520,15 +538,17 @@ DEPLOY_TURN_EXTERNAL_IP=<the host's public IPv4>
 DEPLOY_TURN_TLS_DIR=/home/coasys-deploy/turn-tls
 DEPLOY_TURN_TLS_PORT=443
 DEPLOY_TURN_PORTS=49152-49407
+DEPLOY_TURN_RELAY_IP=172.31.254.2
 ```
 
 | Variable | Needed | What |
 |---|---|---|
 | `DEPLOY_PORT` | yes | host port of the metrics (the health gate), bound to `127.0.0.1` |
-| `DEPLOY_TURN_EXTERNAL_IP` | yes | the host's public IPv4; also a denied peer. A private, loopback, link-local or shared address is refused |
+| `DEPLOY_TURN_EXTERNAL_IP` | yes | the host's public IPv4. A private, loopback, link-local or shared address is refused |
 | `DEPLOY_TURN_TLS_DIR` | yes | the absolute path of the certificate dir, mounted read-only at `/tls` |
 | `DEPLOY_TURN_TLS_PORT` | no | the public port of `turns:`, 443 by default; must match `TURN_URLS` |
 | `DEPLOY_TURN_PORTS` | no | the relay range, `49152-49407` (256 ports, 256 allocations in all) by default; at most 10000 ports in 1024-65535 |
+| `DEPLOY_TURN_RELAY_IP` | no | the container's address on its own network, `172.31.254.2` by default; a host of 10/8, 172.16/12 or 192.168/16, `.2` to `.254`, whose `/24` no other network on this host uses (`docker network inspect -f '{{.Name}} {{range .IPAM.Config}}{{.Subnet}}{{end}}' $(docker network ls -q)`). A change takes a deploy with the secret: `deploy.sh` makes the network anew |
 
 The container gets no other line of the file; coturn reads only its config. Docker starts one
 `docker-proxy` process per published port while its userland proxy is on (the default), so keep the
@@ -580,13 +600,14 @@ its `Digest:` line into `coturn/image`, run `test/coturn.test.sh`, and push; the
 | `coturn/image` | the pinned coturn image |
 | `coturn/turnserver.conf` | the relay's config, with `@…@` values |
 | `coturn/render-config.sh` | fills them from the env file and the secret on stdin; refuses a value that could add a config line |
+| `coturn/scripts-id.sh` | the id of the relay's scripts in a checkout, which `deploy.sh` prints and the Relay workflow compares with its push |
 | `coturn/check-relay.sh` | the workflow's public check of the relay: TLS and a login made from the secret |
 | `http-ok.sh` | the health check of `deploy.sh`'s gate and of the workflow's public check: a full 2xx answer, no redirect followed, no cut-off body |
 | `test/deploy.test.sh` | the script against real Docker: the two service images of this repository (and the hosting index's, when `DEPLOY_TEST_INDEX_IMAGE` names a built one; else a stand-in with its contract), a local registry, health, no-op, rollback of an image that exits, never answers or cannot be pulled, the first failed deploy |
 | `test/ssh-command.test.sh` | the forced command against a stub `deploy.sh`: the allowed commands, the environment, refusals; no Docker |
 | `test/http-ok.test.sh` | `http-ok.sh` against a local server: a full 200 passes; a redirect, a 500, a cut-off 200 and a stalled 200 fail; no Docker |
-| `test/coturn-config.test.sh` | `render-config.sh`: the filled config, and the refusal of every unsafe secret, address and range; no Docker |
-| `test/coturn.test.sh` | a coturn deploy against real Docker with the pinned image and a self-signed certificate: refusals, gate, no-op, a new secret, rollback to the last good image and config, `check-relay.sh` with the right and a wrong secret, no secret in arguments, settings, output or logs |
+| `test/coturn-config.test.sh` | `render-config.sh`: the filled config, and the refusal of every unsafe secret, address and range; `scripts-id.sh`; no Docker |
+| `test/coturn.test.sh` | a coturn deploy against real Docker with the pinned image and a self-signed certificate: refusals, gate, no-op, two clients relay to relay, a new secret, a config that fails the gate on the same image and an image that exits (back to the last good image and config), the scripts id, `check-relay.sh` with the right and a wrong secret, no secret in arguments, settings, output or logs |
 | `../../.github/workflows/services.yml` | the workflow of the identity store and the link server |
 | `../../.github/workflows/relay.yml` | the workflow of the relay and its relay login |
 | `../../.github/actions/deploy-service/` | the SSH deploy step (with an optional secret on stdin) and the public health check of one environment |
@@ -596,7 +617,7 @@ deploy/services/test/ssh-command.test.sh   # seconds
 deploy/services/test/http-ok.test.sh       # seconds
 deploy/services/test/coturn-config.test.sh # seconds
 deploy/services/test/deploy.test.sh        # builds identity-store and link-server images (several minutes cold)
-deploy/services/test/coturn.test.sh        # pulls the pinned coturn image; uses 3478/udp and 28580-28599 on this host
+deploy/services/test/coturn.test.sh        # pulls the pinned coturn image; uses 3478/udp, 28580-28599 and 172.31.253.0/24 on this host
 ```
 
 Expect `all checks passed`; containers and volumes it makes are named `coasys-deploytest-*` and removed

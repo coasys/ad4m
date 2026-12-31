@@ -32,7 +32,11 @@
 # and renders the relay's config with it (coturn/render-config.sh) into the state dir, mode 600.
 # The config is part of what runs: a deploy of the running image with a changed config (a new
 # secret, or a new template or env file) restarts the relay, and a failed gate goes back to the
-# last good image with the config it ran with. A rollback keeps the current config.
+# last good image with the last config that passed a gate (the same image too, when only the
+# config changed). A rollback keeps the current config. The relay runs on a Docker network of its
+# own (named like the container) at the fixed address of its config's relay-ip. A coturn deploy
+# or rollback first prints `deploy: scripts <id>` (coturn/scripts-id.sh), which the Relay
+# workflow compares with its push.
 #
 # Environment of the script (defaults in brackets):
 #   COASYS_DEPLOY_CONFIG        dir of the env files <service>-<environment>.env [~/.config/coasys-deploy]
@@ -51,6 +55,8 @@
 #                            name, readable by this user, mounted read-only at /tls
 #   DEPLOY_TURN_TLS_PORT     the public port of `turns:` [443]
 #   DEPLOY_TURN_PORTS        the relay port range, published one to one [49152-49407]
+#   DEPLOY_TURN_RELAY_IP     the container's address on its own network, a /24 of it with the
+#                            gateway at .1 [172.31.254.2]; a free private subnet on this host
 set -euo pipefail
 umask 077
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -132,6 +138,9 @@ if [[ $COMMAND == keygen ]]; then
   exit 0
 fi
 
+# The relay's scripts are this checkout's: the Relay workflow checks that they are its push's.
+if [[ $SERVICE == coturn ]]; then log "scripts $("$HERE/coturn/scripts-id.sh")"; fi
+
 exec 9>"$STATE/deploy.lock"
 if ! flock -n 9; then
   log "another deploy of $SERVICE $ENVIRONMENT is running"
@@ -197,8 +206,10 @@ read_turn_settings() {
   TURN_TLS_DIR=$(sed -n 's/^DEPLOY_TURN_TLS_DIR=//p' "$ENV_FILE" | tail -1)
   TURN_TLS_PORT=$(sed -n 's/^DEPLOY_TURN_TLS_PORT=//p' "$ENV_FILE" | tail -1)
   TURN_PORTS=$(sed -n 's/^DEPLOY_TURN_PORTS=//p' "$ENV_FILE" | tail -1)
+  TURN_RELAY_IP=$(sed -n 's/^DEPLOY_TURN_RELAY_IP=//p' "$ENV_FILE" | tail -1)
   TURN_TLS_PORT=${TURN_TLS_PORT:-443}
   TURN_PORTS=${TURN_PORTS:-49152-49407}
+  TURN_RELAY_IP=${TURN_RELAY_IP:-172.31.254.2}
   [[ -n $TURN_IP ]] || die "$ENV_FILE: DEPLOY_TURN_EXTERNAL_IP must be the host's public IPv4 (deploy/services/README.md)"
   [[ $TURN_TLS_DIR == /* ]] || die "$ENV_FILE: DEPLOY_TURN_TLS_DIR must be the absolute path of the relay's certificate dir"
   [[ -r $TURN_TLS_DIR/fullchain.pem && -r $TURN_TLS_DIR/privkey.pem ]] \
@@ -213,21 +224,40 @@ read_turn_settings() {
 render_turn_config() {
   rm -f "$TURN_CONF.next"
   [[ -t 0 ]] && die "a coturn deploy reads the relay's shared secret on stdin"
-  "$HERE/coturn/render-config.sh" "$TURN_IP" "$TURN_PORTS" >"$TURN_CONF.next" \
+  "$HERE/coturn/render-config.sh" "$TURN_IP" "$TURN_PORTS" "$TURN_RELAY_IP" >"$TURN_CONF.next" \
     || { rm -f "$TURN_CONF.next"; die "no config rendered; the running relay is untouched"; }
   if ! cmp -s "$TURN_CONF.next" "$TURN_CONF"; then CONFIG_CHANGED=true; fi
 }
 
-# use_next_config / use_good_config: the swap of the config with the image. The config the
-# container last ran with stays as .good until the new one has passed its gate.
+# use_next_config / keep_good_config / use_good_config: the swap of the config with the image.
+# .good is the config of the last container that passed its gate, written only then, so a config
+# that failed never becomes the one to go back to.
 use_next_config() {
   [[ -f $TURN_CONF.next ]] || return 0
-  if [[ -f $TURN_CONF ]]; then cp -p "$TURN_CONF" "$TURN_CONF.good"; fi
   mv "$TURN_CONF.next" "$TURN_CONF"
+}
+keep_good_config() {
+  [[ $SERVICE == coturn && -f $TURN_CONF ]] || return 0
+  cp -p "$TURN_CONF" "$TURN_CONF.good"
 }
 use_good_config() {
   [[ -f $TURN_CONF.good ]] || return 0
   cp -p "$TURN_CONF.good" "$TURN_CONF"
+}
+
+# turn_network: the relay's own Docker network, with the subnet of the relay-ip of the config in
+# place; start runs the container on it at that address, the one its config maps the public
+# address to (coturn/turnserver.conf). Sets TURN_RUN_IP.
+turn_network() {
+  local subnet have
+  TURN_RUN_IP=$(sed -n 's/^relay-ip=//p' "$TURN_CONF" | tail -1)
+  [[ -n $TURN_RUN_IP ]] || { log "$TURN_CONF names no relay-ip: deploy with the secret first"; return 1; }
+  subnet=${TURN_RUN_IP%.*}.0/24
+  have=$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$NAME" 2>/dev/null || true)
+  [[ $have == "$subnet" ]] && return 0
+  # Only this relay's container uses the network, and start has just removed it.
+  if [[ -n $have ]]; then docker network rm "$NAME" >/dev/null || return 1; fi
+  docker network create --subnet "$subnet" "$NAME" >/dev/null
 }
 
 # start <image>: removes the container of this service and environment, then runs <image>.
@@ -242,9 +272,11 @@ start() {
     --env-file "$CONTAINER_ENV")
   if [[ $SERVICE == coturn ]]; then
     [[ -f $TURN_CONF ]] || { log "no relay config $TURN_CONF: deploy with the secret first"; return 1; }
+    turn_network || return 1
     # As this user, so it reads its config (mode 600) and the certificate as this user does. The
     # public ports listen on every address; Docker opens them ahead of ufw (README, host setup).
     args+=(--user "$(id -u):$(id -g)"
+      --network "$NAME" --ip "$TURN_RUN_IP"
       -v "$TURN_CONF:/etc/coturn/turnserver.conf:ro"
       -v "$TURN_TLS_DIR:/tls:ro"
       -p "$TURN_TLS_PORT:5349/tcp"
@@ -327,6 +359,7 @@ move_to() {
   if start "$target" && gate; then
     # Repairing the recorded image (it was not running) keeps the previous one as it was.
     [[ $good == "$target" ]] && good=$previous
+    keep_good_config
     set_status deployed_image "$target" previous_image "${good:-null}" deployed_at "$(now)" last_result "$result" message "null"
     log "$result: $target"
     return 0
@@ -334,11 +367,17 @@ move_to() {
 
   log "the new image failed; last logs:"
   docker logs --tail 20 "$NAME" 2>&1 | sed 's/^/    /' || true
-  if [[ -n $last_good && $last_good != "$target" ]]; then
+  # The way back: the last good image, with the config it ran with. A coturn deploy of the same
+  # image with a new config goes back to the last good config.
+  if [[ -n $last_good && ($last_good != "$target" || ($CONFIG_CHANGED == true && -f $TURN_CONF.good)) ]]; then
     log "going back to $last_good"
     use_good_config
     if start "$last_good" && gate; then
-      set_status last_result failed last_failed_image "$target" last_failed_at "$(now)" message "the new image failed its gate; $last_good runs again"
+      if [[ $last_good == "$target" ]]; then
+        set_status last_result failed last_failed_image "$target" last_failed_at "$(now)" message "the new config failed its gate; $last_good runs again with the last good config"
+      else
+        set_status last_result failed last_failed_image "$target" last_failed_at "$(now)" message "the new image failed its gate; $last_good runs again"
+      fi
       return 1
     fi
   fi

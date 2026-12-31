@@ -2,17 +2,19 @@ name: Relay
 
 # The TURN relay of a universe and its relay login, deployed on push:
 #
-#   push to `staging` or `main` that touches the relay login, its verifier, the relay's config or
-#   this workflow
+#   push to `staging` or `main` that touches the relay login, its verifier, the relay's config, the
+#   scripts the relay's host runs or this workflow
 #     -> plan:   the universe of the branch (`staging` -> staging, `main` -> production), and its
 #                relay from `[env.<universe>]` of relay-login/wrangler.toml (STORE_KEYS and
 #                TURN_URLS; relay-login/scripts/relay-config.mjs refuses a universe without them)
 #     -> coturn: `deploy coturn <pinned image>` on the relay's host over SSH (the host's forced
 #                command, deploy/services/ssh-command.sh), with TURN_SECRET on stdin; deploy.sh
 #                renders the config with it, swaps, gates on the metrics and rolls back on its own.
-#                Then the public check (deploy/services/coturn/check-relay.sh): TLS with a valid
-#                certificate on the `turns:` port, and a TURN allocation with a login made from
-#                TURN_SECRET.
+#                Then the host's relay scripts must be this push's: deploy.sh prints their id
+#                (deploy/services/coturn/scripts-id.sh), and the job fails when it is not the
+#                id at this commit (the host's checkout needs a `git pull`). Then the public
+#                check (deploy/services/coturn/check-relay.sh): TLS with a valid certificate on
+#                the `turns:` port, and a TURN allocation with a login made from TURN_SECRET.
 #     -> worker: the relay login's tests with the real identity-wasm verifier, then
 #                `wrangler deploy --env <universe>` with TURN_SECRET uploaded in the same version
 #                (--secrets-file), then a login without a pass (401 membrane-required: TURN_URLS and
@@ -23,7 +25,9 @@ name: Relay
 # refuses for longer than the swap. A change of TURN_SECRET invalidates the logins already handed
 # out (clients log in again). coturn's image is pinned in deploy/services/coturn/image; its config
 # template and the scripts are the host's own checkout of this repo, which the operator updates
-# (deploy/services/README.md).
+# (deploy/services/README.md). The id check runs after the deploy, which has already run the
+# host's scripts: a failed check means the relay runs the host's older template and scripts, and
+# the relay login is not deployed until a run after the `git pull` passes.
 #
 # The development relay is not deployed here: no workflow deploys dev services
 # (deploy/dev/README.md).
@@ -54,6 +58,8 @@ on:
       - 'Cargo.lock'
       - 'deploy/services/coturn/**'
       - 'deploy/services/deploy.sh'
+      - 'deploy/services/ssh-command.sh'
+      - 'deploy/services/http-ok.sh'
       - '.github/actions/deploy-service/**'
       - '.github/workflows/relay.yml'
   workflow_dispatch:
@@ -102,6 +108,7 @@ jobs:
           fi
           newer=$(git rev-list --full-history --count "$GITHUB_SHA..origin/$BRANCH" -- relay-login identity-wasm \
             ad4m-identity-core Cargo.lock deploy/services/coturn deploy/services/deploy.sh \
+            deploy/services/ssh-command.sh deploy/services/http-ok.sh \
             .github/actions/deploy-service .github/workflows/relay.yml)
           if [ "$newer" != 0 ]; then
             echo "::notice::$BRANCH moved past $GITHUB_SHA with a relay change; that run deploys"
@@ -175,6 +182,7 @@ jobs:
       # The host renders the config with the secret it reads on stdin, gates on the metrics and goes
       # back to the last good image and config on its own.
       - uses: ./.github/actions/deploy-service
+        id: deploy
         with:
           service: coturn
           image: ${{ steps.image.outputs.image }}
@@ -182,6 +190,21 @@ jobs:
           ssh-target: ${{ vars.DEPLOY_SSH_TARGET }}
           known-hosts: ${{ vars.DEPLOY_SSH_KNOWN_HOSTS }}
           stdin: ${{ secrets.TURN_SECRET }}
+
+      # The host runs its own checkout; a push it has not pulled changes nothing there.
+      - name: The relay's host runs this push's scripts
+        if: ${{ !cancelled() && steps.deploy.outcome != 'skipped' }}
+        env:
+          HOST_SCRIPTS: ${{ steps.deploy.outputs.scripts }}
+        run: |
+          set -euo pipefail
+          want=$(deploy/services/coturn/scripts-id.sh)
+          if [ "$HOST_SCRIPTS" = "$want" ]; then
+            echo "the relay's host runs the scripts of $GITHUB_SHA ($want)"
+            exit 0
+          fi
+          echo "::error::the relay host's checkout is at ${HOST_SCRIPTS:-scripts that print no id}, this push needs $want: run git pull there (deploy/services/README.md, \"The TURN relay\"), then Run workflow"
+          exit 1
 
       - name: The relay answers TLS and takes a login
         env:

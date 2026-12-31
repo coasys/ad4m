@@ -3,14 +3,17 @@
 # (deploy/services/coturn/image), pushed to a throwaway registry on localhost and deployed by
 # digest with a self-signed certificate, then checked as the Relay workflow checks it
 # (coturn/check-relay.sh). Checks the refusal of a deploy without a secret or host settings, the
-# health gate, a deploy that changes nothing, a new secret on the running image (a restart), the
-# roll back of an image that exits to the last good image with the config it ran with, the
-# rollback subcommand, and that the secret is in no argument, container setting or output.
+# health gate, a deploy that changes nothing, two clients that meet relay to relay, a new secret on
+# the running image (a restart), the roll back of a config that fails the gate on the same image to
+# the last good config, and of an image that exits to the last good image with the config it ran
+# with, the rollback subcommand, the id of the scripts in the output, and that the secret is in no
+# argument, container setting or output.
 #
 # Publishes 3478/udp, a TLS port and a relay range on this host (DEPLOY_TEST_TURN_PORT_BASE,
 # 28580: metrics, TLS at +1, relay range +10..+19). Needs docker, curl, jq, flock, openssl,
-# python3. Every container, volume and the registry it makes is named coasys-turntest-<pid>-*
-# and removed on exit.
+# python3. The relay's network has the subnet of DEPLOY_TEST_TURN_RELAY_IP (172.31.253.2: its
+# /24 must be free here). Every container, network, volume and the registry it makes is named
+# coasys-turntest-<pid>-* and removed on exit.
 # Usage: coturn.test.sh
 set -euo pipefail
 
@@ -23,11 +26,13 @@ BASE=${DEPLOY_TEST_TURN_PORT_BASE:-28580}
 METRICS=$BASE
 TLS=$((BASE + 1))
 RANGE=$((BASE + 10))-$((BASE + 19))
+RELAY_IP=${DEPLOY_TEST_TURN_RELAY_IP:-172.31.253.2}
 T=$(mktemp -d)
 
 cleanup() {
   local c
   for c in $(docker ps -aq --filter "name=^${P}-" 2>/dev/null); do docker rm -f "$c" >/dev/null 2>&1 || true; done
+  for c in $(docker network ls -q --filter "name=^${P}-" 2>/dev/null); do docker network rm "$c" >/dev/null 2>&1 || true; done
   # shellcheck disable=SC2046
   docker volume rm -f $(docker volume ls -q --filter "name=^${P}-" 2>/dev/null) >/dev/null 2>&1 || true
   rm -rf "$T"
@@ -79,7 +84,7 @@ chmod 600 "$T/tls/privkey.pem"
 ENV_FILE=$T/config/coturn-staging.env
 env_file() { # env_file [lines to leave out, as a sed address]
   printf '%s\n' "DEPLOY_PORT=$METRICS" "DEPLOY_TURN_EXTERNAL_IP=203.0.113.7" "DEPLOY_TURN_TLS_DIR=$T/tls" \
-    "DEPLOY_TURN_TLS_PORT=$TLS" "DEPLOY_TURN_PORTS=$RANGE" | sed "${1:-/^\$/d}" >"$ENV_FILE"
+    "DEPLOY_TURN_TLS_PORT=$TLS" "DEPLOY_TURN_PORTS=$RANGE" "DEPLOY_TURN_RELAY_IP=$RELAY_IP" | sed "${1:-/^\$/d}" >"$ENV_FILE"
   chmod 600 "$ENV_FILE"
 }
 env_file
@@ -99,6 +104,27 @@ fails() { ! "$@"; }
 relay_takes() { # relay_takes <secret>: the public check passes with it
   TURN_SECRET=$1 COASYS_COTURN_IMAGE=$PINNED COASYS_RELAY_CHECK_ADDRESS=127.0.0.1 \
     COASYS_RELAY_CHECK_CA=$T/tls/fullchain.pem "$CHECK" turn.test "$TLS"
+}
+relays_meet() { # relays_meet <secret>: two clients reach each other through their relay addresses only
+  local user credential out
+  user="$(($(date +%s) + 300)):relay-test"
+  credential=$(TURN_SECRET=$1 USER_NAME=$user python3 -c '
+import base64, hashlib, hmac, os
+key = os.environ["TURN_SECRET"].encode()
+print(base64.b64encode(hmac.new(key, os.environ["USER_NAME"].encode(), hashlib.sha1).digest()).decode())')
+  # -y: client to client, each sending to the other's relay address (this host's EXTERNAL_IP).
+  out=$(docker run --rm --network host -v "$T/tls/fullchain.pem:/check-ca.pem:ro" --entrypoint turnutils_uclient \
+    "$PINNED" -t -S -p "$TLS" -E /check-ca.pem -u "$user" -w "$credential" -y -n 5 -m 1 -l 120 127.0.0.1 2>&1 || true)
+  # Messages arrive, and no request failed (a denied peer is `error 403`). The first ones can be
+  # lost while the other side's permission is not yet in place.
+  local totals
+  totals=$(grep -o 'tot_send_msgs=[0-9]*, tot_recv_msgs=[0-9]*' <<<"$out" | tail -1)
+  if [[ $out != *"error "* && $totals =~ tot_send_msgs=([0-9]+),\ tot_recv_msgs=([0-9]+) ]] \
+    && ((BASH_REMATCH[2] > 0 && 2 * BASH_REMATCH[2] >= BASH_REMATCH[1])); then
+    return 0
+  fi
+  printf '%s\n' "$out" | grep -E 'error|tot_|lost|Cannot' | tail -8
+  return 1
 }
 status() { jq -r ".$1 // empty" "$T/state/coturn-staging/status.json"; }
 cid() { docker inspect -f '{{.Id}}' "$NAME"; }
@@ -127,9 +153,12 @@ check "  and nothing runs" is_down
 # --- A first deploy.
 check "deploy v1 with secret A" deploy "$V1" "$A"
 check "  v1 runs" eq "$(running_image)" "$V1"
+check "  says the id of its scripts" out_says "deploy: scripts $("$HERE/../coturn/scripts-id.sh")"
+check "  on the relay's network at the relay address" eq "$(docker inspect -f "{{(index .NetworkSettings.Networks \"$NAME\").IPAddress}}" "$NAME")" "$RELAY_IP"
 check "  its metrics answer on loopback" curl -fsS -o /dev/null "http://127.0.0.1:$METRICS/metrics"
 check "  the relay takes a login made from A" relay_takes "$A"
 check "  and refuses one made from B" fails relay_takes "$B"
+check "  two of its clients reach each other relay to relay" relays_meet "$A"
 check "  status records v1" eq "$(status deployed_image)" "$V1"
 check "  the config is mode 600" eq "$(stat -c %a "$CONF")" 600
 check "  the container runs as this user" eq "$(docker inspect -f '{{.Config.User}}' "$NAME")" "$(id -u):$(id -g)"
@@ -155,6 +184,25 @@ check "  no previous image is recorded" eq "$(status previous_image)" ""
 check "deploy v2 with B" deploy "$V2" "$B"
 check "  v2 runs" eq "$(running_image)" "$V2"
 check "  previous is v1" eq "$(status previous_image)" "$V1"
+
+# --- The same image with a config that fails the gate (no metrics): back to v2 with B's config.
+good_conf=$(cat "$CONF")
+before=$(cid)
+grep -vx prometheus "$HERE/../coturn/turnserver.conf" >"$T/no-metrics.conf"
+bad_config() { COASYS_COTURN_TEMPLATE=$T/no-metrics.conf COASYS_DEPLOY_GATE_SECONDS=8 deploy "$V2" "$C"; }
+check "deploy v2 with a config that fails the gate fails" fails bad_config
+check "  goes back" out_says "going back to $V2"
+check "  v2 runs again" eq "$(running_image)" "$V2"
+check "  in a new container" fails eq "$(cid)" "$before"
+check "  with the last good config" eq "$(cat "$CONF")" "$good_conf"
+check "  the relay takes B" relay_takes "$B"
+check "  status says failed" eq "$(status last_result)" failed
+check "  deployed is still v2" eq "$(status deployed_image)" "$V2"
+check "again: it fails" fails bad_config
+check "  the last good config is still B's" eq "$(cat "$CONF.good")" "$good_conf"
+check "  and runs" relay_takes "$B"
+check "deploy v2 with B: nothing to do" deploy "$V2" "$B"
+check "  says so" out_says "already running; nothing to do"
 
 # --- An image that exits, with a new secret: back to v2 with B's config.
 check "deploy an image that exits with secret C fails" fails deploy "$EXITS" "$C"

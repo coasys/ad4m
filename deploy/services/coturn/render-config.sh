@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
-# render-config.sh <external IPv4> <min port>-<max port>  < secret
+# render-config.sh <external IPv4> <min port>-<max port> <relay IPv4>  < secret
 #
 # Prints the coturn config of one universe: turnserver.conf beside this script with its @…@
 # values filled. deploy.sh runs it with the host's settings (coturn-<environment>.env) and passes
 # the shared secret on stdin, as the Relay workflow sent it over SSH: the secret is never an
-# argument, so no process list and no log shows it.
+# argument, so no process list and no log shows it. The relay IPv4 is the container's own fixed
+# address on its Docker network (deploy.sh), the one coturn relays from.
 #
 # Refuses (exit 2, nothing printed) a value that could add a config line or name no usable
 # address: a secret that is not one line of 32 to 512 characters of [A-Za-z0-9+/=._~-], an
-# address that is not a public dotted IPv4, a port range outside 1024-65535, reversed, or of
-# more than 10000 ports.
+# external address that is not a public dotted IPv4, a relay address that is not a host of a
+# 10/8, 172.16/12 or 192.168/16 network (.1 is the network's gateway), a port range outside
+# 1024-65535, reversed, or of more than 10000 ports.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TEMPLATE=${COASYS_COTURN_TEMPLATE:-$HERE/turnserver.conf}
 
 die() { echo "render-config: $*" >&2; exit 2; }
-(($# == 2)) || die "usage: render-config.sh <external IPv4> <min port>-<max port> < secret"
+(($# == 3)) || die "usage: render-config.sh <external IPv4> <min port>-<max port> <relay IPv4> < secret"
 ip=$1
 ports=$2
+relay=$3
 
 # The secret: one line, nothing after it.
 IFS= read -r secret || [[ -n ${secret:-} ]] || die "no secret on stdin"
@@ -36,6 +39,17 @@ case $ip in
     die "'$ip' is not a public address: DEPLOY_TURN_EXTERNAL_IP is the address clients reach" ;;
 esac
 
+# The relay address: a host of a private network, the one address allowed-peer-ip opens.
+[[ $relay =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || die "'$relay' is not a dotted IPv4 address"
+for octet in "${BASH_REMATCH[@]:1}"; do
+  ((10#$octet <= 255)) || die "'$relay' is not a dotted IPv4 address"
+done
+case $relay in
+  10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) ;;
+  *) die "'$relay' is not a private address: DEPLOY_TURN_RELAY_IP is the container's address on its own network" ;;
+esac
+((10#${relay##*.} >= 2 && 10#${relay##*.} <= 254)) || die "'$relay' must end in .2 to .254 (.1 is the network's gateway)"
+
 [[ $ports =~ ^([0-9]{4,5})-([0-9]{4,5})$ ]] || die "'$ports' is not a port range <min>-<max>"
 min=$((10#${BASH_REMATCH[1]}))
 max=$((10#${BASH_REMATCH[2]}))
@@ -48,6 +62,7 @@ conf=$(<"$TEMPLATE")
 # must stay literal (bash 5.2 patsub_replacement); the values above hold none, and this keeps it so.
 shopt -u patsub_replacement 2>/dev/null || true
 conf=${conf//@EXTERNAL_IP@/$ip}
+conf=${conf//@RELAY_IP@/$relay}
 conf=${conf//@MIN_PORT@/$min}
 conf=${conf//@MAX_PORT@/$max}
 conf=${conf//@TOTAL_QUOTA@/$((max - min + 1))}
