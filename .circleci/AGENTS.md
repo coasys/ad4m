@@ -15,8 +15,9 @@ A push to `staging` or `main` runs the light jobs only: `heavy_gate` halts the h
 suites there (rust-tests, rust-client-tests, the integration suites, browser-live). Those
 branches carry their universe's seal in `seeds/default-universe.txt`, the suites test the
 development universe, and the same code passed them on dev. `[full-ci]` in the head
-commit's message still runs them there. The nightly is a separate workflow with its own
-jobs: it covers none of the suites that staging and main skip.
+commit's message still runs them there. The nightly is a separate workflow that runs against
+dev. Of these suites it runs only the timing sets (`integration-tests-sfu-e2e` with `set: timing`,
+and `rust-tests-timing`), so it does not replace the skipped suites on staging or main.
 
 The jobs that end with the `dev_red_report` command (parameter `workflow`).
 On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when
