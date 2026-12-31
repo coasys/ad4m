@@ -742,7 +742,7 @@ impl Store {
         if new_log {
             let admitted_by = match admission {
                 Admission::Vouched(note) => {
-                    vouch::put_note(&tx, scid, note, now)?;
+                    self.put_note(&tx, scid, note, now)?;
                     "vouch"
                 }
                 Admission::Open => "brake",
@@ -950,8 +950,8 @@ impl Store {
         if let Some(note) = note {
             // Only a note that verifies under the keys known here: an exported note is data of
             // the old file, and a note the store does not pass would read as `vouched: false`.
-            if vouch::note_vouches(note, &did_of(scid), &self.vouch_keys_known()) {
-                vouch::put_note(&tx, scid, note, created_at)?;
+            if vouch::note_vouches(note, &did_of(scid), &self.trusted_keys(&tx)?) {
+                self.put_note(&tx, scid, note, created_at)?;
             } else {
                 eprintln!(
                     "identity-store: the note of {scid} does not verify under the known vouching \
@@ -993,7 +993,7 @@ impl Store {
         let note = vouch::stored_note(&conn, scid)?;
         // `vouched` is the store's reading of the note under the keys it knows (`vouch.rs`); a
         // reader with its own trusted keys checks `note` itself.
-        let trusted = self.vouch_keys_known();
+        let trusted = self.trusted_keys(&conn)?;
         let vouched = note
             .as_ref()
             .is_some_and(|n| vouch::note_vouches(n, &did_of(scid), &trusted));

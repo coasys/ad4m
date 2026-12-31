@@ -8,7 +8,9 @@
 //! - the same token for another `did`, a token it never gave, and a spent one
 //!   ([`VouchServer::spend`]) answer `410`;
 //! - a token for an address that already vouched another identity answers `409`;
-//! - another credential answers `401`; [`VouchServer::fail`] makes every redeem a `500`.
+//! - another credential answers `401`; [`VouchServer::fail`] makes every redeem a `500`;
+//! - [`VouchServer::rotate_key`] makes it sign and answer under another key, as after a
+//!   rotation of the service's signing key.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -40,6 +42,11 @@ pub fn vouching_multikey() -> String {
     vouching_key().key()
 }
 
+/// A rotated vouching key, named `name` ([`VouchServer::rotate_key`]).
+pub fn rotated_key(name: &str) -> SigningKey {
+    SigningKey::from_bytes(&ad4m_hash_chain::sha256(name.as_bytes()))
+}
+
 #[derive(Default)]
 struct Ledger {
     /// token -> the email address it checked.
@@ -59,7 +66,7 @@ struct Ledger {
 
 struct Shared {
     ledger: Mutex<Ledger>,
-    key: SigningKey,
+    key: Mutex<SigningKey>,
     time: u64,
 }
 
@@ -80,7 +87,7 @@ impl VouchServer {
     pub async fn start(time: u64) -> VouchServer {
         let shared = Arc::new(Shared {
             ledger: Mutex::new(Ledger::default()),
-            key: vouching_key(),
+            key: Mutex::new(vouching_key()),
             time,
         });
         let app = Router::new()
@@ -131,6 +138,15 @@ impl VouchServer {
         }
     }
 
+    /// Signs every later note with [`rotated_key`]`(name)` and answers it at `GET /key`;
+    /// returns its multikey.
+    pub fn rotate_key(&self, name: &str) -> String {
+        let key = rotated_key(name);
+        let multikey = key.key();
+        *self.shared.key.lock().unwrap() = key;
+        multikey
+    }
+
     /// How many redeems reached the service.
     pub fn redeems(&self) -> u32 {
         self.shared.ledger.lock().unwrap().redeems
@@ -138,7 +154,7 @@ impl VouchServer {
 }
 
 async fn key(State(shared): State<Arc<Shared>>) -> Response {
-    let multikey = shared.key.key();
+    let multikey = shared.key.lock().unwrap().key();
     Json(json!({ "keyId": format!("did:key:{multikey}"), "publicKeyMultibase": multikey }))
         .into_response()
 }
@@ -184,7 +200,8 @@ async fn redeem(
     {
         return StatusCode::CONFLICT.into_response();
     }
-    let mut note = sign_note(&req.did, METHOD_EMAIL, shared.time, &shared.key).unwrap();
+    let key = shared.key.lock().unwrap().clone();
+    let mut note = sign_note(&req.did, METHOD_EMAIL, shared.time, &key).unwrap();
     if ledger.corrupt {
         note.time += 1;
     }

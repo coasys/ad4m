@@ -778,13 +778,16 @@ token with the service (`POST /redeem {token, did}`, bound to the log's DID), ch
 and stores it beside the log in the same commit; it spends the token only for an append that
 would otherwise be taken. A token the service refuses is `403 vouch`; a service that is down, or
 answers a note that does not verify, is `503 vouch-unavailable`. A host trusts the service's
-key from its configuration, or fetches it from the service (`GET /key`).
+keys from its configuration (old and new during a rotation), or fetches the key from the
+service (`GET /key`) and keeps every key it fetched, so the notes of a key the service rotated
+away still verify. A key stops being trusted only when the host's operator removes it.
 
 A host may require a note for every new log: without a `vouch`, a new log is `403
 vouch-required`, a proof of work included. `POST /notes/{scid} {token}`, signed by a device key
 without the bot or the sign-in mark valid at the head or by the current master, attaches a note to a log the
-host holds (`201` and the note; `409 already-vouched` when the log has one, checked before the
-token is redeemed). A log page that holds the head carries `note` and `vouched` (true when the
+host holds (`201` and the note; `409 already-vouched` when the log has a note that verifies,
+checked before the token is redeemed). A note whose key the host no longer trusts does not
+count: the new note replaces it. A log page that holds the head carries `note` and `vouched` (true when the
 note verifies under a trusted key); a page below the head carries neither, since pages below
 the head are cached for good.
 

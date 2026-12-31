@@ -1,5 +1,6 @@
 //! Vouching notes: the store redeems a one-use token at the identity services' vouching service
-//! and keeps the note it answers beside the log (table `notes`, at most one per log).
+//! and keeps the note it answers beside the log (table `notes`, at most one per log; a fresh
+//! note replaces one that no longer passes under the trusted keys).
 //!
 //! `POST {IDENTITY_SERVICES}/api/vouch/redeem {token, did}` with `Authorization: Bearer
 //! {VOUCH_CREDENTIAL}` answers `200 VouchNote`, `409 already-vouched` when the address already
@@ -10,10 +11,15 @@
 //! `IDENTITY_SERVICES`, the service unreachable, a `5xx`, a `401`, a note that does not verify)
 //! is `503 {error:"vouch-unavailable"}`: the service failed, not the client.
 //!
-//! The service key is the setting `VOUCH_KEYS` when it lists keys, else the key `GET
-//! {IDENTITY_SERVICES}/api/vouch/key` answers, fetched when first needed and kept. A note that
-//! does not verify under a fetched key makes the store fetch it once more (the service rotated
-//! its key) before it refuses the note.
+//! The trusted keys are the setting `VOUCH_KEYS` when it lists keys (the operator's full list:
+//! during a rotation it lists the old key and the new one). Else they are every key `GET
+//! {IDENTITY_SERVICES}/api/vouch/key` answered, which the store keeps in the table
+//! `vouch_keys` (so a restart keeps them): it fetches the key when it knows none, and once more
+//! when a redeemed note does not verify under the keys it knows (the service rotated its key).
+//! A new key joins the old ones, so the notes the old key signed still pass. A key stops
+//! passing only when the operator removes it: from `VOUCH_KEYS`, or a learned key with
+//! `identity-store forget-vouch-key` ([`forget_key`]). The store reads the keys from the
+//! database at every check, so a running store stops trusting a forgotten key at once.
 
 use std::time::Duration;
 
@@ -96,40 +102,80 @@ pub(crate) fn stored_note(conn: &Connection, scid: &str) -> Result<Option<VouchN
     .transpose()
 }
 
-/// Stores `note` beside `scid`: `409 already-vouched` when the log has one.
-pub(crate) fn put_note(
-    conn: &Connection,
-    scid: &str,
-    note: &VouchNote,
-    now: u64,
-) -> Result<(), ApiError> {
+/// Upserts `note` beside `scid`. Only [`Store::put_note`] calls it, after its check.
+fn write_note(conn: &Connection, scid: &str, note: &VouchNote, now: u64) -> Result<(), ApiError> {
     let text = serde_json::to_string(note).map_err(|e| ApiError::internal(e.to_string()))?;
-    let inserted = conn.execute(
-        "INSERT OR IGNORE INTO notes (scid, note, stored_at) VALUES (?1, ?2, ?3)",
+    conn.execute(
+        "INSERT INTO notes (scid, note, stored_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (scid) DO UPDATE SET note = excluded.note, stored_at = excluded.stored_at",
         params![scid, text, to_sql(now)?],
     )?;
-    if inserted == 0 {
-        return Err(already_vouched());
-    }
     Ok(())
 }
 
+/// The vouching keys the store learned from the service (table `vouch_keys`), oldest first.
+pub fn learned_keys(conn: &Connection) -> Result<Vec<String>, ApiError> {
+    let mut statement = conn.prepare("SELECT key FROM vouch_keys ORDER BY learned_at, key")?;
+    let keys = statement
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(keys)
+}
+
+/// Keeps `key` among the learned keys (a key it already holds keeps its first time).
+fn learn_key(conn: &Connection, key: &str, now: u64) -> Result<(), ApiError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO vouch_keys (key, learned_at) VALUES (?1, ?2)",
+        params![key, to_sql(now)?],
+    )?;
+    Ok(())
+}
+
+/// Drops `key` from the learned keys: the notes it signed stop passing, and each such identity
+/// may take a fresh note. True when the store held it. The operator runs it
+/// (`identity-store forget-vouch-key`) after the service stopped answering the key: a store
+/// that fetches the key again learns it again.
+pub fn forget_key(conn: &Connection, key: &str) -> Result<bool, ApiError> {
+    Ok(conn.execute("DELETE FROM vouch_keys WHERE key = ?1", params![key])? > 0)
+}
+
 impl Store {
-    /// The vouching keys the store knows now, with no call to the service: `VOUCH_KEYS`, else
-    /// the key fetched earlier.
-    pub fn vouch_keys_known(&self) -> Vec<String> {
+    /// The trusted vouching keys, read on `conn` with no call to the service: `VOUCH_KEYS`,
+    /// else every key learned from the service.
+    pub(crate) fn trusted_keys(&self, conn: &Connection) -> Result<Vec<String>, ApiError> {
         if !self.settings.vouch_keys.is_empty() {
-            return self.settings.vouch_keys.clone();
+            return Ok(self.settings.vouch_keys.clone());
         }
-        self.service_key
-            .lock()
-            .ok()
-            .and_then(|key| key.clone())
-            .into_iter()
-            .collect()
+        learned_keys(conn)
     }
 
-    /// `GET {IDENTITY_SERVICES}/api/vouch/key`: the service's note-signing key, kept for later.
+    /// [`Store::trusted_keys`] under the database lock.
+    pub fn vouch_keys_known(&self) -> Result<Vec<String>, ApiError> {
+        let conn = self.db.lock()?;
+        self.trusted_keys(&conn)
+    }
+
+    /// Stores `note` beside `scid` on `conn`, which the caller holds in its write transaction
+    /// (so the check and the write are one step): `409 already-vouched` when the log holds a
+    /// note that passes under the trusted keys. A stored note that no longer passes (its key is
+    /// not trusted any more) is replaced.
+    pub(crate) fn put_note(
+        &self,
+        conn: &Connection,
+        scid: &str,
+        note: &VouchNote,
+        now: u64,
+    ) -> Result<(), ApiError> {
+        if let Some(stored) = stored_note(conn, scid)? {
+            if note_vouches(&stored, &did_of(scid), &self.trusted_keys(conn)?) {
+                return Err(already_vouched());
+            }
+        }
+        write_note(conn, scid, note, now)
+    }
+
+    /// `GET {IDENTITY_SERVICES}/api/vouch/key`: the service's note-signing key, added to the
+    /// learned keys (the keys learned before stay).
     async fn fetch_service_key(&self) -> Result<String, ApiError> {
         let Some(base) = self.settings.identity_services.as_deref() else {
             return Err(ApiError::unavailable("vouch-unavailable"));
@@ -154,15 +200,14 @@ impl Store {
             .filter(|k| is_ed25519_multikey(k))
             .ok_or_else(|| unavailable("key answered no Ed25519 multikey"))?
             .to_string();
-        if let Ok(mut kept) = self.service_key.lock() {
-            *kept = Some(key.clone());
-        }
+        let conn = self.db.lock()?;
+        learn_key(&conn, &key, self.now())?;
         Ok(key)
     }
 
     /// The keys a note must verify under, fetching the service key when none is known.
     pub(crate) async fn vouch_keys(&self) -> Result<Vec<String>, ApiError> {
-        let known = self.vouch_keys_known();
+        let known = self.vouch_keys_known()?;
         if !known.is_empty() {
             return Ok(known);
         }
@@ -194,8 +239,10 @@ impl Store {
                     .map_err(|e| unavailable(format!("redeem answered no note: {e}")))?;
                 let mut trusted = self.vouch_keys().await?;
                 if !note_vouches(&note, did, &trusted) && self.settings.vouch_keys.is_empty() {
-                    // The service may have rotated its key since the store fetched it.
-                    trusted = vec![self.fetch_service_key().await?];
+                    // The service may have rotated its key since the store fetched it: the
+                    // store learns the new key and keeps the old ones.
+                    self.fetch_service_key().await?;
+                    trusted = self.vouch_keys_known()?;
                 }
                 if !note_vouches(&note, did, &trusted) {
                     return Err(unavailable(format!(
@@ -212,8 +259,9 @@ impl Store {
 
     /// `POST /v1/notes/{scid} {token}`: a signed request by a device key without the bot or the sign-in mark valid at the head
     /// or the current master key, then the redeem, then the note stored. `409 already-vouched`
-    /// when the log has a note (checked before the redeem, so no token is spent on it, and again
-    /// when it is stored).
+    /// when the log has a note that passes under the trusted keys (checked before the redeem,
+    /// so no token is spent on it, and again in the transaction that stores the new note). A
+    /// stored note that no longer passes is replaced by the new one.
     pub async fn attach_note(
         &self,
         scid: &str,
@@ -227,12 +275,16 @@ impl Store {
             return Err(not_the_persons());
         }
         let token = note_token(incoming.body)?;
-        let vouched = {
+        let stored = {
             let conn = self.db.lock()?;
-            stored_note(&conn, scid)?.is_some()
+            stored_note(&conn, scid)?
         };
-        if vouched {
-            return Err(already_vouched());
+        // A note that no longer passes (its key is not trusted any more) does not hold the slot:
+        // the identity may take a fresh note, which replaces it.
+        if let Some(stored) = stored {
+            if note_vouches(&stored, &did, &self.vouch_keys().await?) {
+                return Err(already_vouched());
+            }
         }
         let note = self.redeem(&token, &did).await?;
         let now = self.now();
@@ -245,7 +297,7 @@ impl Store {
             if !self.speaks_for(&tx, scid, &signer)? {
                 return Err(not_the_persons());
             }
-            put_note(&tx, scid, &note, now)?;
+            self.put_note(&tx, scid, &note, now)?;
             tx.commit()?;
         }
         Ok(note)
@@ -272,7 +324,7 @@ impl Store {
         let Some(page) = self.log_page(scid, from)? else {
             return Ok(None);
         };
-        if page.note.is_none() || page.vouched || !self.vouch_keys_known().is_empty() {
+        if page.note.is_none() || page.vouched || !self.vouch_keys_known()?.is_empty() {
             return Ok(Some(page));
         }
         // A fetch that fails leaves `vouched` false: the reader checks `note` itself.

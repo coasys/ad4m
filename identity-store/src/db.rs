@@ -51,6 +51,10 @@ CREATE TABLE IF NOT EXISTS notes (
     note      TEXT NOT NULL,
     stored_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS vouch_keys (
+    key        TEXT PRIMARY KEY,
+    learned_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS agents (
     did       TEXT PRIMARY KEY,
     record    TEXT NOT NULL,
