@@ -613,13 +613,14 @@ impl PerspectiveInstance {
 
     /// Expand one snapshot/delta record into the links it wants under
     /// `source` (design §2.3): every shape flag property writes its
-    /// `has_value` link (the `rdf://type` flag is what a model query calls
-    /// an instance); every other property reads `data[name]` — missing or
-    /// null writes nothing, a collection array writes one link per element,
-    /// and a scalar (an array or object included) is one literal. A string
-    /// that is an absolute IRI writes that IRI, anything else lands at its
-    /// deterministic `literal:` IRI. A predicate in the store's metadata
-    /// vocabulary fails the record before any link is returned.
+    /// `has_value` link (a model query finds the record by the class's flags
+    /// and required properties, read from these links); every other property
+    /// reads `data[name]` — missing or null writes nothing, a collection
+    /// array writes one link per element, and a scalar (an array or object
+    /// included) is one literal. A string that is an absolute IRI writes that
+    /// IRI, anything else lands at its deterministic `literal:` IRI. A
+    /// predicate in the store's metadata vocabulary fails the record before
+    /// any link is returned.
     /// `class_iri` is the IRI of the class the purpose claims; a bare
     /// name could match another app's class (final review P2-2).
     pub(super) fn expand_entry(
