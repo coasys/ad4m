@@ -3732,13 +3732,15 @@ impl SparqlStore {
     /// `<subject> <predicate> ?o`. These links are the links of the viewer's private store
     /// (the graphs this handle reads), and the shared store's unadmitted links when this
     /// handle reads them. Ends that are not IRIs are left out. Added to `out`; `false` when
-    /// `out` would hold more than `max`. Terms that are not IRIs add nothing.
+    /// `out` would hold more than `max`. Terms that are not IRIs add nothing. The scan checks
+    /// `stop` at every link, the skipped ones included.
     ///
     /// The scope index lists the members that admitted shared links make: these are the nodes
     /// whose membership or flag time the other links of the read can change (see
     /// `model_query::index_path`).
     pub(crate) fn unindexed_ends(
         &self,
+        stop: &EvalStop,
         subject: Option<&str>,
         predicate: &str,
         object: Option<&str>,
@@ -3777,6 +3779,9 @@ impl SparqlStore {
                 Some(graph),
             ) {
                 let quad = quad?;
+                if let Some(err) = stop.stopped_err("query") {
+                    return Err(err);
+                }
                 let end = match (&subject, quad.subject, quad.object) {
                     (None, NamedOrBlankNode::NamedNode(s), _) => s.into_string(),
                     (Some(_), _, Term::NamedNode(o)) => o.into_string(),
@@ -3789,6 +3794,32 @@ impl SparqlStore {
             }
         }
         Ok(true)
+    }
+
+    /// Whether a read through this handle sees the link `<subject> <predicate> <object>`,
+    /// in any store and graph it reads (shared, private, unadmitted). `false` when a term is
+    /// not an IRI.
+    pub(crate) fn reads_link(
+        &self,
+        subject: &str,
+        predicate: &str,
+        object: &str,
+    ) -> Result<bool, Error> {
+        let (Ok(subject), Ok(predicate), Ok(object)) = (
+            NamedNode::new(subject),
+            NamedNode::new(predicate),
+            NamedNode::new(object),
+        ) else {
+            return Ok(false);
+        };
+        for store in self.read_stores() {
+            for graph in self.read_graphs() {
+                if store.contains(QuadRef::new(&subject, &predicate, &object, graph))? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Close every private store of this perspective and delete their directories (the

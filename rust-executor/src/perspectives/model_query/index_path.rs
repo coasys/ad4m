@@ -66,14 +66,18 @@
 //! link). The unindexed nodes are the nodes such links name: the subjects of
 //! their flag links of the class, and the nodes their links from each scope's
 //! parent with that scope's relation point at
-//! ([`SparqlStore::unindexed_ends`]). They are read from those links alone;
+//! ([`SparqlStore::unindexed_ends`]). Under a parent, a flagged node counts
+//! only when the reader sees a link to it from the parent with the scope's
+//! relation (a shared one included): a private member of another channel
+//! costs a lookup, not a placing read. They are read from those links alone;
 //! another agent's private store is never read. Every other member has the
 //! place the index gives it. A holder check of a containment edge runs on the
 //! reader's dataset, so a private or unadmitted link that makes the parent a
 //! holder adds the edge's scope, as on the SPARQL path.
 //!
 //! The read places the unindexed nodes with the SPARQL id phase over them
-//! alone ([`PLACE_CHUNK`] nodes per read), on the reader's dataset: it gives
+//! alone ([`PLACE_CHUNK`] nodes per read, in a `VALUES` block; a node that is
+//! not such an IRI sends the query to SPARQL), on the reader's dataset: it gives
 //! the ones the query selects, with their earliest flag times. A time that is
 //! not a whole millisecond goes to SPARQL, as for a shared member. Each
 //! scope's read then takes `offset + limit + p` entries, `p` the number of
@@ -210,7 +214,7 @@ pub(super) fn index_page(
     let Some(need) = offset.checked_add(limit) else {
         return Ok(None);
     };
-    let Some(unindexed) = unindexed_nodes(store, &rule, &scopes)? else {
+    let Some(unindexed) = unindexed_nodes(stop, store, &rule, &scopes)? else {
         return Ok(None);
     };
     // Their places on the reader's dataset, as the SPARQL id phase gives them.
@@ -437,15 +441,20 @@ fn membership_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
 /// change: the subjects of their flag links of the class, and the nodes their
 /// links from a scope's parent with the scope's relation point at. These links
 /// are the reader's private links and, in a read that includes them, the
-/// unadmitted links ([`SparqlStore::unindexed_ends`]). `None` when the nodes
+/// unadmitted links ([`SparqlStore::unindexed_ends`]). When every scope is
+/// under a parent, a flagged node counts only if the reader sees a link to it
+/// from one of those parents with the scope's relation, of any store or
+/// graph: no other flagged node can be a member there. `None` when the nodes
 /// are more than [`MAX_UNINDEXED_NODES`].
-fn unindexed_nodes(
+pub(super) fn unindexed_nodes(
+    stop: &EvalStop,
     store: &SparqlStore,
     rule: &ClassRule,
     scopes: &[Scope],
 ) -> Result<Option<HashSet<String>>, Error> {
     let mut nodes = HashSet::new();
     let flags = store.unindexed_ends(
+        stop,
         None,
         &rule.flag_predicate,
         Some(&rule.flag_value),
@@ -455,20 +464,40 @@ fn unindexed_nodes(
     if !flags {
         return Ok(None);
     }
-    for scope in scopes {
-        if let Scope::Under {
-            parent, relation, ..
-        } = scope
-        {
-            if !store.unindexed_ends(
-                Some(parent),
-                relation,
-                None,
-                MAX_UNINDEXED_NODES,
-                &mut nodes,
-            )? {
-                return Ok(None);
+    let parents: Vec<(&str, &str)> = scopes
+        .iter()
+        .filter_map(|scope| match scope {
+            Scope::Under {
+                parent, relation, ..
+            } => Some((parent.as_str(), relation.as_str())),
+            _ => None,
+        })
+        .collect();
+    if parents.len() == scopes.len() {
+        let mut under = HashSet::new();
+        for node in nodes {
+            if let Some(err) = stop.stopped_err("query") {
+                return Err(err);
             }
+            for (parent, relation) in &parents {
+                if store.reads_link(parent, relation, &node)? {
+                    under.insert(node);
+                    break;
+                }
+            }
+        }
+        nodes = under;
+    }
+    for (parent, relation) in parents {
+        if !store.unindexed_ends(
+            stop,
+            Some(parent),
+            relation,
+            None,
+            MAX_UNINDEXED_NODES,
+            &mut nodes,
+        )? {
+            return Ok(None);
         }
     }
     Ok(Some(nodes))
@@ -478,7 +507,8 @@ fn unindexed_nodes(
 /// with its earliest flag time in ms: the SPARQL id phase over these nodes
 /// alone, [`PLACE_CHUNK`] at a time. `None` when one of those times is not
 /// canonical (see [`parse_timestamp`]): the index's order would not be
-/// SPARQL's.
+/// SPARQL's. `None` too when a node is not an IRI a `VALUES` block can name:
+/// its read would scan the class for every chunk, so the query goes to SPARQL.
 fn place_nodes(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -486,6 +516,9 @@ fn place_nodes(
     query: &ModelQueryInput,
     nodes: &HashSet<String>,
 ) -> Result<Option<Vec<(String, u64)>>, Error> {
+    if !nodes.iter().all(|node| emittable_iri(node)) {
+        return Ok(None);
+    }
     let nodes: Vec<String> = nodes.iter().cloned().collect();
     let mut members = Vec::new();
     for chunk in nodes.chunks(PLACE_CHUNK) {

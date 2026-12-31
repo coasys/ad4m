@@ -11,7 +11,7 @@ use rand::{Rng, SeedableRng};
 use serde_json::json;
 
 use super::containment::HAS_CHILD;
-use super::index_path::{index_page, MAX_UNINDEXED_NODES};
+use super::index_path::{index_page, unindexed_nodes, MAX_UNINDEXED_NODES};
 use super::index_path_tests::{
     ids, median, newest_first, pages_served, query, random_query, time_query, World, CHANNEL,
 };
@@ -19,6 +19,8 @@ use crate::agent::signatures::TestSigner;
 use crate::perspectives::scope_index::test_support::{
     channel_link, flag_link, forged, signed, IN_CHANNEL, MESSAGE, T0, TYPE,
 };
+use crate::perspectives::scope_index::writer::ClassRule;
+use crate::perspectives::scope_index::Scope;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::{LinkExpression, LinkStatus};
 
@@ -519,6 +521,68 @@ fn more_private_nodes_than_the_bound_go_to_sparql() {
     let past = local(flag_link(&author, "si://m/past", T0));
     world.indexed.view_for(READER).add_link(&past).unwrap();
     assert_eq!(page(), None);
+}
+
+/// Under a parent, a privately flagged node counts as unindexed only when the
+/// reader sees a link to it from the parent (a shared link included); the
+/// class scope counts every one. A private member of another channel adds no
+/// placing read to the channel's page.
+#[test]
+fn under_a_parent_only_the_nodes_it_links_to_are_unindexed() {
+    let world = World::empty();
+    let author = TestSigner::generate();
+    let ch = world.channels[0].clone();
+    world.add(&flag_link(&author, "si://m/shared", T0));
+    world.add(&channel_link(&author, &ch, "si://m/shared", T0));
+    world.index();
+    let mut private: Vec<LinkExpression> = (0..50u64)
+        .map(|i| flag_link(&author, &format!("si://m/elsewhere{i}"), T0 + 1 + i))
+        .collect();
+    private.push(flag_link(&author, "si://m/mine", T0 + 100));
+    private.push(channel_link(&author, &ch, "si://m/mine", T0 + 100));
+    // An earlier private flag on the shared member, which a shared link puts in the channel.
+    private.push(flag_link(&author, "si://m/shared", T0 - 1));
+    add_local(&world, READER, &private);
+
+    let rule = ClassRule::from_shape(&world.shape).expect("Message has a rule");
+    let reader = world.indexed.view_for(READER);
+    let nodes = |scopes: &[Scope]| {
+        let mut nodes: Vec<String> = unindexed_nodes(&EvalStop::none(), &reader, &rule, scopes)
+            .unwrap()
+            .expect("within the bound")
+            .into_iter()
+            .collect();
+        nodes.sort();
+        nodes
+    };
+    assert_eq!(
+        nodes(&[rule.under(&ch, IN_CHANNEL)]),
+        ["si://m/mine", "si://m/shared"]
+    );
+    assert_eq!(nodes(&[rule.class_scope()]).len(), 52);
+    assert!(nodes(&[]).is_empty(), "no scope, no member");
+}
+
+/// The scan for unindexed links stops when the query stops.
+#[test]
+fn the_unindexed_scan_ends_when_the_query_stops() {
+    let world = World::empty();
+    let author = TestSigner::generate();
+    world.index();
+    add_local(&world, READER, &[flag_link(&author, "si://m/p", T0)]);
+    let rule = ClassRule::from_shape(&world.shape).expect("Message has a rule");
+    let scan = |stop: &EvalStop| {
+        world.indexed.view_for(READER).unindexed_ends(
+            stop,
+            None,
+            &rule.flag_predicate,
+            Some(&rule.flag_value),
+            MAX_UNINDEXED_NODES,
+            &mut Default::default(),
+        )
+    };
+    assert!(scan(&EvalStop::none()).unwrap());
+    assert!(scan(&EvalStop::cancelled()).is_err());
 }
 
 /// The flag and both parent edges of message `id` at `ms`, each with a proof
