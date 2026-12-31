@@ -196,7 +196,7 @@ pub(super) fn mirror_head(head: &ad4m_ldk::identity::SignedHead) -> Result<Signe
 }
 
 /// Normalises a store base URL for comparison.
-pub(super) fn store_base(url: &str) -> &str {
+pub(crate) fn store_base(url: &str) -> &str {
     url.trim_end_matches('/')
 }
 
@@ -741,6 +741,8 @@ impl IdentityService {
                 });
             }
         };
+        // The events can change the store's answer to a pass request (a vouching note, a key).
+        super::membrane::forget_refusal(&did).await;
         // From here on the store holds the events: no failure below is a refusal.
         self.take_into_cache(agent, &scid, &head, &events)
             .await

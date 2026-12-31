@@ -16,7 +16,7 @@ const events = {
   push: { pull_request: null },
   dispatch: {},
 }
-for (const job of ['executor-linux', 'electron-linux', 'android']) {
+for (const job of ['electron-linux']) {
   test(`${job}: release/fork/opt-out stay hosted; only opted-in trusted work uses Marvin`, () => {
     const pattern = new RegExp(`\\n  ${job}:[\\s\\S]*?\\n    runs-on: \\$\\{\\{ (.*?) \\}\\}`)
     const expression = source.match(pattern)?.[1]
@@ -42,6 +42,18 @@ const selector = (text, job) => {
   assert.ok(expression, `${job}: runner selector must exist`)
   return new Function('inputs', 'vars', 'github', 'fromJSON', `return (${expression})`)
 }
+
+test('executor-linux runs in a container, so it never goes to the self-hosted runner, which has no Docker', () => {
+  const job = source.match(/\n  executor-linux:\n([\s\S]*?)\n    steps:/)?.[1]
+  assert.match(job, /\n    container:\n/)
+  const select = selector(source, 'executor-linux')
+  for (const event of Object.values(events)) {
+    const run = (publish, vars) => select({ publish }, vars, { event, repository: 'coasys/ad4m' }, JSON.parse)
+    assert.equal(run(false, { USE_SELF_HOSTED: 'true', RELEASE_RUNNER_LINUX: 'large' }), 'ubuntu-latest')
+    assert.equal(run(true, { USE_SELF_HOSTED: 'true' }), 'ubuntu-latest')
+    assert.equal(run(true, { USE_SELF_HOSTED: 'true', RELEASE_RUNNER_LINUX: 'large' }), 'large')
+  }
+})
 
 const webSource = fs.readFileSync(path.join(__dirname, '../.github/workflows/web.yml'), 'utf8')
 const jobOf = (name) => {
@@ -118,7 +130,7 @@ test('web.yml: the build job holds no secret; the deploy job runs no repository 
   assert.doesNotMatch(buildJob, /secrets\./)
   assert.doesNotMatch(buildJob, /NETLIFY/)
   assert.match(buildJob, /actions\/upload-artifact@v4/)
-  assert.match(buildJob, /path: we\/apps\/we-web\/dist/)
+  assert.match(buildJob, /path: target\/browser\/web/)
   assert.match(buildJob, /retention-days: 1/)
   assert.match(buildJob, /if-no-files-found: error/)
   // "Re-run all jobs" uploads the same name again in the same run.
@@ -215,7 +227,7 @@ test('executor-linux: only a release takes RELEASE_RUNNER_LINUX', () => {
   assert.equal(run(true, {}), 'ubuntu-latest')
   assert.equal(run(true, { RELEASE_RUNNER_LINUX: '' }), 'ubuntu-latest')
   assert.equal(run(false, { RELEASE_RUNNER_LINUX: 'linux-8-core' }), 'ubuntu-latest')
-  assert.deepEqual(run(false, { RELEASE_RUNNER_LINUX: 'linux-8-core', USE_SELF_HOSTED: 'true' }), labels)
+  assert.equal(run(false, { RELEASE_RUNNER_LINUX: 'linux-8-core', USE_SELF_HOSTED: 'true' }), 'ubuntu-latest')
 })
 
 test('executor-macos: only a release takes RELEASE_RUNNER_MACOS', () => {

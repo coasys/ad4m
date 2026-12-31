@@ -1,6 +1,9 @@
 services:
   link-server:
-    build: .
+    build:
+      # The repo root: the image builds `@coasys/identity-wasm` from `ad4m-identity-core`.
+      context: ..
+      dockerfile: link-server/Dockerfile
     ports:
       - "${PORT:-3456}:${PORT:-3456}"
     volumes:

@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 import { alive, bootTime, ensureNativeModule, freePort, groupAlive, healthy, isListening, isPortFree, ownsGroup, portOwner, processStart, sameBoot, sleep, spawnService, stopGroup, until } from './processes.mjs';
 import { rpcCall } from './rpc.mjs';
+import { Custody } from './custody.mjs';
 import { publishLocalLanguages } from '../../bootstrap-languages/local/languages.mjs';
 import { ROOT, readLocalUniverse } from './universe.mjs';
 
@@ -77,7 +78,10 @@ export function createContext(options = {}) {
   const skip = new Set(options.skip ?? []);
   const log = options.log ?? ((line) => console.log(line));
   const checkouts = {};
-  checkouts['identity-services'] = resolveCheckout('identity-services', { flag: options.identityServices, root });
+  // The identity services checkout is for their Worker, site and captcha page; a caller that starts none of them needs none.
+  if (!['identity-services-worker', 'identity-site', 'captcha-page'].every((name) => skip.has(name))) {
+    checkouts['identity-services'] = resolveCheckout('identity-services', { flag: options.identityServices, root });
+  }
   if (!skip.has('hosting-index')) checkouts['hosting-index'] = resolveCheckout('hosting-index', { flag: options.hostingIndex, root });
   const port = (name, fallback) => ports[name] ?? fallback;
   return {
@@ -102,6 +106,7 @@ export function createContext(options = {}) {
       mail: port('mail', 8025),
       'captcha-page': port('captcha-page', universe['identity-services'].port + 1),
       'services-worker': ports['services-worker'],
+      'relay-login': ports['relay-login'],
     },
     running: {},
   };
@@ -125,16 +130,17 @@ function ensureSecrets(stateDir) {
   const file = path.join(stateDir, 'secrets.json');
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const existing = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
-  if (existing?.localCaptchaSecret) return existing;
+  if (existing?.localCaptchaSecret && existing.gatewayReplaceToken) return existing;
   const secrets = {
-    ...existing,
     vouchSigningKey: randomBytes(32).toString('hex'),
     vouchSecret: randomBytes(32).toString('hex'),
     storeCredential: randomBytes(24).toString('hex'),
     adminToken: randomBytes(24).toString('hex'),
     executorAdmin: randomUUID(),
-    storageSecret: existing?.storageSecret ?? randomBytes(32).toString('hex'),
     localCaptchaSecret: randomBytes(32).toString('hex'),
+    ...existing,
+    storageSecret: existing?.storageSecret ?? randomBytes(32).toString('hex'),
+    gatewayReplaceToken: randomBytes(24).toString('hex'),
   };
   writeFileSync(file, JSON.stringify(secrets), { mode: 0o600 });
   chmodSync(file, 0o600);
@@ -490,9 +496,11 @@ export async function startCaptchaPage(ctx) {
  * The command line of the link server. It listens on loopback only, and `--auto-admit` admits every agent that proves its
  * key: the local universe has no operator to approve a DID, and only programs on this computer can reach the server.
  * Without it the server runs in allowlist mode and refuses (403) every agent except the first one of a room.
+ * `--membrane-store-keys` makes a pass of the universe's identity store (`storeKey`, its multikey) necessary to create a room
+ * or to join by auto-admit.
  */
-export function linkServerArgs({ entry, port, dir }) {
-  return [entry, '--port', String(port), '--host', '127.0.0.1', '--data', dir, '--auto-admit'];
+export function linkServerArgs({ entry, port, dir, storeKey }) {
+  return [entry, '--port', String(port), '--host', '127.0.0.1', '--data', dir, '--auto-admit', '--membrane-store-keys', storeKey];
 }
 
 /**
@@ -525,6 +533,8 @@ export async function startLinkServer(ctx) {
   if (!existsSync(path.join(server, probe))) {
     runStep(ctx, 'link-server: pnpm install', 'pnpm', ['--filter', '@coasys/link-server', 'install', '--frozen-lockfile', '--prod=false'], { cwd: ctx.root, logFile: logOf(ctx, 'install-link-server') });
   }
+  // The server loads it at start for its membrane check (`tsc` does not need it).
+  ensureIdentityWasm(ctx, 'link-server');
   if (!existsSync(entry)) {
     runStep(ctx, 'link-server: build', 'pnpm', ['--filter', '@coasys/link-server', 'build'], { cwd: ctx.root, logFile: logOf(ctx, 'build-link-server') });
   }
@@ -532,7 +542,7 @@ export async function startLinkServer(ctx) {
   const port = ctx.ports['link-server'];
   // No operator interface: the command line sets none, and settings the shell exports are dropped.
   const operator = { OPERATOR_PORT: undefined, OPERATOR_HOST: undefined, OPERATOR_TOKEN_FILE: undefined, OPERATOR_ORIGINS: undefined };
-  const started = spawnService({ command: process.execPath, args: linkServerArgs({ entry, port, dir }), cwd: dir, env: operator, log: logOf(ctx, 'link-server') });
+  const started = spawnService({ command: process.execPath, args: linkServerArgs({ entry, port, dir, storeKey: ctx.running.store.key }), cwd: dir, env: operator, log: logOf(ctx, 'link-server') });
   return launch(ctx, 'link-server', { port, started, health: `${url(port)}/health` });
 }
 
@@ -542,9 +552,12 @@ export async function startLinkServer(ctx) {
  * The languages' bundles name the gateway of `universes.json`, so an executor reaches this one only on that port.
  */
 export async function startGateway(ctx) {
-  const service = await startWrangler(ctx);
+  // `GET /?key=<key>` answers 200 with the object's URL for any valid key, stored or not.
+  // `REPLACE_TOKEN` lets `publishLocalLanguages` write the languages without a pass, as the deployed bootstrap publish does.
+  const replaceToken = ensureSecrets(ctx.stateDir).gatewayReplaceToken;
+  const service = await startWorker(ctx, { name: 'gateway', packageName: 'bootstrap-store-gateway', port: ctx.ports.gateway, vars: { REPLACE_TOKEN: replaceToken }, health: '/?key=local-universe-probe', persist: true });
   try {
-    await publishLocalLanguages(service.url);
+    await publishLocalLanguages(service.url, undefined, replaceToken);
   } catch (error) {
     await service.stop().catch(() => {});
     delete ctx.running.gateway;
@@ -554,31 +567,55 @@ export async function startGateway(ctx) {
   return service;
 }
 
-async function startWrangler(ctx) {
-  const dir = dirOf(ctx, 'gateway');
-  const wrangler = wranglerBinary(ctx);
-  const port = ctx.ports.gateway;
+/**
+ * The relay-login service (`relay-login/`) under `wrangler dev --local`, for a test: the local universe has no
+ * relay (its seed names none). `vars` are the Worker's settings (`TURN_URLS`, `TURN_SECRET`) besides the store key.
+ * Its port is `ctx.ports['relay-login']`.
+ */
+export async function startRelayLogin(ctx, vars) {
+  // It answers no GET: it is up when its port takes connections.
+  return startWorker(ctx, { name: 'relay-login', packageName: 'relay-login', port: ctx.ports['relay-login'], vars, health: '', persist: false });
+}
+
+/** `@coasys/identity-wasm` (the membrane check of the Workers and the link server), built when `pkg/` is missing. */
+function ensureIdentityWasm(ctx, name) {
+  if (!existsSync(path.join(ctx.root, 'identity-wasm', 'pkg', 'identity_bg.wasm'))) {
+    runStep(ctx, `${name}: pnpm build @coasys/identity-wasm`, 'pnpm', ['--filter', '@coasys/identity-wasm', 'build'], { cwd: ctx.root, logFile: logOf(ctx, 'build-identity-wasm') });
+  }
+}
+
+/** A Worker of this repository under `wrangler dev --local`; it takes the universe's identity store key. `health` is a GET path that answers 2xx; empty means the port taking connections. */
+async function startWorker(ctx, { name, packageName, port, vars, health, persist }) {
+  const dir = dirOf(ctx, name);
+  // Its own wrangler (a devDependency of the package), so the Worker runs without the identity services checkout.
+  const workerPackage = path.join(ctx.root, packageName);
+  ensureInstalled(ctx, workerPackage, path.join('node_modules', '.bin', 'wrangler'), packageName);
+  const wrangler = path.join(workerPackage, 'node_modules', '.bin', 'wrangler');
+  // The worker checks the membrane with the WASM build of `ad4m-identity-core`.
+  ensureIdentityWasm(ctx, name);
+  const settings = { STORE_KEYS: ctx.running.store.key, ...vars };
   const attempt = (compatibilityDate) => {
     const started = spawnService({
       command: wrangler,
       args: [
-        'dev', '--config', path.join(ctx.root, 'bootstrap-store-gateway', 'wrangler.toml'), '--local', '--ip', '127.0.0.1', '--port', String(port),
-        '--persist-to', path.join(dir, 'state'), ...(compatibilityDate ? ['--compatibility-date', compatibilityDate] : []),
+        'dev', '--config', path.join(workerPackage, 'wrangler.toml'), '--local', '--ip', '127.0.0.1', '--port', String(port),
+        ...(persist ? ['--persist-to', path.join(dir, 'state')] : []),
+        ...Object.entries(settings).flatMap(([key, value]) => ['--var', `${key}:${value}`]),
+        ...(compatibilityDate ? ['--compatibility-date', compatibilityDate] : []),
       ],
       cwd: dir,
       env: { WRANGLER_SEND_METRICS: 'false', CI: 'true' },
-      log: logOf(ctx, 'gateway'),
+      log: logOf(ctx, name),
     });
-    // `GET /?key=<key>` answers 200 with the object's URL for any valid key, stored or not.
-    return launch(ctx, 'gateway', { port, started, health: `${url(port)}/?key=local-universe-probe`, timeout: 120_000 });
+    return launch(ctx, name, { port, started, health: `${url(port)}${health}`, tcp: health === '', timeout: 120_000 });
   };
   try {
     return await attempt();
   } catch (error) {
-    // The checkout's wrangler may bundle a workerd that is older than the date in wrangler.toml; run at the newest date it knows.
+    // The wrangler may bundle a workerd that is older than the date in wrangler.toml; run at the newest date it knows.
     const newestDate = /newest date supported by this server binary is \\?"(\d{4}-\d\d-\d\d)/.exec(String(error.message))?.[1];
     if (!newestDate) throw error;
-    ctx.log(`  gateway: this wrangler supports compatibility dates up to ${newestDate}; starting with that date.`);
+    ctx.log(`  ${name}: this wrangler supports compatibility dates up to ${newestDate}; starting with that date.`);
     return attempt(newestDate);
   }
 }
@@ -674,6 +711,20 @@ export function executorLaunch({ data, port, origin, holochain, multiUser, custo
 }
 
 /**
+ * The binary's own local seed with the identity services and the link server of this universe named in it. The executor
+ * adds a membrane to a write to a service its seed names, and a universe on free ports has them elsewhere than the
+ * built-in seed's default ports. The gateway stays as the seed has it: the bundles of the seed's languages post to that
+ * address, so it is the gateway's port (`startExecutor` checks it).
+ */
+export function universeSeed(builtIn, ports) {
+  return {
+    ...builtIn,
+    identityServices: url(ports['identity-services']),
+    linkServer: url(ports['link-server']),
+  };
+}
+
+/**
  * One executor on `--universe local`, signed to this store (`AD4M_IDENTITY_STORE_URL`, `AD4M_IDENTITY_STORE_KEYS`),
  * with the admin credential of the state folder. Options: `port`, `custodyCredential` (opens the desktop custody channel, the
  * first line of stdin), `multiUser` (default true), `holochain` (default: `ctx.holochain`).
@@ -688,14 +739,14 @@ export async function startExecutor(ctx, { name = 'executor', port = ctx.executo
   if (!(await isPortFree(port))) throw new Error(`The executor port ${port} is taken${portOwner(port) ? ` by ${portOwner(port)}` : ''}. Use --executor-port.`);
   const logFile = logOf(ctx, name);
   // The binary's own local seed (its language bundles must be the ones it was built with), with this universe's
-  // identity services named in it: a binary built before the seed named them gets them here.
+  // identity services and link server of this universe named in it: a binary built before the seed named them gets them here.
   const seedFile = path.join(dir, 'seed.json');
   if (!existsSync(seedFile)) {
     const scratch = path.join(dir, 'init');
     rmSync(scratch, { recursive: true, force: true });
     runStep(ctx, 'executor: init', binary, ['init', '--data-path', scratch, '--universe', 'local'], { cwd: dir, logFile });
     const builtIn = JSON.parse(readFileSync(path.join(scratch, 'mainnet_seed.seed'), 'utf8'));
-    writeFileSync(seedFile, JSON.stringify({ ...builtIn, identityServices: url(ctx.ports['identity-services']) }));
+    writeFileSync(seedFile, JSON.stringify(universeSeed(builtIn, ctx.ports)));
     rmSync(scratch, { recursive: true, force: true });
   }
   if (!existsSync(path.join(data, 'ad4m'))) {
@@ -942,7 +993,7 @@ export async function readLog(storeUrl, scid) {
 /** The scid of a `did:scid:…` (the last segment of any DID the executor reports). */
 export const scidOf = (did) => did.split(':').at(-1);
 
-export { Custody } from './custody.mjs';
+export { Custody };
 
 /**
  * A token of the `CAPTCHA=local` provider, as its widget page asks for it after the click: the binding of this DID and a
@@ -956,4 +1007,53 @@ export async function localCaptcha(pageUrl, did) {
   if (!response.ok) throw new Error(`POST ${pageUrl}/api/captcha/local/token answered ${response.status}`);
   const { token } = await response.json();
   return { token, nonce };
+}
+
+/**
+ * `moved` plus a free port for every other service and for an executor, all distinct, so parallel runs and other programs on
+ * this machine never collide. The gateway keeps the port of `universes.json`: the languages of the seed name it, so an
+ * executor reaches it only there (a second universe at the same time fails on that port).
+ * Returns `{ports, executorPort}`, the options of the same name of `startUniverse`.
+ */
+export async function freePorts(moved = {}) {
+  const ports = { ...moved };
+  const taken = new Set(Object.values(moved));
+  for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'hosting-index', 'holochain', 'web-app']) {
+    ports[name] ??= await freePort(taken);
+  }
+  const executorPort = await freePort(taken);
+  return { ports, executorPort };
+}
+
+/**
+ * A single-user executor (`startExecutor` with `executorOptions`: `name`, `port`) with its own `ad4m-custody` and a vouched
+ * identity made through the email check, the way the desktop's first run makes it, with the captcha of the universe
+ * (`local` answers it; `off` needs none). The link server takes a room's creator and a joiner by auto-admit only with a
+ * pass of the universe's identity store, and the bootstrap store gateway takes a write only with one; the store gives a
+ * pass only to a vouched identity, so an executor that shares a space needs one. Throws when the store does not hold the
+ * key log as vouched.
+ * Returns `{executor, custody, did, screens, vouched}`. The executor runs in the universe (its `stop` stops it); the caller
+ * stops `custody` (on a failure here it is stopped before the throw).
+ */
+export async function executorWithIdentity(universe, executorOptions = {}) {
+  const { ctx, services } = universe;
+  const binary = findProgram('ad4m-custody', { root: ctx.root });
+  if (!binary) throw new Error('No ad4m-custody found. Set AD4M_CUSTODY or AD4M_TARGET_DIR, or build it: cargo build -p ad4m-custody.');
+  const credential = randomUUID();
+  const executor = await startExecutor(ctx, { ...executorOptions, custodyCredential: credential, multiUser: false, holochain: false });
+  const custody = new Custody({ binary, executorPort: executor.port, credential });
+  try {
+    const identity = await custody.createIdentity({
+      email: `${executor.name}-${Date.now()}@example.test`,
+      servicesUrl: services['identity-site'].url,
+      codeFor: (address) => codeFor(services.mail.url, address),
+      captchaFor: ctx.captcha === 'local' ? ({ did }) => localCaptcha(services['captcha-page'].url, did) : undefined,
+    });
+    const log = await readLog(services.store.url, scidOf(identity.did));
+    if (log.vouched !== true) throw new Error(`the store holds ${identity.did} with vouched=${JSON.stringify(log.vouched)}, not true`);
+    return { executor, custody, did: identity.did, screens: identity.screens, vouched: log.vouched };
+  } catch (error) {
+    await custody.stop();
+    throw error;
+  }
 }

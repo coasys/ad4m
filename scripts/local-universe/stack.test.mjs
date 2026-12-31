@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, executorLaunch, linkServerArgs, localCaptcha, readState, reservedPorts, stopFromState } from './stack.mjs';
+import { CAPTCHA_MODES, SERVICE_ORDER, captchaMode, createContext, executorLaunch, executorWithIdentity, freePorts, linkServerArgs, localCaptcha, readState, reservedPorts, stopFromState, universeSeed } from './stack.mjs';
 
 test('captchaMode: the default is the self-hosted captcha', () => {
   assert.equal(captchaMode(undefined), 'local');
@@ -20,6 +20,14 @@ test('every service has a place in the start order once', () => {
   assert.ok(SERVICE_ORDER.includes('mail'));
 });
 
+test('createContext: no identity services checkout is needed when none of their services start', () => {
+  const missing = path.join(tmpdir(), 'local-universe-no-such-identity-services');
+  const base = { stateDir: tmpdir(), identityServices: missing, skip: ['hosting-index'] };
+  assert.throws(() => createContext(base), /No identity-services checkout/);
+  const ctx = createContext({ ...base, skip: ['hosting-index', 'identity-services-worker', 'identity-site', 'captcha-page'] });
+  assert.deepEqual(ctx.checkouts, {});
+});
+
 test('createContext: a port option moves a port, the rest come from universes.json', () => {
   const services = mkdtempSync(path.join(tmpdir(), 'local-universe-services-'));
   writeFileSync(path.join(services, 'wrangler.toml'), '');
@@ -31,6 +39,33 @@ test('createContext: a port option moves a port, the rest come from universes.js
   assert.equal(moved.ports.store, 4101);
   assert.equal(moved.ports.gateway, fixed.ports.gateway);
   rmSync(services, { recursive: true, force: true });
+});
+
+test('freePorts: a distinct free port for every service but the gateway, and one for an executor; a moved port stays', async () => {
+  const { ports, executorPort } = await freePorts({ store: 4101 });
+  assert.equal(ports.store, 4101);
+  // The gateway keeps the port of universes.json: the seed's languages name it.
+  assert.equal(ports.gateway, undefined);
+  for (const name of ['identity-services', 'mail', 'captcha-page', 'link-server', 'hosting-index', 'holochain', 'web-app']) assert.ok(Number.isInteger(ports[name]), name);
+  const all = [...Object.values(ports), executorPort];
+  assert.equal(new Set(all).size, all.length);
+  const ctx = createContext({ stateDir: tmpdir(), skip: ['hosting-index', 'identity-services-worker', 'identity-site', 'captcha-page'], ports, executorPort });
+  assert.equal(ctx.ports['link-server'], ports['link-server']);
+  assert.equal(ctx.ports.gateway, ctx.universe.gateway.port);
+  assert.equal(ctx.executorPort, executorPort);
+});
+
+test('executorWithIdentity: without an ad4m-custody it fails before it starts an executor', async () => {
+  const ctx = createContext({ stateDir: tmpdir(), skip: ['hosting-index', 'identity-services-worker', 'identity-site', 'captcha-page'] });
+  const saved = process.env.AD4M_CUSTODY;
+  process.env.AD4M_CUSTODY = path.join(tmpdir(), 'local-universe-no-such-custody');
+  try {
+    await assert.rejects(executorWithIdentity({ ctx, services: ctx.running }, { name: 'one' }), /No ad4m-custody found/);
+    assert.deepEqual(ctx.running, {});
+  } finally {
+    if (saved === undefined) delete process.env.AD4M_CUSTODY;
+    else process.env.AD4M_CUSTODY = saved;
+  }
 });
 
 test('localCaptcha binds the token request to the nonce and the did', async () => {
@@ -65,11 +100,11 @@ test('startGateway retries once with the newest compatibility date its wrangler 
   const { freePort, stopGroup } = await import('./processes.mjs');
   const { startGateway } = await import('./stack.mjs');
   const dir = mkdtempSync(path.join(os.tmpdir(), 'local-universe-gateway-'));
-  const checkout = path.join(dir, 'identity-services');
+  const gatewayPackage = path.join(dir, 'bootstrap-store-gateway');
   const calls = path.join(dir, 'calls');
-  mkdirSync(path.join(checkout, 'node_modules', '.bin'), { recursive: true });
+  mkdirSync(path.join(gatewayPackage, 'node_modules', '.bin'), { recursive: true });
   // A wrangler that refuses the date of wrangler.toml, and serves when it is given a date.
-  const wrangler = path.join(checkout, 'node_modules', '.bin', 'wrangler');
+  const wrangler = path.join(gatewayPackage, 'node_modules', '.bin', 'wrangler');
   writeFileSync(
     wrangler,
     `#!${process.execPath}\n` +
@@ -79,9 +114,12 @@ test('startGateway retries once with the newest compatibility date its wrangler 
       `require('node:http').createServer((q, r) => r.end('ok')).listen(Number(args[args.indexOf('--port') + 1]), '127.0.0.1');\n`,
   );
   chmodSync(wrangler, 0o755);
+  // The worker's WASM verifier is built already.
+  mkdirSync(path.join(dir, 'identity-wasm', 'pkg'), { recursive: true });
+  writeFileSync(path.join(dir, 'identity-wasm', 'pkg', 'identity_bg.wasm'), '');
   const port = await freePort();
   const lines = [];
-  const ctx = { root: dir, stateDir: path.join(dir, 'state'), checkouts: { 'identity-services': checkout }, ports: { gateway: port }, running: {}, skip: new Set(), log: (line) => lines.push(line) };
+  const ctx = { root: dir, stateDir: path.join(dir, 'state'), checkouts: {}, ports: { gateway: port }, running: { store: { key: 'z6MkStore' } }, skip: new Set(), log: (line) => lines.push(line) };
   let service;
   try {
     service = await startGateway(ctx);
@@ -89,6 +127,7 @@ test('startGateway retries once with the newest compatibility date its wrangler 
     const started = readFileSync(calls, 'utf8').trim().split('\n');
     assert.equal(started.length, 2);
     assert.ok(!started[0].includes('--compatibility-date'));
+    assert.ok(started[0].includes('--var STORE_KEYS:z6MkStore'), 'the worker trusts the local identity store');
     assert.ok(started[1].endsWith('--compatibility-date 2026-11-26'));
     assert.ok(lines.some((line) => line.includes('2026-11-26')));
   } finally {
@@ -103,21 +142,27 @@ test('startGateway puts the local languages in the gateway, and stops it when it
   const { startGateway } = await import('./stack.mjs');
   const { readLocalLanguages } = await import('../../bootstrap-languages/local/languages.mjs');
   const dir = mkdtempSync(path.join(tmpdir(), 'local-universe-gateway-'));
-  const checkout = path.join(dir, 'identity-services');
+  const gatewayPackage = path.join(dir, 'bootstrap-store-gateway');
   const posts = path.join(dir, 'posts');
   const refuse = path.join(dir, 'refuse');
-  mkdirSync(path.join(checkout, 'node_modules', '.bin'), { recursive: true });
-  // A gateway that records the key of every POST, and answers 500 to every POST while the file `refuse` exists.
-  const wrangler = path.join(checkout, 'node_modules', '.bin', 'wrangler');
+  mkdirSync(path.join(gatewayPackage, 'node_modules', '.bin'), { recursive: true });
+  // The worker's WASM verifier is built already.
+  mkdirSync(path.join(dir, 'identity-wasm', 'pkg'), { recursive: true });
+  writeFileSync(path.join(dir, 'identity-wasm', 'pkg', 'identity_bg.wasm'), '');
+  // A gateway as the one with STORE_KEYS: it takes a POST only with `Bearer <REPLACE_TOKEN>` (the `--var` it is started with),
+  // records the key of every POST it takes, and answers 500 to every POST while the file `refuse` exists.
+  const wrangler = path.join(gatewayPackage, 'node_modules', '.bin', 'wrangler');
   writeFileSync(
     wrangler,
     `#!${process.execPath}\n` +
       `const fs = require('node:fs');\n` +
       `const args = process.argv.slice(2);\n` +
+      `const token = args.find((a) => a.startsWith('REPLACE_TOKEN:')).slice('REPLACE_TOKEN:'.length);\n` +
       `require('node:http').createServer((q, r) => {\n` +
       `  if (q.method !== 'POST') return r.end('ok');\n` +
       `  let body = '';\n` +
       `  q.on('data', (c) => (body += c)).on('end', () => {\n` +
+      `    if (q.headers.authorization !== 'Bearer ' + token) { r.writeHead(401); return r.end('membrane-required'); }\n` +
       `    if (fs.existsSync(${JSON.stringify(refuse)})) { r.writeHead(500); return r.end('no'); }\n` +
       `    fs.appendFileSync(${JSON.stringify(posts)}, JSON.parse(body).key + '\\n');\n` +
       `    r.end('Stored');\n` +
@@ -125,7 +170,7 @@ test('startGateway puts the local languages in the gateway, and stops it when it
       `}).listen(Number(args[args.indexOf('--port') + 1]), '127.0.0.1');\n`,
   );
   chmodSync(wrangler, 0o755);
-  const context = async () => ({ root: dir, stateDir: path.join(dir, 'state'), checkouts: { 'identity-services': checkout }, ports: { gateway: await freePort() }, running: {}, skip: new Set(), log: () => {} });
+  const context = async () => ({ root: dir, stateDir: path.join(dir, 'state'), checkouts: {}, ports: { gateway: await freePort() }, running: { store: { key: 'z6MkStore' } }, skip: new Set(), log: () => {} });
   let service;
   try {
     service = await startGateway(await context());
@@ -236,8 +281,9 @@ test('executorLaunch: the admin credential is the only one, whatever the process
   assert.equal(effectiveEnv(given, executorLaunch({ ...launchOptions, custodyCredential: 'c' }).env).AD4M_CUSTODY_CHANNEL, 'true');
 });
 
-test('linkServerArgs: loopback only, and every agent that proves its key is admitted', () => {
-  const args = linkServerArgs({ entry: '/x/dist/index.js', port: 3456, dir: '/state/link-server' });
+test('linkServerArgs: loopback only, every agent that proves its key is admitted, and a room needs a pass of the local store', () => {
+  const args = linkServerArgs({ entry: '/x/dist/index.js', port: 3456, dir: '/state/link-server', storeKey: 'z6MkStore' });
+  assert.equal(flagValue(args, '--membrane-store-keys'), 'z6MkStore');
   assert.equal(args[0], '/x/dist/index.js');
   assert.equal(flagValue(args, '--host'), '127.0.0.1');
   assert.equal(flagValue(args, '--port'), '3456');
@@ -259,4 +305,13 @@ test('reservedPorts: every planned port and the executor port, so the Worker and
   const inspector = await freePort(taken);
   assert.ok(!Object.values(ctx.ports).includes(inspector) && inspector !== 4242);
   assert.equal(taken.size, before + 1);
+});
+
+test('universeSeed: the seed names this universe\'s link server, and keeps the gateway its bundles post to', () => {
+  const builtIn = { linkServer: 'http://127.0.0.1:3456', bootstrapStoreGateway: 'http://127.0.0.1:8787', hostingIndex: 'http://127.0.0.1:8081' };
+  const seed = universeSeed(builtIn, { 'identity-services': 41001, 'link-server': 41002, gateway: 41003 });
+  assert.equal(seed.identityServices, 'http://127.0.0.1:41001');
+  assert.equal(seed.linkServer, 'http://127.0.0.1:41002');
+  assert.equal(seed.bootstrapStoreGateway, 'http://127.0.0.1:8787');
+  assert.equal(seed.hostingIndex, builtIn.hostingIndex);
 });

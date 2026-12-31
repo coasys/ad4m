@@ -144,7 +144,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 // ── Contracts ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, rename = "AISessionSendParams")]
 pub struct AiSessionSendParams {
     /// The session to send on.
@@ -154,7 +154,7 @@ pub struct AiSessionSendParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, rename = "AISessionCancelParams")]
 pub struct AiSessionCancelParams {
     /// The session whose turn ends.
@@ -162,7 +162,7 @@ pub struct AiSessionCancelParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, rename = "AISessionMessagesParams")]
 pub struct AiSessionMessagesParams {
     /// The session to read.

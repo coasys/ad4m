@@ -6,8 +6,8 @@
 //! - Ready means an HTTP probe answers 200 (llama-server's public `/health`, nemo-speech's
 //!   `/ready`, which answers 503 until its model is loaded and warmed up) or, for a server
 //!   without one, a TCP connect.
-//! - A child that exits, or stops answering three probes in a row, is restarted with the
-//!   budget WE's executor supervisor uses: 3 restarts, given back after 5 healthy minutes.
+//! - A child that exits, or stops answering three probes in a row, is restarted with a
+//!   budget: 3 restarts, given back after 5 healthy minutes.
 //!   After that it stays down, failed, with the reason.
 //! - It stops with the executor: on Linux the kernel sends it SIGKILL when the executor dies
 //!   (`PR_SET_PDEATHSIG`, set from a thread that lives as long as the process; not SIGTERM:
@@ -87,7 +87,7 @@ impl RestartBudget {
         }
     }
 
-    /// WE's policy (`executorProcess.js` `restartBudget`).
+    /// 3 restarts, given back after 5 healthy minutes.
     pub fn standard() -> Self {
         RestartBudget::new(3, Duration::from_secs(5 * 60))
     }

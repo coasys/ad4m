@@ -24,7 +24,7 @@ use super::ws_handler::{HandlerMap, WsRpcError};
 
 /// `data.exportPrepare`'s params.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct DataExportPrepareParams {
     /// Only these perspectives (uuids the caller owns); none: all of them.
@@ -51,7 +51,7 @@ pub struct DataExportPrepared {
 
 /// `data.exportChunk`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct DataExportChunkParams {
     pub export_id: String,
@@ -68,7 +68,7 @@ pub struct DataChunk {
 
 /// `data.importBegin`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct DataImportBeginParams {
     #[ts(type = "number")]
@@ -87,7 +87,7 @@ pub struct DataImportBegun {
 
 /// `data.importChunk`'s params: the chunks come in order, from 0.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct DataImportChunkParams {
     pub import_id: String,
@@ -107,7 +107,7 @@ pub struct DataImportChunked {
 
 /// `data.importCommit`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct DataImportCommitParams {
     pub import_id: String,

@@ -112,4 +112,16 @@ assert.deepEqual(identity.listDevices(after), []);
 assert.throws(() => identity.signRevoke(held, after, ["d1"]), (e) => e.reason === "NotMaster");
 rotation.free();
 assert.throws(() => identity.verifyKeyLogFile("{}", scid, []), (e) => e.reason === "NotAKeyLogFile");
+// The membrane check of a service, on the shared vectors of the Rust core.
+const membrane = JSON.parse(readFileSync(join(pkg, "..", "..", "ad4m-identity-core", "vectors", "membrane.json"), "utf8"));
+assert.ok(membrane.cases.length > 0);
+for (const c of membrane.cases) {
+  const body = new TextEncoder().encode(c.body);
+  const check = () => identity.verifyMembrane(c.header, c.aud, c.method, c.path, body, c.now, c.storeKeys);
+  if (c.result.pass) {
+    assert.deepEqual(check(), c.result.pass, c.name);
+  } else {
+    assert.throws(check, (e) => e.code === "membrane-required" && e.reason === c.result.error, c.name);
+  }
+}
 console.log("identity-wasm: ok");

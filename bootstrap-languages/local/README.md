@@ -27,7 +27,9 @@ the spaces, languages and files another published. Only the agent language still
 
 The executor reads every system language through its language-language, so the gateway must hold them: `pnpm local up`
 starts it and then puts them there (`publishLocalLanguages` in `languages.mjs`: each bundle under its address, its meta
-under `meta-<address>`). An executor on `--universe local` therefore needs `pnpm local up` (or a gateway on that address
+under `meta-<address>`). The local gateway checks a membrane (`STORE_KEYS` is the local identity store's key), as the deployed
+ones do, so `up` writes with the gateway's `REPLACE_TOKEN`, which it keeps in the state folder's `secrets.json`; an executor's
+write (a neighbourhood, a language, a file) needs a pass of that store, which only a vouched identity gets. An executor on `--universe local` therefore needs `pnpm local up` (or a gateway on that address
 that holds these keys). The plain-JS `language-language.js`, `neighbourhood-language.js` and `file-storage-language.js` stay
 for the integration tests (`tests/js`), which run without a gateway.
 
@@ -62,8 +64,8 @@ The seed lists two known link languages, in this order:
    universe. It syncs a space through the link server of the universe (`linkServer` in `universes.json`,
    `http://127.0.0.1:3456`), so two executors on the universe share a space (they find each other's
    neighbourhoods and languages in the gateway). Its meta declares the template
-   parameters `SERVER_URL` and `UID`. WE offers a template with `SERVER_URL` first, and fills `SERVER_URL` from
-   `runtime.info`.
+   parameters `SERVER_URL` and `UID`. An app offers a template with `SERVER_URL` first, and fills `SERVER_URL`
+   from `runtime.info`.
 2. `link-language.js`: the plain-JS link language. It keeps links in one executor. It needs no link server,
    so a space of one executor works with `--no-link-server`.
 

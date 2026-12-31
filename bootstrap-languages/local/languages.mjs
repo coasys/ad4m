@@ -1,10 +1,9 @@
 // The local bootstrap languages and their addresses, read by
-// scripts/build-universe-seeds.mjs (the `local` universe's seed holds exactly these) and by the
-// Dockerfile (the file-storage language's address).
+// scripts/build-universe-seeds.mjs (the `local` universe's seed holds exactly these).
 //
 // The address algorithm is the executor's legacy_content_hash() (ad4m-legacy-hash-v0):
 // SHA-256 -> multihash -> CIDv1 (codec 0x00) -> base58btc multibase -> "Qm" prefix. No npm
-// dependencies: Docker builds run this without `pnpm install`.
+// dependencies.
 
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -26,7 +25,7 @@ export const LOCAL_LANGUAGES = [
     {
         role: "serverLinkLanguage",
         file: "server-link-language.js",
-        // Its template parameters are those of the language (WE offers a template that has `SERVER_URL`
+        // Its template parameters are those of the language (an app offers a template that has `SERVER_URL`
         // as a server link language).
         meta: {
             name: "Server Link Language",
@@ -111,12 +110,17 @@ export function readLocalLanguages(dir = LOCAL_DIR) {
  * Puts the local languages in the gateway at `gatewayUrl` (the universe's `bootstrapStoreGateway`), so an
  * executor that has the seed finds every system language through its language-language. A key the gateway
  * holds already is the same content (the key is its hash), so that is no failure; any other answer throws.
+ * A gateway that checks a membrane (`STORE_KEYS`) takes the write only with its `replaceToken` (its `REPLACE_TOKEN`),
+ * as the deployed bootstrap publish sends its operator token.
  */
-export async function publishLocalLanguages(gatewayUrl, dir = LOCAL_DIR) {
+export async function publishLocalLanguages(gatewayUrl, dir = LOCAL_DIR, replaceToken = undefined) {
     for (const { key, value } of readLocalLanguages(dir).entries) {
         const response = await fetch(gatewayUrl, {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: {
+                "content-type": "application/json",
+                ...(replaceToken ? { authorization: `Bearer ${replaceToken}` } : {}),
+            },
             body: JSON.stringify({ key, value }),
         });
         const answer = await response.text();
