@@ -9,21 +9,21 @@ use crate::types::{
 // ── Agent ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AgentsByDidsRequest {
     pub dids: Vec<String>,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct GenerateAgentRequest {
     pub passphrase: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct LockAgentRequest {
     pub passphrase: String,
@@ -31,7 +31,7 @@ pub struct LockAgentRequest {
 
 #[derive(Deserialize, TS)]
 #[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct UnlockAgentRequest {
     pub passphrase: String,
@@ -39,7 +39,7 @@ pub struct UnlockAgentRequest {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SignMessageRequest {
     pub message: String,
@@ -47,7 +47,7 @@ pub struct SignMessageRequest {
 
 #[derive(Deserialize, TS)]
 #[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct UpdateProfileRequest {
     pub dm_language: Option<String>,
@@ -62,7 +62,7 @@ pub struct PublicPerspectiveInput {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RequestCapabilityRequest {
     pub auth_info: AuthInfoInput,
@@ -75,14 +75,14 @@ pub struct RequestCapabilityRequest {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PermitCapabilityRequest {
     pub auth: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct GenerateJwtRequest {
     pub rand: String,
@@ -104,7 +104,7 @@ pub struct EntanglementProofInput {
 
 /// Wrapper: SDK sends `{ proofs: [...] }` for entanglement endpoints
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct EntanglementProofsWrapper {
     pub proofs: Vec<EntanglementProofInput>,
@@ -112,7 +112,7 @@ pub struct EntanglementProofsWrapper {
 
 /// Wrapper: SDK sends `{ agents: [...] }` for trusted agent endpoints
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct TrustedAgentsWrapper {
     pub agents: Vec<String>,
@@ -146,7 +146,7 @@ pub struct PerspectiveInput {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct CreatePerspectiveRequest {
     pub name: String,
@@ -192,14 +192,14 @@ pub struct QueryRequest {
 // ── Neighbourhoods ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct JoinNeighbourhoodRequest {
     pub url: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PublishNeighbourhoodRequest {
     #[serde(alias = "perspectiveUUID")]
@@ -244,7 +244,7 @@ pub struct SetOnlineStatusRequest {
 // ── Expressions ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct CreateExpressionRequest {
     pub content: String,
@@ -252,7 +252,7 @@ pub struct CreateExpressionRequest {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct ExpressionManyRequest {
     pub urls: Vec<String>,
@@ -276,14 +276,14 @@ pub enum ExpressionManyEntry {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct ExpressionUrlRequest {
     pub url: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct ExpressionInteractRequest {
     pub url: String,
@@ -295,7 +295,7 @@ pub struct ExpressionInteractRequest {
 // ── Languages ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PublishLanguageRequest {
     pub language_path: String,
@@ -303,7 +303,7 @@ pub struct PublishLanguageRequest {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct ApplyTemplateRequest {
     pub source_language_hash: String,
@@ -313,14 +313,14 @@ pub struct ApplyTemplateRequest {
 // ── Runtime ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct LinkLanguageTemplatesRequest {
     pub addresses: Vec<String>,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SetStatusRequest {
     #[ts(type = "any")]
@@ -328,7 +328,7 @@ pub struct SetStatusRequest {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct OpenLinkRequest {
     pub url: String,
@@ -336,7 +336,7 @@ pub struct OpenLinkRequest {
 
 #[derive(Deserialize, TS)]
 #[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct ExportRequest {
     #[serde(rename = "type")]
@@ -347,7 +347,7 @@ pub struct ExportRequest {
 
 #[derive(Deserialize, TS)]
 #[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct ImportRequest {
     #[serde(rename = "type")]
@@ -361,7 +361,7 @@ pub struct ImportRequest {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AddAgentInfosRequest {
     pub agent_infos: Vec<String>,
@@ -376,7 +376,7 @@ pub struct FriendSendMessageRequest {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct FriendsListRequest {
     pub dids: Vec<String>,
@@ -385,14 +385,14 @@ pub struct FriendsListRequest {
 // ── Users ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SetMultiUserRequest {
     pub enabled: bool,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SetUserFreeAccessRequest {
     /// The managed agent's DID.
@@ -403,7 +403,7 @@ pub struct SetUserFreeAccessRequest {
 // ── AI ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PromptRequest {
     pub task_id: String,
@@ -411,7 +411,7 @@ pub struct PromptRequest {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct EmbedRequest {
     pub model_id: String,
@@ -429,7 +429,7 @@ pub struct SetDefaultModelRequest {
 
 #[derive(Deserialize, TS)]
 #[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct NotificationInput {
     pub description: String,
@@ -481,7 +481,7 @@ pub struct NotificationGrantRequest {
 // ── Verify Signature ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct VerifySignatureRequest {
     pub did: String,
@@ -538,7 +538,7 @@ pub struct TranscriptTurn {
 /// perspective's registered classes, so callers pass only the transcript.
 #[derive(Deserialize, TS)]
 #[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RunInterpretationRequest {
     pub uuid: String,
@@ -602,7 +602,7 @@ pub struct RunInterpretationRequest {
 /// extraction by tool calls rather than by emitting one big JSON blob.
 #[derive(Deserialize, TS)]
 #[ts(optional_fields)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RunInterpretationWithHarnessRequest {
     pub uuid: String,
@@ -723,7 +723,7 @@ pub struct GetSubjectDataRequest {
 // ── Agent Import ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct ImportAgentRequest {
     pub did: String,
@@ -733,7 +733,7 @@ pub struct ImportAgentRequest {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct EntanglementProofPreflightRequest {
     pub device_key: String,
@@ -779,14 +779,14 @@ pub struct HostRate {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SetHostRatesRequest {
     pub rates: Vec<HostRate>,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SetUnytMembraneProofRequest {
     /// Base64-encoded membrane proof from the hosting joining service.
@@ -811,14 +811,14 @@ pub struct UnytVersionInfo {
 // ── Hosting wallet ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SetHotWalletAddressRequest {
     pub address: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RequestPaymentRequest {
     #[serde(rename = "amountHOT")]

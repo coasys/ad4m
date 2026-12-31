@@ -129,7 +129,7 @@ impl JoinRoute {
 
 /// `host.join`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct JoinRequest {
     pub did_scid: String,

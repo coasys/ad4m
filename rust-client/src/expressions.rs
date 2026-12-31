@@ -35,12 +35,11 @@ impl ExpressionsClient {
             .await
     }
 
-    pub async fn expression_raw(&self, url: String) -> Result<String> {
+    /// The expression's raw data as its language stores it; `None` when the
+    /// language has none at `url`.
+    pub async fn expression_raw(&self, url: String) -> Result<Option<String>> {
         self.ws
-            .call(
-                "expression.get",
-                serde_json::json!({ "url": url, "raw": true }),
-            )
+            .call("expression.getRaw", serde_json::json!({ "url": url }))
             .await
     }
 
@@ -64,5 +63,28 @@ impl ExpressionsClient {
                 }),
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::FakeExecutor;
+    use serde_json::json;
+
+    /// The raw read is its own method: `expression.get` takes only `url`,
+    /// and the executor refuses any other field.
+    #[tokio::test]
+    async fn expression_raw_calls_get_raw_with_the_url_only() {
+        let fake = FakeExecutor::start().await;
+        let ws = Arc::new(WsRpcClient::connect(fake.url(), "").await.unwrap());
+        let client = ExpressionsClient::new(ws);
+        let call = tokio::spawn(async move { client.expression_raw("lang://abc".into()).await });
+
+        let req = fake.next_request().await;
+        assert_eq!(req["type"], "expression.getRaw");
+        assert_eq!(req["params"], json!({ "url": "lang://abc" }));
+        fake.reply(&req, json!("{\"a\":1}")).await;
+        assert_eq!(call.await.unwrap().unwrap(), Some("{\"a\":1}".to_string()));
     }
 }
