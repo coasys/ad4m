@@ -14,7 +14,7 @@
 
 <details><summary>How it works</summary>
 
-1. `new Ad4mClient(baseUrl, token, options?)` builds one `ApiClient(baseUrl, token)`. The socket URL is `<ws base>/api/v1/ws?token=<token>`.
+1. `new Ad4mClient(baseUrl, token, options?)` builds one `ApiClient(baseUrl, token)`. The socket URL is `<ws base>/api/v1/ws?token=<token>`, unless `GET /health` lists `subprotocol` in `wsAuth` and the token fits a subprotocol value: then the address has no token and the client offers `ad4m.auth` and `ad4m.token.<token>`. A token that does not fit stays on the query form. An old `/health` (`{"status":"ok"}`) has no `wsAuth`, so the client keeps the query and does not offer `ad4m.auth`.
 2. `ApiClient.call(type, params, { signal?, timeoutMs? })` sends `{ id, type, params }` and waits for the reply. The default timeout is 30 s, and 20 min for `LONG_METHODS`. Aborting sends `request.cancel`. Errors are `RpcError { status, body }`. A reply whose message carries `Insufficient compute credits` — a hosted executor's refusal of a metered call once the balance is gone — also calls `onInsufficientCredits` callbacks with the `RpcError`.
 3. `ApiClient.on(event, handler, { perspective? })` registers a handler and keeps `events.watch` in step with the registered events (retried up to 5 times).
 4. Reconnect uses backoff (0.5 s to 30 s). A socket that does not answer a ping within a ping interval (10 s) counts as closed and reconnects the same way. `Ad4mClient.reconnectNow()` ends a pending wait and dials at once; in a browser the client calls it itself on `online` and when the page becomes visible. Calls in `READ_METHODS` are retried after a reconnect, and `onReconnect` callbacks fire.

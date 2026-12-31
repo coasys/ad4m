@@ -99,7 +99,7 @@ describe('ApiClient dials from /health before the socket', () => {
         const socketAfter = Sock.all[0]
         expect(socketAfter.url).toBe(`ws://executor.test/api/v1/ws?token=${encodeURIComponent(TOKEN)}`)
         expect(socketAfter.protocols).toBeUndefined()
-        expect(socketAfter.url.includes(TOKEN)).toBe(true)
+        expect(socketAfter.url.includes('token=')).toBe(true)
     })
 
     it('a /health that lists subprotocol dials the two protocols and the address has no token', async () => {

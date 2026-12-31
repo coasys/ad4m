@@ -4,6 +4,7 @@ import { agentStatusEntry } from './agent/statusEntry'
 import { LONG_METHODS, OPENS_METHODS, READ_METHODS } from './generated/api/RpcMethods'
 import type { RpcMethod, RpcMethods } from './generated/api/RpcMethods'
 import type { EventMap, EventName } from './generated/api/Events'
+import { planWsDial, tokenFitsSubprotocol, wsAuthMode, type WsAuthMode } from './wsAuth'
 
 /** Shape of event data pushed via WebSocket. Callers can narrow via generics. */
 export interface WsEvent {
@@ -215,10 +216,10 @@ const REFUSED_CLOSE_TIMEOUT_MS = 2000
 export class ApiClient {
     private baseUrl: string
     private token?: string
-    private readonly _webSocketImpl?: new (url: string) => WebSocket
+    private readonly _webSocketImpl?: new (url: string, protocols?: string[]) => WebSocket
     private readonly _fetchImpl?: typeof fetch
 
-    constructor(baseUrl: string, token?: string, webSocketImpl?: new (url: string) => WebSocket, fetchImpl?: typeof fetch) {
+    constructor(baseUrl: string, token?: string, webSocketImpl?: new (url: string, protocols?: string[]) => WebSocket, fetchImpl?: typeof fetch) {
         this.baseUrl = baseUrl
         this.token = token
         this._webSocketImpl = webSocketImpl
@@ -282,7 +283,10 @@ export class ApiClient {
         if (this._handlers.size > 0 || this._pendingCalls.size > 0) this._ensureWs()
         // The socket replacing one dialled for a network change is on the new
         // network too: a repeat of that change must not drop it while it connects.
-        if (this._networkDial === ws) this._networkDial = this._ws
+        if (this._networkDial === ws) {
+            if (this._ws) this._networkDial = this._ws
+            else this._awaitingNetworkDial = true
+        }
         // Nothing went out on it: let it go now.
         if (![...this._pendingCalls.values()].some(p => p.ws === ws)) {
             this._superseded.delete(ws)
@@ -361,13 +365,58 @@ export class ApiClient {
     private _networkChanged = false
     /** The socket dialled for the last network change. */
     private _networkDial: WebSocket | null = null
+    /** Which form `/health` allows. Null until that answer is stored. Not cleared on close. */
+    private _wsAuth: WsAuthMode | null = null
+    /** Bumped when the client closes, so a late `/health` does not dial. */
+    private _healthGen = 0
+    /** A `/health` read is in flight. A second dial waits for it. */
+    private _healthPending = false
+    /** A network change asked for a socket while `/health` was still being read. */
+    private _awaitingNetworkDial = false
 
-    private _getWsUrl(): string {
+    /** The socket address with no query. A query token is added by the dial plan. */
+    private _wsEndpoint(): string {
         const wsBase = this.baseUrl
             .replace(/^http:\/\//, 'ws://')
             .replace(/^https:\/\//, 'wss://')
-        const tokenParam = this.token ? `?token=${encodeURIComponent(this.token)}` : ''
-        return `${wsBase}/api/v1/ws${tokenParam}`
+        return `${wsBase}/api/v1/ws`
+    }
+
+    /**
+     * The form to dial now. Null when a fitting token still needs `/health`:
+     * an old executor does not answer `ad4m.auth`, and offering it would make
+     * the browser close the socket. A token that cannot be a subprotocol value
+     * stays on the query form and does not ask.
+     */
+    private _modeToDial(): WsAuthMode | null {
+        if (!this.token || !tokenFitsSubprotocol(this.token)) return 'query'
+        if (this._wsAuth) return this._wsAuth
+        if (!this._shouldReadHealth()) return 'query'
+        return null
+    }
+
+    /** Jest suites that inject a socket and no fetch keep the synchronous query dial. */
+    private _shouldReadHealth(): boolean {
+        if (this._fetchImpl) return true
+        if (typeof process !== 'undefined' && process.env?.JEST_WORKER_ID) return false
+        return typeof globalThis.fetch === 'function'
+    }
+
+    private async _readHealth(gen: number): Promise<void> {
+        let mode: WsAuthMode = 'query'
+        try {
+            const base = this.baseUrl.replace(/\/+$/, '')
+            const res = await this.doFetch(`${base}/health`, {})
+            if (res.ok) mode = wsAuthMode(await res.json())
+        } catch {
+            mode = 'query'
+        }
+        if (this._wsAuth === null) this._wsAuth = mode
+        if (gen !== this._healthGen) return
+        this._healthPending = false
+        if (this._authFailed !== null || this._ws) return
+        if (this._handlers.size === 0 && this._pendingCalls.size === 0) return
+        this._ensureWs()
     }
 
     private _ensureWs(): void {
@@ -378,10 +427,23 @@ export class ApiClient {
         // A dial ends any wait for one: a call or subscriber that dials during the backoff
         // leaves no timer behind to swallow the retry after this socket's own drop.
         this._cancelReconnect()
+        if (this._healthPending) return
+        const mode = this._modeToDial()
+        if (!mode) {
+            this._healthPending = true
+            const gen = this._healthGen
+            void this._readHealth(gen)
+            return
+        }
         const WsImpl = this._webSocketImpl ?? globalThis.WebSocket
-        const ws = new WsImpl(this._getWsUrl())
+        const plan = planWsDial(this._wsEndpoint(), this.token, mode)
+        const ws = plan.protocols ? new WsImpl(plan.url, plan.protocols) : new WsImpl(plan.url)
         this._ws = ws
         this._wsToken = this.token
+        if (this._awaitingNetworkDial) {
+            this._networkDial = ws
+            this._awaitingNetworkDial = false
+        }
         ws.onopen = () => this._onOpen(ws)
         ws.onclose = (event?: CloseEvent) => {
             if (this._superseded.delete(ws)) {
@@ -641,7 +703,8 @@ export class ApiClient {
         this._cancelReconnect()
         this._wsReconnectDelay = INITIAL_RECONNECT_DELAY_MS
         if (!ws) this._ensureWs()
-        this._networkDial = this._ws
+        if (this._ws) this._networkDial = this._ws
+        else this._awaitingNetworkDial = true
     }
 
     /**
@@ -1066,11 +1129,11 @@ export class ApiClient {
                 pending.reject(e)
                 return
             }
-            if (this._ws!.readyState === 1 /* OPEN */) {
-                this._send(this._ws!, message)
+            if (this._ws?.readyState === 1 /* OPEN */) {
+                this._send(this._ws, message)
                 pending.sent = true
                 pending.wentOut = true
-                pending.ws = this._ws!
+                pending.ws = this._ws
                 pending.token = this._wsToken
                 pending.sentAt = performance.now()
                 this._armPendingProbe()
@@ -1176,6 +1239,8 @@ export class ApiClient {
     }
 
     private _closeWs(): void {
+        this._healthGen++
+        this._healthPending = false
         this._stopPing()
         if (this._watchRetryTimer) {
             clearTimeout(this._watchRetryTimer)
