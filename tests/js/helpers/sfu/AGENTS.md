@@ -165,7 +165,8 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   `relay`/`tcp` candidate pair (`Snapshot.selectedLocals`). Then W5 and F3 of the wind tunnel run with the grant as
   `TURN_URL`, `TURN_USERNAME` and `TURN_CREDENTIAL`; they are in no other
   suite. A second block pins coturn's treatment of a login that ends (logins
-  minted with `mintLogin`, which calls `turnCredential` of the built `identity-wasm` and builds it when missing, a few seconds long, a bare TURN client,
+  minted with `mintLogin`, which calls `turnCredential` of `identity-wasm`, a few seconds long; the block's `before` calls
+  `loadIdentityWasm`, which builds the package when missing, so a build is done before a login's life starts; a bare TURN client,
   `turnClient.ts`): an allocation made before the end takes a Refresh and a
   permission, and relays data both ways, after it; a new allocation with the
   ended login is refused (`have expired`, 401), one with a fresh login is made.

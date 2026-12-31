@@ -1,6 +1,6 @@
 import { expect } from "chai";
 import { createHmac } from "node:crypto";
-import { mintLogin, startCoturn, type Coturn } from "../helpers/sfu/coturn.js";
+import { loadIdentityWasm, mintLogin, startCoturn, type Coturn } from "../helpers/sfu/coturn.js";
 import { all, Call } from "../helpers/sfu/e2e/call.js";
 import { CAMERA, wrtc } from "../helpers/sfu/e2e/media.js";
 import { startWorld, type World } from "../helpers/sfu/e2e/world.js";
@@ -179,6 +179,8 @@ describe("TURN: a login that ends during a call", function () {
   let port: number;
 
   before(async () => {
+    // Before any login's expiry is computed: this can build the package.
+    await loadIdentityWasm();
     coturn = await startCoturn(SECRET);
     const { hostname, port: listening } = new URL(coturn.url.replace(/^turn:/, "turn://"));
     host = hostname;
@@ -187,9 +189,9 @@ describe("TURN: a login that ends during a call", function () {
 
   after(() => coturn?.stop());
 
-  const loginEndingIn = async (seconds: number) => {
+  const loginEndingIn = (seconds: number) => {
     const expiry = Math.floor(Date.now() / 1000) + seconds;
-    return { expiry, ...(await mintLogin(SECRET, MEMBER, expiry)) };
+    return { expiry, ...mintLogin(SECRET, MEMBER, expiry) };
   };
   const endOf = (login: { expiry: number }) => login.expiry * 1000;
   const untilEnd = (login: { expiry: number }) =>
@@ -198,7 +200,7 @@ describe("TURN: a login that ends during a call", function () {
   const relayLines = (username: string) => coturn.log().split("\n").filter((text) => text.includes(username));
 
   it("an allocation made before the login ended is refreshed, and relays both ways, after it ended", async () => {
-    const login = await loginEndingIn(LOGIN_S);
+    const login = loginEndingIn(LOGIN_S);
     const client = await TurnClient.connect(host, port);
     const peer = createSocket("udp4");
     try {
@@ -235,7 +237,7 @@ describe("TURN: a login that ends during a call", function () {
   });
 
   it("a new allocation with the ended login is refused, one with a fresh login is made", async () => {
-    const ended = await loginEndingIn(2);
+    const ended = loginEndingIn(2);
     await untilEnd(ended);
 
     expect(await relayCandidates([{ urls: [coturn.url], ...ended }]), "the ended login").to.deep.equal([]);
@@ -252,7 +254,7 @@ describe("TURN: a login that ends during a call", function () {
       bare.close();
     }
 
-    const fresh = await loginEndingIn(LOGIN_S);
+    const fresh = loginEndingIn(LOGIN_S);
     const candidates = await relayCandidates([{ urls: [coturn.url], ...fresh }]);
     expect(candidates, "the fresh login").not.to.be.empty;
     for (const candidate of candidates) expect(candidate).to.contain(" typ relay ");

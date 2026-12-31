@@ -4216,7 +4216,11 @@ describe("ICE servers in a call longer than the TURN login", () => {
         bob.mesh.setRoster(["did:alice", "did:bob"])
         await settleAll()
         const old = alice.live()
-        // A browser refuses an ICE restart on a closed connection.
+        // A browser refuses new ICE servers and an ICE restart on a closed connection.
+        old.setConfiguration = (configuration: RTCConfiguration) => {
+            if (old.closed) throw new Error("InvalidStateError: the connection is closed")
+            old.configurations.push(configuration)
+        }
         old.restartIce = () => {
             if (old.closed) throw new Error("InvalidStateError: the connection is closed")
             old.restartIceCalls += 1
@@ -4232,6 +4236,36 @@ describe("ICE servers in a call longer than the TURN login", () => {
         answer(login(2))
         await settleAll()
         expect(old.restartIceCalls).toBe(0)
+        expect(alice.errors).toEqual([])
+    })
+
+    it("answers a reloaded peer from the rebuilt connection only after it holds the fresh list", async () => {
+        let answer!: (servers: RTCIceServer[]) => void
+        const fetchIceServers = jest.fn(async () => login(1))
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, { iceServers: login(0), fetchIceServers })
+        const bob = await makeMesh(bus, "did:bob", CALL_ID)
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        bob.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+        const answers = () => descriptions(alice.sent).filter((message) => message.description.type === "answer").length
+        const answered = answers()
+        fetchIceServers.mockImplementation(() => new Promise<RTCIceServer[]>((resolve) => { answer = resolve }))
+
+        // The reload offers from a connection Alice never met, so she rebuilds and answers on the new one.
+        await bob.mesh.leave()
+        const bobAgain = await makeMesh(bus, "did:bob", CALL_ID)
+        bobAgain.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+        expect(alice.connections).toHaveLength(2)
+        expect(alice.live().iceCalls).toEqual([])
+        expect(answers()).toBe(answered)
+
+        answer(login(2))
+        await settleAll()
+        expect(alice.live().iceCalls[0]).toBe("setConfiguration")
+        expect(alice.live().configurations.at(-1)?.iceServers).toEqual(login(2))
+        expect(answers()).toBe(answered + 1)
+        expect(bobAgain.live().remoteDescription?.type).toBe("answer")
         expect(alice.errors).toEqual([])
     })
 
