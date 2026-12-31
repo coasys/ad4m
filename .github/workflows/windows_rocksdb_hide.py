@@ -257,9 +257,9 @@ def patch_rlib(path):
     obj = bytearray(blob[body_at:body_end])
     changed, already, found, corrupt = hide_in_object(obj)
     if corrupt:
-        os.remove(path)
-        emit(f"removed corrupt rlib {path}")
-        return 0, 0
+        # An edit that cannot be repaired. The cache key is clean (windows-executor-v2), so this
+        # means the cache or the script is wrong: stop and say so.
+        raise HideError(f"{path} holds an earlier edit that cannot be repaired (section number 0)")
     blob[body_at:body_end] = obj
     index_rewrites = 0
     for name, start, end in members:

@@ -66,7 +66,7 @@ jobs:
         with:
           cache-all-crates: true
           cache-on-failure: true
-          shared-key: windows-executor-v1
+          shared-key: windows-executor-v2
 
       - uses: actions/setup-go@v5
         with:
@@ -129,6 +129,19 @@ jobs:
           cl
           echo toolset_print_done
 
+      # Why the six symbols are made private, and what must be true for it.
+      # The V8 lib (rusty_v8) and RocksDB (oxrocksdb-sys backup_engine.o) each carry their
+      # own definition of six MSVC STL std::exception_ptr symbols (constructors, assignment,
+      # destructor, operator bool, rethrow_exception). Both are inline STL code, compiled
+      # from the same MSVC headers; link.exe would otherwise stop on LNK2005 (and the first
+      # runs passed /FORCE:MULTIPLE, which hides every other duplicate too). Making the
+      # RocksDB copies private is safe only while both objects were built by the same
+      # MSVC toolset: then the two definitions are the same code, and V8's is the one used.
+      # Another toolset on either side could give the two copies another layout, and a
+      # private copy would then be used silently by RocksDB. The guard is the pinned toolset
+      # (VCToolsVersion must equal 14.44.35207, checked in windows_link_duplicates.py) and
+      # the duplicate check, which fails on any duplicate outside this family. A toolset
+      # change is a decision: change the pin and read this comment again.
       # No /FORCE. The published simdutf V8 lib stays intact (rusty_v8 150.4.0,
       # sha256 45c41fabdcb154e9760476908d498c2d3c2c7ca5e6e7ffed31d7a4e01b4519f3).
       # Removing exception.obj left std::terminate and five other symbols
