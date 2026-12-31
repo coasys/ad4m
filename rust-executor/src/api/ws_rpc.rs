@@ -1717,14 +1717,19 @@ mod socket_tests {
 
     const ADMIN: &str = "socket-test-admin";
 
-    /// Every `log` line from the moment a test calls [`install_log_capture`].
+    /// Every `log` line while a [`LogCaptureGuard`] is alive; nothing otherwise, so the other tests
+    /// of the lib suite run at their own level and keep no lines.
     struct LogCapture;
     static LOG_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     impl log::Log for LogCapture {
         fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-            true
+            CAPTURING.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn log(&self, record: &log::Record<'_>) {
+            if !CAPTURING.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             // The in-process test client traces the request bytes it sends
             // (`tungstenite::handshake::client`). That line is not the executor's.
             if record.target() == "tungstenite::handshake::client" {
@@ -1739,10 +1744,26 @@ mod socket_tests {
     }
     static LOG_CAPTURE: LogCapture = LogCapture;
 
-    fn install_log_capture() {
-        let _ = log::set_logger(&LOG_CAPTURE);
-        log::set_max_level(log::LevelFilter::Trace);
-        LOG_LINES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    /// Collects log lines until it is dropped (also when the test fails): then it stops, empties
+    /// the list and puts the old max level back. `set_logger` works once per process; if another
+    /// test set a logger first, the capture sees nothing, and a test must assert it saw a line.
+    struct LogCaptureGuard(log::LevelFilter);
+    impl LogCaptureGuard {
+        fn install() -> Self {
+            let _ = log::set_logger(&LOG_CAPTURE);
+            let old = log::max_level();
+            log::set_max_level(log::LevelFilter::Trace);
+            LOG_LINES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            CAPTURING.store(true, std::sync::atomic::Ordering::SeqCst);
+            LogCaptureGuard(old)
+        }
+    }
+    impl Drop for LogCaptureGuard {
+        fn drop(&mut self) {
+            CAPTURING.store(false, std::sync::atomic::Ordering::SeqCst);
+            LOG_LINES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            log::set_max_level(self.0);
+        }
     }
 
     /// Serves the real API router on a free loopback port.
@@ -2462,7 +2483,7 @@ mod socket_tests {
         use crate::call_diag::capture;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-        install_log_capture();
+        let _capture = LogCaptureGuard::install();
         let addr = start_server().await;
         let token_protocol = format!("ad4m.token.{ADMIN}");
         let mut request = format!("ws://{addr}/api/v1/ws")
@@ -2493,6 +2514,10 @@ mod socket_tests {
             opened[0].line
         );
         let lines = LOG_LINES.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !lines.is_empty(),
+            "the capture saw no line: another logger is installed"
+        );
         for line in lines.iter() {
             assert!(!line.contains(ADMIN), "log line holds the token: {line}");
             assert!(
