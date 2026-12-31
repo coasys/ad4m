@@ -69,6 +69,22 @@ pub fn is_online(last_seen: Option<i64>, now: i64) -> bool {
 /// request, as `hosted_status` is empty then too. `i64::MIN` marks "never".
 static MAIN_AGENT_LAST_ACTIVE: AtomicI64 = AtomicI64::new(i64::MIN);
 
+/// Store `now` as the main agent's last activity. A stamp never moves
+/// backwards — concurrent requests read the clock in one order and store in
+/// another — unless the stored time is more than `LAST_SEEN_CLOCK_SKEW_S`
+/// ahead of `now`: that is no skew but a stale stamp a clock step left
+/// behind, which `now` replaces, as `last_seen_write_due` rewrites a
+/// `last_seen` that far ahead.
+fn stamp_main_agent_active(now: i64) {
+    let _ = MAIN_AGENT_LAST_ACTIVE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |stored| {
+        if stored > now.saturating_add(LAST_SEEN_CLOCK_SKEW_S) {
+            Some(now)
+        } else {
+            (stored < now).then_some(now)
+        }
+    });
+}
+
 /// Record the request `session` made as its agent's activity: for a session
 /// acting as the main agent, the current time. Only
 /// a session holding a grant counts — an app's session on the main agent, the
@@ -81,9 +97,7 @@ pub fn note_main_agent_activity(session: &crate::agent::session::Session) {
     if session.grant().is_some()
         && matches!(&session.principal, Principal::Agent(agent) if agent.is_main_agent())
     {
-        // Concurrent requests can store in another order than they read the
-        // clock: a request never moves the recorded time backwards.
-        MAIN_AGENT_LAST_ACTIVE.fetch_max(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+        stamp_main_agent_active(chrono::Utc::now().timestamp());
     }
 }
 
@@ -268,5 +282,33 @@ mod tests {
             main_agent_last_active().unwrap() > 10,
             "an app's session on the main agent counts"
         );
+    }
+
+    /// A stamp more than `LAST_SEEN_CLOCK_SKEW_S` in the future is stale —
+    /// a clock step left it behind — and `now` replaces it, as
+    /// `last_seen_write_due` rewrites such a `last_seen`. Inside the
+    /// allowance the monotonic rule holds: the stamp never moves back.
+    #[test]
+    fn a_stamp_too_far_in_the_future_is_rewritten_to_now() {
+        let now = 1_000_000_i64;
+
+        note_main_agent_activity_at(now + LAST_SEEN_CLOCK_SKEW_S + 1);
+        stamp_main_agent_active(now);
+        assert_eq!(main_agent_last_active(), Some(now));
+
+        note_main_agent_activity_at(now + LAST_SEEN_CLOCK_SKEW_S);
+        stamp_main_agent_active(now);
+        assert_eq!(
+            main_agent_last_active(),
+            Some(now + LAST_SEEN_CLOCK_SKEW_S),
+            "inside the skew allowance the stamp never moves back"
+        );
+        stamp_main_agent_active(now + LAST_SEEN_CLOCK_SKEW_S + 1);
+        assert_eq!(
+            main_agent_last_active(),
+            Some(now + LAST_SEEN_CLOCK_SKEW_S + 1),
+            "and it moves forward as always"
+        );
+        note_main_agent_activity_at(i64::MIN);
     }
 }
