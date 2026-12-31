@@ -128,9 +128,6 @@ use uuid::Uuid;
 // `perspective_instance/` layout (see perspectives/AGENTS.md).
 // Abstract classes: resolution cache, queries, subscriptions (#1435).
 mod abstract_classes;
-// `call` actions: shape actions that call into a language (design §3).
-#[cfg(test)]
-thread_local! {pub(super) static FAIL_REFRESH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 // `interact` commands: shape actions that invoke a language interaction (design §3).
 mod interaction_commands;
 // Mounted languages: the language's records mirrored as Local links
@@ -1078,16 +1075,6 @@ struct PerspectiveShapeResolver<'a> {
 }
 
 impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
-    fn has_type_rule(&self, class: &str) -> bool {
-        !self.store.class_dirty(class)
-            && self
-                .store
-                .type_rules()
-                .classes
-                .iter()
-                .any(|r| r.class == class)
-    }
-
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
         // The read guard is taken and released before the match: a scrutinee
         // temporary lives for the whole match, and the `None` arm takes the
@@ -3904,15 +3891,16 @@ impl PerspectiveInstance {
     /// the classification makes ends when the call's gate fires.
     pub fn subject_classes_of_stopped(
         &self,
-        _stop: &EvalStop,
+        stop: &EvalStop,
         uris: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>, AnyError> {
-        let resolver = self.shape_resolver();
-        Ok(super::subject_classes_of::indexed_subject_classes_of(
+        super::subject_classes_of::subject_classes_of_with_pending(
+            stop,
             &self.sparql_store,
-            &resolver,
+            &self.shape_resolver(),
             uris,
-        ))
+            &[],
+        )
     }
 
     /// The target class IRIs of `uri` as it would be with the `pending` triples added to the
@@ -10679,7 +10667,6 @@ mod tests {
             alice.sparql_store.add_link(&le).unwrap();
         }
         assert!(load_shape_from_store(&alice.sparql_store, "Verdicted").is_ok());
-        alice.refresh_type_index();
         assert!(alice.get_shape("Verdicted").is_err());
         assert!(alice
             .shapes(Some(vec!["Verdicted".into()]))

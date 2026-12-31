@@ -32,7 +32,7 @@ pub struct HostInfo {
 
 /// `host.joinStatus`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct HostJoinStatusParams {
     pub join_handle: String,
@@ -40,7 +40,7 @@ pub struct HostJoinStatusParams {
 
 /// `host.leave`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct HostLeaveParams {
     /// Keep the tenant's data for a later rejoin; false deletes its perspectives.
@@ -49,7 +49,7 @@ pub struct HostLeaveParams {
 
 /// `host.createInvite`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct CreateInviteParams {
     /// 1 to 30, default 7.
@@ -87,7 +87,7 @@ pub struct InviteView {
 
 /// `host.revokeInvite`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RevokeInviteParams {
     pub invite_id: String,
@@ -125,7 +125,7 @@ impl From<Tenant> for TenantView {
 
 /// `host.removeTenant`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RemoveTenantParams {
     pub tenant_id: String,

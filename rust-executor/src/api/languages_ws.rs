@@ -401,7 +401,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 // ── Contracts ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct LanguageListParams {
     #[ts(optional)]
@@ -409,14 +409,14 @@ pub struct LanguageListParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct LanguageAddressParams {
     pub address: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct LanguageWriteSettingsParams {
     pub address: String,

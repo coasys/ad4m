@@ -1,10 +1,9 @@
 // The local bootstrap languages and their addresses, read by
-// scripts/build-universe-seeds.mjs (the `local` universe's seed holds exactly these) and by the
-// Dockerfile (the file-storage language's address).
+// scripts/build-universe-seeds.mjs (the `local` universe's seed holds exactly these).
 //
 // The address algorithm is the executor's legacy_content_hash() (ad4m-legacy-hash-v0):
 // SHA-256 -> multihash -> CIDv1 (codec 0x00) -> base58btc multibase -> "Qm" prefix. No npm
-// dependencies: Docker builds run this without `pnpm install`.
+// dependencies.
 
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -26,7 +25,7 @@ export const LOCAL_LANGUAGES = [
     {
         role: "serverLinkLanguage",
         file: "server-link-language.js",
-        // Its template parameters are those of the language (WE offers a template that has `SERVER_URL`
+        // Its template parameters are those of the language (an app offers a template that has `SERVER_URL`
         // as a server link language).
         meta: {
             name: "Server Link Language",

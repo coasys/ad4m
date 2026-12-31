@@ -85,6 +85,7 @@ pub struct RuntimeConfig {
 
 /// `runtime.setConfig` params: keys to write, keys to remove (each then takes its default).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct SetConfigParams {
     #[serde(default)]

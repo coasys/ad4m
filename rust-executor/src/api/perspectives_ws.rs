@@ -2419,6 +2419,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 // ── Contracts ──
 
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveInclusionParams {
     pub uuid: String,
@@ -2426,13 +2427,14 @@ pub struct PerspectiveInclusionParams {
 }
 
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveUuidParams {
     pub uuid: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveMountParams {
     pub uuid: String,
@@ -2467,7 +2469,7 @@ pub struct PerspectiveUpdateParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveQueryLinksParams {
     #[serde(rename = "includeUnverified")]
@@ -2556,6 +2558,7 @@ pub struct PerspectiveLinkDiff {
 }
 
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveQueryParams {
     pub uuid: String,
@@ -2593,6 +2596,7 @@ pub struct ModelLiveParams {
 }
 
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveSparqlParams {
     #[serde(rename = "includeUnverified")]
@@ -2607,6 +2611,7 @@ pub struct PerspectiveSparqlParams {
 
 /// The shapes to register, each as the class of its target class.
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveRegisterShapesParams {
     pub uuid: String,
@@ -2641,6 +2646,7 @@ pub struct PerspectiveDiscardBatchParams {
 /// (every class of that name) or its target class IRI; unknown ones are left
 /// out.
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveShapesParams {
     pub uuid: String,
@@ -2676,7 +2682,7 @@ pub struct PerspectiveResynced {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveSubscriptionParams {
     pub uuid: String,
@@ -2689,6 +2695,7 @@ pub struct PerspectiveSubscriptionParams {
 /// the union of several (#1238), whose rows carry `__subjectClass` and
 /// `__subjectClasses`.
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveModelQueryParams {
     pub uuid: String,
@@ -2732,6 +2739,7 @@ fn classes_of(one: Option<String>, many: Option<Vec<String>>) -> Result<QueryCla
 }
 
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveSubjectClassesOfParams {
     pub uuid: String,
@@ -2741,6 +2749,7 @@ pub struct PerspectiveSubjectClassesOfParams {
 
 /// Wire names stay snake_case, as the handler reads them.
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveEvaluateGettersParams {
     pub uuid: String,
@@ -2754,7 +2763,7 @@ pub struct PerspectiveEvaluateGettersParams {
 /// Register a neighbourhood auto-processor on a perspective. See
 /// `AutoProcessorConfig` for the semantics of each field.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveAddAutoProcessorParams {
     pub uuid: String,
@@ -2800,7 +2809,7 @@ pub struct PerspectiveAddAutoProcessorParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveRemoveAutoProcessorParams {
     pub uuid: String,
@@ -2811,6 +2820,7 @@ pub struct PerspectiveRemoveAutoProcessorParams {
 /// <scope.predicate> ?`; omit it for every overlay of the perspective. Only the
 /// raw `{ id, predicate }` form is accepted.
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct InterpretationOverlaysParams {
     pub uuid: String,
@@ -2821,6 +2831,7 @@ pub struct InterpretationOverlaysParams {
 
 /// `property` scopes the resolution to one predicate; omit it for the whole base.
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveResolveInterpretationParams {
     pub uuid: String,
@@ -2831,7 +2842,7 @@ pub struct PerspectiveResolveInterpretationParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveFlowProposalParams {
     pub uuid: String,
@@ -2846,7 +2857,7 @@ pub struct PerspectiveRejectFlowProposalResult {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveProposeFlowTransitionParams {
     pub uuid: String,
@@ -2859,6 +2870,7 @@ pub struct PerspectiveProposeFlowTransitionParams {
 }
 
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveVerifyFlowReceiptParams {
     pub uuid: String,
@@ -2894,6 +2906,7 @@ pub struct PerspectiveFlowReceiptVerdict {
 /// `perspective.flowStates`: the calling agent's recorded state of each flow
 /// instance (#1424). Instances it has not derived yet are absent.
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveFlowStatesParams {
     pub uuid: String,
@@ -2905,6 +2918,7 @@ pub struct PerspectiveFlowStatesParams {
 /// `perspective.flowFired`: for each of `instances`, in order, the proposals
 /// the calling agent's pass has recorded as fired, sorted.
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveFlowFiredParams {
     pub uuid: String,
@@ -2912,6 +2926,7 @@ pub struct PerspectiveFlowFiredParams {
 }
 
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveFlowValidOutputsParams {
     pub uuid: String,
@@ -2922,7 +2937,7 @@ pub struct PerspectiveFlowValidOutputsParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveMintFlowReceiptParams {
     pub uuid: String,
