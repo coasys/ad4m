@@ -205,3 +205,19 @@ jobs:
             target/release/ad4m.exe
           if-no-files-found: error
           retention-days: 3
+
+      # The built binaries, on a fresh local-universe folder: links survive a
+      # restart (RocksDB), and a second process on that folder exits 79.
+      - name: Smoke the executor
+        shell: pwsh
+        timeout-minutes: 25
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File .github/workflows/windows-smoke.ps1
+
+      - name: Smoke log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke
+          path: ${{ runner.temp }}/winb-smoke/
+          if-no-files-found: warn
+          retention-days: 3
