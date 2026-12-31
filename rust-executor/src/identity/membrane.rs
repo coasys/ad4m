@@ -190,6 +190,33 @@ fn signing_agent(agent: &AgentContext) -> Result<AgentContext, String> {
     })
 }
 
+/// The device position of the key that signs for `agent` ([`signing_agent`]): `None` when it
+/// speaks for no identity.
+async fn signing_position(
+    identity: &IdentityService,
+    agent: &AgentContext,
+) -> Result<Option<DevicePosition>, String> {
+    let signer = signing_agent(agent)?;
+    identity
+        .device_position(&signer)
+        .await
+        .map_err(|e| e.message)
+}
+
+/// The identity (`did`) whose pass the membrane of a write of `agent` carries: the one
+/// [`header_for`] signs for. `None` when no key of it speaks for an identity, or the identity
+/// module is not up.
+pub async fn identity_for(agent: &AgentContext) -> Option<String> {
+    let identity = super::service().ok()?;
+    match signing_position(&identity, agent).await {
+        Ok(position) => position.map(|position| position.did),
+        Err(why) => {
+            log::warn!("membrane: no identity for the signing agent: {why}");
+            None
+        }
+    }
+}
+
 /// What a write of `agent` to `url` carries, for the active seed ([`header_in`]).
 pub async fn header_for(agent: &AgentContext, method: &str, url: &str, body: &[u8]) -> Membrane {
     header_in(
@@ -254,12 +281,7 @@ async fn sign(
     url: &url::Url,
     body: &[u8],
 ) -> Result<Membrane, String> {
-    let signer = signing_agent(agent)?;
-    let Some(position) = identity
-        .device_position(&signer)
-        .await
-        .map_err(|e| e.message)?
-    else {
+    let Some(position) = signing_position(identity, agent).await? else {
         return Ok(Membrane::Unsigned);
     };
     let Some(store) = identity.store_url.clone() else {

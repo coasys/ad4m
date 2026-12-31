@@ -1,9 +1,15 @@
 //! Join the HoloFuel network with a provision from the universe's identity services.
 //!
 //! Identity services (the seed's `identityServices`) hold the partner API key. `runtime.unytJoin
-//! {email}` sends `POST {identityServices}/api/unyt/join {agentKey, email}` with the main agent's
-//! membrane ([`request_provision`]): identity services check that the Coasys ID was vouched with
-//! that email, ask the Unyt joining service for this executor's Unyt agent key and answer the
+//! {email}` sends `POST {identityServices}/api/unyt/join {agentKey, email, did, audience,
+//! issuedAt}` ([`JoinBody`]: `did` is the identity of the main agent's membrane pass, `audience`
+//! the seed's `identityServices`, `issuedAt` unix seconds) with the main agent's membrane and
+//! [`AGENT_SIGNATURE_HEADER`], the Unyt agent key's Ed25519 signature (made in lair) of the exact
+//! body bytes sent ([`request_provision`]). A membrane shows only that a vouched identity stands
+//! behind a request, and any language can get one; the signature shows that the sender holds the
+//! agent key, so nobody joins a key they do not hold. Identity services check the signature
+//! (`agent-signature-invalid`) and that the Coasys ID was vouched with that email, ask the Unyt
+//! joining service for this executor's Unyt agent key and answer the
 //! provision: `roles.alliance.{membrane_proof, dna_modifiers}` and `network_config`. The executor
 //! never talks to the joining service itself, so it does not trust the answer blindly:
 //!
@@ -22,9 +28,11 @@
 //! CLIENT (CLI / UI)        EXECUTOR                    IDENTITY SERVICES        UNYT JOINING SERVICE
 //!                                                      seed identityServices    1-0-0-joining.unyt.co
 //! runtime.unytJoin ------> Unyt agent key +
-//!   {email, replace}       main agent's membrane ----> membrane + vouched
-//!                          POST /api/unyt/join          email checked
-//!                            {agentKey, email}          partner key held here -> delegated_verification
+//!   {email, replace}       main agent's membrane ----> membrane, agent
+//!                          POST /api/unyt/join          signature + vouched
+//!                            {agentKey, email, did,     email checked
+//!                             audience, issuedAt}       partner key held here -> delegated_verification
+//!                            X-Unyt-Agent-Signature
 //!                          provision <---------------- provision <------------ signed membrane proof
 //!                            roles.alliance.{membrane_proof,dna_modifiers} + network_config
 //!
@@ -687,6 +695,30 @@ pub(crate) static JOIN_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mut
 pub const JOIN_PATH: &str = "/api/unyt/join";
 /// The header of a request that carries a membrane.
 const MEMBRANE_HEADER: &str = "x-coasys-membrane";
+
+/// The header of the join request that carries the Unyt agent key's signature of the body:
+/// base64url (no padding) of the 64-byte Ed25519 signature. The membrane shows a vouched
+/// identity stands behind the request, and any language can get one; only the holder of the
+/// agent key can sign for it, so nobody joins a key they do not hold.
+pub const AGENT_SIGNATURE_HEADER: &str = "x-unyt-agent-signature";
+
+/// The body of the join request, as identity services check it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinBody<'a> {
+    /// The Unyt agent key that joins (`uhCAk...`), the key that signs the body.
+    pub agent_key: &'a str,
+    /// The email the Coasys ID was vouched with.
+    pub email: &'a str,
+    /// The identity whose membrane pass the request carries.
+    pub did: &'a str,
+    /// The identity services the request is for: the seed's `identityServices`, no trailing
+    /// slash. A signed body cannot be replayed to other identity services.
+    pub audience: &'a str,
+    /// When the body was signed, in unix seconds.
+    pub issued_at: u64,
+}
+
 /// How long identity services may take: they ask the joining service before they answer.
 const JOIN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -709,6 +741,8 @@ pub enum JoinRequestError {
     },
     /// The request did not reach identity services, or their answer is not JSON.
     Unreachable(String),
+    /// The Unyt agent key could not sign the request (lair gave no signature).
+    AgentSignature(String),
 }
 
 impl JoinRequestError {
@@ -720,6 +754,7 @@ impl JoinRequestError {
             JoinRequestError::NoIdentityServices => 400,
             JoinRequestError::NoCoasysId(_) => 403,
             JoinRequestError::StoreUnreachable => 503,
+            JoinRequestError::AgentSignature(_) => 500,
             JoinRequestError::Refused { status: 401, .. } => 403,
             JoinRequestError::Refused { status, .. } if (400..600).contains(status) => *status,
             JoinRequestError::Refused { .. } | JoinRequestError::Unreachable(_) => 502,
@@ -768,6 +803,9 @@ impl std::fmt::Display for JoinRequestError {
             JoinRequestError::Unreachable(cause) => {
                 write!(f, "identity services gave no Unyt provision: {cause}")
             }
+            JoinRequestError::AgentSignature(cause) => {
+                write!(f, "the Unyt agent key could not sign the join request: {cause}")
+            }
             JoinRequestError::Refused {
                 status,
                 code,
@@ -781,6 +819,7 @@ impl std::fmt::Display for JoinRequestError {
                     "membrane-invalid" => format!(
                         "identity services refused the main agent's membrane: {JOIN_A_COASYS_ID}, or check its device key"
                     ),
+                    "agent-signature-invalid" => "identity services did not accept the Unyt agent key's signature of the join request: check this executor's clock, and that the seed's identityServices is the URL they serve".to_string(),
                     "email-not-vouched" => "that email is not the one this Coasys ID was vouched with: join with the email address you vouched with".to_string(),
                     "agent-limit" => "this Coasys ID has joined the most Unyt agents it may".to_string(),
                     "agent-already-joined" => "this executor's Unyt agent key has already joined the network".to_string(),
@@ -815,29 +854,48 @@ fn checked_email(email: &str) -> Result<String, AnyError> {
     }
 }
 
-/// Asks identity services at `base` for the provision of `agent_key`, for the Coasys ID vouched
-/// with `email`: `POST {base}/api/unyt/join` with the JSON body `{agentKey, email}` and the
-/// membrane `sign` gives for that URL and those exact body bytes. A main agent with no membrane
-/// is refused here: the request is not sent.
-pub async fn request_provision<S, F>(
+/// Asks identity services at `base` for the provision of `agent_key`, for the Coasys ID `did`
+/// vouched with `email`: `POST {base}/api/unyt/join` with the JSON body [`JoinBody`]. The body is
+/// serialized once; `sign` gives the membrane for that URL and those bytes, `sign_agent` the
+/// Unyt agent key's signature of the same bytes ([`AGENT_SIGNATURE_HEADER`]), and the same bytes
+/// are sent. A main agent with no identity (`did` is `None`) or no membrane is refused here: the
+/// request is not sent.
+pub async fn request_provision<S, F, A, AF>(
     client: &reqwest::Client,
     base: Option<&str>,
     agent_key: &str,
     email: &str,
+    did: Option<&str>,
+    sign_agent: A,
     sign: S,
 ) -> Result<JsonValue, JoinRequestError>
 where
     S: FnOnce(String, Vec<u8>) -> F,
     F: std::future::Future<Output = crate::identity::membrane::Membrane>,
+    A: FnOnce(Vec<u8>) -> AF,
+    AF: std::future::Future<Output = Result<[u8; 64], AnyError>>,
 {
     use crate::identity::membrane::{Membrane, STORE_UNREACHABLE};
     let base = base
         .map(str::trim)
         .filter(|b| !b.is_empty())
         .ok_or(JoinRequestError::NoIdentityServices)?;
-    let url = format!("{}{JOIN_PATH}", base.trim_end_matches('/'));
-    let body = serde_json::to_vec(&serde_json::json!({ "agentKey": agent_key, "email": email }))
-        .map_err(|e| JoinRequestError::Unreachable(e.to_string()))?;
+    let audience = base.trim_end_matches('/');
+    let url = format!("{audience}{JOIN_PATH}");
+    let did = did.ok_or(JoinRequestError::NoCoasysId(None))?;
+    let issued_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // The bytes both signatures cover and the request carries: serialized once, never again.
+    let body = serde_json::to_vec(&JoinBody {
+        agent_key,
+        email,
+        did,
+        audience,
+        issued_at,
+    })
+    .map_err(|e| JoinRequestError::Unreachable(e.to_string()))?;
     let header = match sign(url.clone(), body.clone()).await {
         Membrane::Header(header) => header,
         Membrane::Bare(reason) if reason == STORE_UNREACHABLE => {
@@ -848,9 +906,16 @@ where
             return Err(JoinRequestError::NoCoasysId(None))
         }
     };
+    let agent_signature = sign_agent(body.clone())
+        .await
+        .map_err(|e| JoinRequestError::AgentSignature(e.to_string()))?;
     let reply = client
         .post(&url)
         .header(MEMBRANE_HEADER, header)
+        .header(
+            AGENT_SIGNATURE_HEADER,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(agent_signature),
+        )
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body)
         .send()
@@ -922,19 +987,19 @@ pub async fn join(email: &str, replace: bool) -> Result<UnytJoinResult, AnyError
     // reads the stored provision, so an overlapping join would swap it underneath.
     let join_guard = JOIN_LOCK.clone().lock_owned().await;
     let agent_key = crate::unyt_service::get_or_create_agent_key().await?;
+    let main = crate::agent::AgentContext::main_agent();
+    let did = crate::identity::membrane::identity_for(&main).await;
+    let signing_key = AgentPubKey::try_from(agent_key.as_str())
+        .map_err(|e| anyhow!("the stored Unyt agent key is not one: {e}"))?;
     let response = request_provision(
         &join_client(),
         seed.identity_services.as_deref(),
         &agent_key,
         &email,
+        did.as_deref(),
+        |body| crate::unyt_service::sign_with_agent_key(signing_key, body),
         |url, body| async move {
-            crate::identity::membrane::header_for(
-                &crate::agent::AgentContext::main_agent(),
-                "POST",
-                &url,
-                &body,
-            )
-            .await
+            crate::identity::membrane::header_for(&main, "POST", &url, &body).await
         },
     )
     .await?;
@@ -1987,15 +2052,23 @@ mod request_tests {
 
     const AGENT: &str = "uhCAkAgentKey";
     const EMAIL: &str = "person@example.com";
+    const DID: &str = "did:scid:coasys:1:EKYperson";
 
     fn client() -> reqwest::Client {
         join_client()
     }
 
-    /// The executor POSTs `{agentKey, email}` as JSON to `/api/unyt/join` with the membrane
-    /// signed for that URL and those exact body bytes, and hands back the answer.
+    /// A signature for the tests whose identity services do not check it.
+    async fn any_signature(_body: Vec<u8>) -> Result<[u8; 64], AnyError> {
+        Ok([0; 64])
+    }
+
+    /// The executor POSTs the join body as JSON to `/api/unyt/join`: the agent key, the email, the
+    /// identity of the membrane, the identity services it is for and the time. The membrane is
+    /// signed for that URL and those exact body bytes, the agent signature header is the agent
+    /// key's Ed25519 signature of the bytes identity services received, and the answer comes back.
     #[tokio::test]
-    async fn the_request_carries_the_membrane_and_the_agent_key_and_email() {
+    async fn the_request_carries_the_membrane_and_the_agent_signature_of_the_body() {
         let mut server = mockito::Server::new_async().await;
         let answer = json!({
             "membrane_proofs": { "alliance": "cHJvb2Y=" },
@@ -2003,26 +2076,45 @@ mod request_tests {
             "network_config": {},
             "linker_urls": []
         });
+        let agent_signing = SigningKey::from_bytes(&[42; 32]);
+        let agent_key = agent_from_core(agent_signing.verifying_key().to_bytes()).to_string();
+        // What identity services received: the body bytes and every agent signature header.
+        let received: Arc<Mutex<Option<(Vec<u8>, Vec<String>)>>> = Arc::default();
+        let recorder = received.clone();
+        let reply = answer.to_string();
         let mock = server
             .mock("POST", JOIN_PATH)
             .match_header(MEMBRANE_HEADER, "membrane-value")
             .match_header("content-type", "application/json")
-            .match_body(Matcher::Json(json!({ "agentKey": AGENT, "email": EMAIL })))
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(answer.to_string())
+            .with_body_from_request(move |request| {
+                let headers = request
+                    .header(AGENT_SIGNATURE_HEADER)
+                    .iter()
+                    .map(|value| value.to_str().unwrap().to_string())
+                    .collect();
+                *recorder.lock().unwrap() = Some((request.body().unwrap().clone(), headers));
+                reply.clone().into_bytes()
+            })
             .expect(1)
             .create_async()
             .await;
         let signed = Arc::new(Mutex::new(None));
         let seen = signed.clone();
-        // A trailing slash on the seed's URL makes no double slash.
+        // A trailing slash on the seed's URL makes no double slash, and is no part of the audience.
         let base = format!("{}/", server.url());
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let got = request_provision(
             &client(),
             Some(&base),
-            AGENT,
+            &agent_key,
             EMAIL,
+            Some(DID),
+            |body| async move { Ok(agent_signing.sign(&body).to_bytes()) },
             |url, body| async move {
                 *seen.lock().unwrap() = Some((url, body));
                 Membrane::Header("membrane-value".into())
@@ -2030,12 +2122,46 @@ mod request_tests {
         )
         .await
         .unwrap();
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         mock.assert_async().await;
         assert_eq!(got, answer);
-        let (url, body) = signed.lock().unwrap().take().unwrap();
+
+        let (posted, headers) = received.lock().unwrap().take().unwrap();
+        let body: JsonValue = serde_json::from_slice(&posted).unwrap();
+        let issued_at = body["issuedAt"].as_u64().expect("issuedAt is unix seconds");
+        assert!((before..=after).contains(&issued_at), "{issued_at}");
+        assert_eq!(
+            body,
+            json!({
+                "agentKey": agent_key,
+                "email": EMAIL,
+                "did": DID,
+                "audience": server.url(),
+                "issuedAt": issued_at,
+            })
+        );
+
+        // One header: the agent key's signature of the exact bytes posted.
+        assert_eq!(headers.len(), 1, "{headers:?}");
+        let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&headers[0])
+            .expect("base64url without padding");
+        let signature = ed25519_dalek::Signature::from_slice(&signature).expect("64 bytes");
+        let public = AgentPubKey::try_from(agent_key.as_str()).unwrap();
+        let public =
+            ed25519_dalek::VerifyingKey::from_bytes(public.get_raw_32().try_into().unwrap())
+                .unwrap();
+        public
+            .verify_strict(&posted, &signature)
+            .expect("the agent key signed the posted body");
+
+        // The membrane is for the same URL and the same bytes.
+        let (url, membrane_body) = signed.lock().unwrap().take().unwrap();
         assert_eq!(url, format!("{}{JOIN_PATH}", server.url()));
-        let body: JsonValue = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body, json!({ "agentKey": AGENT, "email": EMAIL }));
+        assert_eq!(membrane_body, posted);
     }
 
     /// Each error code of identity services gives its own sentence, keeps its status, and keeps
@@ -2051,6 +2177,11 @@ mod request_tests {
                 "not the one this Coasys ID was vouched with",
             ),
             (409, "agent-limit", "joined the most Unyt agents it may"),
+            (
+                403,
+                "agent-signature-invalid",
+                "did not accept the Unyt agent key's signature of the join request",
+            ),
             (409, "agent-already-joined", "has already joined"),
             (429, "RATE_LIMITED", "too many join requests"),
             (502, "joining-failed", "joining service did not issue"),
@@ -2072,12 +2203,17 @@ mod request_tests {
                 )
                 .create_async()
                 .await;
-            let err =
-                request_provision(&client(), Some(&server.url()), AGENT, EMAIL, |_, _| async {
-                    Membrane::Header("m".into())
-                })
-                .await
-                .unwrap_err();
+            let err = request_provision(
+                &client(),
+                Some(&server.url()),
+                AGENT,
+                EMAIL,
+                Some(DID),
+                any_signature,
+                |_, _| async { Membrane::Header("m".into()) },
+            )
+            .await
+            .unwrap_err();
             assert_eq!(
                 err,
                 JoinRequestError::Refused {
@@ -2108,9 +2244,15 @@ mod request_tests {
             .with_body("oops")
             .create_async()
             .await;
-        let err = request_provision(&client(), Some(&server.url()), AGENT, EMAIL, |_, _| async {
-            Membrane::Header("m".into())
-        })
+        let err = request_provision(
+            &client(),
+            Some(&server.url()),
+            AGENT,
+            EMAIL,
+            Some(DID),
+            any_signature,
+            |_, _| async { Membrane::Header("m".into()) },
+        )
         .await
         .unwrap_err();
         assert_eq!(err.status(), 500);
@@ -2144,10 +2286,18 @@ mod request_tests {
                 JoinRequestError::StoreUnreachable,
             ),
         ] {
-            let err = request_provision(&client(), Some(&server.url()), AGENT, EMAIL, |_, _| {
-                let membrane = membrane.clone();
-                async move { membrane }
-            })
+            let err = request_provision(
+                &client(),
+                Some(&server.url()),
+                AGENT,
+                EMAIL,
+                Some(DID),
+                any_signature,
+                |_, _| {
+                    let membrane = membrane.clone();
+                    async move { membrane }
+                },
+            )
             .await
             .unwrap_err();
             assert_eq!(err, expected);
@@ -2164,13 +2314,63 @@ mod request_tests {
         mock.assert_async().await;
     }
 
+    /// A main agent that speaks for no identity, or a Unyt agent key that cannot sign, sends no
+    /// request.
+    #[tokio::test]
+    async fn no_identity_or_no_agent_signature_sends_no_request() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let err = request_provision(
+            &client(),
+            Some(&server.url()),
+            AGENT,
+            EMAIL,
+            None,
+            any_signature,
+            |_, _| async { Membrane::Header("m".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, JoinRequestError::NoCoasysId(None));
+        assert_eq!(err.status(), 403);
+
+        let err = request_provision(
+            &client(),
+            Some(&server.url()),
+            AGENT,
+            EMAIL,
+            Some(DID),
+            |_| async { Err(anyhow!("lair is locked")) },
+            |_, _| async { Membrane::Header("m".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            JoinRequestError::AgentSignature("lair is locked".into())
+        );
+        assert_eq!(err.status(), 500);
+        assert!(err.to_string().contains("lair is locked"), "{err}");
+        mock.assert_async().await;
+    }
+
     /// A seed with no identity services cannot join.
     #[tokio::test]
     async fn a_seed_without_identity_services_cannot_join() {
         for base in [None, Some(""), Some("  ")] {
-            let err = request_provision(&client(), base, AGENT, EMAIL, |_, _| async {
-                Membrane::Header("m".into())
-            })
+            let err = request_provision(
+                &client(),
+                base,
+                AGENT,
+                EMAIL,
+                Some(DID),
+                any_signature,
+                |_, _| async { Membrane::Header("m".into()) },
+            )
             .await
             .unwrap_err();
             assert_eq!(err, JoinRequestError::NoIdentityServices);

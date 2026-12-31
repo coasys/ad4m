@@ -308,7 +308,11 @@ hosting-and-HoloFuel path on a private network, with no model and no GPU: a
 `kitsune2-bootstrap-srv` from `$PATH`, a stub of the joining service's `/now`, a signer made by
 `ad4m unyt testnet-signer`, and two executors (host and payer) on the bundled alliance DNA
 (`ad4m unyt testnet-provision` signs each provision; the test vouching service stands in for
-the identity services and gives it on `POST /api/unyt/join`). First the stand-in refuses one
+the identity services and gives it on `POST /api/unyt/join`). The stand-in checks the agent
+signature as they do: `X-Unyt-Agent-Signature` must verify with the body's `agentKey` over the
+raw body, `did` must be set, `audience` must be its own origin and `issuedAt` within 300 s, or
+it answers `403 agent-signature-invalid`; the suite first proves it refuses a body the key did
+not sign. Then the stand-in refuses one
 join with their `401 membrane-invalid`: `runtime.unytJoin` must answer 403 with their `code`
 and `correlationId` in `data`, and the same client's next calls must still succeed (an RPC 401
 would close the SDK's session). The host is the progenitor:

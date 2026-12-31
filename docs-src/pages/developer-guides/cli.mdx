@@ -379,7 +379,8 @@ ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt status
 ```
 
 The executor reads its Unyt agent key and asks the identity services of its universe
-(`POST {identityServices}/api/unyt/join`, signed with the main agent's membrane header) for a
+(`POST {identityServices}/api/unyt/join`, signed with the main agent's membrane header, and its
+body signed with the Unyt agent key, so only the executor that holds the key can join it) for a
 joining provision; it checks the provision and installs the wallet cell. An executor without a
 Coasys ID is refused before any request ("join a Coasys ID first"). The identity services refuse
 an email the Coasys ID was not vouched with, an agent key that already joined, and a person at

@@ -117,6 +117,9 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     return () => clearTimeout(timer);
   }, [statusMessage]);
   const [joinStatus, setJoinStatus] = useState<JoinStatus>("none");
+  // Set when the person starts a join: from then on the join owns the Unyt state, so a late
+  // answer to the opening status read must not overwrite it.
+  const joinStarted = useRef(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [unytDnaInstalled, setUnytDnaInstalled] = useState(false);
   const [unytInstallError, setUnytInstallError] = useState<string | null>(null);
@@ -171,6 +174,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
       setJoinStatus("error");
       return;
     }
+    joinStarted.current = true;
     setJoinStatus("joining");
     setJoinError(null);
     setUnytInstallError(null);
@@ -423,7 +427,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     client.runtime
       .unytStatus()
       .then((status) => {
-        if (cancelled) return;
+        if (cancelled || joinStarted.current) return;
         const view = unytViewFromStatus(status);
         if (view.joinStatus === "none") return;
         setUnytDnaInstalled(view.installed);

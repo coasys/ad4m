@@ -4,15 +4,19 @@
 // note for `did`, and `GET /api/vouch/key` the key that signs it. Any token is good.
 //
 // With `unytJoin` set it also answers the identity services' `POST /api/unyt/join
-// {agentKey, email}`: a request without an `X-Coasys-Membrane` header is `membrane-required`
-// (401), any other gets what `unytJoin` returns, or once the refusal `refuseNextUnytJoin` set.
-// It does not check the header's signature; the identity services do. A refusal has the body of
-// theirs: `{error: {code, message}, correlationId}`.
+// {agentKey, email, did, audience, issuedAt}`: a request without an `X-Coasys-Membrane` header is
+// `membrane-required` (401). It checks the agent signature as the identity services do
+// (`unytAgentSignatureError`): `X-Unyt-Agent-Signature` is the Unyt agent key's Ed25519
+// signature of the raw body, `did` is set, `audience` is this service's origin and `issuedAt` is
+// within 300 s of now; else `agent-signature-invalid` (403). Any other request gets what
+// `unytJoin` returns, or once the refusal `refuseNextUnytJoin` set. It does not check the
+// membrane's signature; the identity services do. A refusal has the body of theirs:
+// `{error: {code, message}, correlationId}`.
 //
 // A note is `{did, method, time, voucher, sig}`; `sig` is a proof value (`z` + base58btc) of the
 // Ed25519 signature over `JCS({did, method, time, voucher, domain: "coasys:vouch"})`
 // (`ad4m-identity-core/src/vouch.rs`).
-import { createPrivateKey, createPublicKey, randomBytes, sign } from "node:crypto";
+import { createPrivateKey, createPublicKey, randomBytes, sign, verify } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -56,19 +60,64 @@ export interface UnytRefusal {
     correlationId: string;
 }
 
-/** A join request the service took: what the executor posted. */
+/** A join request the service took: what the executor posted, its agent signature verified. */
 export interface UnytJoinRequest {
     agentKey: string;
     email: string;
+    did: string;
+    audience: string;
+    issuedAt: number;
     membrane: string;
+}
+
+/** How far `issuedAt` of a join request may be from now, in seconds. */
+const UNYT_JOIN_MAX_SKEW_S = 300;
+
+/** The 32-byte Ed25519 key of a Holochain AgentPubKey: `u` + base64url of 39 bytes, prefix `84 20 24`. */
+function agentPublicKey(agentKey: string): Buffer | null {
+    if (!agentKey.startsWith("u")) return null;
+    const raw = Buffer.from(agentKey.slice(1), "base64url");
+    if (raw.length !== 39 || raw[0] !== 0x84 || raw[1] !== 0x20 || raw[2] !== 0x24) return null;
+    return raw.subarray(3, 35);
+}
+
+/**
+ * Why the agent signature of a join request does not hold, or `null` when it does: `signature`
+ * (the `X-Unyt-Agent-Signature` value) must be the Ed25519 signature of `raw` by the body's
+ * `agentKey`, `did` must be set, `audience` must be `origin`, and `issuedAt` within
+ * `UNYT_JOIN_MAX_SKEW_S` of now.
+ */
+export function unytAgentSignatureError(raw: Buffer, signature: unknown, origin: string): string | null {
+    let body: Record<string, unknown>;
+    try {
+        body = JSON.parse(raw.toString());
+    } catch {
+        return "body: not JSON";
+    }
+    const key = typeof body.agentKey === "string" ? agentPublicKey(body.agentKey) : null;
+    if (!key) return "agentKey: not a Holochain agent key";
+    if (typeof signature !== "string" || !/^[A-Za-z0-9_-]+$/.test(signature)) return "signature: no base64url X-Unyt-Agent-Signature";
+    const sig = Buffer.from(signature, "base64url");
+    if (sig.length !== 64) return `signature: ${sig.length} bytes, not 64`;
+    const publicKey = createPublicKey({
+        key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), key]),
+        format: "der",
+        type: "spki",
+    });
+    if (!verify(null, raw, publicKey, sig)) return "signature: does not verify with agentKey over the body";
+    if (typeof body.did !== "string" || !body.did) return "did: missing";
+    if (body.audience !== origin) return `audience: ${JSON.stringify(body.audience)} is not ${origin}`;
+    if (typeof body.issuedAt !== "number" || !Number.isInteger(body.issuedAt)) return "issuedAt: not unix seconds";
+    if (Math.abs(Math.floor(Date.now() / 1000) - body.issuedAt) > UNYT_JOIN_MAX_SKEW_S) return "issuedAt: too far from now";
+    return null;
 }
 
 export class VouchingService {
     /** Answers `POST /api/unyt/join`: the joining proof of the request's agent key. Unset, the route is 404. */
     unytJoin: ((request: UnytJoinRequest) => unknown) | null = null;
-    /** The join requests that carried a membrane header and were not refused, in order. */
+    /** The join requests that carried a membrane header and a valid agent signature and were not refused, in order. */
     readonly unytJoins: UnytJoinRequest[] = [];
-    /** The refusal the next membrane-carrying join request gets instead of `unytJoin`'s answer; cleared when sent. */
+    /** The refusal the next join request with a membrane and a valid agent signature gets instead of `unytJoin`'s answer; cleared when sent. */
     private unytRefusal: UnytRefusal | null = null;
     private readonly privateKey = createPrivateKey({
         key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), randomBytes(32)]),
@@ -101,7 +150,7 @@ export class VouchingService {
         };
     }
 
-    /** Refuses the next membrane-carrying join request with `status` and `code`; the refusal it will send. */
+    /** Refuses the next join request with a membrane and a valid agent signature with `status` and `code`; the refusal it will send. */
     refuseNextUnytJoin(status: number, code: string, message: string): UnytRefusal {
         this.unytRefusal = { status, code, message, correlationId: `corr-${randomBytes(8).toString("hex")}` };
         return this.unytRefusal;
@@ -139,19 +188,23 @@ export class VouchingService {
                 if (typeof membrane !== "string" || !membrane) {
                     return refuse({ status: 401, code: "membrane-required", message: "no membrane header", correlationId: `corr-${randomBytes(8).toString("hex")}` });
                 }
-                const refusal = this.unytRefusal;
-                if (refusal) {
-                    this.unytRefusal = null;
-                    req.resume();
-                    return refuse(refusal);
-                }
                 const chunks: Buffer[] = [];
                 req.on("data", (chunk) => chunks.push(chunk));
                 req.on("end", () => {
+                    const raw = Buffer.concat(chunks);
+                    const invalid = unytAgentSignatureError(raw, req.headers["x-unyt-agent-signature"], this.url);
+                    if (invalid) {
+                        return refuse({ status: 403, code: "agent-signature-invalid", message: invalid, correlationId: `corr-${randomBytes(8).toString("hex")}` });
+                    }
+                    const refusal = this.unytRefusal;
+                    if (refusal) {
+                        this.unytRefusal = null;
+                        return refuse(refusal);
+                    }
                     try {
-                        const { agentKey, email } = JSON.parse(Buffer.concat(chunks).toString());
-                        if (typeof agentKey !== "string" || typeof email !== "string") return reply(400);
-                        const request = { agentKey, email, membrane };
+                        const { agentKey, email, did, audience, issuedAt } = JSON.parse(raw.toString());
+                        if (typeof email !== "string") return reply(400);
+                        const request = { agentKey, email, did, audience, issuedAt, membrane };
                         this.unytJoins.push(request);
                         reply(200, this.unytJoin!(request));
                     } catch (e) {

@@ -172,6 +172,22 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
     });
 
     describe("the private network", () => {
+        it("has identity services that refuse a join whose body the agent key did not sign", async () => {
+            vouching.unytJoin = () => { throw new Error("an unsigned join gets no provision"); };
+            const agentKey = await host.runtime.unytAgentKey();
+            const body = JSON.stringify({ agentKey, email: "host@example.com", did: "did:scid:x", audience: vouching.url, issuedAt: Math.floor(Date.now() / 1000) });
+            const answer = await fetch(`${vouching.url}/api/unyt/join`, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-coasys-membrane": "m", "x-unyt-agent-signature": crypto.randomBytes(64).toString("base64url") },
+                body,
+            });
+            expect(answer.status).to.equal(403);
+            const refusal = await answer.json();
+            expect(refusal.error.code).to.equal("agent-signature-invalid");
+            expect(refusal.error.message).to.match(/^signature: does not verify/);
+            expect(vouching.unytJoins).to.deep.equal([]);
+        });
+
         it("answers a membrane refusal of identity services with 403, not 401, and keeps the session", async () => {
             vouching.unytJoin = () => { throw new Error("a refused join gets no provision"); };
             const refusal = vouching.refuseNextUnytJoin(401, "membrane-invalid", "signature: the membrane does not verify");
@@ -199,10 +215,15 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
             vouching.unytJoin = ({ agentKey }) => provisionFor(agentKey, names[agentKey] ?? "unknown");
             const hostJoin = await host.runtime.unytJoin("host@example.com");
             const payerJoin = await payer.runtime.unytJoin("payer@example.com");
-            // Each executor asked the identity services for its own key, with its membrane.
-            expect(vouching.unytJoins.map(({ agentKey, email }) => [agentKey, email])).to.deep.equal([
-                [hostKey, "host@example.com"],
-                [payerKey, "payer@example.com"],
+            // Each executor asked the identity services for its own key, with its membrane, for its
+            // own identity, and signed the body with that key: the service took only verified requests.
+            const hostDid = (await host.identity.status()).did;
+            const payerDid = (await payer.identity.status()).did;
+            expect(hostDid).to.match(/^did:scid:/);
+            expect(payerDid).to.match(/^did:scid:/).and.not.equal(hostDid);
+            expect(vouching.unytJoins.map(({ agentKey, email, did, audience }) => [agentKey, email, did, audience])).to.deep.equal([
+                [hostKey, "host@example.com", hostDid, vouching.url],
+                [payerKey, "payer@example.com", payerDid, vouching.url],
             ]);
             expect(hostJoin.networkSeed).to.equal(SEED);
             expect(payerJoin.dnaHash).to.equal(hostJoin.dnaHash);
