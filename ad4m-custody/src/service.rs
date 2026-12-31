@@ -2818,7 +2818,8 @@ async fn cloud_prelude<H: ExecutorRpc>(
 
 /// The link to a host after its offer is open: the invite where it is asked, then `host.join`
 /// (the host's managed agent claims the offer), the match code, and the holder's confirm, which
-/// publishes the add. Ends when the host serves the person, or says it is still setting up.
+/// publishes the add. A claim by another key than the device key `host.join` answered ends the
+/// step with nothing added. Ends when the host serves the person, or says it is still setting up.
 #[allow(clippy::too_many_arguments)]
 async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
     flow: &LinkFlow<'_, R>,
@@ -2967,6 +2968,23 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                     () = wait_cancel(vault, address, rx) => None,
                 };
                 match outcome {
+                    // The offer is unbound and the store saw its secret in the host's claim: only
+                    // a claim by the key `host.join` named is the host's. Another is refused before
+                    // anything is signed; the join's handle stays for a retry, and the offer ends
+                    // unspent at its expiry, as an offer of any join that stops here does.
+                    Some(Ok(claim)) if !joined.claimed_by_host(&claim.device_key) => {
+                        log::warn!(
+                            "custody: the claim of the host's offer is by {}, not by the host's {}",
+                            claim.device_key,
+                            joined.device_did
+                        );
+                        return answer(
+                            reply,
+                            Ok(Screen::Failed {
+                                message: cloud::NOT_THE_HOSTS_CLAIM.into(),
+                            }),
+                        );
+                    }
                     Some(Ok(claim)) => {
                         let screen = Screen::CloudMatch {
                             code: claim.match_code.clone(),
@@ -6912,6 +6930,9 @@ mod tests {
         offers_waiting: Arc<std::sync::atomic::AtomicBool>,
         /// Wakes the waiting `identity.offers` so it rechecks `hold_offers`.
         offer_release: Arc<tokio::sync::Notify>,
+        /// The seed of the key that claimed the open offer, as the store lists it: `identity.offers`
+        /// answers the offer claimed by that key, co-signed by it ([`claim_listing`]).
+        claimed_by: Cell<Option<u8>>,
         /// Set where `identity.recordPut` stores the record ([`list_d2`]).
         stores_records: Cell<bool>,
     }
@@ -6945,6 +6966,7 @@ mod tests {
                 hold_offers: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 offers_waiting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 offer_release: Arc::new(tokio::sync::Notify::new()),
+                claimed_by: Cell::new(None),
                 stores_records: Cell::new(false),
             }
         }
@@ -7312,7 +7334,10 @@ mod tests {
                         self.offers_waiting.store(false, SeqCst);
                     }
                     let offer = self.offer.borrow().clone().unwrap_or(Value::Null);
-                    Ok(json!([{ "offer": offer, "state": { "state": "open" } }]))
+                    match self.claimed_by.get() {
+                        Some(seed) => Ok(claim_listing(&offer, seed)),
+                        None => Ok(json!([{ "offer": offer, "state": { "state": "open" } }])),
+                    }
                 }
                 // Ends the code `identity.prepareDevice` gave, with no claim of it: a test that
                 // sees a claim cancelled by the end answers it.
@@ -14969,6 +14994,144 @@ mod tests {
         assert!(matches!(last, Screen::Failed { .. }), "{last:?}");
         assert_eq!(host.called("host.join")[0]["inviteSecret"], Value::Null);
         assert_eq!(executor.rpc().rpc().called("identity.openOffer").len(), 1);
+    }
+
+    /// What the store lists for the signed `offer` once the key of `seed` claimed it: the claim's
+    /// view, co-signed by that key, as any key whose owner saw the offer can make it.
+    fn claim_listing(offer: &Value, seed: u8) -> Value {
+        let claim = ad4m_identity_core::link::make_claim(
+            offer["offer"]["scid"].as_str().unwrap(),
+            offer["offer"]["offerId"].as_str().unwrap(),
+            [seed; 32],
+            &KeySigner::new(&[seed; 32], 0),
+            ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
+            false,
+            None,
+        )
+        .unwrap();
+        let view = ad4m_identity_core::link::claim_view(&claim, CLOCK.now());
+        json!([{ "offer": offer, "state": { "state": "claimed", "claim": view } }])
+    }
+
+    /// A cloud add whose host's join answers the device key of `host_seed` and whose store lists
+    /// the offer claimed by the key of `claim_seed`: the screens the window gets, confirming any
+    /// match code shown, and the executor that published or not.
+    async fn cloud_add_claimed_by(host_seed: u8, claim_seed: u8) -> (Vec<Screen>, Adapted) {
+        let (executor, vault) = holder_with_head();
+        executor.rpc().rpc().claimed_by.set(Some(claim_seed));
+        let (target, host) = host_with("anyone", false);
+        let host_key = Signer::key(&KeySigner::new(&[host_seed; 32], 0));
+        host.answer(
+            "host.join",
+            json!({ "joinHandle": "h-own", "tenantId": "t1",
+                    "deviceDid": format!("did:key:{host_key}"), "rejoin": false }),
+        );
+        host.answer(
+            "host.joinStatus",
+            json!({ "state": "pending", "reason": null }),
+        );
+        let (address, mut rx, mut reply, window, first) = opened();
+        let ((), screens) = tokio::join!(
+            link_with(
+                &executor,
+                Some(target),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+                &CLOCK,
+                OfferKind::Node
+            ),
+            async {
+                let mut shown = vec![first.await.unwrap().unwrap()];
+                shown.push(window.step(StepInput::WaitClaim).await);
+                if matches!(shown.last(), Some(Screen::CloudMatch { .. })) {
+                    shown.push(
+                        window
+                            .step(StepInput::Confirm {
+                                name: None,
+                                keep_master: false,
+                                this_name: None,
+                            })
+                            .await,
+                    );
+                }
+                // The service waits for its window: closing it ends the flow.
+                drop(window);
+                shown
+            }
+        );
+        // The handle this join kept, which a later test's join to the same address would send.
+        let did = host.called("host.join")[0]["didScid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::cloud::forget_join(&did, "https://garden.example");
+        (screens, executor)
+    }
+
+    /// The store sees the offer's secret in the host's claim, so it can answer the list with a
+    /// claim by a key of its own. The host's `host.join` named the key it claims with: a claim by
+    /// any other key is refused before the master key signs, and nothing is added.
+    #[tokio::test]
+    async fn a_claim_by_another_key_than_the_hosts_adds_nothing() {
+        let (screens, executor) = cloud_add_claimed_by(7, 8).await;
+        assert_eq!(
+            screens.last(),
+            Some(&Screen::Failed {
+                message: crate::cloud::NOT_THE_HOSTS_CLAIM.into()
+            }),
+            "{screens:?}"
+        );
+        assert_eq!(executor.rpc().rpc().publish_attempts.get(), 0);
+        assert!(executor.rpc().rpc().called("identity.publish").is_empty());
+    }
+
+    /// The host's own claim, by the key its `host.join` named, is shown to confirm.
+    #[tokio::test]
+    async fn the_hosts_own_claim_is_shown_to_confirm() {
+        let (executor, vault) = holder_with_head();
+        executor.rpc().rpc().claimed_by.set(Some(7));
+        let (target, host) = host_with("anyone", false);
+        let host_key = Signer::key(&KeySigner::new(&[7; 32], 0));
+        host.answer(
+            "host.join",
+            json!({ "joinHandle": "h-host", "tenantId": "t1",
+                    "deviceDid": format!("did:key:{host_key}"), "rejoin": false }),
+        );
+        host.answer(
+            "host.joinStatus",
+            json!({ "state": "pending", "reason": null }),
+        );
+        let (address, mut rx, mut reply, window, first) = opened();
+        let ((), shown) = tokio::join!(
+            link_with(
+                &executor,
+                Some(target),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+                &CLOCK,
+                OfferKind::Node
+            ),
+            async {
+                first.await.unwrap().unwrap();
+                let shown = window.step(StepInput::WaitClaim).await;
+                drop(window);
+                shown
+            }
+        );
+        assert!(
+            matches!(&shown, Screen::CloudMatch { host, .. } if host == "Garden host"),
+            "{shown:?}"
+        );
+        assert_eq!(executor.rpc().rpc().publish_attempts.get(), 0);
+        let did = host.called("host.join")[0]["didScid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::cloud::forget_join(&did, "https://garden.example");
     }
 
     /// A vault in the keychain (no passphrase) with its custody lists in `dir`, where a file can

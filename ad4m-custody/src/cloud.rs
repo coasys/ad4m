@@ -170,10 +170,23 @@ pub fn invite_secret(typed: &str) -> Option<String> {
 pub struct Joined {
     pub join_handle: String,
     pub tenant_id: String,
+    /// `did:key:` of the device key the host made for the person and claims the offer with.
     pub device_did: String,
     /// Kept data was reattached.
     pub rejoin: bool,
 }
+
+impl Joined {
+    /// Whether `device_key`, the key of the claim the store lists, is the one this join named. The
+    /// store sees the offer's secret in the host's claim, so it could list a claim by a key of its
+    /// own, co-signed as any claim is: only the host's answer says which key is the host's.
+    pub fn claimed_by_host(&self, device_key: &str) -> bool {
+        self.device_did.strip_prefix("did:key:") == Some(device_key)
+    }
+}
+
+/// What the person reads when the claim the store lists is not by the key the host named.
+pub const NOT_THE_HOSTS_CLAIM: &str = "The host didn't claim the link itself. Nothing was added.";
 
 /// Why `host.join` did not take the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -571,6 +584,25 @@ mod tests {
             };
             assert!(words.contains(says), "{code}: {words}");
         }
+    }
+
+    #[test]
+    fn only_the_key_the_join_named_is_the_hosts_claim() {
+        let joined = Joined {
+            join_handle: "h1".into(),
+            tenant_id: "t1".into(),
+            device_did: "did:key:z6MkHost".into(),
+            rejoin: false,
+        };
+        assert!(joined.claimed_by_host("z6MkHost"));
+        for other in ["z6MkStore", "did:key:z6MkHost", "", "z6MkHos"] {
+            assert!(!joined.claimed_by_host(other), "{other}");
+        }
+        let bare = Joined {
+            device_did: "z6MkHost".into(),
+            ..joined
+        };
+        assert!(!bare.claimed_by_host("z6MkHost"));
     }
 
     #[tokio::test]
