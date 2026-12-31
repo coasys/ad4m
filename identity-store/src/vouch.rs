@@ -194,7 +194,7 @@ impl Store {
 
     /// `GET {IDENTITY_SERVICES}/api/vouch/key`: the service's note-signing key, added to the
     /// learned keys (the keys learned before stay).
-    async fn fetch_service_key(&self) -> Result<String, ApiError> {
+    async fn fetch_service_key(&self) -> Result<(), ApiError> {
         let Some(base) = self.settings.identity_services.as_deref() else {
             return Err(ApiError::unavailable("vouch-unavailable"));
         };
@@ -219,8 +219,7 @@ impl Store {
             .ok_or_else(|| unavailable("key answered no Ed25519 multikey"))?
             .to_string();
         let conn = self.db.lock()?;
-        learn_key(&conn, &key, self.now())?;
-        Ok(key)
+        learn_key(&conn, &key, self.now())
     }
 
     /// The keys a note must verify under, fetching the service key when none is known.
@@ -229,7 +228,10 @@ impl Store {
         if !known.is_empty() {
             return Ok(known);
         }
-        Ok(vec![self.fetch_service_key().await?])
+        // The trusted keys as stored after the fetch: a forgotten key the service answers is not
+        // among them.
+        self.fetch_service_key().await?;
+        self.vouch_keys_known()
     }
 
     /// Redeems `token` for `did` at the vouching service (see the module's mapping).

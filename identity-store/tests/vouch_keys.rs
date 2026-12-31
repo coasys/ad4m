@@ -281,6 +281,27 @@ async fn a_forgotten_key_is_not_learned_again_when_the_service_answers_it() {
     assert_eq!(out.lines().collect::<Vec<_>>(), vec![new.as_str()]);
 }
 
+/// The only learned key is forgotten while the service still answers it: the store fetches the
+/// key, does not learn it, and so trusts no key. The note it signed gets no pass.
+#[tokio::test]
+async fn the_only_learned_key_forgotten_while_the_service_answers_it_gives_no_pass() {
+    let server = VouchServer::start(NOTE_TIME).await;
+    let t = TestStore::with_settings(TestStore::vouch_settings(&server.url()));
+    let old = vouching_multikey();
+    let alice = vouched(&t, &server, "alice").await;
+    assert_passes(&ask_pass(&t, &alice).await);
+    assert!(run_cli(&t, &["forget-vouch-key", &old]).0);
+
+    assert_error(
+        &ask_pass(&t, &alice).await,
+        StatusCode::FORBIDDEN,
+        "not-vouched",
+    );
+    assert!(!page(&t, &alice).await.vouched);
+    let (_, out) = run_cli(&t, &["vouch-keys"]);
+    assert_eq!(out.trim(), "");
+}
+
 /// Two fresh notes for one log whose note no longer passes: both redeems reach the service,
 /// and the transaction that stores the note lets only the first take the slot.
 #[tokio::test]
