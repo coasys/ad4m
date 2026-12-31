@@ -1090,21 +1090,21 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 // ── Contracts ───────────────────────────────────────────────────────────────
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AgentByDidParams {
     pub did: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AgentRemoveAppParams {
     pub id: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AgentRevokeTokenParams {
     pub token: String,
@@ -1113,7 +1113,7 @@ pub struct AgentRevokeTokenParams {
 /// `{ proofs }`, plus `preflight: true` to sign the first proof's device key
 /// instead of storing the proofs.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AgentAddEntanglementProofsParams {
     pub proofs: Vec<EntanglementProofInput>,

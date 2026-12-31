@@ -125,7 +125,7 @@ pub struct NewerFormat {
 
 /// `identity.log` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LogParams {
     /// A `did:scid:coasys:1:…`.
     pub did: String,
@@ -141,7 +141,7 @@ pub struct LogParams {
 
 /// `identity.keyOwner` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeyOwnerParams {
     /// An Ed25519 multikey (`z6Mk…`): a device key or a master key.
     pub key: String,
@@ -167,7 +167,7 @@ pub struct KeyOwner {
 
 /// `identity.resetLog` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResetLogParams {
     /// The `did:scid:coasys:1:…` whose cached log, accepted head and forks this executor drops.
     pub did: String,
@@ -187,7 +187,7 @@ pub struct IdentityLog {
 
 /// `identity.cosignIncept` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CosignInceptParams {
     /// An `incept` that lists this agent's device key, with the master's proof.
     pub event: Value,
@@ -197,7 +197,7 @@ pub struct CosignInceptParams {
 /// redeems it at the vouching service and admits the log on the note it answers. There is no
 /// proof of work.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublishParams {
     /// Signed events that continue the log's head (or start a log), as JSON.
     pub events: Vec<Value>,
@@ -282,7 +282,7 @@ pub struct RequestBody {
 
 /// `identity.openOffer` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenOfferParams {
     pub signed_offer: SignedOffer,
 }
@@ -296,7 +296,7 @@ pub struct OfferOpened {
 
 /// `identity.offers` params: a list request signed by the current master key.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OffersParams {
     pub request: SignedRequest,
     /// Seconds to wait for a change (0–8).
@@ -352,7 +352,7 @@ pub struct OfferListing {
 
 /// `identity.claimOffer` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ClaimOfferParams {
     /// The offer string (`coasys:offer:1:…`) or the offer link (`https://coasys.id/o#…`).
     pub offer: String,
@@ -403,14 +403,14 @@ pub struct ClaimOfferResult {
 
 /// `identity.joinStatus` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JoinStatusParams {
     pub offer_id: String,
 }
 
 /// `identity.acceptJoin` params: the offer of the claim to accept.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AcceptJoinParams {
     pub offer_id: String,
 }
@@ -430,7 +430,7 @@ pub struct JoinAccepted {
 
 /// `identity.cancelJoin` params: the offer of the claim to cancel.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CancelJoinParams {
     pub offer_id: String,
 }
@@ -494,7 +494,7 @@ pub struct PreparedDevice {
 
 /// `identity.prepareDevice` params.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PrepareDeviceParams {
     /// The custody service's own X25519 key (custody channel only). With it a ticket's claim
     /// says `canKeepMaster: true` and carries this key; without it the claim says `false` and
@@ -506,7 +506,7 @@ pub struct PrepareDeviceParams {
 
 /// `identity.endPrepared` params: the device string `identity.prepareDevice` answered.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EndPreparedParams {
     pub device: String,
 }
@@ -558,7 +558,7 @@ pub struct InboxBind {
 /// `identity.inboxPut` params: a sealed message and the master-signed request of the write
 /// (with `bind` for a pre-join address).
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InboxPutParams {
     pub address: InboxAddress,
     pub sealed: String,
@@ -615,7 +615,7 @@ pub struct SealedInboxMessage {
 
 /// `identity.inboxAck` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InboxAckParams {
     pub id: String,
 }
@@ -665,7 +665,7 @@ pub struct RecoveryAttestation {
 /// `identity.record` params: a request signed by a key of the identity, or none for one
 /// signed with this agent's device key.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecordParams {
     #[serde(default)]
     #[ts(optional)]
@@ -674,7 +674,7 @@ pub struct RecordParams {
 
 /// `identity.recordPut` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecordPutParams {
     pub record: SealedRecord,
     #[serde(default)]
@@ -736,7 +736,7 @@ pub struct RecordStored {
 /// `identity.signHolderFact` params: the index of the master key this device keeps and the
 /// vault that keeps it (without both the device keeps none), and the fact's counter.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignHolderFactParams {
     #[serde(default)]
     #[ts(optional)]
@@ -780,7 +780,7 @@ pub struct HolderFact {
 
 /// `identity.unwrapRecordKey` params: this executor's entry of a record's `wrapped`.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UnwrapRecordKeyParams {
     pub wrapped: String,
 }
@@ -820,7 +820,7 @@ pub enum DeviceRequestBody {
 /// `identity.postRequest` params. `expires` defaults to the longest a request lives. Only a
 /// device key posts (the store refuses a master key), so the agent's device key signs it.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PostRequestParams {
     pub body: DeviceRequestBody,
     #[serde(default)]
@@ -837,7 +837,7 @@ pub struct RequestPosted {
 
 /// `identity.requests` params.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestsParams {
     /// Unix seconds: only requests made since then.
     #[serde(default)]
@@ -866,7 +866,7 @@ pub struct DeviceRequest {
 
 /// `identity.deleteRequest` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeleteRequestParams {
     pub id: String,
     #[serde(default)]
@@ -922,7 +922,7 @@ pub struct AgentWithIdentity {
 
 /// `identity.resolve` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResolveParams {
     /// A `did:scid:coasys:1:<scid>` DID URL (`?src=`, `?versionId=`, `#d1`), or a bare device
     /// `did:key:z6Mk…`.
@@ -1210,7 +1210,7 @@ pub struct SessionChallenge {
 
 /// `user.loginWithKey` params.
 #[derive(Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LoginWithKeyParams {
     pub proof: SignedKeyStatement,
     /// The app the session is for: its name and the capabilities it asks for. The operator
@@ -1242,7 +1242,7 @@ pub enum LoginWithKeyResult {
 
 /// `user.redeemCode` params.
 #[derive(Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RedeemCodeParams {
     pub code: String,
     /// The PKCE verifier whose S256 is the login's `codeChallenge`.
@@ -1282,7 +1282,7 @@ pub struct KeySessionResult {
 
 /// `user.renewSession` params: a `renew` statement naming the caller's grant.
 #[derive(Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RenewSessionParams {
     pub proof: SignedKeyStatement,
 }
@@ -1316,7 +1316,7 @@ pub struct SessionInfo {
 
 /// `user.endAllSessions` params.
 #[derive(Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EndAllSessionsParams {
     /// Keep the caller's own grant.
     pub keep_current: bool,
@@ -1357,7 +1357,7 @@ pub struct UnsignedKeyStatement {
 
 /// `agent.signSessionStatement` params.
 #[derive(Debug, Deserialize, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignSessionStatementParams {
     pub statement: UnsignedKeyStatement,
 }

@@ -1121,7 +1121,7 @@ pub struct PerspectiveStateFilter {
 
 /// An endpoint to add, or the new settings of one (`ai.addEndpoint`, `ai.updateEndpoint`).
 #[derive(Debug, Deserialize, Clone, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(rename = "AiEndpointInput", optional_fields)]
 pub struct EndpointInput {
     pub name: String,

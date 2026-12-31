@@ -231,7 +231,7 @@ pub struct HostPolicyView {
 
 /// What `host.setPolicy` changes. A field left out stays.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct HostPolicyPatch {
     pub signup: Option<SignupPolicy>,
