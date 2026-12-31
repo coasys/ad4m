@@ -44,7 +44,9 @@ references:
 # opens its "dev red: <job>" issue too.
 # On a PR branch a failed job cancels the workflow's other queued and running jobs (the last
 # step of each job, fail_fast); a new push cancels the branch's older pipelines (the project
-# setting "Auto-cancel redundant workflows"). dev, staging, main and the nightly run every job.
+# setting "Auto-cancel redundant workflows"). dev and the nightly run every job. staging and main
+# run the light jobs only: their universe's seal is not the development universe that the heavy
+# suites test, and dev ran those suites on the same code.
 # No CI runs on a draft PR: every job of the PR pipeline starts with a gate and halts green
 # at once (.circleci/scripts/should-run-heavy.sh). The light jobs (build, clippy,
 # rust-crate-tests, fmt, js-unit-tests, plugin-ad4m-tests, deploy-scripts,
@@ -239,12 +241,12 @@ commands:
             df -h /tmp | tail -1
 
   heavy_gate:
-    description: "Halt a heavy job (green) on a draft PR, a PR whose base is not dev, or a branch with no PR"
+    description: "Halt a heavy job (green) on a draft PR, a PR whose base is not dev, a branch with no PR, or a push to staging or main"
     steps:
       - run:
           # A draft PR runs no CI (see draft_gate). A stack of PRs pays the heavy suites once,
-          # at the PR that targets dev; the ready branches below it get fmt, build and clippy. dev, staging, main, tags and the
-          # nightly always run; so do a PR with the `full-ci` label and a head commit
+          # at the PR that targets dev; the ready branches below it get fmt, build and clippy. dev, tags and the
+          # nightly always run (a push to staging or main halts: see should-run-heavy.sh); so do a PR with the `full-ci` label and a head commit
           # with [full-ci] in its message. The decision is in the script (tested in
           # `build`); anything but its "skip" answer runs the suite, so a GitHub API
           # failure costs a full run, never a skipped one. A halted job is green; the
