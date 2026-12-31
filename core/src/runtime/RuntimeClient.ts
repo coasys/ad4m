@@ -277,7 +277,9 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.unytJoin', replace === undefined ? { provision } : { provision, replace })
     }
 
-    /** Network seed, DNA hash, peers and own ledger of the Unyt alliance cell. */
+    /** Network seed, DNA hash, peers and own ledger of the Unyt alliance cell. `untrustedSigner`
+     *  names the signer of a stored join this universe no longer trusts: that wallet is not
+     *  used, and a join with `replace: true` moves to a trusted network. */
     async unytStatus(): Promise<UnytStatus> {
         return this.#apiClient.call('runtime.unytStatus', {})
     }

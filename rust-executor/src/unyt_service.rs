@@ -200,7 +200,8 @@ pub struct PaymentResult {
 /// only the first call actually installs; subsequent calls are no-ops.
 /// Fails with [`HolochainNotRunning`] when no conductor runs or starts: a caller that
 /// must wait for the conductor (the install at start-up) waits before it calls this.
-/// Returns an error if no membrane proof has been stored yet.
+/// Returns an error if no membrane proof has been stored yet, or the stored wallet's signer is
+/// not trusted ([`crate::unyt_join::Joining::Untrusted`]).
 pub async fn ensure_installed() -> Result<(), AnyError> {
     // Acquire the lock for the entire install sequence to prevent races.
     let mut installed = INSTALL_ONCE.lock().await;
@@ -208,6 +209,11 @@ pub async fn ensure_installed() -> Result<(), AnyError> {
         return Ok(());
     }
 
+    // An untrusted signer's wallet: the reason is the install error status and the launcher show.
+    if let crate::unyt_join::Joining::Untrusted(untrusted) = crate::unyt_join::joining() {
+        set_install_error(Some(untrusted.to_string()));
+        return Err(untrusted.into());
+    }
     // Don't attempt install without a membrane proof
     if get_membrane_proof().is_none() {
         return Err(deno_core::anyhow::anyhow!(
@@ -561,6 +567,8 @@ async fn reinstall_inner() -> Result<(), AnyError> {
         )
     };
 
+    // An untrusted signer's provision names no current DNA: refuse before removing anything.
+    current_dna_hash()?;
     decode_install_proof(get_membrane_proof().as_deref())?;
 
     // Uninstall existing
@@ -609,11 +617,14 @@ pub fn version_info() -> (Option<String>, String) {
 // Membrane proof management
 // ---------------------------------------------------------------------------
 
+/// The legacy setting of a membrane proof stored without a provision (MainNet's config).
+pub const LEGACY_PROOF_SETTING: &str = "unyt_membrane_proof";
+
 /// Store a membrane proof (base64-encoded bytes) for use during DNA installation.
 /// This should be called before `ensure_installed()` with auth material obtained
 /// from the hosting API / joining server.
 pub fn set_membrane_proof(proof_base64: &str) -> Result<(), AnyError> {
-    crate::db_backend::db_backend().set_setting("unyt_membrane_proof", proof_base64)?;
+    crate::db_backend::db_backend().set_setting(LEGACY_PROOF_SETTING, proof_base64)?;
     // The next install uses this proof; an earlier failure no longer applies.
     set_install_error(None);
     info!(
@@ -623,14 +634,17 @@ pub fn set_membrane_proof(proof_base64: &str) -> Result<(), AnyError> {
     Ok(())
 }
 
-/// Retrieve the stored membrane proof, if any.
+/// The membrane proof of the stored joining state ([`crate::unyt_join::joining`]): the
+/// provision's, else the legacy proof while MainNet is trusted. `None` for an untrusted signer.
 pub fn get_membrane_proof() -> Option<String> {
-    if let Some(provision) = crate::unyt_join::stored_provision() {
-        return Some(provision.membrane_proof);
+    use crate::unyt_join::Joining;
+    match crate::unyt_join::joining() {
+        Joining::Provision(provision) => Some(provision.membrane_proof),
+        Joining::MainNet => crate::db_backend::db_backend()
+            .get_setting(LEGACY_PROOF_SETTING)
+            .unwrap_or(None),
+        Joining::NotJoined | Joining::Untrusted(_) => None,
     }
-    crate::db_backend::db_backend()
-        .get_setting("unyt_membrane_proof")
-        .unwrap_or(None)
 }
 
 /// Pre-generate a Holochain agent key for the Unyt DNA and store it.
@@ -659,7 +673,7 @@ pub async fn get_or_create_agent_key() -> Result<String, AnyError> {
 /// Only Unyt settings are reset; the AD4M identity, operator and application DB rows stay.
 const RESET_SETTINGS: &[&str] = &[
     crate::unyt_join::PROVISION_SETTING,
-    "unyt_membrane_proof",
+    LEGACY_PROOF_SETTING,
     AUTH_MATERIAL_KEY,
     AUTH_APPLIED_KEY,
     "unyt_dna_hash",
@@ -1056,7 +1070,7 @@ async fn ensure_live_cell_unchanged(dna_hash: &str, generation: u64) -> Result<(
 /// any other network, or of a cell that is not available, stays pending; it is never
 /// handed to another cell.
 async fn ensure_live_cell(dna_hash: &str) -> Result<(), AnyError> {
-    if let Some(reason) = gate_dna_hash().and_then(|current| reinstall_reason(dna_hash, &current)) {
+    if let Some(reason) = reinstall_reason(dna_hash, &current_dna_hash()?) {
         return Err(anyhow::anyhow!(reason));
     }
     match live_alliance_dna_hash().await {
@@ -1072,7 +1086,9 @@ async fn ensure_live_cell(dna_hash: &str) -> Result<(), AnyError> {
 
 /// The joining config of the stored provision, or MainNet when none is stored. It names
 /// the network of the NEXT install; the installed cell's network is
-/// [`installed_network_dna_hash`].
+/// [`installed_network_dna_hash`]. It names a network, not a permission: what installs,
+/// authenticates or settles on it passes [`get_membrane_proof`] or [`current_dna_hash`]
+/// first, and they refuse a signer the universe does not trust.
 pub fn joining_config() -> JoiningConfig {
     if let Some(provision) = crate::unyt_join::stored_provision() {
         return provision.config;
@@ -1233,7 +1249,8 @@ pub fn bound_auth_material_for(dna_hash: &str, auth_server_url: &str) -> Option<
 /// `None` when the installed cell `dna_hash` is not the current alliance DNA
 /// ([`reinstall_reason`]): it gets no bootstrap, relay or auth override (fail closed).
 pub fn space_override_snapshot(dna_hash: &str) -> Option<(JoiningConfig, Option<String>)> {
-    if reinstall_reason(dna_hash, &current_dna_hash()).is_some() {
+    let current = current_dna_hash().ok()?;
+    if reinstall_reason(dna_hash, &current).is_some() {
         return None;
     }
     let config = joining_config();
@@ -1257,10 +1274,19 @@ pub fn space_override_snapshot(dna_hash: &str) -> Option<(JoiningConfig, Option<
 pub const MAINNET_DNA_HASH: &str = "uhC0kOBWuVS8XSQI7R2XR8ejKufABXyMGyTETbfEzrC6GPd_2hlSf";
 
 /// The DNA hash the installed alliance cell must have: the stored provision's, else MainNet's.
-pub fn current_dna_hash() -> String {
-    crate::unyt_join::stored_provision()
-        .map(|provision| provision.dna_hash)
-        .unwrap_or_else(|| MAINNET_DNA_HASH.to_string())
+/// The settlement gate, the same in tests and in production. An error when the stored joining
+/// state's signer is not trusted, or nothing is stored and MainNet is not trusted: then no
+/// cell is current, and nothing installs, authenticates or settles.
+pub fn current_dna_hash() -> Result<String, AnyError> {
+    use crate::unyt_join::Joining;
+    match crate::unyt_join::joining() {
+        Joining::Provision(provision) => Ok(provision.dna_hash),
+        Joining::MainNet => Ok(MAINNET_DNA_HASH.to_string()),
+        Joining::NotJoined => Err(anyhow!(
+            "Unyt is not joined: this universe trusts no MainNet wallet; join a trusted network"
+        )),
+        Joining::Untrusted(untrusted) => Err(untrusted.into()),
+    }
 }
 
 /// Why the installed cell `installed` needs a reinstall, or `None` when it is the current DNA.
@@ -1273,12 +1299,6 @@ pub fn reinstall_reason(installed: &str, current: &str) -> Option<String> {
              it is not joined and settles nothing until it reinstalls"
         )
     })
-}
-
-/// The settlement gate: the DNA a row's cell must have. The same in tests and in
-/// production, so test fixtures run the real MainNet or stored-provision hash.
-fn gate_dna_hash() -> Option<String> {
-    Some(current_dna_hash())
 }
 
 /// Binding and material go into one setting, in one write, so a crash cannot leave
@@ -1462,7 +1482,7 @@ pub(crate) async fn capture_dna_hash() -> Result<String, AnyError> {
     // records it; the settlement gate still refuses an old DNA.
     *ALLIANCE_DNA_HASH.write().await = Some(hex_of(hash.get_raw_39()));
     // An old alliance DNA: install and auth setup fail, and the error is the Unyt status.
-    if let Some(reason) = reinstall_reason(&dna_hash, &current_dna_hash()) {
+    if let Some(reason) = reinstall_reason(&dna_hash, &current_dna_hash()?) {
         return Err(anyhow!(reason));
     }
     Ok(dna_hash)
@@ -3425,6 +3445,7 @@ mod tests {
     async fn no_auth_url_makes_no_material_and_still_restarts() {
         let _guard = AUTH_TEST_LOCK.lock().await;
         auth_test_db();
+        let _trusted = crate::unyt_join::TrustedSignerEnv::set("uhCAkTestSigner");
         let mut config = JoiningConfig::mainnet();
         config.joining_server_signer = "uhCAkTestSigner".into();
         config.bootstrap_url = "http://bootstrap.ad4m.dev:4433".into();
@@ -3455,6 +3476,7 @@ mod tests {
     async fn space_override_uses_one_config_snapshot_for_credentials_and_endpoints() {
         let _guard = AUTH_TEST_LOCK.lock().await;
         auth_test_db();
+        let _trusted = crate::unyt_join::TrustedSignerEnv::mainnet();
         let old = joining_config();
         store_bound_auth_material(MAINNET_DNA_HASH, &old.auth_server_url, "material-A").unwrap();
         let snapshot = space_override_snapshot(MAINNET_DNA_HASH).unwrap();
@@ -3477,11 +3499,13 @@ mod tests {
     async fn an_old_dna_cell_gets_no_mainnet_override_and_needs_reinstall() {
         let _guard = AUTH_TEST_LOCK.lock().await;
         auth_test_db();
+        // MainNet's config with nothing stored applies only where the seed trusts MainNet.
+        let _trusted = crate::unyt_join::TrustedSignerEnv::mainnet();
         assert!(crate::unyt_join::stored_provision().is_none());
         let old = "uhC0kOLDALLIANCEDNA";
         store_bound_auth_material(old, &joining_config().auth_server_url, "old").unwrap();
         assert_eq!(space_override_snapshot(old), None);
-        let reason = reinstall_reason(old, &current_dna_hash()).unwrap();
+        let reason = reinstall_reason(old, &current_dna_hash().unwrap()).unwrap();
         assert!(reason.starts_with("Unyt needs reinstall"), "{reason}");
         assert!(reason.contains(old) && reason.contains(MAINNET_DNA_HASH));
 
@@ -3489,7 +3513,7 @@ mod tests {
         assert_eq!(config, JoiningConfig::mainnet());
         assert_eq!(material, None);
         assert_eq!(
-            reinstall_reason(MAINNET_DNA_HASH, &current_dna_hash()),
+            reinstall_reason(MAINNET_DNA_HASH, &current_dna_hash().unwrap()),
             None
         );
     }
@@ -3771,6 +3795,8 @@ mod tests {
         if Ad4mDb::global_instance().lock().unwrap().is_none() {
             Ad4mDb::init_global_instance(":memory:").unwrap();
         }
+        // A legacy proof joins MainNet: used only where the seed trusts MainNet.
+        let _trusted = crate::unyt_join::TrustedSignerEnv::mainnet();
         set_membrane_proof("cHJvb2Y=").unwrap();
         let running = crate::holochain_service::interface::take_holochain_service().await;
         let was_installed = std::mem::replace(&mut *INSTALL_ONCE.lock().await, false);
@@ -3875,10 +3901,14 @@ mod tests {
         dna_hash.to_owned()
     }
 
-    /// A join stored the provision for `dna_hash`: the current DNA of the settlement gate.
+    /// A join through a signer the seed trusts stored the provision for `dna_hash`: the
+    /// current DNA of the settlement gate.
     fn store_current_provision(dna_hash: &str) {
         crate::unyt_join::store_provision(&crate::unyt_join::StoredProvision {
-            config: JoiningConfig::mainnet(),
+            config: JoiningConfig {
+                joining_server_signer: crate::unyt_join::trusted_signers()[0].clone(),
+                ..JoiningConfig::mainnet()
+            },
             membrane_proof: "cHJvb2Y=".into(),
             dna_hash: dna_hash.to_owned(),
             agent_key: "uhCAkInstalled".into(),
@@ -3937,6 +3967,8 @@ mod tests {
 
         let _restore_db = DbRestore(Ad4mDb::global_instance().lock().unwrap().take());
         Ad4mDb::init_global_instance(":memory:").unwrap();
+        // The legacy proof (MainNet's config) is the wallet only where the seed trusts MainNet.
+        let _trusted = crate::unyt_join::TrustedSignerEnv::mainnet();
         // Missing wallet, installed wallet, key-generation failure, removal failure.
         for scenario in 0..4 {
             let db = crate::db_backend::db_backend();
@@ -5019,6 +5051,8 @@ mod tests {
                 .take(),
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
+        // With nothing stored the current DNA is MainNet's, where the seed trusts MainNet.
+        let _trusted = crate::unyt_join::TrustedSignerEnv::mainnet();
         let tag = uuid::Uuid::new_v4().simple().to_string();
         let (did, wallet) = unyt_user(&tag);
         let old_cell_id = CellId::new(
@@ -5026,7 +5060,7 @@ mod tests {
             AgentPubKey::from_raw_32(vec![0xAB; 32]),
         );
         let old_cell = old_cell_id.dna_hash().to_string();
-        assert!(reinstall_reason(&old_cell, &current_dna_hash()).is_some());
+        assert!(reinstall_reason(&old_cell, &current_dna_hash().unwrap()).is_some());
         let db = crate::db_backend::db_backend();
         db.set_setting(&hf_unit_index_key(&old_cell), "2").unwrap();
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
@@ -5100,7 +5134,7 @@ mod tests {
         let error = captured.expect_err("startup capture accepted an old DNA");
         assert_eq!(
             Some(error.to_string()),
-            reinstall_reason(&old_cell, &current_dna_hash())
+            reinstall_reason(&old_cell, &current_dna_hash().unwrap())
         );
         assert!(
             routed,
@@ -5508,7 +5542,9 @@ mod tests {
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
         let (did, wallet) = unyt_user(&tag);
-        // MainNet positive control: no provision stored, the gate is MainNet.
+        // MainNet positive control: no provision stored and the seed trusts MainNet, so the
+        // gate is MainNet.
+        let _trusted = crate::unyt_join::TrustedSignerEnv::mainnet();
         let network = set_old_installed_network(MAINNET_DNA_HASH);
         let db = crate::db_backend::db_backend();
         db.set_setting(&format!("unyt_hf_unit_index:{network}"), "2")
@@ -6006,5 +6042,149 @@ mod tests {
         })
         .await;
         assert!(!dispatched);
+    }
+
+    /// The executor runs the MainNet cell of an earlier join (`stored` puts its joining state
+    /// in the settings) under a seed that does not trust MainNet: the development seed of the
+    /// test process, like staging's after it moved to Unyt's dev network. Nothing installs,
+    /// authenticates or settles on it, and `runtime.unytStatus` says to join again.
+    async fn assert_an_untrusted_mainnet_wallet_is_unused(stored: impl FnOnce()) {
+        let mainnet_signer = JoiningConfig::mainnet().joining_server_signer;
+        assert!(!crate::unyt_join::trusted_signers().contains(&mainnet_signer));
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (did, wallet) = unyt_user(&tag);
+        stored();
+        let cell = set_old_installed_network(MAINNET_DNA_HASH);
+        let db = crate::db_backend::db_backend();
+        db.set_setting(&hf_unit_index_key(&cell), "2").unwrap();
+
+        assert_eq!(get_membrane_proof(), None);
+        let current = current_dna_hash().unwrap_err().to_string();
+        assert!(
+            current.contains(&mainnet_signer) && current.contains("Join again"),
+            "{current}"
+        );
+        assert!(space_override_snapshot(&cell).is_none());
+
+        let (receiver, running, was_installed) = install_mock_conductor().await;
+        let calls = count_conductor_calls(receiver);
+        let live = LiveCell::set(&cell);
+        let was_installed_flag = std::mem::replace(&mut *INSTALL_ONCE.lock().await, false);
+        let install = ensure_installed().await.unwrap_err().to_string();
+        let install_error = install_error();
+        *INSTALL_ONCE.lock().await = was_installed_flag;
+        let tx = json!({ "id": format!("tx-{tag}"), "proposal": format!("p-{tag}"),
+            "tx_type": "Accept", "amount": { "2": "5" }, "counterparty": [wallet] });
+        handle_signal(&cell, &tx).await;
+        let id = namespaced_settlement_id(&cell, &format!("p-{tag}"));
+        poll_and_await_retries().await;
+        process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
+        let row = db.get_unyt_settlement(&id).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
+        drop(live);
+        restore_conductor(running, was_installed).await;
+
+        assert!(install.contains("Join again"), "{install}");
+        assert_eq!(install_error.as_deref(), Some(install.as_str()));
+        let row = row.expect("the payment signal was not recorded as a pending row");
+        assert_eq!(
+            row.status, "pending",
+            "an untrusted wallet settled a payment"
+        );
+        assert_eq!(row.attempts, 0);
+        assert_eq!(credits, 0.0, "an untrusted wallet credited a payment");
+        assert_eq!(*calls.lock().unwrap(), 0);
+
+        let mut map = crate::api::ws_handler::HandlerMap::new();
+        crate::api::runtime_ws::register_ws_handlers(&mut map);
+        let ctx = std::sync::Arc::new(crate::types::RequestContext::operator_for_test());
+        let status = map
+            .dispatch("runtime.unytStatus", json!({}), ctx)
+            .await
+            .unwrap();
+        assert_eq!(status["joined"], json!(false), "{status}");
+        assert_eq!(status["untrustedSigner"], json!(mainnet_signer), "{status}");
+        assert_eq!(status["expectedDnaHash"], JsonValue::Null, "{status}");
+    }
+
+    /// A stored MainNet provision under a seed that trusts another signer.
+    #[tokio::test]
+    async fn a_stored_mainnet_provision_of_an_untrusted_signer_installs_and_settles_nothing() {
+        assert_an_untrusted_mainnet_wallet_is_unused(|| {
+            crate::unyt_join::store_provision(&crate::unyt_join::StoredProvision {
+                config: JoiningConfig::mainnet(),
+                membrane_proof: "cHJvb2Y=".into(),
+                dna_hash: MAINNET_DNA_HASH.into(),
+                agent_key: "uhCAkInstalled".into(),
+            })
+            .unwrap();
+        })
+        .await;
+    }
+
+    /// The legacy `unyt_membrane_proof` without a provision: its config is MainNet's.
+    #[tokio::test]
+    async fn a_legacy_membrane_proof_under_a_seed_without_mainnet_installs_and_settles_nothing() {
+        assert_an_untrusted_mainnet_wallet_is_unused(|| {
+            crate::db_backend::db_backend()
+                .set_setting(LEGACY_PROOF_SETTING, "cHJvb2Y=")
+                .unwrap();
+        })
+        .await;
+    }
+
+    /// The positive control: a stored provision of a signer the seed trusts is the wallet, and
+    /// a payment on its cell settles.
+    #[tokio::test]
+    async fn a_stored_provision_of_a_trusted_signer_installs_and_settles() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (did, wallet) = unyt_user(&tag);
+        let cell = format!("uhC0kTrusted{tag}");
+        let signer = crate::unyt_join::trusted_signers()[0].clone();
+        crate::unyt_join::store_provision(&crate::unyt_join::StoredProvision {
+            config: JoiningConfig {
+                joining_server_signer: signer,
+                ..JoiningConfig::mainnet()
+            },
+            membrane_proof: "cHJvb2Y=".into(),
+            dna_hash: cell.clone(),
+            agent_key: "uhCAkInstalled".into(),
+        })
+        .unwrap();
+        set_old_installed_network(&cell);
+        let db = crate::db_backend::db_backend();
+        db.set_setting(&hf_unit_index_key(&cell), "2").unwrap();
+        assert_eq!(get_membrane_proof().as_deref(), Some("cHJvb2Y="));
+        assert_eq!(current_dna_hash().unwrap(), cell);
+        let (receiver, running, was_installed) = install_mock_conductor().await;
+        let calls = count_conductor_calls(receiver);
+        let live = LiveCell::set(&cell);
+
+        let tx = json!({ "id": format!("tx-{tag}"), "proposal": format!("p-{tag}"),
+            "tx_type": "Accept", "amount": { "2": "5" }, "counterparty": [wallet] });
+        handle_signal(&cell, &tx).await;
+        let id = namespaced_settlement_id(&cell, &format!("p-{tag}"));
+        let row = db.get_unyt_settlement(&id).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
+        drop(live);
+        restore_conductor(running, was_installed).await;
+
+        assert_eq!(row.expect("no settlement row").status, "settled");
+        assert!(credits > 0.0, "a trusted wallet credited nothing");
+        assert_eq!(*calls.lock().unwrap(), 0);
     }
 }

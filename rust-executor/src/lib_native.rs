@@ -946,6 +946,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
 
         // Eagerly install Unyt alliance DNA in the background (only if membrane proof is available).
         tokio::spawn(async {
+            if let crate::unyt_join::Joining::Untrusted(untrusted) = crate::unyt_join::joining() {
+                warn!("Skipping the Unyt DNA install: {untrusted}");
+                return;
+            }
             if unyt_service::get_membrane_proof().is_none() {
                 info!("No Unyt membrane proof stored — skipping eager DNA install");
                 return;

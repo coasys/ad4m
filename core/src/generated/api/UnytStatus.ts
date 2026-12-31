@@ -13,9 +13,14 @@ dnaHash: string | null,
  */
 expectedDnaHash: string | null, 
 /**
- * A provision from the hosting index is stored.
+ * A provision from the hosting index is stored and its signer is trusted.
  */
-joined: boolean, bootstrapUrl: string, 
+joined: boolean, 
+/**
+ * The signer of the stored provision (MainNet's for a legacy proof) when the universe
+ * no longer trusts it: that wallet is not used, nothing installs or settles on it. Join again.
+ */
+untrustedSigner: string | null, bootstrapUrl: string, 
 /**
  * Other agents of the alliance DNA this node knows of.
  */
