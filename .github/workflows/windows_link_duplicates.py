@@ -56,10 +56,10 @@ def main(argv):
         print("usage: windows_link_duplicates.py LINK_LOG", file=sys.stderr)
         return 2
     toolset = os.environ.get("VCToolsVersion", "").strip()
-    print("MSVC toolset pinned with ilammy/msvc-dev-cmd toolset: 14.44")
+    print("MSVC toolset pinned with ilammy/msvc-dev-cmd toolset: 14.44.35207")
     print(
-        "windows-2022 image 20261213 ships Visual Studio 2022 17.14; "
-        "its v143 compiler toolset is 14.44 (the image's debug CRT is 14.44.35211)."
+        "windows-2022 image 20261213, Visual Studio 2022 17.14, "
+        "VCToolsVersion 14.44.35207, cl 19.44.35230."
     )
     print(f"VCToolsVersion={toolset or '<unset>'}")
     vscmd = os.environ.get("VSCMD_ARG_VCVARS_VER", "").strip()
@@ -68,8 +68,8 @@ def main(argv):
     install = os.environ.get("VCToolsInstallDir", "").strip()
     if install:
         print(f"VCToolsInstallDir={install}")
-    if not toolset.startswith("14.44"):
-        print("ERROR: VCToolsVersion is not the pinned 14.44 toolset", file=sys.stderr)
+    if toolset != "14.44.35207":
+        print("ERROR: VCToolsVersion is not the pinned 14.44.35207 toolset", file=sys.stderr)
         return 1
 
     path = argv[1]

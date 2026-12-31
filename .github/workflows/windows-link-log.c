@@ -5,12 +5,12 @@
  * This program is the -C linker for the final binaries: it forwards the
  * arguments to link.exe and appends both streams to the file in LINK_LOG.
  */
+#include <windows.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
-#include <windows.h>
 
 /* wmain is not the default CRT entry. CommandLineToArgvW keeps the real
  * arguments, including an @response file rustc passes to link.exe. */

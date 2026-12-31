@@ -111,15 +111,14 @@ jobs:
           name: deno-snapshot
           path: rust-executor/
 
-      # windows-2022 image 20261213 (Visual Studio 2022 17.14) ships the v143
-      # compiler as MSVC 14.44. `toolset: 14.44` is -vcvars_ver=14.44, so the
-      # latest 14.44 folder on the image is the one that compiles and links.
-      # The next step prints the full VCToolsVersion (the tools folder).
+      # windows-2022 image 20261213 (Visual Studio 2022 17.14) has one v143
+      # toolset. Run 52863222936 printed VCToolsVersion=14.44.35207 and
+      # cl 19.44.35230. Pin that folder (-vcvars_ver=14.44.35207).
       - name: Pin the MSVC toolset
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-          toolset: "14.44"
+          toolset: "14.44.35207"
 
       - name: Print the pinned MSVC toolset
         shell: cmd
