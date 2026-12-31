@@ -156,8 +156,9 @@ impl Store {
     }
 
     /// Stores `note` beside `scid` on `conn`, which the caller holds in its write transaction
-    /// (so the check and the write are one step): `409 already-vouched` when the log holds a
-    /// note that passes under the trusted keys. A stored note that no longer passes (its key is
+    /// (so the check and the write are one step): `503 vouch-unavailable` when `note` itself no
+    /// longer passes under the trusted keys, `409 already-vouched` when the log holds a note
+    /// that passes. A stored note that no longer passes (its key is
     /// not trusted any more) is replaced.
     pub(crate) fn put_note(
         &self,
@@ -166,8 +167,17 @@ impl Store {
         note: &VouchNote,
         now: u64,
     ) -> Result<(), ApiError> {
+        let did = did_of(scid);
+        let trusted = self.trusted_keys(conn)?;
+        // The keys may have changed since the redeem checked `note` (an operator forgot its key).
+        if !note_vouches(note, &did, &trusted) {
+            return Err(unavailable(format!(
+                "the note for {did} by {} does not pass the trusted keys any more",
+                note.voucher
+            )));
+        }
         if let Some(stored) = stored_note(conn, scid)? {
-            if note_vouches(&stored, &did_of(scid), &self.trusted_keys(conn)?) {
+            if note_vouches(&stored, &did, &trusted) {
                 return Err(already_vouched());
             }
         }

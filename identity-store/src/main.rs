@@ -269,7 +269,10 @@ fn forget_vouch_key(args: &[String]) -> Result<ExitCode, String> {
     let db = Db::open(db_path(rest)?).map_err(|e| format!("{:?}", e.body))?;
     let conn = db.lock().map_err(|e| format!("{:?}", e.body))?;
     if vouch::forget_key(&conn, key).map_err(|e| format!("{:?}", e.body))? {
-        eprintln!("identity-store: forgot the vouching key {key}; its notes stop passing");
+        eprintln!(
+            "identity-store: removed the learned vouching key {key}. This does not change \
+             VOUCH_KEYS: when VOUCH_KEYS is set, it alone decides which keys pass"
+        );
         Ok(ExitCode::SUCCESS)
     } else {
         Err(format!("the store learned no vouching key {key}"))
