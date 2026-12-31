@@ -97,7 +97,8 @@ describeIfLLM("perspective.addAutoProcessor (WS + LLM)", function () {
     const uri = `msg://${seq}/${Math.random().toString(36).slice(2)}`;
     await p.add(
       new Link({ source: uri, predicate: "ns://body", target: `literal:string:${text}` }),
-      "local",
+      // Shared: the processor reads only shared links (processing_view).
+      "shared",
     );
   }
 
