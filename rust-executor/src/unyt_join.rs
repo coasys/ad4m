@@ -712,12 +712,15 @@ pub enum JoinRequestError {
 }
 
 impl JoinRequestError {
-    /// The status `runtime.unytJoin` answers with: identity services' own for a refusal.
+    /// The status `runtime.unytJoin` answers with: identity services' own for a refusal, but 403
+    /// for their 401: an RPC's 401 means the client's executor session ended, and the client
+    /// closes the socket.
     pub fn status(&self) -> u16 {
         match self {
             JoinRequestError::NoIdentityServices => 400,
             JoinRequestError::NoCoasysId(_) => 403,
             JoinRequestError::StoreUnreachable => 503,
+            JoinRequestError::Refused { status: 401, .. } => 403,
             JoinRequestError::Refused { status, .. } if (400..600).contains(status) => *status,
             JoinRequestError::Refused { .. } | JoinRequestError::Unreachable(_) => 502,
         }
@@ -2084,7 +2087,9 @@ mod request_tests {
                     correlation_id: Some("corr-7".into()),
                 }
             );
-            assert_eq!(err.status(), status as u16, "{code}");
+            // A 401 would end the client's session: membrane refusals answer 403.
+            let answered = if status == 401 { 403 } else { status as u16 };
+            assert_eq!(err.status(), answered, "{code}");
             assert_eq!(err.code(), Some(code));
             let text = err.to_string();
             assert!(text.contains(sentence), "{code}: {text}");

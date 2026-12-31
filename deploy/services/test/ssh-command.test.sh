@@ -85,6 +85,7 @@ refusal() {
 }
 refusal production "status identity-store" "authorized_keys names no service"
 refusal "production link-srv" "status link-server" "names an unknown service 'link-srv'"
+refusal "production hosting-index" "status hosting-index" "names an unknown service 'hosting-index'"
 refusal "production link-server" "status identity-store" "this key may only touch link-server"
 
 # A word with shell syntax reaches deploy.sh as one plain argument (which refuses it as an

@@ -181,6 +181,12 @@ fn unyt_reset_keeps_the_long_timeout() {
     assert!(crate::ws_rpc::LONG_METHODS.contains(&"runtime.unytReset"));
 }
 
+/// Join waits on identity services (up to 60 s) and on the join lock, so it uses the long budget.
+#[test]
+fn unyt_join_keeps_the_long_timeout() {
+    assert!(crate::ws_rpc::LONG_METHODS.contains(&"runtime.unytJoin"));
+}
+
 #[test]
 fn the_generated_contract_is_fresh_enough_to_name_new_methods() {
     let Some(source) = contract_source() else {

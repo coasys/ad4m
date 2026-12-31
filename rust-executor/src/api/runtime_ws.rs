@@ -822,7 +822,8 @@ async fn unyt_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
 }
 
 /// The answer to a failed `runtime.unytJoin`. A refusal of identity services keeps their status
-/// and gives their `code` and `correlationId` in `data`.
+/// ([`crate::unyt_join::JoinRequestError::status`]: 403 for their 401) and gives their `code` and
+/// `correlationId` in `data`.
 pub(crate) fn unyt_join_error(e: deno_core::error::AnyError) -> WsRpcError {
     let msg = e.to_string();
     if let Some(refusal) = e.downcast_ref::<crate::unyt_join::JoinRequestError>() {

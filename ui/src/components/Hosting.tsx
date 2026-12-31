@@ -5,8 +5,8 @@ import { Ad4minContext } from "../context/Ad4minContext";
 import { cardStyle, listStyle } from "./styles";
 import Wallet, { HotLogo } from "./Wallet";
 import type { UserStatistics } from "@coasys/ad4m";
-
-type JoinStatus = "none" | "joining" | "done" | "error";
+import { type JoinStatus, pollsUnytInstall, unytViewFromStatus } from "./unytInstallHelpers";
+import { DEFAULT_LINK_PRICE, DEFAULT_TOKEN_PRICE, type HostRate, syncRates } from "./hostRates";
 
 // Uncontrolled price input that only commits value on blur/Enter
 const PriceInput = ({ initialValue, placeholder, style, onCommit }: {
@@ -120,9 +120,14 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
   const [joinError, setJoinError] = useState<string | null>(null);
   const [unytDnaInstalled, setUnytDnaInstalled] = useState(false);
   const [unytInstallError, setUnytInstallError] = useState<string | null>(null);
+  const [unytReinstalling, setUnytReinstalling] = useState(false);
 
   // ---- AI Models state ----
   const [aiModels, setAiModels] = useState<any[]>([]);
+  // The model list and the saved rates: the rates sync with the models only once both loaded.
+  const [aiModelsLoaded, setAiModelsLoaded] = useState(false);
+  const [hostRatesLoaded, setHostRatesLoaded] = useState(false);
+  const pricingLoaded = aiModelsLoaded && hostRatesLoaded;
 
   // ---- TLS state ----
   const [tlsConfig, setTlsConfig] = useState<{
@@ -179,14 +184,18 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     }
   };
 
-  // Installs the Unyt DNA again from the stored provision; the poll below reports the outcome.
+  // Installs the Unyt DNA again from the stored provision. The poll below waits for it to end,
+  // then reports the outcome.
   const retryUnytInstall = async () => {
     if (!client) return;
+    setUnytReinstalling(true);
     setUnytInstallError(null);
     try {
       await client.runtime.unytReinstallDna();
     } catch (e: any) {
       setUnytInstallError(`Unyt DNA installation failed: ${e?.message || e}`);
+    } finally {
+      setUnytReinstalling(false);
     }
   };
 
@@ -407,18 +416,21 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     };
   }, [multiUserEnabled, client, activeTab, getUsers]);
 
-  // An executor that already joined shows its wallet.
+  // An executor that already joined shows its wallet, or the install of its provision.
   useEffect(() => {
     if (!client || freeHostingEnabled) return;
     let cancelled = false;
     client.runtime
-      .unytVersionInfo()
-      .then((info) => {
-        if (cancelled || !info.installed) return;
-        setUnytDnaInstalled(true);
-        setJoinStatus("done");
+      .unytStatus()
+      .then((status) => {
+        if (cancelled) return;
+        const view = unytViewFromStatus(status);
+        if (view.joinStatus === "none") return;
+        setUnytDnaInstalled(view.installed);
+        setUnytInstallError(view.installError);
+        setJoinStatus(view.joinStatus);
       })
-      .catch((e) => console.log("Failed to read the Unyt DNA status:", e));
+      .catch((e) => console.log("Failed to read the Unyt status:", e));
     return () => {
       cancelled = true;
     };
@@ -427,7 +439,17 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
   // The executor installs the Unyt DNA in the background after it joined;
   // poll for the outcome.
   useEffect(() => {
-    if (!client || joinStatus !== "done" || unytDnaInstalled || unytInstallError) return;
+    if (
+      !client ||
+      !pollsUnytInstall({
+        hasClient: !!client,
+        joinStatus,
+        installed: unytDnaInstalled,
+        installError: unytInstallError,
+        reinstalling: unytReinstalling,
+      })
+    )
+      return;
     let cancelled = false;
     let attempts = 0;
     const MAX_ATTEMPTS = 60; // ~5 minutes at 5s intervals
@@ -450,14 +472,17 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     check();
     const interval = setInterval(check, 5000);
     return () => { cancelled = true; clearInterval(interval); };
-  }, [client, joinStatus, unytDnaInstalled, unytInstallError]);
+  }, [client, joinStatus, unytDnaInstalled, unytInstallError, unytReinstalling]);
 
   useEffect(() => {
     if (!client) return;
+    setAiModelsLoaded(false);
+    setHostRatesLoaded(false);
     const fetchAiModels = async () => {
       try {
         const models = await client.ai.getModels();
         setAiModels(models);
+        setAiModelsLoaded(true);
       } catch (e) {
         console.error("Failed to fetch AI models:", e);
       }
@@ -471,6 +496,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
         if (rates.length > 0) {
           setRates(JSON.stringify(rates));
         }
+        setHostRatesLoaded(true);
       } catch (e) {
         console.error("Failed to fetch host rates from DB:", e);
       }
@@ -1214,44 +1240,16 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                         Pricing
                       </j-text>
                       {(() => {
-                        let parsed: { description: string; priceInHOT: number }[] = [];
-                        try { parsed = JSON.parse(rates); } catch {}
-                        if (!Array.isArray(parsed)) parsed = [];
+                        let saved: HostRate[] = [];
+                        try { saved = JSON.parse(rates); } catch {}
+                        if (!Array.isArray(saved)) saved = [];
 
-                        // Defaults in wHOT (at ~$0.0004/wHOT)
-                        const DEFAULT_LINK_PRICE = 0.25;    // ~$0.0001 per link
-                        const DEFAULT_TOKEN_PRICE = 12.5;   // ~$0.005 per token, avg API pricing
-
-                        // Sync rates with current model list: add missing, remove stale
+                        // Sync rates with the model list once both have loaded: add missing,
+                        // remove stale.
                         const modelNames: string[] = aiModels.map((m: any) => m.name);
-                        const validKeys = new Set(["link write", ...modelNames]);
-                        const has = (desc: string) => parsed.some((r) => r.description === desc);
-
-                        // Migrate legacy "ModelName (per token)" entries to plain model names
-                        const legacyPattern = /^(.+)\s*\(per token\)$/;
-                        for (let i = parsed.length - 1; i >= 0; i--) {
-                          const m = legacyPattern.exec(parsed[i].description);
-                          if (m) {
-                            const plainName = m[1].trim();
-                            if (validKeys.has(plainName) && !has(plainName)) {
-                              parsed[i] = { description: plainName, priceInHOT: parsed[i].priceInHOT };
-                            } else {
-                              parsed.splice(i, 1);
-                            }
-                          }
-                        }
-
-                        // Remove entries for deleted models
-                        const before = parsed.length;
-                        parsed = parsed.filter((r) => validKeys.has(r.description));
-
-                        // Add defaults for new models
-                        let changed = parsed.length !== before;
-                        if (!has("link write")) { parsed.push({ description: "link write", priceInHOT: DEFAULT_LINK_PRICE }); changed = true; }
-                        for (const name of modelNames) {
-                          if (!parsed.some((r) => r.description === name)) { parsed.push({ description: name, priceInHOT: DEFAULT_TOKEN_PRICE }); changed = true; }
-                        }
-                        if (changed) {
+                        const synced = syncRates(saved, pricingLoaded ? modelNames : null);
+                        const parsed = synced.rates;
+                        if (synced.changed) {
                           // Schedule state update for next tick to avoid updating during render
                           setTimeout(() => setRates(JSON.stringify(parsed)), 0);
                         }
@@ -1377,7 +1375,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                         variant="primary"
                         onClick={handleSaveRates}
                         loading={savingRates}
-                        disabled={savingRates || !client}
+                        disabled={savingRates || !client || !pricingLoaded}
                       >
                         Save Rates
                       </j-button>

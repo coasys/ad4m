@@ -1104,9 +1104,7 @@ fn open_selected(model: &mut Model) {
 fn key_hint(screen: Screen) -> &'static str {
     match screen {
         Screen::Status => "1-5/tab screens  r refresh  ? help  q quit",
-        Screen::Unyt => {
-            "s signup  l login  v verify  e resend  j join  J replace  R reset  ? help  q quit"
-        }
+        Screen::Unyt => "j join  J replace  r refresh  ? help  q quit",
         Screen::Perspectives => {
             "j/k move  enter links  n neighbourhoods  D remove  r refresh  ? help  q quit"
         }
@@ -1599,6 +1597,29 @@ mod tests {
             Some(Action::UnytJoin { email, replace: false }) if email == "a@b.c"
         ));
         assert!(matches!(model.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn every_key_the_unyt_footer_names_does_something() {
+        for token in key_hint(Screen::Unyt).split("  ") {
+            let key = token.split(' ').next().unwrap();
+            let mut chars = key.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                panic!("footer key {key:?} is not one character");
+            };
+            let event = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            if key_quits(&event) {
+                continue;
+            }
+            let mut model = Model::new("http://127.0.0.1:1".to_string());
+            model.screen = Screen::Unyt;
+            let generation = model.refresh_gen;
+            handle_key(&mut model, &event);
+            assert!(
+                !matches!(model.mode, Mode::Normal) || model.refresh_gen != generation,
+                "footer key {c} has no handler on the Unyt screen"
+            );
+        }
     }
 
     #[test]

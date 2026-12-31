@@ -231,6 +231,30 @@ fn unyt_join_answers_identity_services_refusals_with_their_status_and_code() {
     assert_eq!(replace.code, 409);
 }
 
+// The SDK closes a socket that answers 401 (a refused executor session), so identity services'
+// refusal of the membrane answers 403 and keeps its code for the client.
+#[test]
+fn a_membrane_refusal_of_identity_services_is_no_session_401() {
+    use crate::api::runtime_ws::unyt_join_error;
+    use crate::unyt_join::JoinRequestError;
+    for code in ["membrane-required", "membrane-invalid"] {
+        let refused = unyt_join_error(
+            JoinRequestError::Refused {
+                status: 401,
+                code: code.into(),
+                message: "no".into(),
+                correlation_id: Some("c-2".into()),
+            }
+            .into(),
+        );
+        assert_eq!(refused.code, 403, "{code}");
+        assert_eq!(
+            refused.data,
+            Some(json!({ "code": code, "correlationId": "c-2" }))
+        );
+    }
+}
+
 // A recipient that is no agent key is refused before a proposal is made.
 #[tokio::test]
 async fn unyt_send_hot_refuses_a_bad_recipient() {
