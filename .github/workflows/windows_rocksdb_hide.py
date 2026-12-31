@@ -250,20 +250,29 @@ def patch_rlib(path):
     return len(changed), len(already)
 
 
-def rlibs():
-    root = os.environ.get("CARGO_TARGET_DIR", "target")
-    profile = os.environ.get("PROFILE", "release")
-    pattern = os.path.join(root, profile, "deps", "liboxrocksdb_sys-*.rlib")
-    return sorted(glob.glob(pattern))
+def rlibs(out_dir):
+    if out_dir:
+        pattern = os.path.join(out_dir, "liboxrocksdb_sys-*.rlib")
+    else:
+        root = os.environ.get("CARGO_TARGET_DIR", "target")
+        profile = os.environ.get("PROFILE", "release")
+        pattern = os.path.join(root, profile, "deps", "liboxrocksdb_sys-*.rlib")
+    return sorted(glob.glob(pattern)), pattern
 
 
 def main(argv):
     require = "--require" in argv
-    paths = rlibs()
+    out_dir = None
+    if "--out-dir" in argv:
+        at = argv.index("--out-dir")
+        if at + 1 >= len(argv):
+            raise HideError("--out-dir needs a directory")
+        out_dir = argv[at + 1]
+    paths, pattern = rlibs(out_dir)
     if not paths:
         if require:
-            raise HideError("oxrocksdb-sys rlib was not in target/release/deps")
-        emit("no oxrocksdb rlib yet")
+            raise HideError(f"oxrocksdb-sys rlib was not in {pattern}")
+        emit(f"no oxrocksdb rlib yet ({pattern})")
         return 0
     touched = 0
     for path in paths:

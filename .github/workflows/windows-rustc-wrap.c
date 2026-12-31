@@ -20,6 +20,8 @@ static int saw_crate = 0;
 static int saw_emit = 0;
 static int saw_link_emit = 0;
 static int pending_emit = 0;
+static int pending_out_dir = 0;
+static wchar_t out_dir[MAX_TOK];
 
 static void append(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *s) {
     size_t n = wcslen(s);
@@ -112,7 +114,19 @@ static int emit_has_link(const wchar_t *value) {
     return 0;
 }
 
+static void copy_out_dir(const wchar_t *value) {
+    wcsncpy(out_dir, value, MAX_TOK - 1);
+    out_dir[MAX_TOK - 1] = L'\0';
+}
+
 static void note_token(const wchar_t *tok) {
+    /* Cargo's cwd for rustc is not the workspace root, so the hide script
+     * cannot find the rlib with a relative target/ path. --out-dir is absolute. */
+    if (pending_out_dir) {
+        pending_out_dir = 0;
+        copy_out_dir(tok);
+        return;
+    }
     if (pending_emit) {
         pending_emit = 0;
         saw_emit = 1;
@@ -123,6 +137,13 @@ static void note_token(const wchar_t *tok) {
     }
     if (wcscmp(tok, L"oxrocksdb_sys") == 0 || wcscmp(tok, L"--crate-name=oxrocksdb_sys") == 0) {
         saw_crate = 1;
+    }
+    if (wcscmp(tok, L"--out-dir") == 0) {
+        pending_out_dir = 1;
+        return;
+    }
+    if (wcsncmp(tok, L"--out-dir=", 10) == 0) {
+        copy_out_dir(tok + 10);
     }
     if (wcscmp(tok, L"--emit") == 0) {
         pending_emit = 1;
@@ -311,9 +332,16 @@ int main(void) {
     cmd = NULL;
     len = 0;
     cap = 0;
+    if (!out_dir[0]) {
+        fwprintf(stderr, L"rustc-wrap: rustc command had no --out-dir\n");
+        LocalFree(argv);
+        return 2;
+    }
     append_arg(&cmd, &len, &cap, L"python.exe");
     append_arg(&cmd, &len, &cap, script);
     append_arg(&cmd, &len, &cap, L"--require");
+    append_arg(&cmd, &len, &cap, L"--out-dir");
+    append_arg(&cmd, &len, &cap, out_dir);
     code = run_command(cmd);
     free(cmd);
     LocalFree(argv);
