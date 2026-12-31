@@ -112,8 +112,8 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   Safari does not run that code, so the SDK has no workaround for either.
   `journalctl -k | grep segfault` names the thread and library of a tab crash.
 - CI installs the browsers' system libraries with
-  `tests/js/scripts/install-browser-deps.sh` (sfu-browsers, sfu-capacity, coasys-spaces,
-  feed-scale). Nightly jobs share one runner host and run it at the same time. apt fails at
+  `tests/js/scripts/install-browser-deps.sh` (sfu-browsers, sfu-capacity,
+  browser-live). Nightly jobs share one runner host and run it at the same time. apt fails at
   once on a held lists or archives lock, so the script runs `apt-get update` itself and tries
   again while apt is busy, within one 600 s budget (`APT_LOCK_BUDGET_S`) shared by all tries.
   Call only the script, never a bare `apt-get`.

@@ -7,8 +7,9 @@
 //   local  first the self-hosted captcha through the Worker's API (no token is refused, a token for another did is
 //          refused, a token is accepted once and not twice), then the same identity. Only the browser page can
 //          send a captcha token: a custody with its own email window fails here, and says so.
-// Then the sync phase (not with --no-link-server): two executors, each with a vouched identity made as above (the link server
-// takes a room's creator and a joiner only with a pass), share a space through the link server, links go both ways,
+// Then the sync phase (not with --no-link-server): two executors, each with a vouched identity made as above
+// (`executorWithIdentity` of stack.mjs, which scripts/browser-live-world.mjs uses too; the link server takes a room's
+// creator and a joiner only with a pass), share a space through the link server, links go both ways,
 // and the server's sqlite holds the room.
 // Flags: --api-only (with `local`: only the captcha checks and the sync phase, no separate identity phase), --identity-services <path>,
 // --hosting-index <path>, --no-hosting-index, --no-link-server, --no-gateway, --port <name>=<n> (as `pnpm local up`).
@@ -26,7 +27,7 @@ import { parseArgs as parseNodeArgs } from 'node:util';
 import { parsePortMove, skippedServices } from './args.mjs';
 import { freePort, until } from './processes.mjs';
 import { rpcCall } from './rpc.mjs';
-import { Custody, codeFor, findProgram, localCaptcha, readLinkServerRooms, readLog, readState, scidOf, startExecutor, startUniverse, statusOf } from './stack.mjs';
+import { codeFor, executorWithIdentity, findProgram, freePorts, localCaptcha, readLinkServerRooms, readState, startUniverse, statusOf } from './stack.mjs';
 
 const { values } = parseNodeArgs({
   options: {
@@ -47,21 +48,6 @@ const ports = Object.assign({}, ...values.port.map(parsePortMove));
 const modes = values.captcha.split(',');
 if (modes.some((m) => m !== 'off' && m !== 'local')) throw new Error(`--captcha is off, local or off,local, not "${values.captcha}".`);
 
-/**
- * `moved` plus a free port for every other service and the executor, all distinct, so parallel runs and other programs on this machine never collide.
- * The gateway keeps the port of `universes.json`: the languages of the seed name it, so an executor reaches it only there
- * (a second run at the same time fails on that port).
- */
-async function freePorts(moved) {
-  const ports = { ...moved };
-  const taken = new Set(Object.values(moved));
-  for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'hosting-index', 'holochain', 'web-app']) {
-    ports[name] ??= await freePort(taken);
-  }
-  const executorPort = await freePort(taken);
-  return { ports, executorPort };
-}
-
 const startEmail = (services, body) =>
   fetch(`${services['identity-services-worker'].url}/api/vouch/email/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
@@ -76,30 +62,15 @@ async function checkHealth(universe) {
 /** The custody services of the running universe; stopped with it. */
 let custodies = [];
 
-/**
- * An executor with its own custody and a vouched identity made through the email check (the flow of `identityPhase`).
- * The link server takes a room's creator and a joiner by auto-admit only with a pass of the universe's identity store,
- * and the store gives a pass only to a vouched identity, so an executor that syncs needs one.
- */
-async function executorWithIdentity(universe, mode, executorOptions) {
-  const { services } = universe;
-  const credential = randomUUID();
-  const executor = await startExecutor(universe.ctx, { ...executorOptions, custodyCredential: credential, multiUser: false, holochain: false });
-  const custody = new Custody({ binary: findProgram('ad4m-custody'), executorPort: executor.port, credential });
-  custodies.push(custody);
-  const identity = await custody.createIdentity({
-    email: `e2e-${Date.now()}-${executor.name}@example.test`,
-    servicesUrl: services['identity-site'].url,
-    codeFor: (address) => codeFor(services.mail.url, address),
-    captchaFor: mode === 'local' ? ({ did }) => localCaptcha(services['captcha-page'].url, did) : undefined,
-  });
-  const log = await readLog(services.store.url, scidOf(identity.did));
-  if (log.vouched !== true) throw new Error(`the store holds ${identity.did} with vouched=${JSON.stringify(log.vouched)}, not true`);
-  return { executor, did: identity.did, screens: identity.screens, vouched: log.vouched };
+/** `executorWithIdentity` of stack.mjs (the captcha is the universe's), its custody kept to stop with the universe. */
+async function identified(universe, executorOptions) {
+  const made = await executorWithIdentity(universe, executorOptions);
+  custodies.push(made.custody);
+  return made;
 }
 
-async function identityPhase(universe, mode) {
-  const { did, screens, vouched } = await executorWithIdentity(universe, mode, {});
+async function identityPhase(universe) {
+  const { did, screens, vouched } = await identified(universe, {});
   return { did, screens, vouched };
 }
 
@@ -108,17 +79,17 @@ const SYNC_TIMEOUT = 90_000;
 
 /**
  * Two executors share a space through the link server: A publishes a perspective as a neighbourhood with the seed's
- * link language (the one that declares `SERVER_URL`, which is what WE picks), B joins it, and a link added on either
+ * link language (the one that declares `SERVER_URL`, which is what an app picks), B joins it, and a link added on either
  * side reaches the other. The link server must then hold the room, with both agents as members and authors.
  * The executors share only the agent language's folder (`writeLanguageSettings`): B finds the neighbourhood and the
  * language A made only through the universe's gateway, which the test also reads.
  */
-async function syncPhase(universe, mode) {
+async function syncPhase(universe) {
   const { ctx } = universe;
   // Ports picked now, with the universe up: a port that a service holds is not free.
   const taken = new Set();
-  const { executor: a } = await executorWithIdentity(universe, mode, { name: 'executor-a', port: await freePort(taken) });
-  const { executor: b } = await executorWithIdentity(universe, mode, { name: 'executor-b', port: await freePort(taken) });
+  const { executor: a } = await identified(universe, { name: 'executor-a', port: await freePort(taken) });
+  const { executor: b } = await identified(universe, { name: 'executor-b', port: await freePort(taken) });
   const call = (executor, method, params) => rpcCall(executor.url, executor.adminCredential, method, params, { timeout: 120_000 });
   const linksOf = (executor, uuid, source) => call(executor, 'perspective.queryLinks', { uuid, source });
   const waitForLink = (executor, uuid, link, what) =>
@@ -215,8 +186,8 @@ for (const mode of modes) {
       executorPort: planned.executorPort,
     });
     const outcome = mode === 'local' ? await captchaPhase(universe) : {};
-    if (withIdentity) outcome.identity = await identityPhase(universe, mode);
-    if (!skip.includes('link-server')) outcome.sync = await syncPhase(universe, mode);
+    if (withIdentity) outcome.identity = await identityPhase(universe);
+    if (!skip.includes('link-server')) outcome.sync = await syncPhase(universe);
     results.push({ captcha: mode, ...outcome, services: await checkHealth(universe) });
   } catch (error) {
     failure = error;
