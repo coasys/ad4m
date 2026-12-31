@@ -114,7 +114,7 @@ impl ClaimService<'_> {
     /// string's `r` and the `reveal` of its code chain for this offer. The claim carries the
     /// `reveal` and the match code covers both, so a ticket sender cannot search for an offer
     /// whose code equals the one the person's other device shows (1635-N1). `None` on the
-    /// offer-string path.
+    /// offer-string path, where the code covers the string's `s` instead.
     pub async fn claim_scanned(
         &self,
         agent: &AgentContext,
@@ -229,13 +229,17 @@ impl ClaimService<'_> {
         }
         Ok(ClaimOfferResult {
             did: offer_did,
-            // On the offer-string path (`identity.claimOffer`) this device scanned the holder's
-            // offer, so the offer id was fixed first and `scanned` is `None`.
+            // On the offer-string path (`identity.claimOffer`, a bot's too) `scanned` is `None`
+            // and the code covers the string's `s`, which the store never sees: the claim
+            // carries the claim secret.
             match_code: link::match_code(
                 &offer.scid,
                 &offer.offer_id,
                 signer.key().as_str(),
-                scanned,
+                scanned.map_or(
+                    link::MatchPath::Offer { s: &offer.s },
+                    link::MatchPath::Scanned,
+                ),
             ),
             offer_id: offer.offer_id.clone(),
             kind: convert(&receipt.kind).map_err(|e| WsRpcError::internal(e.to_string()))?,

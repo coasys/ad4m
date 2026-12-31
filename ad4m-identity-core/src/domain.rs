@@ -161,6 +161,7 @@ pub const LABELS: &[&str] = &[
     "coasys:pair-id:1",
     "coasys:pair-key:1",
     "coasys:match",
+    "coasys:offer-claim",
     "coasys:code-step",
     "coasys:wrap:1",
     "coasys:auth:1",

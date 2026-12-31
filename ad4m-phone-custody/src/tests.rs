@@ -421,7 +421,10 @@ fn a_claim_carries_both_keys_and_a_co_signature_the_store_accepts() {
     verify_claim(&offer.scid, &claim).unwrap();
     assert_eq!(claim.device_key, public.sign);
     assert_eq!(claim.enc_key, public.enc);
-    assert_eq!(claim.s, offer.s);
+    // The claim carries the claim secret: the store never sees the offer string's `s`.
+    let s = ad4m_identity_core::link::decode_secret(&offer.s).unwrap();
+    assert_eq!(claim.s, ad4m_identity_core::link::claim_secret(&s));
+    assert!(!prepared.body.contains(&offer.s));
     assert_eq!(claim.hint.as_deref(), Some("Pixel 8"));
     assert!(claim.can_keep_master);
     assert_eq!(
@@ -440,7 +443,12 @@ fn a_claim_carries_both_keys_and_a_co_signature_the_store_accepts() {
     );
     assert_eq!(
         prepared.match_code,
-        ad4m_identity_core::link::match_code(&offer.scid, &offer.offer_id, &public.sign, None)
+        ad4m_identity_core::link::match_code(
+            &offer.scid,
+            &offer.offer_id,
+            &public.sign,
+            ad4m_identity_core::link::MatchPath::Offer { s: &offer.s },
+        )
     );
     assert_eq!(prepared.did, ad4m_identity_core::did_of(&offer.scid));
     // The bare offer string works as well as the link.

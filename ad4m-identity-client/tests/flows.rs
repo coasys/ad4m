@@ -381,11 +381,16 @@ impl TestExecutor {
         .unwrap();
         let reveal = r.map(|r| codes_of(r).reveal_for(&offer.offer_id).unwrap());
         claim.reveal = reveal.clone();
-        let scanned = r.zip(reveal.as_deref()).map(|(r, reveal)| link::Scanned {
-            kind: link::ShownBy::Device,
-            r,
-            reveal,
-        });
+        let scanned = r.zip(reveal.as_deref()).map_or(
+            link::MatchPath::Offer { s: &offer.s },
+            |(r, reveal)| {
+                link::MatchPath::Scanned(link::Scanned {
+                    kind: link::ShownBy::Device,
+                    r,
+                    reveal,
+                })
+            },
+        );
         let (code, body) = self
             .store
             .send(

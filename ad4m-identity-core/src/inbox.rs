@@ -28,7 +28,7 @@ use crate::domain::{
 };
 use crate::keys::{is_ed25519_multikey, X25519Secret};
 use crate::link::{
-    decode_secret, offer_commit, verify_offer, LinkError, OfferString, SignedBy, SignedOffer,
+    check_offer_string, decode_secret, verify_offer, LinkError, OfferString, SignedBy, SignedOffer,
 };
 use crate::seal;
 use crate::{KelChain, KeyId};
@@ -481,22 +481,13 @@ fn check_ticket(
     let signed = &ticket.signed_offer;
     verify_offer(signed, chain, now).map_err(InboxError::Ticket)?;
     let offer = &signed.offer;
-    if offer.scid != ticket.scid || offer.offer_id != ticket.offer_id {
-        return Err(InboxError::Ticket(LinkError::Malformed(
-            "the signed offer is not the ticket's offer".into(),
-        )));
-    }
     if signed.by.key_id != by.key_id {
         return Err(InboxError::Ticket(LinkError::Signer));
     }
     if offer.device_key.as_deref() != Some(me) {
         return Err(InboxError::Ticket(LinkError::Bound));
     }
-    let s = decode_secret(&ticket.s).ok_or(InboxError::Ticket(LinkError::Secret))?;
-    if offer_commit(&s) != offer.commit {
-        return Err(InboxError::Ticket(LinkError::Secret));
-    }
-    Ok(())
+    check_offer_string(offer, &ticket.offer_string()).map_err(InboxError::Ticket)
 }
 
 /// A pre-join read or acknowledgement: header `X-Coasys-Inbox` = base64url(JCS(PreInboxAuth)).

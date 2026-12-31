@@ -257,9 +257,53 @@ fn a_claim_with_the_wrong_secret_fails_the_commit() {
     let offer = link_offer(&log, OfferKind::Device);
     let claim = link_claim(&log, 2, false);
     assert!(check_secret(&offer, &claim));
-    let mut wrong = claim;
+    let mut wrong = claim.clone();
     wrong.s = bs58::encode([7u8; 32]).into_string();
     assert!(!check_secret(&offer, &wrong));
+    // The claim carries the claim secret: the offer string's own secret opens no commit.
+    let mut bare = claim;
+    bare.s = bs58::encode(link_secret()).into_string();
+    assert!(!check_secret(&offer, &bare));
+}
+
+#[test]
+fn a_claim_never_carries_the_offer_strings_secret() {
+    let log = Log::new();
+    let claim = link_claim(&log, 2, false);
+    let s = bs58::encode(link_secret()).into_string();
+    assert_eq!(claim.s, claim_secret(&link_secret()));
+    assert_ne!(claim.s, s);
+    assert!(!serde_json::to_string(&claim).unwrap().contains(&s));
+}
+
+#[test]
+fn an_offer_string_checks_against_its_own_offer_only() {
+    let log = Log::new();
+    let offer = link_offer(&log, OfferKind::Bot);
+    let string = |scid: &str, offer_id: &str, s: [u8; 32]| OfferString {
+        store: "https://s.example".into(),
+        scid: scid.into(),
+        offer_id: offer_id.into(),
+        s: bs58::encode(s).into_string(),
+    };
+    let scid = log.chain.state().scid.clone();
+    assert_eq!(
+        check_offer_string(&offer, &string(&scid, &link_offer_id(), link_secret())),
+        Ok(())
+    );
+    assert_eq!(
+        check_offer_string(&offer, &string(&scid, &link_offer_id(), [7; 32])),
+        Err(LinkError::Secret)
+    );
+    for foreign in [
+        string("QmOther", &link_offer_id(), link_secret()),
+        string(&scid, "other-offer", link_secret()),
+    ] {
+        assert!(matches!(
+            check_offer_string(&offer, &foreign),
+            Err(LinkError::Malformed(_))
+        ));
+    }
 }
 
 #[test]
@@ -285,12 +329,20 @@ fn the_match_code_is_the_same_on_both_sides_and_names_the_key() {
     let log = Log::new();
     let scid = log.chain.state().scid.clone();
     let claim = link_claim(&log, 2, false);
-    let holder = match_code(&scid, &link_offer_id(), &claim.device_key, None);
-    let device = match_code(&scid, &claim.offer_id, &mk(&dev(2)), None);
+    let s = bs58::encode(link_secret()).into_string();
+    let path = MatchPath::Offer { s: &s };
+    let holder = match_code(&scid, &link_offer_id(), &claim.device_key, path);
+    let device = match_code(&scid, &claim.offer_id, &mk(&dev(2)), path);
     assert_eq!(holder, device);
     assert_ne!(
         holder,
-        match_code(&scid, &link_offer_id(), &mk(&dev(3)), None)
+        match_code(&scid, &link_offer_id(), &mk(&dev(3)), path)
+    );
+    // The store holds the claim secret, not `s`: with it, it gets another code.
+    let seen = MatchPath::Offer { s: &claim.s };
+    assert_ne!(
+        holder,
+        match_code(&scid, &link_offer_id(), &claim.device_key, seen)
     );
 }
 

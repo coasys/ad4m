@@ -104,7 +104,8 @@ fn the_site_creates_a_log_links_a_host_and_signs_a_web_login() {
         link::make_claim(&string.scid, &string.offer_id, s, &device, enc, false, None).unwrap();
     let view = serde_json::to_value(link::claim_view(&claim, NOW as u64 + 1)).unwrap();
 
-    let checked = rust(&check_claim(js(&opened["signedOffer"]), js(&view)).unwrap());
+    let offer_string = opened["offerString"].as_str().unwrap();
+    let checked = rust(&check_claim(js(&opened["signedOffer"]), offer_string, js(&view)).unwrap());
     assert_eq!(checked["deviceKey"], device.key());
     assert_eq!(checked["canKeepMaster"], false);
     assert_eq!(checked["matchCode"].as_str().unwrap().len(), 7);

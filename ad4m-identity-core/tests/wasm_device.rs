@@ -77,7 +77,8 @@ fn the_claim_and_the_match_code_match_the_vector() {
         "store": "https://store.ad4m.dev",
         "scid": signed["offer"]["scid"],
         "offerId": claim_v["offerId"],
-        "s": claim_v["s"],
+        // The offer string's secret: the claim carries the secret derived from it.
+        "s": l["commit"]["s"],
         "signedOffer": signed,
     });
     let device_key = claim_v["deviceKey"].as_str().unwrap();

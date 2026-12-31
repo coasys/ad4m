@@ -26,7 +26,9 @@ use ad4m_identity_client::{
 use ad4m_identity_core::inbox::{
     pre_address, seal, InboxAddress, InboxError, InboxPayload, MASTER_TTL_S,
 };
-use ad4m_identity_core::link::{match_code, DeviceString, OfferKind, CONFIRM_GRACE_S, OFFER_TTL_S};
+use ad4m_identity_core::link::{
+    match_code, DeviceString, MatchPath, OfferKind, CONFIRM_GRACE_S, OFFER_TTL_S,
+};
 use ad4m_identity_core::record::{
     DeviceEntry, DeviceKind, HoldsMaster, RecordError, RecordReceipt, RECORD_KEY_LEN,
 };
@@ -1594,7 +1596,12 @@ async fn a_phones_match_code_is_the_holders_and_covers_more_than_the_claim() {
     // It covers the string's `r` and the claim's `reveal`, not the claim alone.
     assert_ne!(
         claimed.match_code,
-        match_code(scid(&did), offer_id, &scanned.device.sign, None)
+        match_code(
+            scid(&did),
+            offer_id,
+            &scanned.device.sign,
+            MatchPath::Request
+        )
     );
 }
 

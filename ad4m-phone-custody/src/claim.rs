@@ -7,7 +7,7 @@
 //! Kotlin's, over the platform's TLS): the routes are the store's public offer routes,
 //! `POST /v1/offers/{scid}/{offerId}/claim` and `GET /v1/offers/{scid}/{offerId}/state?key=`.
 
-use ad4m_identity_core::link::{make_claim, match_code, OfferString};
+use ad4m_identity_core::link::{make_claim, match_code, MatchPath, OfferString};
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -90,8 +90,14 @@ pub fn prepare(
     let key = claim.device_key.clone();
     let store = offer.store.trim_end_matches('/').to_string();
     let base = offer_url(&store, &offer.scid, &offer.offer_id);
-    // No `r`: the phone scanned the holder's offer, so its id was fixed before this key.
-    let code = match_code(&offer.scid, &offer.offer_id, &key, None);
+    // The phone took the holder's offer string: the code covers its `s`, which the store never
+    // sees (the claim carries the claim secret).
+    let code = match_code(
+        &offer.scid,
+        &offer.offer_id,
+        &key,
+        MatchPath::Offer { s: &offer.s },
+    );
     let prepared = PreparedClaim {
         did: ad4m_identity_core::did_of(&offer.scid),
         offer_id: offer.offer_id.clone(),

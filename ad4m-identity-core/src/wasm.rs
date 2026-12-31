@@ -32,12 +32,12 @@
 //! turnCredential(secret: string, member: string, expirySeconds: number):
 //!                { username: string, credential: string };
 //!                // the coturn REST login (`use-auth-secret`) of `member` that ends at `expirySeconds`
-//! checkClaim(signedOffer: object, claimView: object):
+//! checkClaim(signedOffer: object, offerString: string, claimView: object):  // the offerString it opened
 //!   { matchCode: string, deviceKey: string, encKey: string, canKeepMaster: boolean, hint?: string };
 //! signAdd(master, events: object[], signedOffer: object, claimView: object): object;  // the `add` event
 //! openBotOffer(master, events: object[], storeUrl: string, nowSeconds: number):
 //!   { signedOffer: object, offerString: string, offerLink: string };   // the link is for the bot
-//! checkBotClaim(signedOffer, claimView): as checkClaim;            // for a bot's offer only
+//! checkBotClaim(signedOffer, offerString, claimView): as checkClaim;  // for a bot's offer only
 //! signBotAdd(master, events: object[], signedOffer: object, claimView: object): object;
 //! signWebLogin(master, statement: object): { statement: object, sig: string };
 //! ```
@@ -471,17 +471,32 @@ pub fn turn_credential(
 }
 
 /// Checks the claim the store listed (`claimView`) against `signedOffer`; throws when the
-/// device's co-signature does not cover it. `{ matchCode, deviceKey, encKey, canKeepMaster, hint? }`.
+/// device's co-signature does not cover it, or when `offerString` is not the offer's (the one
+/// `openNodeOffer` gave: the match code covers its secret, which the store never sees).
+/// `{ matchCode, deviceKey, encKey, canKeepMaster, hint? }`.
 #[wasm_bindgen(js_name = checkClaim)]
-pub fn check_claim(signed_offer: JsValue, claim_view: JsValue) -> Result<JsValue, JsValue> {
-    checked_js(holder::check_claim(&typed(&signed_offer)?, &typed(&claim_view)?).map_err(failed)?)
+pub fn check_claim(
+    signed_offer: JsValue,
+    offer_string: &str,
+    claim_view: JsValue,
+) -> Result<JsValue, JsValue> {
+    checked_js(
+        holder::check_claim(&typed(&signed_offer)?, offer_string, &typed(&claim_view)?)
+            .map_err(failed)?,
+    )
 }
 
-/// `checkClaim` for the claim of a bot offer; throws `NotABotOffer` for any other.
+/// `checkClaim` for the claim of a bot offer, with the `offerString` of `openBotOffer`; throws
+/// `NotABotOffer` for any other.
 #[wasm_bindgen(js_name = checkBotClaim)]
-pub fn check_bot_claim(signed_offer: JsValue, claim_view: JsValue) -> Result<JsValue, JsValue> {
+pub fn check_bot_claim(
+    signed_offer: JsValue,
+    offer_string: &str,
+    claim_view: JsValue,
+) -> Result<JsValue, JsValue> {
     checked_js(
-        holder::check_bot_claim(&typed(&signed_offer)?, &typed(&claim_view)?).map_err(failed)?,
+        holder::check_bot_claim(&typed(&signed_offer)?, offer_string, &typed(&claim_view)?)
+            .map_err(failed)?,
     )
 }
 

@@ -32,7 +32,8 @@ const OWN_KEY_OFFER: OfferKind = OfferKind::SignIn;
 /// again, with the same key when the log does not list it yet.
 pub struct OwnKeyLink {
     signed_offer: SignedOffer,
-    s: Zeroizing<String>,
+    /// The claim secret of the offer's `s` ([`link::claim_secret`]): what the claim carries.
+    claimed: Zeroizing<String>,
     device_key: Multikey,
     enc_key: Multikey,
 }
@@ -62,7 +63,7 @@ impl OwnKeyLink {
         };
         Ok(OwnKeyLink {
             signed_offer: link::sign_offer(offer, by, &signer)?,
-            s: Zeroizing::new(bs58::encode(&s[..]).into_string()),
+            claimed: Zeroizing::new(link::claim_secret(&s)),
             device_key: device_key.to_string(),
             enc_key: enc_key.to_string(),
         })
@@ -78,7 +79,7 @@ impl OwnKeyLink {
     fn unsigned(&self) -> Claim {
         Claim {
             offer_id: self.signed_offer.offer.offer_id.clone(),
-            s: self.s.to_string(),
+            s: self.claimed.to_string(),
             device_key: self.device_key.clone(),
             enc_key: self.enc_key.clone(),
             can_keep_master: false,

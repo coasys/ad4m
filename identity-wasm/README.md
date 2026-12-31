@@ -25,12 +25,13 @@ const { scid, did, events, master } = createLog(entropy); // event 0, no devices
 // Keep `master`, drop `entropy`. After a restore from the words:
 //   const master = currentMaster(masterEntropyFromWords(words), events);
 const { signedOffer, offerString } = openNodeOffer(master, events, storeUrl, nowSeconds);
-const checked = checkClaim(signedOffer, claimView);   // { matchCode, deviceKey, encKey, canKeepMaster, hint? }
+// Keep `offerString` until the add: the match code covers its secret, which the store never sees.
+const checked = checkClaim(signedOffer, offerString, claimView); // { matchCode, deviceKey, encKey, canKeepMaster, hint? }
 const add = signAdd(master, events, signedOffer, claimView);
 // A bot of the person, the same three steps. Its key joins the log with the bot mark, whatever its claim says:
 const bot = openBotOffer(master, events, storeUrl, nowSeconds); // { signedOffer, offerString, offerLink }: give the link to the bot
 // `botClaimView`: the claim the store lists for this offer; a claim is good for its own offer only.
-const { matchCode } = checkBotClaim(bot.signedOffer, botClaimView); // add it only when the bot shows the same code
+const { matchCode } = checkBotClaim(bot.signedOffer, bot.offerString, botClaimView); // add it only when the bot shows the same code
 const addBot = signBotAdd(master, events, bot.signedOffer, botClaimView);
 const { statement, sig } = signWebLogin(master, unsignedStatement); // client.kind "web" only
 ```

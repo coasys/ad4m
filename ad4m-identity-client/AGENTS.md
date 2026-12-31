@@ -410,9 +410,10 @@ master key for the person.
   service does the removal of a key that it keeps. A key that a holder sends after the removal
   is a new delivery. `refresh_master`'s forget of a rotated-out key is not a removal and
   acknowledges nothing: `take_from` accepts only the log's current master.
-- The match code (30 bits) is for the person to compare two screens, not an authentication:
-  a claimer could grind device keys to a code. The offer secret, the single claim and a bound
-  offer keep strangers out; never treat a matching code as proof of the key.
+- The match code (30 bits) is for the person to compare two screens, not an authentication.
+  The offer secret, the single claim and a bound offer keep strangers out; never treat a
+  matching code as proof of the key. The code covers a value the store never sees (an offer
+  string's `s`, a device string's `r` and `reveal`), so a store cannot grind a key to it.
 - **The custody enc key opens the master-key seal.** The log's `enc` for a device that may
   keep the master key is the custody service's own X25519 key (`WithEncKey` lists it at
   `create`, `prepareDevice` and `claimOffer`); the wallet's enc key stays in device strings

@@ -4,7 +4,7 @@
 //! claim. So even one who read the QR code cannot search for an offer with a chosen code.
 
 use ad4m_identity_core::link::{
-    check_reveal, match_code, CodeChain, LinkError, Scanned, ShownBy, CODE_STEPS,
+    check_reveal, match_code, CodeChain, LinkError, MatchPath, Scanned, ShownBy, CODE_STEPS,
 };
 
 const SIGN: &str = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
@@ -15,7 +15,7 @@ fn code(offer: &str, r: &str, reveal: &str) -> String {
         "QmPerson",
         offer,
         SIGN,
-        Some(Scanned {
+        MatchPath::Scanned(Scanned {
             kind: ShownBy::Device,
             r,
             reveal,
@@ -28,7 +28,8 @@ fn the_code_covers_r_and_the_reveal() {
     let reveal = CodeChain::new([1; 32]).reveal_for("offer-v").unwrap();
     let person = code("offer-v", R, &reveal);
     assert_eq!(person, code("offer-v", R, &reveal));
-    assert_ne!(person, match_code("QmPerson", "offer-v", SIGN, None));
+    let offer_path = MatchPath::Offer { s: R };
+    assert_ne!(person, match_code("QmPerson", "offer-v", SIGN, offer_path));
     assert_ne!(person, code("offer-v", "8Y7oCfKLqXbWMS6Gfo9Hxp", &reveal));
     let other = CodeChain::new([2; 32]).reveal_for("offer-v").unwrap();
     assert_ne!(person, code("offer-v", R, &other));
@@ -44,7 +45,7 @@ fn the_code_covers_what_shows_the_string() {
             r: R,
             reveal: &reveal,
         };
-        match_code("QmPerson", "offer-v", SIGN, Some(scanned))
+        match_code("QmPerson", "offer-v", SIGN, MatchPath::Scanned(scanned))
     };
     assert_ne!(as_kind(ShownBy::SignIn), as_kind(ShownBy::Device));
 }

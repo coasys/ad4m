@@ -4909,7 +4909,12 @@ async fn repair_mark_on<R: ExecutorRpc>(
             Ok(Refreshed::Asked(id)) => Screen::Asked {
                 key_id: status.key_id.clone().unwrap_or_default(),
                 fingerprint: crate::keylog::fingerprint(&status.device_key),
-                code: ad4m_identity_core::link::match_code(scid, &id, &status.device_key, None),
+                code: ad4m_identity_core::link::match_code(
+                    scid,
+                    &id,
+                    &status.device_key,
+                    ad4m_identity_core::link::MatchPath::Request,
+                ),
             },
             Ok(Refreshed::Ended) => Screen::Failed {
                 message: "This identity has ended. The master key kept here was removed.".into(),
@@ -5065,8 +5070,13 @@ async fn ask_master_on<R: ExecutorRpc>(
         Ok(id) => Screen::Asked {
             key_id,
             fingerprint: crate::keylog::fingerprint(&status.device_key),
-            // A request answers no device string, so the code covers no `r`.
-            code: ad4m_identity_core::link::match_code(scid, &id, &status.device_key, None),
+            // A request answers no offer: the asking key is in the log already.
+            code: ad4m_identity_core::link::match_code(
+                scid,
+                &id,
+                &status.device_key,
+                ad4m_identity_core::link::MatchPath::Request,
+            ),
         },
         Err(e) => failed(&ClientError::from(e)),
     }
@@ -5205,7 +5215,12 @@ async fn answer_on<R: ExecutorRpc>(
             }),
         );
     }
-    let code = ad4m_identity_core::link::match_code(scid, &request.id, &logged.sign, None);
+    let code = ad4m_identity_core::link::match_code(
+        scid,
+        &request.id,
+        &logged.sign,
+        ad4m_identity_core::link::MatchPath::Request,
+    );
     let device = name_of(&request.by);
     let card = |error: Option<String>| Screen::Request {
         id: id.clone(),
@@ -11745,7 +11760,12 @@ mod tests {
         assert_eq!(*fingerprint, crate::keylog::fingerprint(key.as_str()));
         assert_eq!(
             *code,
-            ad4m_identity_core::link::match_code(LINKED_SCID, "r1", key.as_str(), None)
+            ad4m_identity_core::link::match_code(
+                LINKED_SCID,
+                "r1",
+                key.as_str(),
+                ad4m_identity_core::link::MatchPath::Request
+            )
         );
         assert_eq!(
             executor.rpc().called("identity.postRequest"),
@@ -11896,7 +11916,12 @@ mod tests {
                 assert_eq!(*fingerprint, crate::keylog::fingerprint(key.as_str()));
                 assert_eq!(
                     *code,
-                    ad4m_identity_core::link::match_code(&scid, "r1", key.as_str(), None)
+                    ad4m_identity_core::link::match_code(
+                        &scid,
+                        "r1",
+                        key.as_str(),
+                        ad4m_identity_core::link::MatchPath::Request
+                    )
                 );
                 assert_eq!(device, "Device d2");
             } else {
