@@ -2255,7 +2255,6 @@ mod tests {
                 "seedHash": SEED,
                 "holochainBootstrap": "https://bootstrap.test",
                 "holochainRelay": "https://relay.test",
-                "hostingIndex": "https://index.test",
                 "identityStore": { "url": "https://store.test", "keys": [] },
                 "linkServer": "https://links.test",
                 "bootstrapStoreGateway": "https://gateway.test",

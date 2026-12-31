@@ -12,7 +12,7 @@
 // creator and a joiner only with a pass), share a space through the link server, links go both ways,
 // and the server's sqlite holds the room.
 // Flags: --api-only (with `local`: only the captcha checks and the sync phase, no separate identity phase), --identity-services <path>,
-// --hosting-index <path>, --no-hosting-index, --no-link-server, --no-gateway, --port <name>=<n> (as `pnpm local up`).
+// --no-link-server, --no-gateway, --port <name>=<n> (as `pnpm local up`).
 // Every service and the executor start on a free port of their own (a `--port` fixes one), so parallel runs do not collide,
 // except the gateway, which keeps its port of universes.json (the seed's languages name it) and so cannot run twice at once.
 // The executors need the gateway: --no-gateway fails the identity and the sync phase.
@@ -32,8 +32,6 @@ import { codeFor, executorWithIdentity, findProgram, freePorts, localCaptcha, re
 const { values } = parseNodeArgs({
   options: {
     'identity-services': { type: 'string' },
-    'hosting-index': { type: 'string' },
-    'no-hosting-index': { type: 'boolean' },
     'no-link-server': { type: 'boolean' },
     'no-gateway': { type: 'boolean' },
     'api-only': { type: 'boolean' },
@@ -181,7 +179,6 @@ for (const mode of modes) {
       captcha: mode,
       skip,
       identityServices: values['identity-services'],
-      hostingIndex: values['hosting-index'],
       ports: planned.ports,
       executorPort: planned.executorPort,
     });

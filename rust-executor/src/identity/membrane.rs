@@ -727,7 +727,6 @@ mod tests {
         seed.bootstrap_store_gateway = "https://gw.example".into();
         seed.link_server = "https://link.example".into();
         seed.identity_store.url = "https://ids.example".into();
-        seed.hosting_index = "https://hosting.example".into();
         seed.identity_services = Some("https://services.example".into());
         seed.relay_login = Some("https://relay.example".into());
         seed
@@ -739,8 +738,8 @@ mod tests {
         "https://link.example/rooms/r/auth",
         "https://ids.example/v1/notes/EKYabc",
         "https://ids.example/v1/agents/did:key:z6Mkabc",
-        "https://hosting.example/hosts",
         "https://services.example/api/vouch",
+        "https://services.example/api/unyt/join",
         "https://relay.example/v1/login",
     ];
 

@@ -792,8 +792,8 @@ fn unyt_err(e: impl std::fmt::Display) -> WsRpcError {
     }
 }
 
-/// The executor's Unyt agent key (created in lair on first call). The hosting index asks the
-/// joining service for a membrane proof for this key.
+/// The executor's Unyt agent key (created in lair on first call). `runtime.unytJoin` asks
+/// identity services for a membrane proof for this key.
 async fn unyt_agent_key(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let key = crate::unyt_service::get_or_create_agent_key()
         .await
@@ -808,26 +808,45 @@ async fn unyt_reset(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     Ok(Value::String(key))
 }
 
-/// Takes the hosting index's provision (`request-membrane-proof` answer), authenticates it,
-/// stores config and proof as one value, and installs or re-installs the alliance DNA with it.
+/// Asks the universe's identity services for this executor's provision (for the Coasys ID
+/// vouched with `email`), authenticates it, stores config and proof as one value, and installs
+/// or re-installs the alliance DNA with it.
 async fn unyt_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     require_admin_credential(&ctx)?;
     let body: UnytJoinParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    let result = crate::unyt_join::join(&body.provision, body.replace.unwrap_or(false))
+    let result = crate::unyt_join::join(&body.email, body.replace.unwrap_or(false))
         .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            if e.downcast_ref::<crate::unyt_join::ReplaceNeeded>()
-                .is_some()
-                || msg.contains("Holochain")
-            {
-                WsRpcError::conflict(msg)
-            } else {
-                WsRpcError::bad_request(format!("provision refused: {msg}"))
-            }
-        })?;
+        .map_err(unyt_join_error)?;
     Ok(serde_json::to_value(result)?)
+}
+
+/// The answer to a failed `runtime.unytJoin`. A refusal of identity services keeps their status
+/// and gives their `code` and `correlationId` in `data`.
+pub(crate) fn unyt_join_error(e: deno_core::error::AnyError) -> WsRpcError {
+    let msg = e.to_string();
+    if let Some(refusal) = e.downcast_ref::<crate::unyt_join::JoinRequestError>() {
+        let error = WsRpcError {
+            code: refusal.status(),
+            message: msg,
+            data: None,
+        };
+        return match refusal.code() {
+            Some(code) => error.with_data(serde_json::json!({
+                "code": code,
+                "correlationId": refusal.correlation_id(),
+            })),
+            None => error,
+        };
+    }
+    if e.downcast_ref::<crate::unyt_join::ReplaceNeeded>()
+        .is_some()
+        || msg.contains("Holochain")
+    {
+        WsRpcError::conflict(msg)
+    } else {
+        WsRpcError::bad_request(format!("provision refused: {msg}"))
+    }
 }
 
 /// Network seed, DNA hash, peers and own ledger of the Unyt alliance cell.
@@ -1247,13 +1266,14 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 
 // ── Contracts ──
 
-/// `runtime.unytJoin` params: the hosting index's `request-membrane-proof` answer as it came.
+/// `runtime.unytJoin` params. The executor asks identity services for the provision.
 #[derive(Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct UnytJoinParams {
-    #[ts(type = "Record<string, unknown>")]
-    pub provision: Value,
+    /// The email address the executor's Coasys ID was vouched with; identity services refuse
+    /// another (`email-not-vouched`).
+    pub email: String,
     /// Remove an installed alliance cell for another or an unknown DNA (its local source chain
     /// is lost) and install the new one. Without it such a join is refused with 409.
     #[serde(default)]
@@ -1275,7 +1295,7 @@ pub struct UnytStatus {
     pub dna_hash: Option<String>,
     /// DNA hash the stored provision's proof is for; equals `dna_hash` once installed.
     pub expected_dna_hash: Option<String>,
-    /// A provision from the hosting index is stored.
+    /// A provision from identity services is stored.
     pub joined: bool,
     pub bootstrap_url: String,
     /// Other agents of the alliance DNA this node knows of.

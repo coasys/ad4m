@@ -134,7 +134,7 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   `checks.yml` (units, `cargo test`, `check.mjs`, `check-harm.mjs`) does not depend on ad4m and
   runs in the browser's CI), (3) builds the link server (`link-server/dist`; `build` stashes it for other jobs, this
   job does not restore it) and starts the world of `scripts/browser-live-world.mjs`: the local
-  universe of the `.ci/identity-services` checkout without the hosting index (`startUniverse` of
+  universe of the `.ci/identity-services` checkout (`startUniverse` of
   `scripts/local-universe/stack.mjs`) and two executors of this checkout
   (`target/release/ad4m-executor` and `identity-store`, restored by `restore_binaries`) in it, each
   made by `executorWithIdentity` of that module, as the sync phase of
@@ -307,7 +307,8 @@ This runs all the nightly jobs.
 hosting-and-HoloFuel path on a private network, with no model and no GPU: a
 `kitsune2-bootstrap-srv` from `$PATH`, a stub of the joining service's `/now`, a signer made by
 `ad4m unyt testnet-signer`, and two executors (host and payer) on the bundled alliance DNA
-(`ad4m unyt testnet-provision` signs each provision). The host is the progenitor:
+(`ad4m unyt testnet-provision` signs each provision; the test vouching service stands in for
+the identity services and gives it on `POST /api/unyt/join`). The host is the progenitor:
 `runtime.unytInitializeNetwork` writes the global definition and the HF unit. It then checks
 the free path, the 403 "Insufficient compute credits" of a paid host, the payment errors, and
 a payment: `hosting.requestPayment` (proposal), `runtime.unytIncomingProposals` and

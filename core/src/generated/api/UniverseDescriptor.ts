@@ -23,10 +23,6 @@ holochainBootstrap: string,
  */
 holochainRelay: string, 
 /**
- * The hosting index URL (Unyt host accounts, membrane proofs).
- */
-hostingIndex: string, 
-/**
  * The identity store this executor uses, when the universe names one: its base URL and the
  * store keys it trusts (`url` is `null` when a configured store names no URL).
  */
@@ -41,7 +37,8 @@ linkServer: string,
 bootstrapStoreGateway: string, 
 /**
  * The base URL (no path) of the universe's identity services, when it has them: the email
- * check a new identity needs (the page `{identityServices}/email`).
+ * check a new identity needs (the page `{identityServices}/email`) and the Unyt joining
+ * provision (`runtime.unytJoin`).
  */
 identityServices?: string | null, 
 /**

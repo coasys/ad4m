@@ -13,7 +13,7 @@
 // `startUniverse`. Nothing here imports another repository's source code.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -30,11 +30,10 @@ const TURNSTILE_TEST_SITE_KEY = '1x00000000000000000000AA';
 const TURNSTILE_TEST_SECRET_KEY = '1x0000000000000000000000000000000AA';
 
 /** The service names in start order. `stop` goes in reverse. */
-export const SERVICE_ORDER = ['mail', 'identity-services-worker', 'store', 'identity-site', 'captcha-page', 'link-server', 'gateway', 'hosting-index', 'holochain', 'executor'];
+export const SERVICE_ORDER = ['mail', 'identity-services-worker', 'store', 'identity-site', 'captcha-page', 'link-server', 'gateway', 'holochain', 'executor'];
 
 const CHECKOUTS = {
   'identity-services': { dirName: 'identity-services', env: 'AD4M_LOCAL_IDENTITY_SERVICES', repo: 'coasys/identity-services', marker: 'wrangler.toml' },
-  'hosting-index': { dirName: 'adam-executor-index', env: 'AD4M_LOCAL_HOSTING_INDEX', repo: 'coasys/adam-executor-index', marker: 'package.json' },
 };
 
 export const CAPTCHA_MODES = ['local', 'turnstile', 'off'];
@@ -82,7 +81,6 @@ export function createContext(options = {}) {
   if (!['identity-services-worker', 'identity-site', 'captcha-page'].every((name) => skip.has(name))) {
     checkouts['identity-services'] = resolveCheckout('identity-services', { flag: options.identityServices, root });
   }
-  if (!skip.has('hosting-index')) checkouts['hosting-index'] = resolveCheckout('hosting-index', { flag: options.hostingIndex, root });
   const port = (name, fallback) => ports[name] ?? fallback;
   return {
     root,
@@ -98,7 +96,6 @@ export function createContext(options = {}) {
     ports: {
       store: port('store', universe.store.port),
       'identity-services': port('identity-services', universe['identity-services'].port),
-      'hosting-index': port('hosting-index', universe['hosting-index'].port),
       'link-server': port('link-server', universe['link-server'].port),
       gateway: port('gateway', universe.gateway.port),
       holochain: port('holochain', universe.holochain.port),
@@ -290,7 +287,6 @@ export async function startMail(ctx) {
   const dir = dirOf(ctx, 'mail');
   const port = ctx.ports.mail;
   const tails = [path.join(ctx.stateDir, 'logs', 'identity-services-worker.log')];
-  if (!ctx.skip.has('hosting-index')) tails.push(path.join(ctx.stateDir, 'logs', 'hosting-index.log'));
   const started = spawnService({
     command: process.execPath,
     args: runnerArgs('mail', { port, dir: path.join(dir, 'messages'), tail: tails }),
@@ -490,7 +486,7 @@ export async function startCaptchaPage(ctx) {
   return launch(ctx, 'captcha-page', { port, started, health: `${url(port)}/` });
 }
 
-// ───────────────────────────── link server, gateway, hosting index, Holochain ─────────────────────────────
+// ───────────────────────────── link server, gateway, Holochain ─────────────────────────────
 
 /**
  * The command line of the link server. It listens on loopback only, and `--auto-admit` admits every agent that proves its
@@ -618,35 +614,6 @@ async function startWorker(ctx, { name, packageName, port, vars, health, persist
     ctx.log(`  ${name}: this wrangler supports compatibility dates up to ${newestDate}; starting with that date.`);
     return attempt(newestDate);
   }
-}
-
-/** The hosting index (adam-executor-index, a private repository): built when `dist` is missing; its SQLite file is in the state folder. */
-export async function startHostingIndex(ctx) {
-  const dir = dirOf(ctx, 'hosting-index');
-  const checkout = ctx.checkouts['hosting-index'];
-  ensureInstalled(ctx, checkout, path.join('node_modules', 'better-sqlite3'), 'hosting-index');
-  ensureNativeModule(checkout, 'better-sqlite3', 'hosting-index');
-  if (!existsSync(path.join(checkout, 'dist', 'index.js'))) {
-    runStep(ctx, 'hosting-index: pnpm build', 'pnpm', ['build'], { cwd: checkout, logFile: logOf(ctx, 'build-hosting-index') });
-  }
-  // The index reads `data/` and `terms/` from its working folder: the state folder's own `data/`, and the checkout's `terms/`.
-  const terms = path.join(dir, 'terms');
-  try {
-    if (readlinkSync(terms) !== path.join(checkout, 'terms')) rmSync(terms);
-  } catch {
-    // Not a link yet.
-  }
-  if (!existsSync(terms)) symlinkSync(path.join(checkout, 'terms'), terms);
-  const port = ctx.ports['hosting-index'];
-  const secrets = ensureSecrets(ctx.stateDir);
-  const started = spawnService({
-    command: process.execPath,
-    args: [path.join(checkout, 'dist', 'index.js')],
-    cwd: dir,
-    env: { PORT: String(port), JWT_SECRET: createHash('sha256').update(`hosting-index${secrets.vouchSecret}`).digest('hex'), DISABLE_SEED_DATA: 'true' },
-    log: logOf(ctx, 'hosting-index'),
-  });
-  return launch(ctx, 'hosting-index', { port, started, health: `${url(port)}/hosts` });
 }
 
 /** The `kitsune2-bootstrap-srv` program: `AD4M_KITSUNE2_BOOTSTRAP_SRV`, else the pinned one of `.hc-toolchain/bin`. Throws with the install step when there is none. */
@@ -840,7 +807,6 @@ function plannedPorts(ctx) {
   if (ctx.ports['services-worker']) planned.push(['identity-services-worker', ctx.ports['services-worker']]);
   if (!ctx.skip.has('link-server')) planned.push(['link-server', ctx.ports['link-server']]);
   if (!ctx.skip.has('gateway')) planned.push(['gateway', ctx.ports.gateway]);
-  if (!ctx.skip.has('hosting-index')) planned.push(['hosting-index', ctx.ports['hosting-index']]);
   if (ctx.holochain) planned.push(['holochain', ctx.ports.holochain]);
   if (ctx.executor) planned.push(['executor', ctx.executorPort]);
   return planned;
@@ -853,14 +819,14 @@ async function checkPorts(ctx) {
     if (!(await isPortFree(port))) taken.push(`  port ${port} (${name}) is held by ${portOwner(port) ?? 'a process this user cannot see'}`);
   }
   if (taken.length) {
-    throw new Error(`These ports are taken:\n${taken.join('\n')}\nStop that process, or move a port: --port store=<n> (the store's URL reaches the executor through the env file); --no-link-server, --no-gateway and --no-hosting-index leave a service out.`);
+    throw new Error(`These ports are taken:\n${taken.join('\n')}\nStop that process, or move a port: --port store=<n> (the store's URL reaches the executor through the env file); --no-link-server and --no-gateway leave a service out.`);
   }
 }
 
 /**
  * Starts the whole local universe. Options: `stateDir`, `captcha` (false: `CAPTCHA=off`), `holochain`, `executor`,
- * `executorPort`, `identityServices` and `hostingIndex` (checkout paths), `skip` (`'hosting-index'`, `'link-server'`,
- * `'gateway'`), `ports` (`store`, `mail`, `captcha-page`, `services-worker`, and any other service for tests that
+ * `executorPort`, `identityServices` (a checkout path), `skip` (`'link-server'`, `'gateway'`, and the identity services'
+ * `'identity-services-worker'`, `'identity-site'`, `'captcha-page'`), `ports` (`store`, `mail`, `captcha-page`, `services-worker`, and any other service for tests that
  * start no executor), `log` (a function for progress lines).
  * Writes the state file and the env file. On a failure it stops what it started and rethrows.
  * Returns `{ctx, services, env, state, stop()}`; `stop()` stops every service and returns the ports that are still held.
@@ -888,7 +854,6 @@ export async function startUniverse(options = {}) {
     if (ctx.captcha !== 'off') await step('captcha page', startCaptchaPage);
     if (!ctx.skip.has('link-server')) await step('link server', startLinkServer);
     if (!ctx.skip.has('gateway')) await step('bootstrap store gateway', startGateway);
-    if (!ctx.skip.has('hosting-index')) await step('hosting index', startHostingIndex);
     if (ctx.holochain) await step('Holochain bootstrap and relay', startHolochainBootstrap);
     if (ctx.executor) await step('executor', startExecutor);
   } catch (error) {
@@ -1018,7 +983,7 @@ export async function localCaptcha(pageUrl, did) {
 export async function freePorts(moved = {}) {
   const ports = { ...moved };
   const taken = new Set(Object.values(moved));
-  for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'hosting-index', 'holochain', 'web-app']) {
+  for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'holochain', 'web-app']) {
     ports[name] ??= await freePort(taken);
   }
   const executorPort = await freePort(taken);

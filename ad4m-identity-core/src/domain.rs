@@ -133,7 +133,7 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
     },
     Domain {
         name: "coasys:session",
-        signs: "key statements for a login on an executor, and the executor's sign-in to the hosting index",
+        signs: "key statements for a login or a renewal on an executor",
         owner: "executor hosting",
         scheme: Scheme::DomainField,
     },
@@ -317,8 +317,7 @@ pub const REQUEST_DOMAIN: &str = "coasys:store-request";
 pub const MEMBRANE_PASS_DOMAIN: &str = "coasys:membrane-pass";
 /// The signing domain of a write to a service behind the membrane, signed by the pass's key.
 pub const MEMBRANE_REQUEST_DOMAIN: &str = "coasys:membrane-request";
-/// The signing domain of key statements: a device key's login or renewal on an executor, and an
-/// executor's sign-in to the hosting index.
+/// The signing domain of key statements: a device key's login or renewal on an executor.
 pub const SESSION_DOMAIN: &str = "coasys:session";
 
 /// What a store signs for a log's head under [`HEAD_DOMAIN`]: `store` is the

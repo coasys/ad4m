@@ -44,8 +44,8 @@ pub fn seed_output_path(universe: ad4m_ldk::universe::Universe) -> Result<String
 /// the universe of this build. The services and the identity store come from the compiled-in
 /// seed of the selected universe — `seeds/` is the one source of them, never the proto.
 pub fn seed_text(published: &BootstrapSeed) -> String {
-    // The universe's services (bootstrap, relay, hosting index, link server, gateway, Unyt
-    // signers, identity store) come from the compiled-in seed of the selected universe: a
+    // The universe's services (bootstrap, relay, link server, gateway, Unyt signers,
+    // identity store, identity services) come from the compiled-in seed of the selected universe: a
     // publish replaces the languages and agents, never where the universe lives.
     let universe = rust_executor::runtime_service::selected_universe();
     let base = serde_json::from_str::<BootstrapSeed>(
@@ -366,7 +366,7 @@ mod tests {
         );
         assert_eq!(written.holochain_bootstrap, profile.holochain_bootstrap);
         assert_eq!(written.holochain_relay, profile.holochain_relay);
-        assert_eq!(written.hosting_index, profile.hosting_index);
+        assert_eq!(written.identity_services, profile.identity_services);
         assert_eq!(written.unyt_trusted_signers, profile.unyt_trusted_signers);
     }
 }

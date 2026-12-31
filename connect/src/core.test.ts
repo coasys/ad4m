@@ -196,16 +196,6 @@ describe('Ad4mConnect', () => {
       const conn = new Ad4mConnect(defaultOptions);
       expect(conn.url).toBe('http://saved:9999');
     });
-
-    it('defaults hostIndexUrl to hosting.ad4m.dev', () => {
-      const conn = new Ad4mConnect(defaultOptions);
-      expect(conn.hostIndexUrl).toBe('https://hosting.ad4m.dev');
-    });
-
-    it('uses custom hostIndexUrl from options', () => {
-      const conn = new Ad4mConnect({ ...defaultOptions, hostIndexUrl: 'https://custom.index' });
-      expect(conn.hostIndexUrl).toBe('https://custom.index');
-    });
   });
 
   describe('baseUrl', () => {

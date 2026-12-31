@@ -35,7 +35,6 @@ async function up({ flags, ports }) {
     executor: Boolean(flags.executor),
     executorPort: flags['executor-port'],
     identityServices: flags['identity-services'],
-    hostingIndex: flags['hosting-index'],
     skip: skippedServices(flags),
     ports,
   });

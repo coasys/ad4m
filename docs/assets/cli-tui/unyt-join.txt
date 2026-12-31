@@ -3,20 +3,20 @@
  │Unyt  http://127.0.0.1:12000                                                                    │
  └────────────────────────────────────────────────────────────────────────────────────────────────┘
  ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
- │Host account (hosting index)                                                                    │
- │  Host: host-42 on https://hosting.ad4m.dev                                                     │
- │  Email: op@example.org                                                                         │
- │  Email verified: no (press v to enter the code, e to resend)                                   │
+ │Join (identity services of the executor's universe)                                             │
+ │  Press j to join with the email your Coasys ID was vouched with                                │
+ │  (J joins with --replace). The executor must have joined a Coasys ID.                          │
  │                                                                                                │
  │Executor wallet (runtime.unytStatus)                                                            │
  │  installed: false                                                                              │
  │  networkSeed: unyt-beta                                                                        │
- │          ┌Reset Unyt host?──────────────────────────────────────────────────────────┐          │
- │          │Deletes the host account on the hosting index                             │          │
- │          │and removes the local session file.                                       │          │
- │          │The executor wallet cell is not touched.                                  │          │
- │          │y yes  n/Esc no  j/k/PgUp/PgDn scroll                                     │          │
+ │                                                                                                │
+ │          ┌Join HoloFuel─────────────────────────────────────────────────────────────┐          │
+ │          │> Vouched email:     op@example.org_                                      │          │
+ │          │                                                                          │          │
+ │          │Enter next/submit  Tab next field  Esc cancel                             │          │
  │          └──────────────────────────────────────────────────────────────────────────┘          │
+ │                                                                                                │
  │                                                                                                │
  │                                                                                                │
  │                                                                                                │

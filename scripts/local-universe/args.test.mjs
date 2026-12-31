@@ -9,9 +9,9 @@ test('no command shows help', () => {
 });
 
 test('up takes switches, values and port moves', () => {
-  const { command, flags, ports } = parseArgs(['up', '--holochain', '--executor', '--identity-services', '/x/y', '--hosting-index=/z', '--port', 'store=18080', '--executor-port', '12001']);
+  const { command, flags, ports } = parseArgs(['up', '--holochain', '--executor', '--identity-services=/x/y', '--port', 'store=18080', '--executor-port', '12001']);
   assert.equal(command, 'up');
-  assert.deepEqual(flags, { holochain: true, executor: true, 'identity-services': '/x/y', 'hosting-index': '/z', 'executor-port': 12001 });
+  assert.deepEqual(flags, { holochain: true, executor: true, 'identity-services': '/x/y', 'executor-port': 12001 });
   assert.deepEqual(ports, { store: 18080 });
 });
 
@@ -51,5 +51,7 @@ test('parsePort', () => {
 
 test('the --no-<service> switches name the services that are left out', () => {
   assert.deepEqual(skippedServices(parseArgs(['up']).flags), []);
-  assert.deepEqual(skippedServices(parseArgs(['up', '--no-gateway', '--no-hosting-index']).flags), ['hosting-index', 'gateway']);
+  assert.deepEqual(skippedServices(parseArgs(['up', '--no-gateway', '--no-link-server']).flags), ['link-server', 'gateway']);
+  // The hosting index is gone: its flags are unknown.
+  assert.throws(() => parseArgs(['up', '--no-hosting-index']), /no flag --no-hosting-index/);
 });

@@ -22,16 +22,16 @@ test('every service has a place in the start order once', () => {
 
 test('createContext: no identity services checkout is needed when none of their services start', () => {
   const missing = path.join(tmpdir(), 'local-universe-no-such-identity-services');
-  const base = { stateDir: tmpdir(), identityServices: missing, skip: ['hosting-index'] };
+  const base = { stateDir: tmpdir(), identityServices: missing };
   assert.throws(() => createContext(base), /No identity-services checkout/);
-  const ctx = createContext({ ...base, skip: ['hosting-index', 'identity-services-worker', 'identity-site', 'captcha-page'] });
+  const ctx = createContext({ ...base, skip: ['identity-services-worker', 'identity-site', 'captcha-page'] });
   assert.deepEqual(ctx.checkouts, {});
 });
 
 test('createContext: a port option moves a port, the rest come from universes.json', () => {
   const services = mkdtempSync(path.join(tmpdir(), 'local-universe-services-'));
   writeFileSync(path.join(services, 'wrangler.toml'), '');
-  const options = { stateDir: tmpdir(), identityServices: services, skip: ['hosting-index'] };
+  const options = { stateDir: tmpdir(), identityServices: services };
   const fixed = createContext(options);
   assert.equal(fixed.ports['web-app'], fixed.universe['web-app'].port);
   const moved = createContext({ ...options, ports: { 'web-app': 4100, store: 4101 } });
@@ -46,17 +46,17 @@ test('freePorts: a distinct free port for every service but the gateway, and one
   assert.equal(ports.store, 4101);
   // The gateway keeps the port of universes.json: the seed's languages name it.
   assert.equal(ports.gateway, undefined);
-  for (const name of ['identity-services', 'mail', 'captcha-page', 'link-server', 'hosting-index', 'holochain', 'web-app']) assert.ok(Number.isInteger(ports[name]), name);
+  for (const name of ['identity-services', 'mail', 'captcha-page', 'link-server', 'holochain', 'web-app']) assert.ok(Number.isInteger(ports[name]), name);
   const all = [...Object.values(ports), executorPort];
   assert.equal(new Set(all).size, all.length);
-  const ctx = createContext({ stateDir: tmpdir(), skip: ['hosting-index', 'identity-services-worker', 'identity-site', 'captcha-page'], ports, executorPort });
+  const ctx = createContext({ stateDir: tmpdir(), skip: ['identity-services-worker', 'identity-site', 'captcha-page'], ports, executorPort });
   assert.equal(ctx.ports['link-server'], ports['link-server']);
   assert.equal(ctx.ports.gateway, ctx.universe.gateway.port);
   assert.equal(ctx.executorPort, executorPort);
 });
 
 test('executorWithIdentity: without an ad4m-custody it fails before it starts an executor', async () => {
-  const ctx = createContext({ stateDir: tmpdir(), skip: ['hosting-index', 'identity-services-worker', 'identity-site', 'captcha-page'] });
+  const ctx = createContext({ stateDir: tmpdir(), skip: ['identity-services-worker', 'identity-site', 'captcha-page'] });
   const saved = process.env.AD4M_CUSTODY;
   process.env.AD4M_CUSTODY = path.join(tmpdir(), 'local-universe-no-such-custody');
   try {
@@ -295,7 +295,7 @@ test('reservedPorts: every planned port and the executor port, so the Worker and
   const { freePort } = await import('./processes.mjs');
   const services = mkdtempSync(path.join(tmpdir(), 'local-universe-services-'));
   writeFileSync(path.join(services, 'wrangler.toml'), '');
-  const ctx = createContext({ stateDir: tmpdir(), identityServices: services, skip: ['hosting-index'], executorPort: 4242, ports: { store: 4101, 'services-worker': 4102 } });
+  const ctx = createContext({ stateDir: tmpdir(), identityServices: services, executorPort: 4242, ports: { store: 4101, 'services-worker': 4102 } });
   rmSync(services, { recursive: true, force: true });
   const taken = reservedPorts(ctx);
   for (const port of Object.values(ctx.ports).filter(Number.isInteger)) assert.ok(taken.has(port), `port ${port}`);
@@ -308,10 +308,10 @@ test('reservedPorts: every planned port and the executor port, so the Worker and
 });
 
 test('universeSeed: the seed names this universe\'s link server, and keeps the gateway its bundles post to', () => {
-  const builtIn = { linkServer: 'http://127.0.0.1:3456', bootstrapStoreGateway: 'http://127.0.0.1:8787', hostingIndex: 'http://127.0.0.1:8081' };
+  const builtIn = { linkServer: 'http://127.0.0.1:3456', bootstrapStoreGateway: 'http://127.0.0.1:8787', webApp: 'http://127.0.0.1:5173' };
   const seed = universeSeed(builtIn, { 'identity-services': 41001, 'link-server': 41002, gateway: 41003 });
   assert.equal(seed.identityServices, 'http://127.0.0.1:41001');
   assert.equal(seed.linkServer, 'http://127.0.0.1:41002');
   assert.equal(seed.bootstrapStoreGateway, 'http://127.0.0.1:8787');
-  assert.equal(seed.hostingIndex, builtIn.hostingIndex);
+  assert.equal(seed.webApp, builtIn.webApp);
 });

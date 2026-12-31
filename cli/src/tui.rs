@@ -44,7 +44,7 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// How often the input loop looks for a key while a refresh is in flight.
 const INPUT_SLICE: Duration = Duration::from_millis(50);
 const LINK_LIMIT: i64 = 200;
-/// The index and settings change rarely; do not poll them every two seconds.
+/// The Unyt status and settings change rarely; do not poll them every two seconds.
 const SLOW_REFRESH: Duration = Duration::from_secs(15);
 
 use admin::{
@@ -887,9 +887,7 @@ async fn drive(
             DriveEvent::Tick => {}
         }
         if let Ok(result) = results.try_recv() {
-            if let Some(action) = apply_action_result(model, result) {
-                start_action(model, &client, &executor_url, &results_tx, action);
-            }
+            apply_action_result(model, result);
         }
     }
 }
@@ -914,12 +912,11 @@ fn start_action(
     });
 }
 
-/// Show a write's result. Returns a follow-up write, if any (none today:
-/// the terms step asks the user first).
-fn apply_action_result(model: &mut Model, result: ActionResult) -> Option<Action> {
+/// Show a write's result.
+fn apply_action_result(model: &mut Model, result: ActionResult) {
     if let ActionResult::Progress(message) = result {
         model.progress = Some(message);
-        return None;
+        return;
     }
     model.busy = None;
     model.progress = None;
@@ -932,19 +929,7 @@ fn apply_action_result(model: &mut Model, result: ActionResult) -> Option<Action
             invalidate(model);
         }
         ActionResult::Failed(error) => model.action_error = Some(error),
-        ActionResult::Terms {
-            email,
-            password,
-            terms,
-        } => {
-            model.mode = Mode::Confirm(Confirm::new(Action::UnytRegister {
-                email,
-                password,
-                terms,
-            }));
-        }
     }
-    None
 }
 
 /// Apply `key`. A key that asks for a new load drops `inflight`, so the next
@@ -986,10 +971,8 @@ fn handle_key(model: &mut Model, key: &KeyEvent) -> Option<Action> {
         && matches!(model.mode, Mode::Normal)
         && matches!(
             (model.screen, key.code),
-            (
-                Screen::Unyt,
-                KeyCode::Char('s' | 'l' | 'v' | 'e' | 'j' | 'J' | 'R')
-            ) | (Screen::Settings, KeyCode::Char('a' | 'd'))
+            (Screen::Unyt, KeyCode::Char('j' | 'J'))
+                | (Screen::Settings, KeyCode::Char('a' | 'd'))
                 | (Screen::Perspectives, KeyCode::Char('D'))
         )
     {
@@ -1039,18 +1022,11 @@ fn handle_key(model: &mut Model, key: &KeyEvent) -> Option<Action> {
             }
         }
         (Screen::Links, KeyCode::Esc) => select_screen(model, Screen::Perspectives),
-        (Screen::Unyt, KeyCode::Char('s')) => model.mode = form(FormKind::UnytSignup),
-        (Screen::Unyt, KeyCode::Char('l')) => model.mode = form(FormKind::UnytLogin),
-        (Screen::Unyt, KeyCode::Char('v')) => model.mode = form(FormKind::UnytVerify),
-        (Screen::Unyt, KeyCode::Char('e')) => return Some(Action::UnytResend),
         (Screen::Unyt, KeyCode::Char('j')) => {
-            model.mode = Mode::Confirm(Confirm::new(Action::UnytJoin { replace: false }))
+            model.mode = form(FormKind::UnytJoin { replace: false })
         }
         (Screen::Unyt, KeyCode::Char('J')) => {
-            model.mode = Mode::Confirm(Confirm::new(Action::UnytJoin { replace: true }))
-        }
-        (Screen::Unyt, KeyCode::Char('R')) => {
-            model.mode = Mode::Confirm(Confirm::new(Action::UnytReset))
+            model.mode = form(FormKind::UnytJoin { replace: true })
         }
         (Screen::Settings, KeyCode::Char('a')) => {
             let rows = model.setting_rows();
@@ -1299,14 +1275,7 @@ fn draw_modal(frame: &mut Frame, model: &Model) {
         confirm.page_rows.set(usize::from(content.height).max(1));
         offset = confirm.scroll.get().min(max);
         confirm.scroll.set(offset);
-        if content.height > 0 && offset == max {
-            confirm.read_to_end.set(true);
-        }
-        let hint = if confirm.read_to_end.get() {
-            "y yes  n/Esc no  j/k/PgUp/PgDn scroll"
-        } else {
-            "Scroll to end: j/k/PgUp/PgDn; n/Esc no"
-        };
+        let hint = "y yes  n/Esc no  j/k/PgUp/PgDn scroll";
         if inner.height > 0 {
             frame.render_widget(
                 Paragraph::new(hint),
@@ -1535,40 +1504,24 @@ mod tests {
     }
 
     #[test]
-    fn terms_loading_blocks_new_forms_without_discarding_existing_form() {
+    fn a_running_write_blocks_new_forms_without_discarding_existing_form() {
         let mut model = Model::new("http://127.0.0.1:1".to_string());
         model.screen = Screen::Unyt;
-        model.busy = Some("loading terms");
-        for c in ['s', 'l', 'v', 'j', 'J', 'R'] {
+        model.busy = Some("joining");
+        for c in ['j', 'J'] {
             handle_key(&mut model, &test_key(KeyCode::Char(c)));
             assert!(matches!(model.mode, Mode::Normal));
         }
         assert!(rendered(&model, 100, 32).contains("wait before opening another form"));
-        let mut form = Form::new(FormKind::UnytLogin);
+        let mut form = Form::new(FormKind::UnytJoin { replace: false });
         form.fields[0].value = "alice@example.org".into();
-        form.fields[1].value = "password123".into();
-        form.focus = 1;
         model.mode = Mode::Form(form);
         assert!(handle_key(&mut model, &test_key(KeyCode::Enter)).is_none());
         let Mode::Form(form) = &model.mode else {
             panic!("lost form")
         };
         assert_eq!(form.fields[0].value, "alice@example.org");
-        assert_eq!(form.fields[1].value, "password123");
         assert!(rendered(&model, 100, 32).contains("alice@example.org"));
-    }
-
-    #[test]
-    fn recovery_path_is_visible_in_the_status_bar() {
-        let mut model = Model::new("http://127.0.0.1:1".into());
-        let path = "/home/data/.config/ad4m/unyt-recovery/recovered-provision-1797266700-0.json";
-        apply_action_result(
-            &mut model,
-            ActionResult::Failed(format!(
-                "Saved provision: {path}. Run join --provision-file"
-            )),
-        );
-        assert!(rendered(&model, 100, 32).contains(path));
     }
 
     #[test]
@@ -1584,62 +1537,7 @@ mod tests {
     }
 
     #[test]
-    fn terms_wrap_scroll_and_gate_acceptance_at_100_by_32() {
-        let mut model = Model::new("http://127.0.0.1:1".to_string());
-        let text = format!(
-            "{}\n{}\nFINAL TERM",
-            "x".repeat(300),
-            "A term.\n".repeat(45)
-        );
-        model.mode = Mode::Confirm(Confirm::new(Action::UnytRegister {
-            email: "alice@example.org".into(),
-            password: "password123".into(),
-            terms: crate::unyt::BetaTerms {
-                version: "v1".into(),
-                text,
-            },
-        }));
-        let first = rendered(&model, 100, 32);
-        assert_terminal_snapshot("beta-terms-top.txt", &first);
-        assert!(first.contains("Scroll to end"));
-        assert!(!first.contains("FINAL TERM"));
-        assert!(handle_key(&mut model, &test_key(KeyCode::Char('y'))).is_none());
-        for _ in 0..10 {
-            handle_key(&mut model, &test_key(KeyCode::PageDown));
-            rendered(&model, 100, 32);
-        }
-        let last = rendered(&model, 100, 32);
-        assert_terminal_snapshot("beta-terms-end.txt", &last);
-        assert!(last.contains("FINAL TERM"));
-        assert!(last.contains("y yes"));
-        handle_key(&mut model, &test_key(KeyCode::PageUp));
-        let Mode::Confirm(confirm) = &model.mode else {
-            panic!("lost terms")
-        };
-        assert!(confirm.scroll.get() < confirm.max_scroll.get());
-        assert!(matches!(
-            handle_key(&mut model, &test_key(KeyCode::Char('y'))),
-            Some(Action::UnytRegister { .. })
-        ));
-    }
-
-    #[test]
-    fn short_terms_are_accepted_only_after_they_are_rendered() {
-        let mut model = Model::new("http://127.0.0.1:1".to_string());
-        model.mode = Mode::Confirm(Confirm::new(Action::UnytRegister {
-            email: "a@b.c".into(),
-            password: "password123".into(),
-            terms: crate::unyt::BetaTerms {
-                version: "v1".into(),
-                text: "Short terms".into(),
-            },
-        }));
-        assert!(handle_key(&mut model, &test_key(KeyCode::Char('y'))).is_none());
-        assert!(rendered(&model, 100, 32).contains("Short terms"));
-        assert!(matches!(
-            handle_key(&mut model, &test_key(KeyCode::Char('y'))),
-            Some(Action::UnytRegister { .. })
-        ));
+    fn wide_characters_wrap_by_display_width() {
         assert_eq!(wrapped_rows(&["界界界".into()], 4), vec!["界界", "界"]);
     }
 
@@ -1675,18 +1573,30 @@ mod tests {
     }
 
     #[test]
-    fn destructive_keys_open_a_confirmation_first() {
+    fn a_join_key_opens_the_email_form_then_a_confirmation() {
         let mut model = Model::new("http://127.0.0.1:1".to_string());
         model.screen = Screen::Unyt;
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-        assert!(handle_key(&mut model, &key('R')).is_none());
+        assert!(handle_key(&mut model, &key('J')).is_none());
+        assert!(matches!(
+            &model.mode,
+            Mode::Form(form) if form.kind == FormKind::UnytJoin { replace: true }
+        ));
+        for c in "a@b.c".chars() {
+            handle_key(&mut model, &key(c));
+        }
+        assert!(handle_key(&mut model, &test_key(KeyCode::Enter)).is_none());
         assert!(matches!(model.mode, Mode::Confirm(_)));
         assert!(handle_key(&mut model, &key('n')).is_none());
         assert!(matches!(model.mode, Mode::Normal));
-        handle_key(&mut model, &key('R'));
+        handle_key(&mut model, &key('j'));
+        for c in "a@b.c".chars() {
+            handle_key(&mut model, &key(c));
+        }
+        handle_key(&mut model, &test_key(KeyCode::Enter));
         assert!(matches!(
             handle_key(&mut model, &key('y')),
-            Some(Action::UnytReset)
+            Some(Action::UnytJoin { email, replace: false }) if email == "a@b.c"
         ));
         assert!(matches!(model.mode, Mode::Normal));
     }
@@ -2042,12 +1952,15 @@ mod tests {
     }
 
     #[test]
-    fn navigation_away_from_unyt_drops_the_index_refresh_future() {
+    fn navigation_away_from_unyt_drops_the_pending_refresh_future() {
         let mut model = Model::new("http://127.0.0.1:1".into());
         model.screen = Screen::Unyt;
         let (sender, mut inflight) = pending_refresh();
         on_key(&mut model, &mut inflight, &test_key(KeyCode::Char('1')));
-        assert!(sender.is_closed(), "index future must actually be dropped");
+        assert!(
+            sender.is_closed(),
+            "the refresh future must actually be dropped"
+        );
         assert!(inflight.is_none());
         assert!(should_start_refresh(&model, false));
         assert_eq!(model.screen, Screen::Status);

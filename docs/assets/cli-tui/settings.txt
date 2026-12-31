@@ -8,15 +8,15 @@
  │    Authentication           stored token (ad4m login)                                          │
  │    Token store              ~/.config/ad4m-connect/tokens.json                                 │
  │    Insecure remote          refused                                                            │
- │    Unyt session file        ~/.config/ad4m/hosting-session.json                                │
- │    Unyt index               https://hosting.ad4m.dev                                           │
  │    Executor data dir        ~/.ad4m                                                            │
  │  ── Executor (editable) ──                                                                     │
  │    Trusted agents           1 entry  [a add]                                                   │
- │>       • did:key:z6MkTrusted  [d remove]                                                       │
+ │        • did:key:z6MkTrusted  [d remove]                                                       │
  │    Link language templates  1 entry  [a add]                                                   │
- │        • QmTemplate  [d remove]                                                                │
+ │>       • QmTemplate  [d remove]                                                                │
  │    Friends                  unavailable: capability denied  [a add]                            │
+ │                                                                                                │
+ │                                                                                                │
  │                                                                                                │
  │                                                                                                │
  │                                                                                                │

@@ -2,8 +2,8 @@
  * The throwaway world of scripts/browser-live.sh: the local universe with two executors of this checkout that
  * share a space over its link server. It is the world of the sync phase of `pnpm local:e2e`, built with the same
  * functions of scripts/local-universe/stack.mjs: `startUniverse` starts the identity store, the identity services'
- * Worker, the mail catcher, the identity site, the link server and the bootstrap store gateway (no hosting index,
- * the captcha off), and `executorWithIdentity` starts each executor with its own `ad4m-custody` and a vouched
+ * Worker, the mail catcher, the identity site, the link server and the bootstrap store gateway (the captcha
+ * off), and `executorWithIdentity` starts each executor with its own `ad4m-custody` and a vouched
  * identity made through the email check. Every service takes a free port, except the gateway, which keeps the fixed
  * port of universes.json (8787): one world at a time per machine. The link server takes a room's creator and a
  * joiner only with a pass of the universe's identity store, and the gateway takes a write only with one; the store
@@ -65,7 +65,7 @@ const save = () => writeFileSync(file, JSON.stringify(world), { mode: 0o600 })
 // also when the start is cut off while it waits for a service.
 save()
 
-const universe = await startUniverse({ stateDir, captcha: 'off', skip: ['hosting-index'], ...(await freePorts()) })
+const universe = await startUniverse({ stateDir, captcha: 'off', ...(await freePorts()) })
 const custodies = []
 try {
   // Ports picked now, with the universe up: a port that a service holds is not free.

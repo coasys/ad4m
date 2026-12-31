@@ -36,17 +36,17 @@ fn executor(home: &Path, args: &[&str], trust_override: bool) -> Output {
 #[test]
 fn init_selects_each_embedded_seed_and_keeps_default_folders_separate() {
     let home = tempfile::tempdir().unwrap();
-    for (universe, suffix, index) in [
-        ("development", "-dev", "https://hosting-dev.coasys.app"),
-        ("staging", "-staging", "https://hosting-staging.coasys.app"),
-        ("production", "", "https://hosting.coasys.app"),
+    for (universe, suffix, identity_services) in [
+        ("development", "-dev", "https://dev.coasys.id"),
+        ("staging", "-staging", "https://staging.coasys.id"),
+        ("production", "", "https://coasys.id"),
     ] {
         let output = executor(home.path(), &["init", "--universe", universe], false);
         assert!(output.status.success(), "{universe}: {output:?}");
         let path = home.path().join(format!(".ad4m{suffix}/mainnet_seed.seed"));
         let seed: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(seed["network"], universe);
-        assert_eq!(seed["hostingIndex"], index);
+        assert_eq!(seed["identityServices"], identity_services);
         // An explicitly matching existing universe is accepted; no automatic adoption occurs.
         let again = executor(home.path(), &["init", "--universe", universe], false);
         assert!(again.status.success(), "{universe}: {again:?}");

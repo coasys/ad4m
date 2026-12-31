@@ -115,12 +115,8 @@ executor runs on the folder; it also refuses a folder that shows no
 executor state of its own (merely containing an `ad4m` folder does not
 qualify), a canonical target it must never empty (the filesystem root, the
 home or config/data directories), a canonical target that is not valid
-UTF-8, a target that does not exist yet spelled with a `..` component, a
-marker held by a symlink, an `AD4M_HOSTING_SESSION` override resolving
-inside the folder (the cleanup after the wipe must never remove the lock it
-holds — whatever name resolves to that file is skipped instead), or an
-`AD4M_HOSTING_SESSION` that names no file (a trailing separator or a `.`/`..`
-final component is refused, never normalized).
+UTF-8, a target that does not exist yet spelled with a `..` component, or a
+marker held by a symlink.
 `--operator` is checked and the seed is read before the wipe — unusable
 inputs leave the old state untouched — and a supplied
 `--bootstrap-seed` is staged at the wiped folder's
@@ -128,8 +124,7 @@ inputs leave the old state untouched — and a supplied
 seed's own path was inside the folder and is gone. The `ad4m` CLI's own login
 state goes with the wipe — the tokens stored for the port recorded in that
 folder's `executor-port` (every loopback host). A missing `sessions.json` is filled from `tokens.json`, those loopback entries are removed from the new file, and `tokens.json` is left as it was — except its seed-less `url|app` tokens, which belong to no universe and are never carried. An existing `sessions.json` is not filled from `tokens.json`. The wipe also removes the legacy capability-token
-file, and the saved Unyt host session and provision caches (an
-`AD4M_HOSTING_SESSION` override included). A folder with no `executor-port`
+file. A folder with no `executor-port`
 file does not clear a port's tokens. Cleanup runs once the wipe completes,
 whether or not the `init` after it succeeds. The next `run` starts from
 nothing, so `agent generate` makes a new DID — unless a shared wallet
@@ -321,7 +316,7 @@ ad4m expression get-raw <url>
 ### Hosting payments in HoloFuel (`ad4m unyt`)
 
 A host that charges for hosting is paid in HoloFuel (HF) through the Unyt DNA. `ad4m unyt` joins
-the network (`host-signup`, `verify-email`, `join`) and shows its state (`status`, `agent-key`).
+the network (`join`) and shows its state (`status`, `agent-key`).
 Two more commands are the payer's side of a payment. A host asks a hosted user for a payment
 (`hosting.requestPayment`); the proposal then waits in the payer's wallet:
 
@@ -342,7 +337,8 @@ needed) two commands need no executor:
 # AD4M_UNYT_TRUSTED_SIGNERS on the executors that join.
 ad4m unyt testnet-signer --key-file signer.key
 
-# Sign a provision for the Unyt agent key of one executor, then `ad4m unyt join --provision-file`
+# Sign a provision for the Unyt agent key of one executor: the document a test network's
+# stand-in for the identity services answers to the executor's join request
 ad4m unyt testnet-provision --key-file signer.key --seed my-network \
   --progenitor <progenitor-agent-key> --agent-key <agent-key> --out provision.json
 ```
@@ -374,14 +370,21 @@ ad4m <command> --help
 
 ## Unyt / HoloFuel registration
 
-Register and verify a hosting account, then join on the executor machine:
+The executor's main agent must hold a Coasys ID, vouched with an email address. Join on the
+executor machine with that address:
 
 ```bash
-ad4m unyt host-signup --email you@example.org
-ad4m unyt verify-email --code 123456
-ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt join
+ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt join --email you@example.org
 ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt status
 ```
+
+The executor reads its Unyt agent key and asks the identity services of its universe
+(`POST {identityServices}/api/unyt/join`, signed with the main agent's membrane header) for a
+joining provision; it checks the provision and installs the wallet cell. An executor without a
+Coasys ID is refused before any request ("join a Coasys ID first"). The identity services refuse
+an email the Coasys ID was not vouched with, an agent key that already joined, and a person at
+their agent limit; each refusal is a clear error. `--replace` removes an installed wallet cell
+for another DNA and installs the new one: its local source chain is lost.
 
 ### Reset only Unyt
 
@@ -393,33 +396,20 @@ ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt reset
 ```
 
 This requires a local executor and its admin credential. Confirm at the `y/N`
-prompt (or pass `--yes`). **It deletes the hosting-index account and the local
-Unyt wallet cell/source chain. Wallet history and access to its funds are lost.**
-It deletes the saved host session and automatically named provision caches,
-clears executor proof/auth caches, and generates a new Unyt signing key in lair.
-AD4M agent keys/DID, perspectives, the operator record, other Holochain apps and
+prompt (or pass `--yes`). **It deletes the local Unyt wallet cell/source chain.
+Wallet history and access to its funds are lost.** It clears the executor's
+proof/auth caches and generates a new Unyt signing key in lair. AD4M agent
+keys/DID, perspectives, the operator record, other Holochain apps and
 application database records are kept; only Unyt settings in the DB change.
-Files exported manually with `request-proof --out` are not tracked or deleted;
-discard those old provisions yourself (they cannot authenticate the new key).
 
-Run `host-signup` with the same email, verify the email again, and `join`.
-No `--replace` is needed: reset already removed the old wallet. The executor
-reset runs first: a refusal or failure there stops the command before the host
-account is touched. Only then is the account deleted at the index (an
-already-deleted account, 404, and a missing local session are tolerated) and
-the session removed. Index or session failures keep the login for a retry;
-for an expired token, log in again and retry. If the session was already
-missing, reset cannot discover or delete a remote account: log in before
-resetting if that account still exists.
+Then `join` again. No `--replace` is needed: reset already removed the old wallet.
 
 The Unyt key is independent of the AD4M agent: it is created by Holochain's
 `new_sign_keypair_random` and selected through the `unyt_agent_key` setting.
-The index supports multiple keys per host (subject to its limit), and deleting
-the host frees its unique email for a new signup. The index's joining-service
-client submits the new key, verified email and new host ID. This is verified in
-source, not by deleting a live account: upstream joining-service eligibility,
-funding and rate limits still apply. Reset does not revoke the previous Unyt key
-on the network or erase historical network transactions or old lair key material.
+Whether the identity services let the new key join (their agent limit, the
+upstream joining service's eligibility, funding and rate limits) is their
+decision. Reset does not revoke the previous Unyt key on the network or erase
+historical network transactions or old lair key material.
 Do not use `ad4m-executor init --reset` for this: that replaces the entire AD4M agent.
 ## Remembered login target
 

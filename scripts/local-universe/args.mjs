@@ -2,7 +2,7 @@
 
 /** The commands, each with the flags it takes. */
 export const COMMANDS = {
-  up: ['holochain', 'executor', 'no-captcha', 'turnstile', 'no-hosting-index', 'no-link-server', 'no-gateway', 'identity-services', 'hosting-index', 'port', 'executor-port'],
+  up: ['holochain', 'executor', 'no-captcha', 'turnstile', 'no-link-server', 'no-gateway', 'identity-services', 'port', 'executor-port'],
   down: [],
   status: ['json'],
   mail: ['limit', 'to', 'json'],
@@ -11,10 +11,10 @@ export const COMMANDS = {
 };
 
 /** Flags that take a value. `port` may repeat. */
-const VALUE_FLAGS = new Set(['identity-services', 'hosting-index', 'port', 'executor-port', 'limit', 'to']);
+const VALUE_FLAGS = new Set(['identity-services', 'port', 'executor-port', 'limit', 'to']);
 
 /** The ports a person may move with `--port name=number`. Only the store is named in the executor's env file; the others serve no executor. */
-export const MOVABLE_PORTS = ['store', 'mail', 'captcha-page', 'services-worker', 'link-server', 'gateway', 'hosting-index', 'holochain'];
+export const MOVABLE_PORTS = ['store', 'mail', 'captcha-page', 'services-worker', 'link-server', 'gateway', 'holochain'];
 
 export class UsageError extends Error {}
 
@@ -64,8 +64,8 @@ export function parseArgs(argv) {
   return { command: name, flags, ports };
 }
 
-/** The services that `--no-hosting-index`, `--no-link-server` and `--no-gateway` leave out, as `startUniverse`'s `skip`. */
-export const skippedServices = (flags) => ['hosting-index', 'link-server', 'gateway'].filter((name) => flags[`no-${name}`]);
+/** The services that `--no-link-server` and `--no-gateway` leave out, as `startUniverse`'s `skip`. */
+export const skippedServices = (flags) => ['link-server', 'gateway'].filter((name) => flags[`no-${name}`]);
 
 /** `name=number` of `--port` as `{name: number}`; a `UsageError` for a name that is not movable or a bad port. */
 export function parsePortMove(text) {
@@ -97,15 +97,13 @@ up flags:
   (default captcha)             A self-hosted captcha (CAPTCHA=local). It needs no network at all.
   --turnstile                   Cloudflare Turnstile with its test keys. Needs internet for the widget.
   --no-captcha                  CAPTCHA=off: no widget (the email page cannot be used in a browser).
-  --no-hosting-index            Do not start the hosting index (its repository is private).
   --no-link-server              Do not start the link server.
   --no-gateway                  Do not start the bootstrap store gateway.
   --identity-services <path>    Checkout of coasys/identity-services (default ../identity-services).
-  --hosting-index <path>        Checkout of coasys/adam-executor-index (default ../adam-executor-index).
   --port <name>=<n>             Move ${MOVABLE_PORTS.join(', ')}. Only "store" reaches the executor (env file).
 
 mail flags:
   --limit <n>   Messages to show (default 5).   --to <address>   Only mail to this address.   --json   Print JSON.
 
-Environment: AD4M_LOCAL_STATE (state folder), AD4M_LOCAL_IDENTITY_SERVICES, AD4M_LOCAL_HOSTING_INDEX.
+Environment: AD4M_LOCAL_STATE (state folder), AD4M_LOCAL_IDENTITY_SERVICES.
 `;

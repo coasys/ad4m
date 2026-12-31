@@ -28,7 +28,7 @@
 - [connect/src/core.ts](../../../../connect/src/core.ts): `Ad4mConnect` (`connect`, `requestCapability`, `verifyLocalAd4mCode`, `loginWithPassword`, `submitEmail`, `verifyEmailCode`, `createAccount`, `connectAsGuest`, embedded mode).
 - [connect/src/PostMessageWebSocket.ts](../../../../connect/src/PostMessageWebSocket.ts), [connect/src/PostMessageFetch.ts](../../../../connect/src/PostMessageFetch.ts): the proxy transport.
 - [connect/src/web.ts](../../../../connect/src/web.ts), [connect/src/components/](../../../../connect/src/components): the UI.
-- [connect/src/services/](../../../../connect/src/services): the hosting index (`fetchUserInfo`, `requestPayment`).
+- [connect/src/services/](../../../../connect/src/services): the hosted node's credits and payments (`toUserInfo`, `requestPayment`).
 - [docs-src/pages/auth.mdx](../../../../docs-src/pages/auth.mdx), [docs-src/pages/multi-user.mdx](../../../../docs-src/pages/multi-user.mdx).
 
 </details>

@@ -16,12 +16,11 @@ test('extractCode finds a 6-digit code and nothing longer', () => {
   assert.equal(extractCode(undefined), null);
 });
 
-test('parseMailLine reads both log shapes and ignores the rest', () => {
+test('parseMailLine reads the log sender\'s line and ignores the rest', () => {
   const identity = parseMailLine(`12:00 ${LOG_LINE}`);
   assert.equal(identity.to, 'A@Example.test');
   assert.equal(extractCode(identity.text), '123456');
-  const index = parseMailLine('[EMAIL] SMTP not configured, would send verification email to b@x.test with code 654321');
-  assert.deepEqual([index.to, extractCode(index.text)], ['b@x.test', '654321']);
+  assert.equal(parseMailLine('[EMAIL] SMTP not configured, would send verification email to b@x.test with code 654321'), null);
   assert.equal(parseMailLine('plain log line'), null);
   assert.equal(parseMailLine('{"msg":"email (log sender" broken'), null);
 });

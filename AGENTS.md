@@ -17,7 +17,7 @@ before you work there.
 | `web-executor/` | the web executor: `ad4m-executor` for wasm32 behind `boot`, `dispatch`, `on_event`; build `scripts/web-executor/build.sh`, smoke `node tests/web-executor/smoke.mjs`. Empty on native |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
 | `ad4m-custody/`, `ad4m-phone-custody/`, `ad4m-identity-steps/` | their own `AGENTS.md` (the master key's custody: the desktop service and sidecar, the phone's uniffi library, the identity steps both share; none may link the executor) |
-| `scripts/local-universe/` | `pnpm local up`: every service of the `local` universe on loopback (identity store, identity services and site, mail catcher, hosting index, link server, gateway; spaces of the seed's server link language sync through the link server); `scripts/local-universe/README.md` |
+| `scripts/local-universe/` | `pnpm local up`: every service of the `local` universe on loopback (identity store, identity services and site, mail catcher, link server, gateway; spaces of the seed's server link language sync through the link server); `scripts/local-universe/README.md` |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
 | `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
 | `connect/` | `@coasys/ad4m-connect`, deprecated (still built and published; its email sign-in does not work with this executor; depends on the published `@coasys/ad4m` 0.13.1-staging.31); `@coasys/connect` replaces it |

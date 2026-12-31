@@ -93,7 +93,7 @@ test('every seed names its universe and its profile from universes.json', () => 
   for (const universe of UNIVERSES) {
     assert.strictEqual(committed[universe].network, universe)
     assert.deepStrictEqual(committed[universe].trustedAgents, manifest.universes[universe].trustedAgents)
-    for (const field of ['holochainBootstrap', 'holochainRelay', 'hostingIndex', 'unytTrustedSigners']) assert.ok(committed[universe][field], `${universe}.${field}`)
+    for (const field of ['holochainBootstrap', 'holochainRelay', 'identityServices', 'unytTrustedSigners']) assert.ok(committed[universe][field], `${universe}.${field}`)
   }
 })
 
@@ -146,8 +146,8 @@ test('every seed names a file storage language of its own, and a seed without on
 test('a profile that lacks a field, or names a plain-http service, is refused', () => {
   const dev = manifest.universes.development
   const languages = languagesOf('development')
-  const { hostingIndex: _drop, ...lacking } = dev
-  assert.throws(() => buildSeed('development', lacking, languages), /has no hostingIndex/)
+  const { linkServer: _drop, ...lacking } = dev
+  assert.throws(() => buildSeed('development', lacking, languages), /has no linkServer/)
   assert.throws(() => buildSeed('development', { ...dev, linkServer: 'http://link.example' }, languages), /not https/)
   assert.throws(() => buildSeed('development', { ...dev, unytTrustedSigners: [] }, languages), /unytTrustedSigners/)
   // An optional Unyt URL that is not a string is refused, not coerced into the seed.

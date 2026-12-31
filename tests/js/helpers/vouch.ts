@@ -3,6 +3,11 @@
 // store calls: `POST /api/vouch/redeem {token, did}` with the store's bearer credential answers a
 // note for `did`, and `GET /api/vouch/key` the key that signs it. Any token is good.
 //
+// With `unytJoin` set it also answers the identity services' `POST /api/unyt/join
+// {agentKey, email}`: a request without an `X-Coasys-Membrane` header is `membrane-required`
+// (401), any other gets what `unytJoin` returns. It does not check the header's signature; the
+// identity services do.
+//
 // A note is `{did, method, time, voucher, sig}`; `sig` is a proof value (`z` + base58btc) of the
 // Ed25519 signature over `JCS({did, method, time, voucher, domain: "coasys:vouch"})`
 // (`ad4m-identity-core/src/vouch.rs`).
@@ -42,7 +47,18 @@ function jcs(value: Record<string, string | number>): string {
 /** The bearer credential the test store sends (`VOUCH_CREDENTIAL`). */
 export const VOUCH_CREDENTIAL = "test-store-credential";
 
+/** A join request the service took: what the executor posted. */
+export interface UnytJoinRequest {
+    agentKey: string;
+    email: string;
+    membrane: string;
+}
+
 export class VouchingService {
+    /** Answers `POST /api/unyt/join`: the joining proof of the request's agent key. Unset, the route is 404. */
+    unytJoin: ((request: UnytJoinRequest) => unknown) | null = null;
+    /** The join requests that carried a membrane header, in order. */
+    readonly unytJoins: UnytJoinRequest[] = [];
     private readonly privateKey = createPrivateKey({
         key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), randomBytes(32)]),
         format: "der",
@@ -93,6 +109,26 @@ export class VouchingService {
             };
             if (req.method === "GET" && req.url === "/api/vouch/key") {
                 return reply(200, { keyId: `did:key:${this.multikey}`, publicKeyMultibase: this.multikey });
+            }
+            if (req.method === "POST" && req.url === "/api/unyt/join" && this.unytJoin) {
+                const membrane = req.headers["x-coasys-membrane"];
+                if (typeof membrane !== "string" || !membrane) {
+                    return reply(401, { error: { code: "membrane-required", message: "no membrane header" } });
+                }
+                const chunks: Buffer[] = [];
+                req.on("data", (chunk) => chunks.push(chunk));
+                req.on("end", () => {
+                    try {
+                        const { agentKey, email } = JSON.parse(Buffer.concat(chunks).toString());
+                        if (typeof agentKey !== "string" || typeof email !== "string") return reply(400);
+                        const request = { agentKey, email, membrane };
+                        this.unytJoins.push(request);
+                        reply(200, this.unytJoin!(request));
+                    } catch (e) {
+                        reply(502, { error: { code: "joining-failed", message: String(e) } });
+                    }
+                });
+                return;
             }
             if (req.method === "POST" && req.url === "/api/vouch/redeem") {
                 if (req.headers.authorization !== `Bearer ${VOUCH_CREDENTIAL}`) return reply(401);

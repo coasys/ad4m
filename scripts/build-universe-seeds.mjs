@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Writes seeds/<universe>.json for one or every universe from two sources:
 //   - universes.json: the public inputs of the universe (identity store, Holochain bootstrap and
-//     relay, hosting index, link server, bootstrap store gateway, identity services, Unyt trusted signers, web app,
+//     relay, link server, bootstrap store gateway, identity services, Unyt trusted signers, web app,
 //     and the agents that sign the universe's languages);
 //   - the universe's own languages: the hashes of its bootstrap languages and its language-language
 //     bundle. Every universe has its own, built with its own URLs (bootstrap-languages/universe-build.ts),
@@ -49,7 +49,6 @@ export const PROFILE_FIELDS = [
   'identityStore',
   'holochainBootstrap',
   'holochainRelay',
-  'hostingIndex',
   'linkServer',
   'bootstrapStoreGateway',
   'unytTrustedSigners',
@@ -63,7 +62,7 @@ export const PROFILE_FIELDS = [
  * (that one keeps its URLs pinned in the executor). A provision's own network_config still wins.
  */
 export const OPTIONAL_PROFILE_FIELDS = ['identityServices', 'relayLogin', 'unytBootstrapUrl', 'unytRelayUrl', 'unytAuthUrl']
-const URL_FIELDS = ['holochainBootstrap', 'holochainRelay', 'hostingIndex', 'linkServer', 'bootstrapStoreGateway', 'webApp']
+const URL_FIELDS = ['holochainBootstrap', 'holochainRelay', 'linkServer', 'bootstrapStoreGateway', 'webApp']
 /** The languages whose address no two universes may share. */
 const ADDRESS_FIELDS = ['agentLanguage', 'perspectiveLanguage', 'neighbourhoodLanguage', 'fileStorageLanguage', 'directMessageLanguage']
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]'])

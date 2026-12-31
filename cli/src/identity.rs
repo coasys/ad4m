@@ -37,11 +37,7 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 /// (`data_path`, `seed`). With `--reset` the data folder is emptied first
 /// (`reset_data_folder`, which refuses while an executor runs on it, on a
 /// dangerous or non-UTF-8 canonical target, or while it holds no evidence of
-/// being the executor's own — and `init --reset` refuses a `session_file`
-/// that names no file or resolves inside the folder: the login cleanup after
-/// the wipe removes the session it names, and the `executor.lock` the reset
-/// then holds must stay, so a spelling the volume folds onto it is refused
-/// with it):
+/// being the executor's own):
 /// the operator record dies with it, so nothing is checked or refused before
 /// `init`, and the operator is recorded on the fresh database. Everything the
 /// wipe could destroy is validated or read first: the operator must be a
@@ -53,14 +49,8 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 /// database — names the folder by the canonical target `reset_data_folder`
 /// returns: the `--data-path` spelling may resolve through an entry the wipe
 /// removed (a `..` through a child inside it).
-/// Once the wipe completes, `on_reset` runs on the held lock and the session
-/// file (the `ad4m` CLI's login state is dropped) whether or not the `init`
-/// after it succeeds. The session's parent is resolved before the wipe
-/// (`unyt::session_path_before_wipe`): a directory the spelling went through
-/// may not survive it — a symlinked `session-dir` inside the folder pointing
-/// outside — and the file the session really names is still removed then. A
-/// `session_file` that names no file — a trailing separator or a `.`/`..`
-/// final component — is refused rather than normalized.
+/// Once the wipe completes, `on_reset` runs on the held lock (the `ad4m` CLI's
+/// login state is dropped) whether or not the `init` after it succeeds.
 /// The folder's lock stays held through all of it — `reset_data_folder`'s
 /// guard — so no `run` can come up on a half-initialized folder.
 /// Without `--reset`, on a data folder `init` made before (it holds the seed),
@@ -75,9 +65,8 @@ pub fn init_with_operator(
     seed: Option<String>,
     operator: Option<&str>,
     reset: bool,
-    session_file: &Path,
     init: impl FnOnce(Option<String>, Option<String>) -> Result<()>,
-    on_reset: impl FnOnce(&rust_executor::exit::DataFolderLock, &Path) -> Result<()>,
+    on_reset: impl FnOnce(&rust_executor::exit::DataFolderLock) -> Result<()>,
 ) -> Result<()> {
     let mut db = database_path(data_path.as_deref());
     let mut dir = db.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
@@ -104,31 +93,6 @@ pub fn init_with_operator(
         if let Some(seed_data) = &seed_data {
             rust_executor::init::check_seed_text(seed_data).map_err(|e| anyhow!("{e}"))?;
         }
-        // `on_reset` removes the session file `AD4M_HOSTING_SESSION` names
-        // and the proof caches beside it. Pointed inside the folder being
-        // reset — at its `executor.lock`, which the wipe keeps and this reset
-        // then holds — that removal would free the folder for a `run` while
-        // it is half-initialized. Resolve both sides before wiping: a
-        // spelling a case-insensitive volume folds onto a file inside lands
-        // on the same refusal.
-        let canonical_target = rust_executor::init::canonical_reset_target(&dir)?;
-        if crate::unyt::session_in_reset_target(session_file, &canonical_target)? {
-            bail!(
-                "Refusing to reset {}: AD4M_HOSTING_SESSION resolves to {} \
-                 inside the data folder — the login cleanup after the wipe \
-                 removes what it names, the folder's held lock included. \
-                 Point it at a session file outside the data folder.",
-                dir.display(),
-                session_file.display()
-            );
-        }
-        // The session's parent resolved before the wipe: a directory the
-        // spelling goes through may not survive it — a symlinked
-        // `session-dir` inside the folder pointing outside is removed with
-        // the rest — and the original spelling then resolves to nothing while
-        // the session it really names lives on. `on_reset` gets the stable
-        // path so the session and its proof caches are still removed.
-        let session_file = crate::unyt::session_path_before_wipe(session_file)?;
         let (guard, canonical) = rust_executor::init::reset_data_folder(&dir)?;
         // Past the wipe the canonical target it ran on is the only spelling
         // used: the original one may now resolve through an entry the wipe
@@ -141,9 +105,9 @@ pub fn init_with_operator(
                 .to_owned(),
         );
         db = database_path(data_path.as_deref());
-        // The agent is deleted: the CLI's cached token and saved Unyt session go
-        // too — whether or not the `init` after this succeeds.
-        on_reset(&guard, &session_file)?;
+        // The agent is deleted: the CLI's cached token goes too — whether or
+        // not the `init` after this succeeds.
+        on_reset(&guard)?;
         if let Some(seed_data) = seed_data {
             // `init` consumes the captured bytes, staged at its own target: a
             // seed given inside the wiped folder — a symlink to a file outside
@@ -903,20 +867,11 @@ mod tests {
         std::fs::write(dir.join("mainnet_seed.seed"), seed_of(other_universe())).unwrap();
         let path = Some(dir.to_str().unwrap().to_string());
         let init = |_: Option<String>, _: Option<String>| panic!("init must not run");
-
-        let session = dir.with_file_name("session.json");
-        let ok = |_: &rust_executor::exit::DataFolderLock, _: &Path| Ok(());
-        let refused = init_with_operator(path.clone(), None, Some(A), false, &session, init, ok);
+        let ok = |_: &rust_executor::exit::DataFolderLock| Ok(());
+        let refused = init_with_operator(path.clone(), None, Some(A), false, init, ok);
         assert!(refused.unwrap_err().to_string().contains("data folder"));
-        let refused = init_with_operator(
-            path.clone(),
-            Some("seed".into()),
-            Some(A),
-            false,
-            &session,
-            init,
-            ok,
-        );
+        let refused =
+            init_with_operator(path.clone(), Some("seed".into()), Some(A), false, init, ok);
         assert!(refused.is_err());
         assert!(
             !database_path(path.as_deref()).exists(),
@@ -949,41 +904,23 @@ mod tests {
 
         // A supplied seed of another universe is refused before the operator is recorded, so the
         // operator can still be recorded afterwards.
-        let session = dir.with_file_name("session.json");
-        let ok = |_: &rust_executor::exit::DataFolderLock, _: &Path| Ok(());
-        let refused = init_with_operator(path.clone(), foreign, Some(B), false, &session, init, ok);
+        let ok = |_: &rust_executor::exit::DataFolderLock| Ok(());
+        let refused = init_with_operator(path.clone(), foreign, Some(B), false, init, ok);
         assert!(refused.is_err());
         assert!(
             !database_path(path.as_deref()).exists(),
             "no operator was recorded"
         );
-        init_with_operator(path.clone(), None, Some(A), false, &session, init, ok).unwrap();
+        init_with_operator(path.clone(), None, Some(A), false, init, ok).unwrap();
         assert_eq!(ran.get(), 0, "an existing folder keeps its seed");
-        let refused = init_with_operator(path.clone(), None, Some(B), false, &session, init, ok);
+        let refused = init_with_operator(path.clone(), None, Some(B), false, init, ok);
         assert!(refused.is_err());
-        let refused = init_with_operator(
-            path.clone(),
-            supplied.clone(),
-            Some(B),
-            false,
-            &session,
-            init,
-            ok,
-        );
+        let refused = init_with_operator(path.clone(), supplied.clone(), Some(B), false, init, ok);
         assert!(refused.is_err());
         assert_eq!(ran.get(), 0, "a refused operator runs no init");
-        init_with_operator(
-            path.clone(),
-            supplied.clone(),
-            Some(A),
-            false,
-            &session,
-            init,
-            ok,
-        )
-        .unwrap();
+        init_with_operator(path.clone(), supplied.clone(), Some(A), false, init, ok).unwrap();
         assert_eq!(ran.get(), 1, "a new seed is written");
-        init_with_operator(path, None, None, false, &session, init, ok).unwrap();
+        init_with_operator(path, None, None, false, init, ok).unwrap();
         assert_eq!(ran.get(), 2, "init without --operator runs as before");
 
         // A new folder: init makes it, then the operator is recorded.
@@ -994,7 +931,6 @@ mod tests {
             None,
             Some(A),
             false,
-            &session,
             |_, _| {
                 std::fs::create_dir_all(&fresh)?;
                 std::fs::write(fresh.join("mainnet_seed.seed"), seed_of(own_universe()))?;
@@ -1027,9 +963,8 @@ mod tests {
         // check refuses the reset.
         std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
         let path = Some(dir.to_str().unwrap().to_string());
-        let session = outside.join("session.json");
         let init = |_: Option<String>, _: Option<String>| panic!("init must not run");
-        let on_reset = |_: &rust_executor::exit::DataFolderLock, _: &Path| panic!("no reset");
+        let on_reset = |_: &rust_executor::exit::DataFolderLock| panic!("no reset");
         for (name, text, why) in [
             ("foreign.json", seed_of(other_universe()), "universe seed"),
             ("garbage.json", "not json".to_string(), "does not parse"),
@@ -1041,7 +976,6 @@ mod tests {
                 Some(supplied.to_str().unwrap().to_string()),
                 None,
                 true,
-                &session,
                 init,
                 on_reset,
             );
@@ -1076,13 +1010,11 @@ mod tests {
             std::fs::write(&seed, seed_of(own_universe()))?;
             Ok(())
         };
-
-        let session = dir.with_file_name("session.json");
-        let ok = |_: &rust_executor::exit::DataFolderLock, _: &Path| Ok(());
-        let refused = init_with_operator(path.clone(), None, Some(B), false, &session, init, ok);
+        let ok = |_: &rust_executor::exit::DataFolderLock| Ok(());
+        let refused = init_with_operator(path.clone(), None, Some(B), false, init, ok);
         assert!(refused.is_err());
         assert!(!seed.exists(), "a refused operator writes no seed");
-        init_with_operator(path, None, Some(A), false, &session, init, ok).unwrap();
+        init_with_operator(path, None, Some(A), false, init, ok).unwrap();
         assert!(seed.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1110,16 +1042,7 @@ mod tests {
             Ok(())
         };
 
-        init_with_operator(
-            path.clone(),
-            None,
-            Some(B),
-            true,
-            &dir.with_file_name("session.json"),
-            init,
-            |_, _| Ok(()),
-        )
-        .unwrap();
+        init_with_operator(path.clone(), None, Some(B), true, init, |_| Ok(())).unwrap();
 
         assert_eq!(ran.get(), 1, "init runs on the wiped folder");
         assert!(
@@ -1162,9 +1085,8 @@ mod tests {
             None,
             None,
             true,
-            &dir.with_file_name("session.json"),
             init,
-            |_, _| Ok(()),
+            |_| Ok(()),
         );
         assert!(refused.is_err());
         assert_eq!(ran.get(), 0, "no init runs past a refused reset");
@@ -1198,16 +1120,7 @@ mod tests {
             std::fs::write(holder.join("mainnet_seed.seed"), "{}")?;
             Ok(())
         };
-        init_with_operator(
-            path.clone(),
-            None,
-            Some(A),
-            true,
-            &dir.with_file_name("session.json"),
-            init,
-            |_, _| Ok(()),
-        )
-        .unwrap();
+        init_with_operator(path.clone(), None, Some(A), true, init, |_| Ok(())).unwrap();
         // A competing take during the operator record would meet the same refusal;
         // here the command has ended and the lock is free again.
         assert!(
@@ -1240,16 +1153,7 @@ mod tests {
             std::fs::write(holder.join("mainnet_seed.seed"), seed_of(own_universe()))?;
             Ok(())
         };
-        init_with_operator(
-            path,
-            Some(seed_path),
-            None,
-            true,
-            &dir.with_file_name("session.json"),
-            init,
-            |_, _| Ok(()),
-        )
-        .unwrap();
+        init_with_operator(path, Some(seed_path), None, true, init, |_| Ok(())).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("mainnet_seed.seed")).unwrap(),
             seed_of(own_universe())
@@ -1294,9 +1198,8 @@ mod tests {
             Some(alias),
             None,
             true,
-            &outside.join("session.json"),
             init,
-            |_, _| Ok(()),
+            |_| Ok(()),
         )
         .unwrap();
         assert_eq!(
@@ -1343,18 +1246,10 @@ mod tests {
             std::fs::write(holder.join("mainnet_seed.seed"), seed_of(own_universe()))?;
             Ok(())
         };
-        init_with_operator(
-            Some(spelling),
-            Some(seed_path),
-            Some(A),
-            true,
-            &dir.with_file_name("session.json"),
-            init,
-            |_, _| {
-                assert!(!dir.join("child").exists(), "the wipe completed");
-                Ok(())
-            },
-        )
+        init_with_operator(Some(spelling), Some(seed_path), Some(A), true, init, |_| {
+            assert!(!dir.join("child").exists(), "the wipe completed");
+            Ok(())
+        })
         .unwrap();
 
         assert!(!dir.join("child").exists(), "the wiped child stays gone");
@@ -1391,9 +1286,8 @@ mod tests {
             ran.set(ran.get() + 1);
             Ok(())
         };
-        let session = dir.with_file_name("session.json");
         let reset_calls = std::cell::Cell::new(0);
-        let on_reset = |_: &rust_executor::exit::DataFolderLock, _: &Path| {
+        let on_reset = |_: &rust_executor::exit::DataFolderLock| {
             reset_calls.set(reset_calls.get() + 1);
             Ok(())
         };
@@ -1404,7 +1298,6 @@ mod tests {
             None,
             Some("did:key:z6Mk-not-an-identity"),
             true,
-            &session,
             init,
             on_reset,
         )
@@ -1418,7 +1311,6 @@ mod tests {
             Some(missing.clone()),
             None,
             true,
-            &session,
             init,
             on_reset,
         )
@@ -1452,16 +1344,14 @@ mod tests {
 
         // init fails after the wipe: the cleanup still ran, and its call count
         // shows once; the reported error is init's own.
-        let session = dir.with_file_name("session.json");
         let cleaned = std::cell::Cell::new(0);
         let err = init_with_operator(
             path.clone(),
             None,
             None,
             true,
-            &session,
             |_, _| Err(anyhow!("init blew up")),
-            |_, _| {
+            |_| {
                 cleaned.set(cleaned.get() + 1);
                 assert!(!dir.join("ad4m_db.sqlite").exists(), "the wipe completed");
                 Ok(())
@@ -1486,9 +1376,8 @@ mod tests {
             Some(dir2.join("seed.json").to_str().unwrap().to_string()),
             None,
             true,
-            &session,
             |_, _| Err(anyhow!("init blew up")),
-            |_, _| {
+            |_| {
                 cleaned.set(cleaned.get() + 1);
                 Ok(())
             },
@@ -1506,12 +1395,11 @@ mod tests {
             None,
             None,
             true,
-            &session,
             |_, _| {
                 ran.set(ran.get() + 1);
                 Ok(())
             },
-            |_, _| Err(anyhow!("cleanup blew up")),
+            |_| Err(anyhow!("cleanup blew up")),
         )
         .unwrap_err()
         .to_string();
@@ -1519,184 +1407,5 @@ mod tests {
         assert!(err.contains("cleanup blew up"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
-    }
-
-    /// `init --reset` refuses a session path resolving inside the folder
-    /// before the wipe: the login cleanup removes the session file it names,
-    /// and the wipe keeps and locks this folder's `executor.lock` — deleting
-    /// it would free the folder for a `run` while the reset still holds it.
-    /// Resolution goes through the filesystem: a spelling through a child
-    /// (`<dir>/child/../executor.lock`) lands on the same refusal, as an equal
-    /// case spelling would on a case-insensitive volume.
-    #[test]
-    fn init_with_reset_refuses_a_session_inside_the_folder() {
-        let dir =
-            std::env::temp_dir().join(format!("ad4m-cli-reset-lockenv-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("child")).unwrap();
-        std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
-        std::fs::write(dir.join("executor.lock"), "").unwrap();
-        for session in [
-            dir.join("executor.lock"),
-            dir.join("child").join("..").join("executor.lock"),
-            dir.join("sub").join("session.json"),
-        ] {
-            let err = init_with_operator(
-                Some(dir.to_str().unwrap().to_string()),
-                None,
-                None,
-                true,
-                &session,
-                |_, _| Ok(()),
-                |_, _| Ok(()),
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains("AD4M_HOSTING_SESSION"), "{session:?}: {err}");
-            assert!(
-                dir.join("ad4m_db.sqlite").exists(),
-                "{session:?}: nothing was wiped"
-            );
-            assert!(dir.join("executor.lock").exists(), "{session:?}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `init --reset` refuses a session path that is no file spelling —
-    /// a trailing separator, a final `.` or `..`, or no final component at
-    /// all — before the wipe: `file_name` would fold each onto a name the
-    /// operator never gave. The sessions point outside the folder so the
-    /// inside-the-folder refusal does not answer first.
-    #[test]
-    fn init_with_reset_refuses_a_session_that_names_no_file() {
-        let dir =
-            std::env::temp_dir().join(format!("ad4m-cli-reset-noname-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
-        let outside = dir.with_file_name("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        for session in [
-            // A trailing separator: `file_name` reads the directory's name.
-            PathBuf::from(format!("{}/", outside.display())),
-            PathBuf::from(format!("{}/missing/", outside.display())),
-            // A final `.` or `..`: `file_name` folds it away.
-            outside.join("."),
-            outside.join(".."),
-            PathBuf::from("."),
-            // No final component at all.
-            PathBuf::from(std::path::MAIN_SEPARATOR.to_string()),
-            PathBuf::new(),
-        ] {
-            let err = init_with_operator(
-                Some(dir.to_str().unwrap().to_string()),
-                None,
-                None,
-                true,
-                &session,
-                |_, _| panic!("init must not run"),
-                |_, _| panic!("the login state must not be touched"),
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains("AD4M_HOSTING_SESSION"), "{session:?}: {err}");
-            assert!(
-                dir.join("ad4m_db.sqlite").exists(),
-                "{session:?}: nothing was wiped"
-            );
-            assert!(
-                !dir.join("executor.lock").exists(),
-                "{session:?}: refused before the lock was taken"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A session file that is another name for the lock the reset holds — a
-    /// hard link outside the folder (a case-folded spelling resolves the same
-    /// way on a case-insensitive volume) — passes the inside-the-folder
-    /// refusal: its own path is outside. The cleanup still never unlinks it:
-    /// it is skipped by file identity.
-    #[test]
-    fn init_with_reset_keeps_a_session_that_is_the_held_lock() {
-        let dir = std::env::temp_dir().join(format!("ad4m-cli-reset-held-{}", std::process::id()));
-        let outside =
-            std::env::temp_dir().join(format!("ad4m-cli-reset-held-out-{}", std::process::id()));
-        for d in [&dir, &outside] {
-            let _ = std::fs::remove_dir_all(d);
-            std::fs::create_dir_all(d).unwrap();
-        }
-        std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
-        std::fs::write(dir.join("executor.lock"), "").unwrap();
-        let session = outside.join("session.json");
-        std::fs::hard_link(dir.join("executor.lock"), &session).unwrap();
-        init_with_operator(
-            Some(dir.to_str().unwrap().to_string()),
-            None,
-            None,
-            true,
-            &session,
-            |_, _| Ok(()),
-            |held, session| crate::unyt::remove_saved_session(session, held),
-        )
-        .unwrap();
-        assert!(
-            dir.join("executor.lock").exists(),
-            "the held lock survived the cleanup"
-        );
-        assert!(session.exists(), "its other name is kept too");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&outside);
-    }
-
-    /// `AD4M_HOSTING_SESSION` may name a file behind a symlinked directory
-    /// inside the data folder (`DATA/session-dir` -> an external config
-    /// directory). The wipe deletes the link with the rest, and the cleanup
-    /// still removes the session and its proof caches where they really
-    /// live: the session's parent is resolved before the wipe.
-    #[cfg(unix)]
-    #[test]
-    fn init_with_reset_removes_a_session_behind_a_symlinked_dir() {
-        let dir = std::env::temp_dir().join(format!("ad4m-cli-reset-slink-{}", std::process::id()));
-        let external =
-            std::env::temp_dir().join(format!("ad4m-cli-reset-slink-out-{}", std::process::id()));
-        for d in [&dir, &external] {
-            let _ = std::fs::remove_dir_all(d);
-            std::fs::create_dir_all(d).unwrap();
-        }
-        std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
-        std::os::unix::fs::symlink(&external, dir.join("session-dir")).unwrap();
-        let session = dir.join("session-dir").join("hosting-session.json");
-        std::fs::write(external.join("hosting-session.json"), "{}").unwrap();
-        let proof = external.join(format!(
-            "hosting-session.json.proof-{}.json",
-            "a".repeat(64)
-        ));
-        std::fs::write(&proof, "{}").unwrap();
-        std::fs::write(external.join("unrelated.txt"), "keep me").unwrap();
-
-        init_with_operator(
-            Some(dir.to_str().unwrap().to_string()),
-            None,
-            None,
-            true,
-            &session,
-            |_, _| Ok(()),
-            |held, session| crate::unyt::remove_saved_session(session, held),
-        )
-        .unwrap();
-        assert!(!dir.join("session-dir").exists(), "the link was wiped");
-        assert!(
-            !external.join("hosting-session.json").exists(),
-            "the session behind the deleted link is removed"
-        );
-        assert!(!proof.exists(), "its proof caches too");
-        assert!(
-            external.join("unrelated.txt").exists(),
-            "unrelated files stay"
-        );
-        assert!(dir.join("executor.lock").exists(), "the held lock survives");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&external);
     }
 }

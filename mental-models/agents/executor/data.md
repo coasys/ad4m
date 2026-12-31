@@ -43,9 +43,7 @@ The reset refuses:
 - a non-empty folder that shows no executor state of its own — `executor.lock` alone does not count: a folder holding only it skips this check and resets; evidence is `ad4m_db.sqlite` or two of the files `init`/`run` write only at this root; a folder merely containing an `ad4m` child does not qualify;
 - a marker name held by a symlink, `executor.lock` included;
 - a folder whose lock another executor holds;
-- a locked folder that re-canonicalizes to anything but the checked target;
-- an `AD4M_HOSTING_SESSION` resolving inside the folder — the login cleanup after the wipe removes what the session names, its parent resolved before the wipe so a deleted link directory still reaches the real file; whatever resolves to the `executor.lock` the reset holds is skipped by file identity, never unlinked;
-- an `AD4M_HOSTING_SESSION` that names no file — a trailing separator or a final `.`/`..` component is refused, never normalized.
+- a locked folder that re-canonicalizes to anything but the checked target.
 
 A refusal before the lock is taken keeps no trace, not even an `executor.lock`; one at or past it can leave the file (a busy folder's lock is the running executor's own).
 

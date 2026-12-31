@@ -6,15 +6,7 @@ import { cardStyle, listStyle } from "./styles";
 import Wallet, { HotLogo } from "./Wallet";
 import type { UserStatistics } from "@coasys/ad4m";
 
-type HostSession = {
-  indexUrl: string;
-  hostId: string;
-  authToken: string;
-  email: string;
-} | null;
-
-type RegStep = "credentials" | "verify" | "logged-in";
-type MembraneProofStatus = "none" | "fetching" | "done" | "error";
+type JoinStatus = "none" | "joining" | "done" | "error";
 
 // Uncontrolled price input that only commits value on blur/Enter
 const PriceInput = ({ initialValue, placeholder, style, onCommit }: {
@@ -107,48 +99,25 @@ const Hosting = () => {
   const [userLogOpen, setUserLogOpen] = useState<string | null>(null);
 const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loading: boolean; unavailable?: boolean; _token?: number }>>({});
 
-  // ---- Host Registration state ----
-  const [hostSession, setHostSession] = useState<HostSession>(null);
-  const [hostData, setHostData] = useState<any>(null);
-  const [regStep, setRegStep] = useState<RegStep>("credentials");
-  const [hostReg, setHostReg] = useState({
-    indexUrl: "https://hosting.ad4m.dev",
-    email: "",
-    password: "",
-    name: "",
-    description: "",
-    location: "",
-    rates: '[{"description": "link write", "priceInHOT": 0.25}]',
-    aiModels: "[]",
-    computeSpecs: "",
-    hostUrl: "",
-  });
-  const [hostRegStatus, setHostRegStatus] = useState<{
+  // ---- Unyt joining and rates state ----
+  const [unytEmail, setUnytEmail] = useState("");
+  const [rates, setRates] = useState(
+    '[{"description": "link write", "priceInHOT": 0.25}]',
+  );
+  const [statusMessage, setStatusMessage] = useState<{
     type: "success" | "error" | "info";
     message: string;
   } | null>(null);
-  const [hostRegistering, setHostRegistering] = useState(false);
+  const [savingRates, setSavingRates] = useState(false);
 
   // Auto-clear status messages after 5 seconds
   useEffect(() => {
-    if (!hostRegStatus) return;
-    const timer = setTimeout(() => setHostRegStatus(null), 5000);
+    if (!statusMessage) return;
+    const timer = setTimeout(() => setStatusMessage(null), 5000);
     return () => clearTimeout(timer);
-  }, [hostRegStatus]);
-  const [profilePic, setProfilePic] = useState<File | null>(null);
-  const [profilePicUrl, setProfilePicUrl] = useState<string | null>(null);
-  React.useEffect(() => {
-    if (!profilePic) { setProfilePicUrl(null); return; }
-    const url = URL.createObjectURL(profilePic);
-    setProfilePicUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [profilePic]);
-  const [verificationCode, setVerificationCode] = useState("");
-  const [membraneProofStatus, setMembraneProofStatus] =
-    useState<MembraneProofStatus>("none");
-  const [membraneProofError, setMembraneProofError] = useState<string | null>(
-    null,
-  );
+  }, [statusMessage]);
+  const [joinStatus, setJoinStatus] = useState<JoinStatus>("none");
+  const [joinError, setJoinError] = useState<string | null>(null);
   const [unytDnaInstalled, setUnytDnaInstalled] = useState(false);
   const [unytInstallError, setUnytInstallError] = useState<string | null>(null);
 
@@ -169,8 +138,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
 
   // ---- UI state ----
   const [activeTab, setActiveTab] = useState<"users" | "settings">("settings");
-  const [unytExpanded, setUnytExpanded] = useState(false);
-  const [hostingProfileExpanded, setHostingProfileExpanded] = useState(true);
+  const [pricingExpanded, setPricingExpanded] = useState(true);
   const [tlsExpanded, setTlsExpanded] = useState(false);
   const [setupInfoExpanded, setSetupInfoExpanded] = useState(false);
   const prevMultiUserEnabled = useRef(multiUserEnabled);
@@ -185,493 +153,59 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     prevMultiUserEnabled.current = multiUserEnabled;
   }, [multiUserEnabled]);
 
-  // ---- Helpers ----
+  // ---- Unyt joining and rates ----
 
-  const handleHostRegChange = (field: string, value: string) => {
-    setHostReg((prev) => ({ ...prev, [field]: value }));
-    setHostRegStatus(null);
-  };
-
-  const saveHostSession = async (session: HostSession) => {
-    setHostSession(session);
-    if (session) {
-      try {
-        await invoke("set_host_registration", {
-          registration: {
-            index_url: session.indexUrl,
-            host_id: session.hostId,
-            auth_token: session.authToken,
-            email: session.email,
-          },
-        });
-        console.log("Host session saved successfully");
-      } catch (e) {
-        console.error("Failed to save host session:", e);
-      }
-    } else {
-      try {
-        await invoke("set_host_registration", { registration: null });
-        console.log("Host session cleared");
-      } catch (e) {
-        console.error("Failed to clear host session:", e);
-      }
-    }
-  };
-
-  // Helper to get full profile pic URL (handle relative paths)
-  const getProfilePicUrl = (url: string | undefined) => {
-    if (!url) return null;
-    if (url.startsWith("http")) return url;
-    // Prepend the hosting index URL for relative paths like /uploads/...
-    return `${hostSession?.indexUrl || hostReg.indexUrl}${url}`;
-  };
-
-  // Returns "verified", "unverified", or "expired" (token invalid)
-  const fetchHostData = async (session: {
-    indexUrl: string;
-    hostId: string;
-    authToken: string;
-  }): Promise<"verified" | "unverified" | "expired" | "unavailable"> => {
-    try {
-      const res = await fetch(`${session.indexUrl}/hosts/me`, {
-        headers: { Authorization: `Bearer ${session.authToken}` },
-      });
-      if (res.ok) {
-        const mine = await res.json();
-        setHostData(mine);
-        setHostReg((prev) => ({
-          ...prev,
-          indexUrl: session.indexUrl,
-          name: mine.name !== undefined ? mine.name : prev.name,
-          description: mine.description !== undefined ? mine.description : prev.description,
-          location: mine.location !== undefined ? mine.location : prev.location,
-          hostUrl: mine.url !== undefined ? mine.url : prev.hostUrl,
-          rates: Array.isArray(mine.rates) ? JSON.stringify(mine.rates) : prev.rates,
-          aiModels: Array.isArray(mine.aiModels) && mine.aiModels.length > 0 ? JSON.stringify(mine.aiModels) : prev.aiModels,
-          computeSpecs: mine.computeSpecs !== undefined ? mine.computeSpecs : prev.computeSpecs,
-        }));
-        return mine.emailVerified ? "verified" : "unverified";
-      }
-      if (res.status === 401) {
-        console.warn("Host session token expired or invalid, clearing session");
-        return "expired";
-      }
-    } catch (e) {
-      console.log("Failed to fetch host data:", e);
-      return "unavailable";
-    }
-    return "unavailable";
-  };
-
-  // Track whether we've already attempted a membrane proof fetch this mount
-  const membraneProofAttempted = React.useRef(false);
-
-  const fetchMembraneProof = async (session: {
-    indexUrl: string;
-    hostId: string;
-    authToken: string;
-  }) => {
+  // The executor asks the universe's identity services for its Unyt provision with its main
+  // agent's membrane, for the Coasys ID vouched with this email, then installs the Unyt DNA in
+  // the background (polled below).
+  const joinUnyt = async () => {
     if (!client) return;
-    membraneProofAttempted.current = true;
-
-    // Skip if we already have the proof or DNA is installed
-    try {
-      const info = await client.runtime.unytVersionInfo();
-      if (info.installed) {
-        console.log(
-          "Unyt DNA already installed, skipping membrane proof fetch",
-        );
-        setMembraneProofStatus("done");
-        setUnytDnaInstalled(true);
-        return;
-      }
-    } catch {
-      // Not installed yet, proceed
+    const email = unytEmail.trim();
+    if (!email) {
+      setJoinError("Enter the email your Coasys ID was vouched with.");
+      setJoinStatus("error");
+      return;
     }
-
-    setMembraneProofStatus("fetching");
-    setMembraneProofError(null);
+    setJoinStatus("joining");
+    setJoinError(null);
+    setUnytInstallError(null);
     try {
-      // 1. Get or create the Holochain agent key for the Unyt DNA
-      const agentKey = await client.runtime.unytAgentKey();
-      console.log("Unyt agent key:", agentKey);
-
-      // 2. Request membrane proof from the hosting index API
-      const res = await fetch(
-        `${session.indexUrl}/hosts/${session.hostId}/request-membrane-proof`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${session.authToken}`,
-          },
-          body: JSON.stringify({ agent_key: agentKey }),
-        },
-      );
-
-      if (!res.ok) {
-        const data = await res
-          .json()
-          .catch(() => ({ error: `HTTP ${res.status}` }));
-
-        // If the API says we need to re-verify email, switch to verify step
-        if (data.code === "reverify_required") {
-          console.log("Email verification expired, prompting re-verification");
-          setRegStep("verify");
-          setHostRegStatus({
-            type: "info",
-            message: "Email verification has expired. Please re-verify and click Resend to get a new code.",
-          });
-          setMembraneProofStatus("none");
-          membraneProofAttempted.current = false;
-          return;
-        }
-
-        const detail = data.detail ? ` [${data.detail}]` : "";
-        throw new Error(
-          (data.error || `Failed to get membrane proof (${res.status})`) + detail,
-        );
-      }
-
-      const data = await res.json();
-      const proofs: Record<string, string> = data.membrane_proofs || {};
-      const proofKeys = Object.keys(proofs);
-
-      if (proofKeys.length === 0) {
-        throw new Error("No membrane proofs returned from joining service");
-      }
-
-      // 3. Store the first membrane proof (there's typically one role)
-      const proof = proofs[proofKeys[0]];
-      console.log(
-        "Got membrane proof for role:",
-        proofKeys[0],
-        "length:",
-        proof.length,
-      );
-      await client.runtime.setUnytMembraneProof(proof);
-
-      console.log(
-        "Membrane proof stored, Unyt DNA will be installed automatically",
-      );
-      setMembraneProofStatus("done");
+      await client.runtime.unytJoin(email);
+      setJoinStatus("done");
     } catch (e: any) {
-      console.error("Failed to fetch membrane proof:", e);
-      setMembraneProofError(e.message || "Unknown error");
-      setMembraneProofStatus("error");
+      console.error("Failed to join the Unyt network:", e);
+      setJoinError(e?.message || String(e));
+      setJoinStatus("error");
     }
   };
 
-  // ---- Registration flow ----
-
-  const handleRegister = async () => {
-    if (!hostReg.email || !hostReg.password) {
-      setHostRegStatus({
-        type: "error",
-        message: "Email and password are required.",
-      });
-      return;
-    }
-
-    setHostRegistering(true);
-    setHostRegStatus(null);
-
+  // Installs the Unyt DNA again from the stored provision; the poll below reports the outcome.
+  const retryUnytInstall = async () => {
+    if (!client) return;
+    setUnytInstallError(null);
     try {
-      const res = await fetch(`${hostReg.indexUrl}/hosts/register`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email: hostReg.email,
-          password: hostReg.password,
-        }),
-      });
+      await client.runtime.unytReinstallDna();
+    } catch (e: any) {
+      setUnytInstallError(`Unyt DNA installation failed: ${e?.message || e}`);
+    }
+  };
 
-      const data = await res.json();
-
-      if (res.ok) {
-        // Save session immediately — register returns authToken+hostId
-        const session = {
-          indexUrl: hostReg.indexUrl,
-          hostId: data.hostId,
-          authToken: data.authToken,
-          email: hostReg.email,
-        };
-        await saveHostSession(session);
-        setHostRegStatus({
-          type: "success",
-          message:
-            "Registration successful! Check your email for a verification code.",
-        });
-        setRegStep("verify");
-      } else {
-        setHostRegStatus({
-          type: "error",
-          message: data.error || `Registration failed (${res.status})`,
-        });
-      }
-    } catch (err: any) {
-      setHostRegStatus({
+  // The executor bills users by these rates (credit deduction).
+  const handleSaveRates = async () => {
+    if (!client) return;
+    setSavingRates(true);
+    setStatusMessage(null);
+    try {
+      await client.runtime.setHostRates(JSON.parse(rates));
+      setStatusMessage({ type: "success", message: "Rates saved." });
+    } catch (e: any) {
+      setStatusMessage({
         type: "error",
-        message: `Network error: ${err.message || "Could not reach index API"}`,
+        message: `Failed to save rates: ${e?.message || e}`,
       });
     } finally {
-      setHostRegistering(false);
+      setSavingRates(false);
     }
-  };
-
-  const handleVerifyEmail = async () => {
-    if (!verificationCode) {
-      setHostRegStatus({
-        type: "error",
-        message: "Please enter the verification code.",
-      });
-      return;
-    }
-
-    setHostRegistering(true);
-    setHostRegStatus(null);
-
-    try {
-      const res = await fetch(`${hostReg.indexUrl}/hosts/verify-email`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: verificationCode }),
-      });
-
-      const data = await res.json();
-
-      if (res.ok) {
-        setHostRegStatus({
-          type: "success",
-          message: "Email verified! Fetching auth material...",
-        });
-        if (hostSession) {
-          await fetchHostData(hostSession);
-          setRegStep("logged-in");
-          // Automatically fetch membrane proof after verification
-          fetchMembraneProof(hostSession);
-        } else {
-          // Fallback: login if session was lost
-          await handleLogin();
-        }
-      } else {
-        setHostRegStatus({
-          type: "error",
-          message: data.error || `Verification failed (${res.status})`,
-        });
-      }
-    } catch (err: any) {
-      setHostRegStatus({
-        type: "error",
-        message: `Network error: ${err.message || "Could not reach index API"}`,
-      });
-    } finally {
-      setHostRegistering(false);
-    }
-  };
-
-  const handleResendVerification = async () => {
-    if (!hostSession) {
-      setHostRegStatus({
-        type: "error",
-        message: "Not logged in. Please log in first.",
-      });
-      return;
-    }
-    setHostRegistering(true);
-    setHostRegStatus(null);
-    try {
-      const res = await fetch(
-        `${hostSession.indexUrl}/hosts/resend-verification`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${hostSession.authToken}`,
-          },
-        },
-      );
-      const data = await res.json();
-      if (res.ok) {
-        setHostRegStatus({
-          type: "success",
-          message: "Verification code resent. Check your email.",
-        });
-      } else {
-        setHostRegStatus({
-          type: "error",
-          message: data.error || `Resend failed (${res.status})`,
-        });
-      }
-    } catch (err: any) {
-      setHostRegStatus({
-        type: "error",
-        message: `Network error: ${err.message || "Could not reach index API"}`,
-      });
-    } finally {
-      setHostRegistering(false);
-    }
-  };
-
-  const handleLogin = async () => {
-    if (!hostReg.email || !hostReg.password) {
-      setHostRegStatus({
-        type: "error",
-        message: "Email and password are required.",
-      });
-      return;
-    }
-
-    setHostRegistering(true);
-    setHostRegStatus(null);
-
-    try {
-      const res = await fetch(`${hostReg.indexUrl}/hosts/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email: hostReg.email,
-          password: hostReg.password,
-        }),
-      });
-
-      const data = await res.json();
-
-      if (res.ok) {
-        const session = {
-          indexUrl: hostReg.indexUrl,
-          hostId: data.hostId,
-          authToken: data.authToken,
-          email: hostReg.email,
-        };
-        await saveHostSession(session);
-        const result = await fetchHostData(session);
-        if (result === "verified") {
-          setRegStep("logged-in");
-          setHostRegStatus({
-            type: "success",
-            message: "Logged in successfully.",
-          });
-          if (membraneProofStatus !== "done") {
-            fetchMembraneProof(session);
-          }
-        } else if (result === "unverified") {
-          setRegStep("verify");
-          setHostRegStatus({
-            type: "info",
-            message:
-              "Email not yet verified. Check your inbox or resend the code.",
-          });
-        } else if (result === "unavailable") {
-          setHostRegStatus({
-            type: "error",
-            message: "Could not reach the hosting service. Please try again later.",
-          });
-        } else {
-          await saveHostSession(null);
-          setHostRegStatus({
-            type: "error",
-            message: "Session expired. Please log in again.",
-          });
-          setRegStep("credentials");
-        }
-      } else {
-        setHostRegStatus({
-          type: "error",
-          message: data.error || `Login failed (${res.status})`,
-        });
-      }
-    } catch (err: any) {
-      setHostRegStatus({
-        type: "error",
-        message: `Network error: ${err.message || "Could not reach index API"}`,
-      });
-    } finally {
-      setHostRegistering(false);
-    }
-  };
-
-  const handleUpdateHost = async () => {
-    if (!hostSession) return;
-
-    setHostRegistering(true);
-    setHostRegStatus(null);
-
-    try {
-      const formData = new FormData();
-      formData.append("name", hostReg.name);
-      formData.append("description", hostReg.description);
-      formData.append("location", hostReg.location);
-      formData.append("url", hostReg.hostUrl);
-      formData.append("rates", hostReg.rates);
-      formData.append("aiModels", hostReg.aiModels);
-      formData.append("computeSpecs", hostReg.computeSpecs);
-      if (profilePic) {
-        formData.append("profilePic", profilePic);
-      }
-
-      const res = await fetch(
-        `${hostSession.indexUrl}/hosts/${hostSession.hostId}`,
-        {
-          method: "PUT",
-          headers: { Authorization: `Bearer ${hostSession.authToken}` },
-          body: formData,
-        },
-      );
-
-      const data = await res.json();
-
-      if (res.ok) {
-        setHostData(data);
-        // Also persist rates to executor DB for credit deduction
-        try {
-          if (client) await client.runtime.setHostRates(JSON.parse(hostReg.rates));
-          setHostRegStatus({
-            type: "success",
-            message: "Host updated successfully.",
-          });
-        } catch (e: any) {
-          console.warn("Failed to sync rates to executor DB:", e);
-          setHostRegStatus({
-            type: "error",
-            message: `Host updated but failed to sync rates to executor: ${e.message || e}`,
-          });
-        }
-      } else {
-        if (res.status === 401) {
-          await saveHostSession(null);
-          setHostData(null);
-          setRegStep("credentials");
-          setHostRegStatus({
-            type: "error",
-            message: "Session expired. Please log in again.",
-          });
-        } else {
-          setHostRegStatus({
-            type: "error",
-            message: data.error || `Update failed (${res.status})`,
-          });
-        }
-      }
-    } catch (err: any) {
-      setHostRegStatus({
-        type: "error",
-        message: `Network error: ${err.message || "Could not reach index API"}`,
-      });
-    } finally {
-      setHostRegistering(false);
-    }
-  };
-
-  const handleLogout = async () => {
-    await saveHostSession(null);
-    setHostData(null);
-    setHostSession(null);
-    setRegStep("credentials");
-    setHostRegStatus(null);
-    setHostReg((prev) => ({ ...prev, password: "" }));
-    setMembraneProofStatus("none");
-    membraneProofAttempted.current = false;
   };
 
   // ---- TLS handlers ----
@@ -873,65 +407,27 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     };
   }, [multiUserEnabled, client, activeTab, getUsers]);
 
+  // An executor that already joined shows its wallet.
   useEffect(() => {
-    if (freeHostingEnabled) return;
-    const loadHostSession = async () => {
-      try {
-        const reg = await invoke<{
-          index_url: string;
-          host_id: string;
-          auth_token: string;
-          email: string;
-        } | null>("get_host_registration");
-        if (reg) {
-          const session = {
-            indexUrl: reg.index_url,
-            hostId: reg.host_id,
-            authToken: reg.auth_token,
-            email: reg.email,
-          };
-          setHostReg((prev) => ({
-            ...prev,
-            indexUrl: session.indexUrl,
-            email: session.email,
-          }));
-          const result = await fetchHostData(session);
-          if (result === "verified") {
-            setHostSession(session);
-            setRegStep("logged-in");
-            // membrane proof fetch is handled by the useEffect below
-          } else if (result === "unverified") {
-            setHostSession(session);
-            setRegStep("verify");
-          } else if (result === "unavailable") {
-            // Network/transient failure — keep session, let user retry
-            setHostSession(session);
-            setRegStep("logged-in");
-          } else {
-            // Token expired/invalid — clear stored session, go to login
-            setHostSession(null);
-            saveHostSession(null);
-            setRegStep("credentials");
-          }
-        }
-      } catch (e) {
-        console.log("Failed to load host registration:", e);
-      }
+    if (!client || freeHostingEnabled) return;
+    let cancelled = false;
+    client.runtime
+      .unytVersionInfo()
+      .then((info) => {
+        if (cancelled || !info.installed) return;
+        setUnytDnaInstalled(true);
+        setJoinStatus("done");
+      })
+      .catch((e) => console.log("Failed to read the Unyt DNA status:", e));
+    return () => {
+      cancelled = true;
     };
-    loadHostSession();
-  }, [freeHostingEnabled]);
+  }, [client, freeHostingEnabled]);
 
-  // Auto-fetch membrane proof once when we have a session + client but no proof yet
+  // The executor installs the Unyt DNA in the background after it joined;
+  // poll for the outcome.
   useEffect(() => {
-    if (freeHostingEnabled) return;
-    if (!client || !hostSession || membraneProofStatus === "done" || membraneProofStatus === "fetching" || membraneProofAttempted.current) return;
-    fetchMembraneProof(hostSession);
-  }, [client, hostSession, freeHostingEnabled]);
-
-  // The executor installs the Unyt DNA in the background after the membrane
-  // proof is stored; poll for the outcome.
-  useEffect(() => {
-    if (!client || membraneProofStatus !== "done" || unytDnaInstalled || unytInstallError) return;
+    if (!client || joinStatus !== "done" || unytDnaInstalled || unytInstallError) return;
     let cancelled = false;
     let attempts = 0;
     const MAX_ATTEMPTS = 60; // ~5 minutes at 5s intervals
@@ -954,27 +450,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     check();
     const interval = setInterval(check, 5000);
     return () => { cancelled = true; clearInterval(interval); };
-  }, [client, membraneProofStatus, unytDnaInstalled, unytInstallError]);
-
-  // Auto-populate host URL from TLS domain + port
-  useEffect(() => {
-    if (!client) return;
-    const fetchTlsDomain = async () => {
-      try {
-        const domain = await client.runtime.tlsDomain();
-        if (domain) {
-          const port = tlsConfig?.tls_port || 12001;
-          const url = `https://${domain}:${port}`;
-          setHostReg((prev) =>
-            prev.hostUrl ? prev : { ...prev, hostUrl: url },
-          );
-        }
-      } catch (e) {
-        // TLS not configured
-      }
-    };
-    fetchTlsDomain();
-  }, [client, tlsConfig]);
+  }, [client, joinStatus, unytDnaInstalled, unytInstallError]);
 
   useEffect(() => {
     if (!client) return;
@@ -982,11 +458,6 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
       try {
         const models = await client.ai.getModels();
         setAiModels(models);
-        const modelNames = models.map((m: any) => m.name);
-        setHostReg((prev) => ({
-          ...prev,
-          aiModels: JSON.stringify(modelNames),
-        }));
       } catch (e) {
         console.error("Failed to fetch AI models:", e);
       }
@@ -998,10 +469,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
       try {
         const rates = await client.runtime.hostRates();
         if (rates.length > 0) {
-          setHostReg((prev) => ({
-            ...prev,
-            rates: JSON.stringify(rates),
-          }));
+          setRates(JSON.stringify(rates));
         }
       } catch (e) {
         console.error("Failed to fetch host rates from DB:", e);
@@ -1040,35 +508,35 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
 
   // Status message as a render function (not a component) to avoid remounting
   const renderStatusMessage = () => {
-    if (!hostRegStatus) return null;
+    if (!statusMessage) return null;
     const bg =
-      hostRegStatus.type === "success"
+      statusMessage.type === "success"
         ? "#e8f5e9"
-        : hostRegStatus.type === "error"
+        : statusMessage.type === "error"
           ? "#ffebee"
           : "#e7f3ff";
     const border =
-      hostRegStatus.type === "success"
+      statusMessage.type === "success"
         ? "#4caf50"
-        : hostRegStatus.type === "error"
+        : statusMessage.type === "error"
           ? "#f44336"
           : "#2196f3";
     const icon =
-      hostRegStatus.type === "success"
+      statusMessage.type === "success"
         ? "check-circle"
-        : hostRegStatus.type === "error"
+        : statusMessage.type === "error"
           ? "x-circle"
           : "info-circle";
     const color =
-      hostRegStatus.type === "success"
+      statusMessage.type === "success"
         ? "success"
-        : hostRegStatus.type === "error"
+        : statusMessage.type === "error"
           ? "danger"
           : "primary";
     return (
       <div style={{ display: "flex", alignItems: "center", gap: "8px", margin: "12px 0" }}>
         <j-icon name={icon} color={color}></j-icon>
-        <span style={{ fontSize: "14px", color: border }}>{hostRegStatus.message}</span>
+        <span style={{ fontSize: "14px", color: border }}>{statusMessage.message}</span>
       </div>
     );
   };
@@ -1230,7 +698,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
             <j-text size="400" color="ui-500">
               {freeHostingEnabled
                 ? "All users have free access. No payment or wallet setup required."
-                : "Users pay with wHOT credits to use this node. To earn wHOT credits from users connecting to your node, register with the AD4M hosting index in Settings below."}
+                : "Users pay with wHOT credits to use this node. To earn wHOT credits from users connecting to your node, join the Unyt network below."}
             </j-text>
           </j-box>
         </j-box>
@@ -1241,102 +709,18 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
           {/* ===== WALLET (Simple Framed) - only shown for paid hosting ===== */}
           {!freeHostingEnabled && (
             <j-box px="500" my="100">
-              {!hostSession ? (
+              {unytDnaInstalled ? (
                 <div
                   style={{
                     border: "1px solid var(--j-color-ui-200)",
                     borderRadius: "12px",
-                    padding: "24px",
+                    padding: "10px",
                     background: "var(--j-color-ui-50)",
-                    textAlign: "center",
                   }}
                 >
-                  <j-text size="500" weight="600" color="ui-600">
-                    Earnings
-                  </j-text>
-                  <j-box mt="200">
-                    <j-text size="400" color="ui-500">
-                      Complete <strong>Host Index Registration</strong> in the Settings tab below to
-                      enable wHOT earnings and wallet tracking. Registration is free and takes
-                      under a minute.
-                    </j-text>
-                  </j-box>
+                  <Wallet key="wallet" />
                 </div>
-              ) : regStep === "verify" ? (
-                <div
-                  style={{
-                    border: "1px solid var(--j-color-ui-200)",
-                    borderRadius: "12px",
-                    padding: "24px",
-                    background: "var(--j-color-ui-50)",
-                    textAlign: "center",
-                  }}
-                >
-                  <j-text size="500" weight="600" color="ui-600">
-                    Earnings
-                  </j-text>
-                  <j-box mt="200">
-                    <j-text size="400" color="ui-500">
-                      Check your inbox or spam folder for the verification email and paste the
-                      code in the <strong>Host Index Registration</strong> section below to
-                      activate your wallet.
-                    </j-text>
-                  </j-box>
-                </div>
-              ) : membraneProofStatus === "error" ? (
-                <div
-                  style={{
-                    border: "1px solid var(--j-color-ui-200)",
-                    borderRadius: "12px",
-                    padding: "24px",
-                    background: "var(--j-color-ui-50)",
-                    textAlign: "center",
-                  }}
-                >
-                  <j-text size="500" weight="600" color="ui-600">
-                    Earnings
-                  </j-text>
-                  <j-box mt="200">
-                    <j-flex direction="column" a="center" gap="300">
-                      <j-icon name="x-circle" color="danger"></j-icon>
-                      <j-text size="400" color="danger">
-                        Failed to connect to Unyt network. Please try again.
-                      </j-text>
-                      <j-button
-                        size="sm"
-                        variant="primary"
-                        onClick={() =>
-                          hostSession && fetchMembraneProof(hostSession)
-                        }
-                      >
-                        Retry
-                      </j-button>
-                    </j-flex>
-                  </j-box>
-                </div>
-              ) : membraneProofStatus !== "done" || !hostData ? (
-                <div
-                  style={{
-                    border: "1px solid var(--j-color-ui-200)",
-                    borderRadius: "12px",
-                    padding: "24px",
-                    background: "var(--j-color-ui-50)",
-                    textAlign: "center",
-                  }}
-                >
-                  <j-text size="500" weight="600" color="ui-600">
-                    Earnings
-                  </j-text>
-                  <j-box mt="200">
-                    <j-text size="400" color="ui-500">
-                      {membraneProofStatus === "done"
-                        ? <>Fill in your host name and details in the <strong>Host Index Registration</strong> section below, then save to activate your wallet.</>
-                        : <>Complete your hosting profile in the <strong>Host Index Registration</strong> section below to activate your wallet.</>
-                      }
-                    </j-text>
-                  </j-box>
-                </div>
-              ) : !unytDnaInstalled ? (
+              ) : joinStatus === "done" ? (
                 <div
                   style={{
                     border: "1px solid var(--j-color-ui-200)",
@@ -1355,13 +739,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                         <j-text size="400" color="danger-500">
                           {unytInstallError}
                         </j-text>
-                        <j-button size="sm" variant="subtle" onClick={() => {
-                          // A new proof starts a new install. "none" holds the
-                          // status poll until the proof is stored again.
-                          setMembraneProofStatus("none");
-                          setUnytInstallError(null);
-                          if (hostSession) fetchMembraneProof(hostSession);
-                        }}>
+                        <j-button size="sm" variant="subtle" onClick={retryUnytInstall}>
                           Retry
                         </j-button>
                       </j-flex>
@@ -1380,86 +758,44 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                   style={{
                     border: "1px solid var(--j-color-ui-200)",
                     borderRadius: "12px",
-                    padding: "10px",
+                    padding: "24px",
                     background: "var(--j-color-ui-50)",
+                    textAlign: "center",
                   }}
                 >
-                  <Wallet key="wallet" />
+                  <j-text size="500" weight="600" color="ui-600">
+                    Earnings
+                  </j-text>
+                  <j-box mt="200" mb="300">
+                    <j-text size="400" color="ui-500">
+                      Join the Unyt network to earn wHOT and track your wallet. Enter the
+                      email your Coasys ID was vouched with: this universe's identity
+                      services check it and give this node its Unyt provision.
+                    </j-text>
+                  </j-box>
+                  <j-flex direction="column" a="center" gap="300">
+                    <j-input
+                      value={unytEmail}
+                      onInput={(e: any) => setUnytEmail(e.target.value)}
+                      placeholder="you@example.com"
+                    />
+                    <j-button
+                      variant="primary"
+                      onClick={joinUnyt}
+                      loading={joinStatus === "joining"}
+                      disabled={joinStatus === "joining" || !client}
+                    >
+                      Join
+                    </j-button>
+                    {joinStatus === "error" && joinError && (
+                      <j-text size="400" color="danger-500">
+                        {joinError}
+                      </j-text>
+                    )}
+                  </j-flex>
                 </div>
               )}
             </j-box>
-          )}
-
-          {/* ===== UNYT DNA (Expandable) ===== */}
-          {false && (
-            <ExpandableSection
-              title="Unyt DNA"
-              expanded={unytExpanded}
-              onToggle={() => setUnytExpanded(!unytExpanded)}
-              badge={
-                membraneProofStatus === "done" ? (
-                  <j-badge variant="success">Connected</j-badge>
-                ) : membraneProofStatus === "error" ? (
-                  <j-badge variant="danger">Error</j-badge>
-                ) : undefined
-              }
-            >
-              <j-box mb="300">
-                <j-text size="400" color="ui-500">
-                  Required for receiving wHOT payments. The Unyt DNA enables
-                  your AD4M instance to join the payment network.
-                </j-text>
-              </j-box>
-              {membraneProofStatus === "fetching" && (
-                <j-flex a="center" gap="300">
-                  <j-spinner size="sm"></j-spinner>
-                  <j-text size="400">Fetching auth material...</j-text>
-                </j-flex>
-              )}
-              {membraneProofStatus === "done" && (
-                <j-flex a="center" gap="300">
-                  <j-icon name="check-circle" color="success"></j-icon>
-                  <j-text size="400">Connected to Unyt DHT</j-text>
-                  <j-button
-                    size="sm"
-                    variant="subtle"
-                    onClick={() => fetchMembraneProof(hostSession!)}
-                  >
-                    Re-fetch
-                  </j-button>
-                </j-flex>
-              )}
-              {membraneProofStatus === "error" && (
-                <j-flex a="center" gap="300" wrap="wrap">
-                  <j-icon name="x-circle" color="danger"></j-icon>
-                  <j-text size="400" color="danger">
-                    {membraneProofError || "Failed to connect"}
-                  </j-text>
-                  <j-button
-                    size="sm"
-                    variant="primary"
-                    onClick={() =>
-                      hostSession && fetchMembraneProof(hostSession)
-                    }
-                  >
-                    Retry
-                  </j-button>
-                </j-flex>
-              )}
-              {membraneProofStatus === "none" && hostSession && (
-                <j-button
-                  variant="primary"
-                  onClick={() => fetchMembraneProof(hostSession)}
-                >
-                  Connect
-                </j-button>
-              )}
-              {!hostSession && (
-                <j-text size="400" color="ui-400">
-                  Log in to hosting profile to connect
-                </j-text>
-              )}
-            </ExpandableSection>
           )}
 
           {/* ===== TABS ===== */}
@@ -1843,145 +1179,13 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                 )}
               </ExpandableSection>
 
-              {/* Host Index Registration - only shown for paid hosting */}
+              {/* Pricing - only shown for paid hosting */}
               {!freeHostingEnabled && (
               <ExpandableSection
-                title="Host Index Registration"
-                expanded={hostingProfileExpanded}
-                onToggle={() =>
-                  setHostingProfileExpanded(!hostingProfileExpanded)
-                }
-                badge={
-                  hostSession ? (
-                    <j-badge variant="success">{hostSession.email}</j-badge>
-                  ) : (
-                    <j-badge variant="gray">Not logged in</j-badge>
-                  )
-                }
+                title="Pricing"
+                expanded={pricingExpanded}
+                onToggle={() => setPricingExpanded(!pricingExpanded)}
               >
-                {!hostSession ? (
-                  // Login/Register form - nice card style
-                  <div
-                    style={{
-                      padding: "20px",
-                      background: "var(--j-color-ui-50)",
-                      borderRadius: "12px",
-                      border: "1px solid var(--j-color-ui-200)",
-                    }}
-                  >
-                    <j-box mb="400">
-                      <j-text size="400" color="ui-500">
-                        Register to appear in the host list, receive wHOT payments, and enable earnings tracking.
-                        Registration is free and takes under a minute.
-                      </j-text>
-                    </j-box>
-
-                    <j-box mb="300">
-                      <j-text size="400" weight="500" mb="200">
-                        Index API URL
-                      </j-text>
-                      <j-input
-                        value={hostReg.indexUrl}
-                        onInput={(e: any) =>
-                          handleHostRegChange("indexUrl", e.target.value)
-                        }
-                        placeholder="https://hosting.ad4m.dev"
-                      />
-                    </j-box>
-
-                    <j-box mb="300">
-                      <j-text size="400" weight="500" mb="200">
-                        Email
-                      </j-text>
-                      <j-input
-                        value={hostReg.email}
-                        onInput={(e: any) =>
-                          handleHostRegChange("email", e.target.value)
-                        }
-                        placeholder="admin@example.com"
-                      />
-                    </j-box>
-
-                    <j-box mb="400">
-                      <j-text size="400" weight="500" mb="200">
-                        Password
-                      </j-text>
-                      <j-input
-                        type="password"
-                        value={hostReg.password}
-                        onInput={(e: any) =>
-                          handleHostRegChange("password", e.target.value)
-                        }
-                        placeholder="Password"
-                      />
-                    </j-box>
-
-                    {renderStatusMessage()}
-
-                    <j-flex gap="300">
-                      <j-button
-                        variant="primary"
-                        onClick={handleLogin}
-                        loading={hostRegistering}
-                        disabled={hostRegistering}
-                      >
-                        Login
-                      </j-button>
-                      <j-button
-                        variant="subtle"
-                        onClick={handleRegister}
-                        loading={hostRegistering}
-                        disabled={hostRegistering}
-                      >
-                        Register
-                      </j-button>
-                    </j-flex>
-                  </div>
-                ) : regStep === "verify" ? (
-                  // Email verification
-                  <j-box>
-                    <j-box
-                      mb="400"
-                      p="300"
-                      style={{ background: "#e7f3ff", borderRadius: "8px" }}
-                    >
-                      <j-text size="400">
-                        Verification code sent to{" "}
-                        <strong>{hostReg.email}</strong>
-                      </j-text>
-                    </j-box>
-                    <j-box mb="300">
-                      <j-text size="400" weight="500" mb="200">
-                        Code
-                      </j-text>
-                      <j-input
-                        value={verificationCode}
-                        onInput={(e: any) =>
-                          setVerificationCode(e.target.value)
-                        }
-                        placeholder="123456"
-                      />
-                    </j-box>
-                    {renderStatusMessage()}
-                    <j-flex gap="300">
-                      <j-button
-                        variant="primary"
-                        onClick={handleVerifyEmail}
-                        loading={hostRegistering}
-                      >
-                        Verify
-                      </j-button>
-                      <j-button
-                        variant="subtle"
-                        onClick={handleResendVerification}
-                        disabled={hostRegistering}
-                      >
-                        Resend
-                      </j-button>
-                    </j-flex>
-                  </j-box>
-                ) : (
-                  // Logged in - show profile in a nice card
                   <div
                     style={{
                       display: "flex",
@@ -1992,331 +1196,8 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                       background: "var(--j-color-ui-50)",
                       borderRadius: "12px",
                       border: "1px solid var(--j-color-ui-200)",
-                      position: "relative" as const,
                     }}
                   >
-                    {/* Info tooltip */}
-                    <div style={{ position: "absolute", top: "12px", right: "12px", zIndex: 1 }}>
-                      <j-tooltip
-                        title="This is your public hosting profile. Other users will see this information in AD4M Connect when choosing a host."
-                        placement="left"
-                      >
-                        <j-icon
-                          name="info-circle"
-                          color="ui-400"
-                          size="sm"
-                          style={{ cursor: "help" }}
-                        ></j-icon>
-                      </j-tooltip>
-                    </div>
-                    {/* Profile picture */}
-                    <label
-                      style={{
-                        cursor: "pointer",
-                        position: "relative" as const,
-                      }}
-                    >
-                      {hostData?.profilePicUrl && !profilePic ? (
-                        <div style={{ position: "relative" as const }}>
-                          <img
-                            src={getProfilePicUrl(hostData.profilePicUrl)!}
-                            alt=""
-                            style={{
-                              width: "80px",
-                              height: "80px",
-                              borderRadius: "50%",
-                              objectFit: "cover",
-                              background: "var(--j-color-ui-200)",
-                            }}
-                          />
-                          <div
-                            style={{
-                              position: "absolute",
-                              bottom: 0,
-                              right: 0,
-                              width: "24px",
-                              height: "24px",
-                              borderRadius: "50%",
-                              background: "var(--j-color-primary-500)",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                            }}
-                          >
-                            <j-icon
-                              name="pencil"
-                              size="xs"
-                              color="white"
-                            ></j-icon>
-                          </div>
-                        </div>
-                      ) : profilePicUrl ? (
-                        <img
-                          src={profilePicUrl}
-                          alt=""
-                          style={{
-                            width: "80px",
-                            height: "80px",
-                            borderRadius: "50%",
-                            objectFit: "cover",
-                            background: "var(--j-color-ui-200)",
-                          }}
-                        />
-                      ) : (
-                        <div
-                          style={{
-                            width: "80px",
-                            height: "80px",
-                            borderRadius: "50%",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            background: "var(--j-color-ui-200)",
-                            border: "2px dashed var(--j-color-ui-400)",
-                          }}
-                        >
-                          <j-icon
-                            name="camera"
-                            size="md"
-                            color="ui-500"
-                          ></j-icon>
-                        </div>
-                      )}
-                      <input
-                        type="file"
-                        accept="image/*"
-                        style={{ display: "none" }}
-                        onChange={(e) => {
-                          const f =
-                            (e.target as HTMLInputElement).files?.[0] || null;
-                          if (f && f.size > 2 * 1024 * 1024) {
-                            setHostRegStatus({
-                              type: "error",
-                              message: "Max 2MB",
-                            });
-                            return;
-                          }
-                          setProfilePic(f);
-                        }}
-                      />
-                    </label>
-
-                    {/* Name */}
-                    <input
-                      className="hosting-input"
-                      value={hostReg.name}
-                      onChange={(e) =>
-                        handleHostRegChange("name", e.target.value)
-                      }
-                      placeholder="Host Name"
-                      style={{
-                        fontSize: "22px",
-                        fontWeight: 700,
-                        textAlign: "center",
-                        background: "transparent",
-                        border: "none",
-                        borderBottom: "1px dashed var(--j-color-ui-300)",
-                        color: "var(--j-color-black)",
-                        width: "100%",
-                        padding: "4px 0",
-                        outline: "none",
-                      }}
-                    />
-
-                    {/* Location */}
-                    <input
-                      className="hosting-input"
-                      value={hostReg.location}
-                      onChange={(e) =>
-                        handleHostRegChange("location", e.target.value)
-                      }
-                      placeholder="Location (e.g. Frankfurt, DE)"
-                      style={{
-                        fontSize: "16px",
-                        textAlign: "center",
-                        background: "transparent",
-                        border: "none",
-                        borderBottom: "1px dashed var(--j-color-ui-300)",
-                        color: "var(--j-color-black)",
-                        width: "100%",
-                        padding: "2px 0",
-                        outline: "none",
-                      }}
-                    />
-
-                    {/* Description */}
-                    <textarea
-                      className="hosting-input"
-                      value={hostReg.description}
-                      onChange={(e) =>
-                        handleHostRegChange("description", e.target.value)
-                      }
-                      placeholder="A brief description of your host"
-                      rows={2}
-                      style={{
-                        fontSize: "16px",
-                        textAlign: "center",
-                        lineHeight: "1.4",
-                        background: "transparent",
-                        border: "none",
-                        borderBottom: "1px dashed var(--j-color-ui-300)",
-                        color: "var(--j-color-black)",
-                        width: "100%",
-                        padding: "2px 0",
-                        outline: "none",
-                        resize: "vertical",
-                        fontFamily: "inherit",
-                      }}
-                    />
-
-                    {/* Endpoint URL */}
-                    <div
-                      style={{
-                        width: "100%",
-                        padding: "12px 16px",
-                        background: "var(--j-color-primary-50, rgba(33,150,243,0.05))",
-                        borderRadius: "8px",
-                        border: "1px solid var(--j-color-primary-200, rgba(33,150,243,0.2))",
-                      }}
-                    >
-                      <j-text
-                        size="400"
-                        weight="600"
-                        color="primary-500"
-                        style={{
-                          textTransform: "uppercase",
-                          letterSpacing: "0.5px",
-                          display: "block",
-                          marginBottom: "4px",
-                        }}
-                      >
-                        Endpoint URL
-                      </j-text>
-                      <j-text
-                        size="400"
-                        color="ui-500"
-                        style={{ display: "block", marginBottom: "8px" }}
-                      >
-                        This is how remote users reach your node. It is auto-populated
-                        from your TLS domain and port configuration. Make sure this
-                        address is publicly reachable (check your router / firewall settings).
-                      </j-text>
-                      <input
-                        className="hosting-input"
-                        value={hostReg.hostUrl}
-                        onChange={(e) =>
-                          handleHostRegChange("hostUrl", e.target.value)
-                        }
-                        placeholder="https://your-domain.com:12001"
-                        style={{
-                          fontSize: "15px",
-                          width: "100%",
-                          padding: "8px 12px",
-                          background: "var(--j-color-ui-100)",
-                          border: "1px solid var(--j-color-ui-200)",
-                          borderRadius: "6px",
-                          color: "var(--j-color-black)",
-                          fontWeight: 500,
-                          outline: "none",
-                          fontFamily: "monospace",
-                        }}
-                      />
-                    </div>
-
-                    {/* Compute Specs */}
-                    <div style={{ width: "100%" }}>
-                      <j-text
-                        size="400"
-                        weight="600"
-                        color="ui-500"
-                        style={{
-                          textTransform: "uppercase",
-                          letterSpacing: "0.5px",
-                          display: "block",
-                          marginBottom: "6px",
-                        }}
-                      >
-                        Compute
-                      </j-text>
-                      <input
-                        className="hosting-input"
-                        value={hostReg.computeSpecs}
-                        onChange={(e) =>
-                          handleHostRegChange("computeSpecs", e.target.value)
-                        }
-                        placeholder="e.g. 8 CPU, 32GB RAM, RTX 4090"
-                        style={{
-                          fontSize: "16px",
-                          width: "100%",
-                          padding: "8px 12px",
-                          background: "var(--j-color-ui-100)",
-                          border: "1px solid var(--j-color-ui-200)",
-                          borderRadius: "6px",
-                          color: "var(--j-color-black)",
-                          fontWeight: 500,
-                          outline: "none",
-                          fontFamily: "inherit",
-                        }}
-                      />
-                    </div>
-
-                    {/* AI Models */}
-                    <div style={{ width: "100%" }}>
-                      <j-text
-                        size="400"
-                        weight="600"
-                        color="ui-500"
-                        style={{
-                          textTransform: "uppercase",
-                          letterSpacing: "0.5px",
-                          display: "block",
-                          marginBottom: "6px",
-                        }}
-                      >
-                        AI Models
-                      </j-text>
-                      {aiModels.length > 0 ? (
-                        <div
-                          style={{
-                            display: "flex",
-                            flexWrap: "wrap",
-                            justifyContent: "center",
-                            gap: "6px",
-                          }}
-                        >
-                          {aiModels.map((m: any, i: number) => (
-                            <span
-                              key={i}
-                              style={{
-                                fontSize: "15px",
-                                padding: "4px 12px",
-                                borderRadius: "12px",
-                                background: "rgba(33, 150, 243, 0.1)",
-                                color: "var(--j-color-primary-500)",
-                              }}
-                            >
-                              {m.name}
-                            </span>
-                          ))}
-                        </div>
-                      ) : (
-                        <j-text
-                          size="400"
-                          color="ui-400"
-                          style={{ fontStyle: "italic" }}
-                        >
-                          No models configured
-                        </j-text>
-                      )}
-                      <j-text
-                        size="300"
-                        color="ui-400"
-                        style={{ display: "block", marginTop: "6px" }}
-                      >
-                        AI models can be added in the AI section.
-                      </j-text>
-                    </div>
-
                     {/* Pricing */}
                     <div style={{ width: "100%" }}>
                       <j-text
@@ -2334,7 +1215,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                       </j-text>
                       {(() => {
                         let parsed: { description: string; priceInHOT: number }[] = [];
-                        try { parsed = JSON.parse(hostReg.rates); } catch {}
+                        try { parsed = JSON.parse(rates); } catch {}
                         if (!Array.isArray(parsed)) parsed = [];
 
                         // Defaults in wHOT (at ~$0.0004/wHOT)
@@ -2372,7 +1253,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                         }
                         if (changed) {
                           // Schedule state update for next tick to avoid updating during render
-                          setTimeout(() => handleHostRegChange("rates", JSON.stringify(parsed)), 0);
+                          setTimeout(() => setRates(JSON.stringify(parsed)), 0);
                         }
 
                         const getPrice = (desc: string) =>
@@ -2390,7 +1271,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                             // Reset to default if invalid
                             updated.push({ description: desc, priceInHOT: getDefault(desc) });
                           }
-                          handleHostRegChange("rates", JSON.stringify(updated));
+                          setRates(JSON.stringify(updated));
                         };
 
                         const inputStyle: React.CSSProperties = {
@@ -2494,17 +1375,14 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                     <j-flex gap="300" mt="200">
                       <j-button
                         variant="primary"
-                        onClick={handleUpdateHost}
-                        loading={hostRegistering}
+                        onClick={handleSaveRates}
+                        loading={savingRates}
+                        disabled={savingRates || !client}
                       >
-                        Save Changes
-                      </j-button>
-                      <j-button variant="subtle" onClick={handleLogout}>
-                        Logout
+                        Save Rates
                       </j-button>
                     </j-flex>
                   </div>
-                )}
               </ExpandableSection>
               )}
             </div>

@@ -1,8 +1,7 @@
 use dirs::home_dir;
 use rust_executor::config_file::{ExecutorConfigFile, MultiUserSettings, TlsSettings};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fmt;
 use std::fs::{create_dir_all, File, OpenOptions};
 use std::io::prelude::*;
 use std::path::PathBuf;
@@ -19,72 +18,6 @@ pub struct AgentConfigDir {
 /// The shared shape of `tls_config`; the TLS port defaults to main port + 1.
 pub type TlsConfig = TlsSettings;
 
-#[derive(Clone)]
-pub struct HostRegistration {
-    pub index_url: String,
-    pub host_id: String,
-    pub auth_token: String, // Plain token in memory, encrypted on disk
-    pub email: String,
-}
-
-impl fmt::Debug for HostRegistration {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HostRegistration")
-            .field("index_url", &self.index_url)
-            .field("host_id", &self.host_id)
-            .field("auth_token", &"<redacted>")
-            .field("email", &self.email)
-            .finish()
-    }
-}
-
-impl Serialize for HostRegistration {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        use serde::ser::SerializeStruct;
-
-        // Note: auth_token is NOT encrypted because JWTs are already signed by the server.
-        // The signing key is server-side, so encryption provides no additional security.
-        // Encrypting breaks the token format and causes deserialization issues.
-
-        let mut state = serializer.serialize_struct("HostRegistration", 4)?;
-        state.serialize_field("index_url", &self.index_url)?;
-        state.serialize_field("host_id", &self.host_id)?;
-        state.serialize_field("auth_token", &self.auth_token)?;
-        state.serialize_field("email", &self.email)?;
-        state.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for HostRegistration {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct HostRegistrationHelper {
-            index_url: String,
-            host_id: String,
-            auth_token: String,
-            email: String,
-        }
-
-        let helper = HostRegistrationHelper::deserialize(deserializer)?;
-
-        // auth_token is stored in plain text (it's a JWT, not a password)
-        // No decryption needed
-
-        Ok(HostRegistration {
-            index_url: helper.index_url,
-            host_id: helper.host_id,
-            auth_token: helper.auth_token,
-            email: helper.email,
-        })
-    }
-}
-
 /// The shared `multi_user_config` shape. A `smtp_config` key that an older
 /// launcher wrote to `launcher-state.json` is not known and is ignored; the
 /// next save drops it.
@@ -98,8 +31,6 @@ pub struct LauncherState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_config: Option<TlsConfig>, // Deprecated - use multi_user_config.tls_config instead
     pub multi_user_config: Option<MultiUserConfig>,
-    #[serde(default)]
-    pub host_registration: Option<HostRegistration>,
     #[serde(default)]
     pub mcp_enabled: Option<bool>,
     #[serde(default)]
@@ -146,7 +77,6 @@ impl LauncherState {
                     log_config: None,
                     tls_config: None,
                     multi_user_config: None,
-                    host_registration: None,
                     mcp_enabled: None,
                     mcp_port: None,
                 }
@@ -214,8 +144,7 @@ mod tests {
     /// The shape `launcher-state.json` has on a running team node: the
     /// `smtp_config` an older launcher wrote (the executor sends no email
     /// any more, so it is ignored), the deprecated top-level `tls_config`
-    /// beside `multi_user_config.tls_config`, no `host_registration`. Values
-    /// are made up.
+    /// beside `multi_user_config.tls_config`. Values are made up.
     const LAUNCHER_STATE: &str = r#"{
         "agent_list": [
             {"name": "Main Net", "path": "/home/op/.ad4m", "bootstrap": null},
@@ -297,7 +226,7 @@ mod tests {
     /// A later launcher may add keys to `tls_config` or `multi_user_config`.
     /// After a rollback this version must still read the file: a failed
     /// parse makes `load()` fall back to the default state, and the next
-    /// save overwrites TLS, MCP and host registration.
+    /// save overwrites TLS and MCP.
     #[test]
     fn launcher_state_with_keys_from_a_later_version_still_loads() {
         let mut json: serde_json::Value = serde_json::from_str(&fixture()).unwrap();
@@ -310,6 +239,28 @@ mod tests {
             multi_user.tls_config.unwrap().cert_file_path,
             "/etc/ssl/node.pem"
         );
+    }
+
+    /// An older launcher kept a host account login in `host_registration`.
+    /// The launcher joins Unyt through the identity services instead: the file still loads, keeps
+    /// its settings, and the next save drops the key.
+    #[test]
+    fn launcher_state_with_an_old_host_registration_still_loads() {
+        let mut json: serde_json::Value = serde_json::from_str(&fixture()).unwrap();
+        json["host_registration"] = serde_json::json!({
+            "index_url": "https://index.example.org",
+            "host_id": "h1",
+            "auth_token": "made-up",
+            "email": "op@example.org"
+        });
+        let state: LauncherState = serde_json::from_value(json).expect("the old key is ignored");
+        assert_eq!(
+            (state.mcp_enabled, state.mcp_port),
+            (Some(true), Some(3001))
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(written.get("host_registration").is_none());
     }
 
     #[test]

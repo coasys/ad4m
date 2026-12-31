@@ -3,20 +3,20 @@
  │Unyt  http://127.0.0.1:12000                                                                    │
  └────────────────────────────────────────────────────────────────────────────────────────────────┘
  ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
- │Host account (hosting index)                                                                    │
- │  Not logged in (press s to sign up, l to log in)                                               │
+ │Join (identity services of the executor's universe)                                             │
+ │  Press j to join with the email your Coasys ID was vouched with                                │
+ │  (J joins with --replace). The executor must have joined a Coasys ID.                          │
  │                                                                                                │
  │Executor wallet (runtime.unytStatus)                                                            │
- │  Unavailable: capability denied                                                                │
- │  (wallet reads need the admin credential)                                                      │
+ │  installed: false                                                                              │
+ │  networkSeed: unyt-beta                                                                        │
  │                                                                                                │
- │                                                                                                │
- │                                                                                                │
- │                                                                                                │
- │                                                                                                │
- │                                                                                                │
- │                                                                                                │
- │                                                                                                │
+ │          ┌Join with --replace?──────────────────────────────────────────────────────┐          │
+ │          │Joins with op@example.org. Removes an installed wallet                    │          │
+ │          │cell for another DNA and installs the new one.                            │          │
+ │          │Its local source chain is LOST.                                           │          │
+ │          │y yes  n/Esc no  j/k/PgUp/PgDn scroll                                     │          │
+ │          └──────────────────────────────────────────────────────────────────────────┘          │
  │                                                                                                │
  │                                                                                                │
  │                                                                                                │

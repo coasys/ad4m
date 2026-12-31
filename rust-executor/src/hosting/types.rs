@@ -163,7 +163,7 @@ pub enum PinnedField {
 #[ts(export)]
 pub struct HostDisplay {
     pub name: String,
-    /// A label only: the hosting index decides which hosts are run by Coasys.
+    /// A label only: the executor grants nothing on it.
     pub run_by_coasys: bool,
 }
 

@@ -12,8 +12,8 @@
  │Health: ok│  j/k ↑/↓     move selection                                              │          │
  │Uptime: un│                                                                          │          │
  │Network: u│1 Node        version, DID, health; uptime/network not reported           │          │
- │          │2 Unyt        s signup  l login  v verify code  e resend code             │          │
- │          │              j join  J join --replace (confirm)  R reset (confirm)       │          │
+ │          │2 Unyt        j join (vouched email, confirm)                             │          │
+ │          │              J join --replace (vouched email, confirm)                   │          │
  │          │3 Perspectives  metadata only; n neighbourhoods only                      │          │
  │          │              enter raw links  D remove perspective (confirm)             │          │
  │          │4 Links       raw debug list (max 200); Esc back                          │          │

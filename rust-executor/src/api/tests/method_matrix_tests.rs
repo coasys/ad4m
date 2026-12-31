@@ -498,7 +498,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("runtime.setUnytMembraneProof", || json!({ "proof": "p" })),
     ("runtime.unytReset", || json!({})),
-    ("runtime.unytJoin", || json!({ "provision": {} })),
+    (
+        "runtime.unytJoin",
+        || json!({ "email": "person@example.com" }),
+    ),
     (
         "runtime.unytSendHot",
         || json!({ "recipient": "r", "amount": "1" }),

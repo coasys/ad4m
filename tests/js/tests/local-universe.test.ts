@@ -70,7 +70,7 @@ describe("The local universe", () => {
         const { universe } = await admin.runtime.info();
         expect(universe.name).to.equal("local");
         const urls = [
-            universe.holochainBootstrap, universe.holochainRelay, universe.hostingIndex,
+            universe.holochainBootstrap, universe.holochainRelay,
             universe.linkServer, universe.bootstrapStoreGateway, universe.identityStore?.url ?? "",
         ];
         for (const url of urls) {

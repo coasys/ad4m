@@ -133,7 +133,7 @@ describe("The membrane of the infra services", () => {
         });
         ctx = stack.createContext({
             stateDir: path.join(TEST_DIR, "membrane-universe"),
-            skip: ["hosting-index", "identity-services-worker", "identity-site", "captcha-page"],
+            skip: ["identity-services-worker", "identity-site", "captcha-page"],
             ports: { store: storePort, "link-server": linkPort, gateway: gatewayPort, "identity-services": servicesPort },
             log: () => {},
         });

@@ -9,7 +9,6 @@ import { ROOT, loopbackPort, readLocalUniverse } from './universe.mjs';
 const local = {
   identityStore: { url: 'http://127.0.0.1:8080' },
   identityServices: 'http://127.0.0.1:8082/',
-  hostingIndex: 'http://127.0.0.1:8081',
   linkServer: 'http://127.0.0.1:3456',
   bootstrapStoreGateway: 'http://127.0.0.1:8787',
   holochainBootstrap: 'http://127.0.0.1:4433',
@@ -31,7 +30,7 @@ test('reads each service of the local universe', () => {
   withFile({ local }, (file) => {
     const services = readLocalUniverse(file);
     assert.deepEqual(Object.fromEntries(Object.entries(services).map(([k, v]) => [k, v.port])), {
-      store: 8080, 'identity-services': 8082, 'hosting-index': 8081, 'link-server': 3456, gateway: 8787, holochain: 4433, 'web-app': 5173,
+      store: 8080, 'identity-services': 8082, 'link-server': 3456, gateway: 8787, holochain: 4433, 'web-app': 5173,
     });
     assert.equal(services['identity-services'].url, 'http://127.0.0.1:8082');
   });

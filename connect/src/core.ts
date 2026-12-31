@@ -39,7 +39,6 @@ type AuthReading = { state: 'authenticated' | 'locked' | 'unauthenticated'; erro
 
 type ClientOptions = ConstructorParameters<typeof Ad4mClient>[2];
 
-const DEFAULT_INDEX_URL = "https://hosting.ad4m.dev";
 const DEFAULT_LOW_CREDIT_THRESHOLD = 10;
 /** How long after a failed `hosting.info` read the credit subscription reads again. */
 const CREDIT_RETRY_MS = 30_000;
@@ -89,7 +88,6 @@ export default class Ad4mConnect extends EventTarget {
     const info = this.ad4mClient?.agent.hostingUserInfo().getSnapshot().value;
     return info ? toUserInfo(info) : null;
   }
-  hostIndexUrl: string;
   lowCreditThreshold: number;
   private releaseCreditListener?: () => void;
   /** Reads `hosting.info` again after a failed read; cleared with the listener. */
@@ -113,7 +111,6 @@ export default class Ad4mConnect extends EventTarget {
     this.url = options.url || getLocal("ad4m-url") || `http://localhost:${this.port}`;
     this.token = getLocal("ad4m-token") || '';
     this.embedded = isEmbedded();
-    this.hostIndexUrl = options.hostIndexUrl || DEFAULT_INDEX_URL;
     this.lowCreditThreshold = options.lowCreditThreshold ?? DEFAULT_LOW_CREDIT_THRESHOLD;
 
     // Restore last connected host for UI pinning

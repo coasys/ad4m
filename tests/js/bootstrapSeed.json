@@ -20,7 +20,6 @@
   },
   "holochainBootstrap": "http://bootstrap.ad4m.dev:4433",
   "holochainRelay": "http://bootstrap.ad4m.dev:4433",
-  "hostingIndex": "https://hosting-dev.coasys.app",
   "linkServer": "https://link-dev.coasys.app",
   "bootstrapStoreGateway": "https://bootstrap-dev.coasys.app",
   "unytTrustedSigners": [

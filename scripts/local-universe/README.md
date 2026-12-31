@@ -26,9 +26,8 @@ It is a Node ESM script (Node 22 or later, built-ins only). It is not an `ad4m` 
 | `--no-captcha` | `CAPTCHA=off`: the identity services ask for no captcha. |
 | `--turnstile` | Cloudflare Turnstile test keys. Needs the network and a browser. |
 | `--identity-services path` | The identity-services checkout (default `../identity-services`); needed unless the Worker, the site and the captcha page are all skipped. |
-| `--hosting-index path` | The hosting-index checkout (default `../adam-executor-index`). |
-| `--no-hosting-index`, `--no-link-server`, `--no-gateway` | Do not start that service. An executor needs the gateway: with `--no-gateway`, `startExecutor` (and so `--executor` and the e2e's identity and sync phases) fails. |
-| `--port name=n` | Move `store`, `mail`, `captcha-page`, `services-worker`, `link-server`, `gateway`, `hosting-index` or `holochain`. Only the store's new URL reaches a separate executor (through the env file); the other ports are for tests that start no executor. The ports of the identity site and the other services stay as `universes.json` says. |
+| `--no-link-server`, `--no-gateway` | Do not start that service. An executor needs the gateway: with `--no-gateway`, `startExecutor` (and so `--executor` and the e2e's identity and sync phases) fails. |
+| `--port name=n` | Move `store`, `mail`, `captcha-page`, `services-worker`, `link-server`, `gateway` or `holochain`. Only the store's new URL reaches a separate executor (through the env file); the other ports are for tests that start no executor. The ports of the identity site and the other services stay as `universes.json` says. |
 
 ## Services
 
@@ -37,7 +36,6 @@ The ports of the first block come from `universes.json` (`local`). They are not 
 | Service | Address | Started with |
 |---|---|---|
 | identity store | `127.0.0.1:8080` | `identity-store` binary (built by `cargo build -p identity-store` when missing) |
-| hosting index | `127.0.0.1:8081` | `node dist/index.js` of the hosting-index checkout |
 | identity site and `/api` | `127.0.0.1:8082` | built identity site (`vite build`), served by the launcher; `/api/*` goes to the Worker |
 | link server | `127.0.0.1:3456` | `link-server/dist/index.js` (`pnpm --filter @coasys/link-server build`). It syncs the spaces of the seed's server link language. It runs with `--auto-admit`, so every local executor can join a room, and with `--membrane-store-keys` set to the local identity store's key: a room is created, and a stranger joins, only with a pass of that store (the executor adds it for a vouched agent). |
 | Holochain bootstrap and relay | `127.0.0.1:4433` | only with `--holochain` |
@@ -70,18 +68,16 @@ settings with `--env-file <state>/identity-services/worker.vars` (mode 600).
 
 ## Sibling checkouts
 
-The identity services and the hosting index are other repositories. The launcher looks for them
-beside this checkout:
+The identity services are another repository. The launcher looks for it beside this checkout:
 
 ```sh
 git clone https://github.com/coasys/identity-services ../identity-services
-git clone https://github.com/coasys/adam-executor-index ../adam-executor-index   # private
 ```
 
-Run `pnpm install` in `identity-services` (it needs `wrangler` and `vite`). Override the paths with
-`--identity-services` / `--hosting-index` or `AD4M_LOCAL_IDENTITY_SERVICES` / `AD4M_LOCAL_HOSTING_INDEX`.
-A missing checkout stops `up` with a message that names the `git clone` line. The hosting index
-and the link server use `better-sqlite3`, a native module. It must be built for the Node that runs the launcher. When it is not,
+Run `pnpm install` in `identity-services` (it needs `wrangler` and `vite`). Override the path with
+`--identity-services` or `AD4M_LOCAL_IDENTITY_SERVICES`.
+A missing checkout stops `up` with a message that names the `git clone` line. The link server
+uses `better-sqlite3`, a native module. It must be built for the Node that runs the launcher. When it is not,
 `up` stops and prints the fix: `pnpm rebuild better-sqlite3` in that checkout, or start the launcher with the Node that installed it.
 
 ## Captcha
@@ -103,12 +99,12 @@ The custody service decides how the email check runs, and the launcher's test fo
 ## Mail
 
 The Worker's log sender writes each mail to its log as one JSON line. The mail catcher follows
-the logs of the Worker and the hosting index and keeps each mail under `<state>/mail/messages`.
+the Worker's log and keeps each mail under `<state>/mail/messages`.
 `pnpm local mail` shows the codes; so does `http://127.0.0.1:8025`.
 
 ## End to end test
 
-`pnpm local:e2e [--captcha off|local|off,local] [--api-only] [--identity-services path] [--hosting-index path] [--no-hosting-index] [--no-link-server] [--no-gateway] [--port name=n]`
+`pnpm local:e2e [--captcha off|local|off,local] [--api-only] [--identity-services path] [--no-link-server] [--no-gateway] [--port name=n]`
 starts its own universe in a fresh temporary state folder (`ad4m-local-universe-e2e-*` in the system temp folder, one per run and mode, deleted after it), so a second run or a running `pnpm local up` is untouched. Every service and the executor start on a free port of their own (`--port name=n` fixes one), so runs in parallel, and other programs on the machine, do not collide, except the gateway, which keeps its port of `universes.json` (the seed's languages name it): two runs, or a run and `pnpm local up`, cannot hold it together; `pnpm local up` keeps the ports of `universes.json`. It then stops the universe and checks the ports.
 
 - `off` (default): an executor and the real `ad4m-custody` make an identity with the email check. The test reads the key log from the store and requires `vouched: true`.
@@ -127,8 +123,7 @@ The identity and the sync phase need `AD4M_EXECUTOR` and `AD4M_CUSTODY` (or `AD4
 `pnpm local:test` runs the unit tests (no network, no sibling checkout).
 
 CI runs `--captcha off,local --api-only` (with the sync phase and the gateway) in `integration-tests-local-universe` and the unit tests in `deploy-scripts`. The job installs `better-sqlite3` for the link server with `pnpm --filter @coasys/link-server install`.
-The job checks out the public `coasys/identity-services` at the commit in `.circleci/identity-services.ref` (a `dev` commit; write a newer one there when it passes the job and `browser-live`, whose world starts this universe with `startUniverse` and its executors with `executorWithIdentity`) into `.ci/identity-services` of its own working folder, passes it with `--identity-services`, and passes `--no-hosting-index`, because
-`adam-executor-index` is private. A job with a read token for that repository clones it beside this one and drops the flag.
+The job checks out the public `coasys/identity-services` at the commit in `.circleci/identity-services.ref` (a `dev` commit; write a newer one there when it passes the job and `browser-live`, whose world starts this universe with `startUniverse` and its executors with `executorWithIdentity`) into `.ci/identity-services` of its own working folder, passes it with `--identity-services`.
 
 ## Use as a module
 
@@ -137,7 +132,7 @@ The job checks out the public `coasys/identity-services` at the commit in `.circ
 ```js
 import { startUniverse, Custody, findProgram, codeFor } from './scripts/local-universe/stack.mjs';
 
-const universe = await startUniverse({ stateDir, captcha: 'off', skip: ['hosting-index', 'link-server'] });
+const universe = await startUniverse({ stateDir, captcha: 'off', skip: ['link-server'] });
 // universe.services.store.url, universe.services.mail.url, ...
 await universe.stop();
 ```

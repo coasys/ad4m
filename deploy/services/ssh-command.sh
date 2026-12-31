@@ -4,7 +4,6 @@
 # comma-separated (deploy/services/README.md, step 6):
 #
 #   restrict,command="<checkout>/deploy/services/ssh-command.sh production identity-store,link-server" ssh-ed25519 AAAA… deploy-production
-#   restrict,command="<checkout>/deploy/services/ssh-command.sh production hosting-index" ssh-ed25519 AAAA… index-production
 #
 # The client's command (SSH_ORIGINAL_COMMAND) may only be one of:
 #
@@ -17,7 +16,7 @@ set -euo pipefail
 
 ENVIRONMENT=${1:-}
 [[ $ENVIRONMENT =~ ^(staging|production)$ ]] || { echo "ssh-command: authorized_keys names no environment" >&2; exit 2; }
-SERVICES='^(identity-store|link-server|hosting-index)$'
+SERVICES='^(identity-store|link-server)$'
 IFS=, read -r -a allowed <<<"${2:-}"
 ((${#allowed[@]})) || { echo "ssh-command: authorized_keys names no service" >&2; exit 2; }
 for s in "${allowed[@]}"; do

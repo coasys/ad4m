@@ -24,7 +24,6 @@ export type Ad4mConnectOptions = {
   // Security options for embedded mode
   allowedOrigins?: string[];
   // Hosting options
-  hostIndexUrl?: string;     // URL of the central host index API
   lowCreditThreshold?: number; // Credits level at which to warn the user (default: 10)
   // Credit lifecycle callbacks
   onCreditsDepleted?: () => void; // Called once when credits reach zero and the modal is opened
