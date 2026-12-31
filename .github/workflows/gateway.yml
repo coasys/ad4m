@@ -1,0 +1,163 @@
+name: Bootstrap store gateway
+
+# The bootstrap store gateway (bootstrap-store-gateway/, a Cloudflare Worker), deployed on push:
+#
+#   push to `staging` or `main` that touches the gateway, identity-wasm or ad4m-identity-core
+#     -> plan:   the universe of the branch (`staging` -> staging, `main` -> production)
+#     -> deploy: the gateway tests with the real identity-wasm verifier, then
+#                `wrangler deploy --env <universe>`, then a write without a pass (401) and a read of
+#                every language of seeds/<universe>.json (.github/actions/check-seed-published)
+#
+# The development gateway is not deployed here: no workflow deploys dev services
+# (deploy/dev/README.md).
+#
+# A deploy of a universe whose `[env.<universe>]` in wrangler.toml has no STORE_KEYS fails before
+# the upload: that gateway would refuse every write (scripts/require-store-keys.mjs).
+#
+# By hand (Run workflow): pick the branch `staging` or `main`. The run deploys that branch's head to
+# its universe. Any other branch is refused.
+#
+# One run per branch at a time, and a started run always finishes. A push run deploys nothing when
+# the branch has moved past its commit with a gateway change: that newer run deploys, so an older
+# gateway never replaces a newer one.
+#
+# Each universe has the GitHub environment gateway-<universe> with the secrets CLOUDFLARE_API_TOKEN
+# and CLOUDFLARE_ACCOUNT_ID, and nothing else. Its deployment branch policy allows only the
+# universe's branch. Setup: bootstrap-store-gateway/README.md, "Deploy".
+
+on:
+  push:
+    branches: [staging, main]
+    paths:
+      - 'bootstrap-store-gateway/**'
+      - 'identity-wasm/**'
+      - 'ad4m-identity-core/**'
+      - 'Cargo.lock'
+      - '.github/workflows/gateway.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: gateway-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      universe: ${{ steps.plan.outputs.universe }}
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Plan
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "$BRANCH" in
+            staging) universe=staging ;;
+            main) universe=production ;;
+            *)
+              echo "::error::the gateway deploys from the branch staging or main, not from '$BRANCH'"
+              exit 1 ;;
+          esac
+          echo "universe=$universe" >> "$GITHUB_OUTPUT"
+          [ "$EVENT" = push ] || exit 0
+          # GitHub does not start runs in push order. Keep the paths in step with on.push.paths.
+          git fetch --quiet --no-tags --filter=blob:none --depth=200 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$BRANCH"; then
+            echo "::error::$GITHUB_SHA is not in the last 200 commits of $BRANCH; deploy by hand if it must run"
+            exit 1
+          fi
+          newer=$(git rev-list --full-history --count "$GITHUB_SHA..origin/$BRANCH" -- bootstrap-store-gateway \
+            identity-wasm ad4m-identity-core Cargo.lock .github/workflows/gateway.yml)
+          if [ "$newer" != 0 ]; then
+            echo "::notice::$BRANCH moved past $GITHUB_SHA with a gateway change; that run deploys"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    # Production waits here for the reviewers of gateway-production, if it has any.
+    environment: gateway-${{ needs.plan.outputs.universe }}
+    timeout-minutes: 45
+    env:
+      UNIVERSE: ${{ needs.plan.outputs.universe }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Use Node.js 24.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: 'pnpm'
+
+      # The gateway's own wrangler (its devDependency).
+      - name: Install the gateway's wrangler
+        run: pnpm install --frozen-lockfile --filter bootstrap-store-gateway
+
+      - name: The universe's gateway has store keys
+        working-directory: bootstrap-store-gateway
+        run: node scripts/require-store-keys.mjs "$UNIVERSE"
+
+      - name: Require the Cloudflare secrets
+        uses: ./.github/actions/require-secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        with:
+          names: CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+          environment: gateway-${{ env.UNIVERSE }}
+
+      # The Worker imports identity-wasm's pkg/. The wasm-bindgen CLI must be the version
+      # `Cargo.lock` pins; the build script refuses another.
+      - name: Set up Rust for the identity wasm package
+        run: |
+          rustup target add wasm32-unknown-unknown
+          WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+
+      - name: Build identity-wasm
+        run: pnpm --filter @coasys/identity-wasm run build
+
+      - name: Gateway tests
+        working-directory: bootstrap-store-gateway
+        run: |
+          pnpm test
+          node --test src/wasm.test.mjs
+
+      - name: Deploy
+        working-directory: bootstrap-store-gateway
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm exec wrangler deploy --env "$UNIVERSE" --message "$GITHUB_REF_NAME $GITHUB_SHA, run $GITHUB_RUN_ID"
+
+      - name: A write without a pass is refused
+        run: |
+          set -euo pipefail
+          gateway=$(jq -er .bootstrapStoreGateway "seeds/$UNIVERSE.json")
+          answer=$(curl -sS -m 30 -w ' %{http_code}' -X POST "$gateway/" -H 'content-type: application/json' -d '{}')
+          if [ "$answer" != '{"error":"membrane-required","reason":"missing"} 401' ]; then
+            echo "::error::$gateway answered a write without a pass with '$answer', not 401 membrane-required"
+            exit 1
+          fi
+
+      - name: Every language of the universe's seed reads from the gateway
+        uses: ./.github/actions/check-seed-published
+        with:
+          seed: seeds/${{ env.UNIVERSE }}.json
