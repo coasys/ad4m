@@ -308,7 +308,10 @@ hosting-and-HoloFuel path on a private network, with no model and no GPU: a
 `kitsune2-bootstrap-srv` from `$PATH`, a stub of the joining service's `/now`, a signer made by
 `ad4m unyt testnet-signer`, and two executors (host and payer) on the bundled alliance DNA
 (`ad4m unyt testnet-provision` signs each provision; the test vouching service stands in for
-the identity services and gives it on `POST /api/unyt/join`). The host is the progenitor:
+the identity services and gives it on `POST /api/unyt/join`). First the stand-in refuses one
+join with their `401 membrane-invalid`: `runtime.unytJoin` must answer 403 with their `code`
+and `correlationId` in `data`, and the same client's next calls must still succeed (an RPC 401
+would close the SDK's session). The host is the progenitor:
 `runtime.unytInitializeNetwork` writes the global definition and the HF unit. It then checks
 the free path, the 403 "Insufficient compute credits" of a paid host, the payment errors, and
 a payment: `hosting.requestPayment` (proposal), `runtime.unytIncomingProposals` and

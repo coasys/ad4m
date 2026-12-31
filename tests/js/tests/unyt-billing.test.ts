@@ -172,6 +172,23 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
     });
 
     describe("the private network", () => {
+        it("answers a membrane refusal of identity services with 403, not 401, and keeps the session", async () => {
+            vouching.unytJoin = () => { throw new Error("a refused join gets no provision"); };
+            const refusal = vouching.refuseNextUnytJoin(401, "membrane-invalid", "signature: the membrane does not verify");
+            const rejection = await host.runtime.unytJoin("host@example.com")
+                .then(() => { throw new Error("A refused join must fail"); }, (error) => error);
+            expect(vouching.unytRefusalPending, "the request reached identity services").to.equal(false);
+            expect(rejection).to.be.instanceOf(RpcError);
+            // A 401 would tell the SDK its session ended, and it would close the socket.
+            expect(rejection.status).to.equal(403);
+            expect(rejection.data).to.deep.equal({ code: "membrane-invalid", correlationId: refusal.correlationId });
+            expect(rejection.message).to.match(/refused the main agent's membrane/);
+            expect(vouching.unytJoins).to.deep.equal([]);
+            // The same client still answers: its session stayed open.
+            expect(await host.runtime.unytAgentKey()).to.match(/^uhCAk/);
+            expect((await host.runtime.info()).isInitialized).to.equal(true);
+        });
+
         it("joins the host as progenitor and the payer to the same seed", async () => {
             hostKey = await host.runtime.unytAgentKey();
             payerKey = await payer.runtime.unytAgentKey();

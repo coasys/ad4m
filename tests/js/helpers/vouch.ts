@@ -5,8 +5,9 @@
 //
 // With `unytJoin` set it also answers the identity services' `POST /api/unyt/join
 // {agentKey, email}`: a request without an `X-Coasys-Membrane` header is `membrane-required`
-// (401), any other gets what `unytJoin` returns. It does not check the header's signature; the
-// identity services do.
+// (401), any other gets what `unytJoin` returns, or once the refusal `refuseNextUnytJoin` set.
+// It does not check the header's signature; the identity services do. A refusal has the body of
+// theirs: `{error: {code, message}, correlationId}`.
 //
 // A note is `{did, method, time, voucher, sig}`; `sig` is a proof value (`z` + base58btc) of the
 // Ed25519 signature over `JCS({did, method, time, voucher, domain: "coasys:vouch"})`
@@ -47,6 +48,14 @@ function jcs(value: Record<string, string | number>): string {
 /** The bearer credential the test store sends (`VOUCH_CREDENTIAL`). */
 export const VOUCH_CREDENTIAL = "test-store-credential";
 
+/** A refusal of identity services: their status and error code. */
+export interface UnytRefusal {
+    status: number;
+    code: string;
+    message: string;
+    correlationId: string;
+}
+
 /** A join request the service took: what the executor posted. */
 export interface UnytJoinRequest {
     agentKey: string;
@@ -57,8 +66,10 @@ export interface UnytJoinRequest {
 export class VouchingService {
     /** Answers `POST /api/unyt/join`: the joining proof of the request's agent key. Unset, the route is 404. */
     unytJoin: ((request: UnytJoinRequest) => unknown) | null = null;
-    /** The join requests that carried a membrane header, in order. */
+    /** The join requests that carried a membrane header and were not refused, in order. */
     readonly unytJoins: UnytJoinRequest[] = [];
+    /** The refusal the next membrane-carrying join request gets instead of `unytJoin`'s answer; cleared when sent. */
+    private unytRefusal: UnytRefusal | null = null;
     private readonly privateKey = createPrivateKey({
         key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), randomBytes(32)]),
         format: "der",
@@ -90,6 +101,17 @@ export class VouchingService {
         };
     }
 
+    /** Refuses the next membrane-carrying join request with `status` and `code`; the refusal it will send. */
+    refuseNextUnytJoin(status: number, code: string, message: string): UnytRefusal {
+        this.unytRefusal = { status, code, message, correlationId: `corr-${randomBytes(8).toString("hex")}` };
+        return this.unytRefusal;
+    }
+
+    /** Whether a refusal set by `refuseNextUnytJoin` is still to be sent. */
+    get unytRefusalPending(): boolean {
+        return this.unytRefusal !== null;
+    }
+
     /** A token this service redeems. */
     token(): string {
         return `token-${randomBytes(8).toString("hex")}`;
@@ -107,13 +129,21 @@ export class VouchingService {
                 res.writeHead(status, { "content-type": "application/json" });
                 res.end(body === undefined ? undefined : JSON.stringify(body));
             };
+            const refuse = ({ status, code, message, correlationId }: UnytRefusal) =>
+                reply(status, { error: { code, message }, correlationId });
             if (req.method === "GET" && req.url === "/api/vouch/key") {
                 return reply(200, { keyId: `did:key:${this.multikey}`, publicKeyMultibase: this.multikey });
             }
             if (req.method === "POST" && req.url === "/api/unyt/join" && this.unytJoin) {
                 const membrane = req.headers["x-coasys-membrane"];
                 if (typeof membrane !== "string" || !membrane) {
-                    return reply(401, { error: { code: "membrane-required", message: "no membrane header" } });
+                    return refuse({ status: 401, code: "membrane-required", message: "no membrane header", correlationId: `corr-${randomBytes(8).toString("hex")}` });
+                }
+                const refusal = this.unytRefusal;
+                if (refusal) {
+                    this.unytRefusal = null;
+                    req.resume();
+                    return refuse(refusal);
                 }
                 const chunks: Buffer[] = [];
                 req.on("data", (chunk) => chunks.push(chunk));
@@ -125,7 +155,7 @@ export class VouchingService {
                         this.unytJoins.push(request);
                         reply(200, this.unytJoin!(request));
                     } catch (e) {
-                        reply(502, { error: { code: "joining-failed", message: String(e) } });
+                        refuse({ status: 502, code: "joining-failed", message: String(e), correlationId: `corr-${randomBytes(8).toString("hex")}` });
                     }
                 });
                 return;
