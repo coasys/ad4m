@@ -605,6 +605,7 @@ async fn online_agents_lists_the_main_agent_once_when_the_language_reports_it() 
     )
     .unwrap();
     hosted_status::record(&url, &status);
+    crate::presence::note_main_agent_activity_at(chrono::Utc::now().timestamp());
 
     // ...and the link language reports it under that DID too.
     stub.set_online_agents(
