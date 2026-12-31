@@ -97,6 +97,43 @@ async fn mounted_records_are_instances() {
     assert_eq!(thing["tags"], json!(["x", "y"]));
 }
 
+/// A mounted class's instances are the records whose links satisfy its
+/// flag and required properties, matched by the model query itself. A record
+/// without the required value has its flag link and is no instance.
+#[tokio::test]
+async fn a_mounted_record_needs_its_flag_and_required_properties() {
+    let lang = load_mount_test_language().await;
+    interact(
+        &format!("{lang}://project"),
+        "setShapes",
+        json!({"shapes": [{
+            "name": "MountThing",
+            "target": "mounttest://MountThing",
+            "properties": [
+                {"path": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "name": "type", "has_value": "mounttest://MountThing", "min_count": 1, "max_count": 1},
+                {"path": "mounttest://title", "name": "title", "min_count": 1, "max_count": 1}
+            ]
+        }]}),
+    )
+    .await
+    .unwrap();
+    create(&lang, json!({"title": "a"})).await;
+    create(&lang, json!({})).await;
+    let (p, _ctx) = mounted(&lang).await;
+
+    let flagged: Vec<String> = lang_links(&p, &lang)
+        .await
+        .into_iter()
+        .filter(|l| l.data.target == "mounttest://MountThing")
+        .map(|l| l.data.source)
+        .collect();
+    assert_eq!(flagged.len(), 2, "{flagged:?}");
+    let instances = things(&p).await;
+    assert_eq!(instances.len(), 1, "{instances:?}");
+    assert_eq!(instances[0]["id"], json!(format!("{lang}://t1")));
+    assert_eq!(instances[0]["title"], "a");
+}
+
 #[tokio::test]
 async fn mounted_links_are_local_and_never_committed() {
     let lang = load_mount_test_language().await;
