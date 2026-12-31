@@ -534,6 +534,8 @@ fn under_a_parent_only_the_nodes_it_links_to_are_unindexed() {
     let ch = world.channels[0].clone();
     world.add(&flag_link(&author, "si://m/shared", T0));
     world.add(&channel_link(&author, &ch, "si://m/shared", T0));
+    // A legacy id that is not a valid IRI, in the channel by a shared link.
+    world.add(&channel_link(&author, &ch, LEGACY, T0));
     world.index();
     let mut private: Vec<LinkExpression> = (0..50u64)
         .map(|i| flag_link(&author, &format!("si://m/elsewhere{i}"), T0 + 1 + i))
@@ -542,6 +544,7 @@ fn under_a_parent_only_the_nodes_it_links_to_are_unindexed() {
     private.push(channel_link(&author, &ch, "si://m/mine", T0 + 100));
     // An earlier private flag on the shared member, which a shared link puts in the channel.
     private.push(flag_link(&author, "si://m/shared", T0 - 1));
+    private.push(flag_link(&author, LEGACY, T0 + 200));
     add_local(&world, READER, &private);
 
     let rule = ClassRule::from_shape(&world.shape).expect("Message has a rule");
@@ -557,11 +560,24 @@ fn under_a_parent_only_the_nodes_it_links_to_are_unindexed() {
     };
     assert_eq!(
         nodes(&[rule.under(&ch, IN_CHANNEL)]),
-        ["si://m/mine", "si://m/shared"]
+        [LEGACY, "si://m/mine", "si://m/shared"]
     );
-    assert_eq!(nodes(&[rule.class_scope()]).len(), 52);
+    assert_eq!(nodes(&[rule.class_scope()]).len(), 53);
     assert!(nodes(&[]).is_empty(), "no scope, no member");
+    // The legacy member cannot be placed with `VALUES`: the channel's page goes to SPARQL.
+    let page = index_page(
+        &EvalStop::none(),
+        &reader,
+        &world.shape,
+        &query(json!({"parent": {"id": ch, "predicate": IN_CHANNEL}})),
+        &newest_first(0, 3),
+    )
+    .unwrap();
+    assert_eq!(page, None);
 }
+
+/// A legacy id that is not a valid IRI.
+const LEGACY: &str = "literal://string:legacy";
 
 /// The scan for unindexed links stops when the query stops.
 #[test]

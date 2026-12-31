@@ -3797,24 +3797,21 @@ impl SparqlStore {
     }
 
     /// Whether a read through this handle sees the link `<subject> <predicate> <object>`,
-    /// in any store and graph it reads (shared, private, unadmitted). `false` when a term is
-    /// not an IRI.
+    /// in any store and graph it reads (shared, private, unadmitted). The terms are matched
+    /// as the store holds them, unchecked: a legacy id that is not a valid IRI (such as
+    /// `literal://string:x`) is a named node of the store and matches too.
     pub(crate) fn reads_link(
         &self,
         subject: &str,
         predicate: &str,
         object: &str,
     ) -> Result<bool, Error> {
-        let (Ok(subject), Ok(predicate), Ok(object)) = (
-            NamedNode::new(subject),
-            NamedNode::new(predicate),
-            NamedNode::new(object),
-        ) else {
-            return Ok(false);
-        };
+        let subject = NamedNodeRef::new_unchecked(subject);
+        let predicate = NamedNodeRef::new_unchecked(predicate);
+        let object = NamedNodeRef::new_unchecked(object);
         for store in self.read_stores() {
             for graph in self.read_graphs() {
-                if store.contains(QuadRef::new(&subject, &predicate, &object, graph))? {
+                if store.contains(QuadRef::new(subject, predicate, object, graph))? {
                     return Ok(true);
                 }
             }
