@@ -33,6 +33,16 @@ Staging spaces made before this worker stored their languages and neighbourhoods
 
 ## Deploy (a human with the Cloudflare account)
 
+Build `@coasys/identity-wasm` first, before every deploy. The worker imports its `pkg/` (`src/index.js`), and git does not keep it, so without the build `wrangler deploy` stops with `Could not resolve "../../identity-wasm/pkg/identity.js"`. From the repo root:
+
+```bash
+pnpm install
+cargo install wasm-bindgen-cli --version <the wasm-bindgen version in Cargo.lock> --locked --root ~/.local/share/wasm-bindgen-<version>
+WASM_BINDGEN_BIN=~/.local/share/wasm-bindgen-<version>/bin/wasm-bindgen node identity-wasm/scripts/build.mjs
+```
+
+The CLI must be the version that `Cargo.lock` pins for the `wasm-bindgen` crate; the build refuses another. Its own `--root` keeps a different global `wasm-bindgen` as it is. `npx wrangler deploy --env <universe> --dry-run` then lists the bindings (`STORE`, `STORE_KEYS`) without a deploy.
+
 Do these steps once per universe. `<universe>` is `development`, `staging` or `production`.
 
 ```bash
