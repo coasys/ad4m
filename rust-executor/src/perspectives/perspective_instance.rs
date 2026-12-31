@@ -8316,6 +8316,9 @@ mod tests {
         Ad4mDb::with_global_instance(|db| db.update_user_last_seen("hosted@main-not-member"))
             .expect("the hosted user is online");
 
+        // Active, so only the missing membership keeps it off the roster.
+        crate::presence::note_main_agent_activity_at(chrono::Utc::now().timestamp());
+
         let url = format!("neighbourhood://{}", Uuid::new_v4());
         perspective
             .persisted
