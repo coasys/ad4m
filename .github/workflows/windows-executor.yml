@@ -49,11 +49,6 @@ jobs:
     # cannot detect that Visual Studio and `pnpm install` fails on better-sqlite3 (see 08660e9416).
     runs-on: windows-2022
     timeout-minutes: 150
-    env:
-      # simdutf static lib for rusty_v8 150.4.0 (deno_core enables that feature).
-      # The strip step compares this sha256 to the downloaded bytes.
-      V8_LIB_URL: https://github.com/coasys/rusty_v8/releases/download/v150.4.0/rusty_v8_simdutf_release_x86_64-pc-windows-msvc.lib.gz
-      V8_LIB_SHA256: "45c41fabdcb154e9760476908d498c2d3c2c7ca5e6e7ffed31d7a4e01b4519f3"
     steps:
       - uses: actions/checkout@v4
 
@@ -134,43 +129,23 @@ jobs:
           cl
           echo toolset_print_done
 
-      - name: Restore the stripped V8 library
-        id: v8-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .v8-stripped
-          key: v8-no-exception-${{ env.V8_LIB_SHA256 }}
-
-      # Drop libc++ exception.obj from a copy of the V8 lib so the link does not
-      # need /FORCE:MULTIPLE. The hash check below is the same pin as V8_LIB_SHA256.
-      - name: Strip exception.obj out of the V8 library
-        id: v8-strip
-        shell: cmd
-        env:
-          V8_STRIPPED_LIB: ${{ github.workspace }}/.v8-stripped/rusty_v8.lib
-        run: |
-          if not "%V8_LIB_SHA256%"=="45c41fabdcb154e9760476908d498c2d3c2c7ca5e6e7ffed31d7a4e01b4519f3" (
-            echo V8_LIB_SHA256 is not the pinned asset hash
-            exit /b 1
-          )
-          if not "%V8_LIB_URL%"=="https://github.com/coasys/rusty_v8/releases/download/v150.4.0/rusty_v8_simdutf_release_x86_64-pc-windows-msvc.lib.gz" (
-            echo V8_LIB_URL is not the pinned simdutf asset
-            exit /b 1
-          )
-          python .github\workflows\windows_v8_strip.py
-          if errorlevel 1 exit /b 1
-
+      # No /FORCE. The published simdutf V8 lib stays intact (rusty_v8 150.4.0,
+      # sha256 45c41fabdcb154e9760476908d498c2d3c2c7ca5e6e7ffed31d7a4e01b4519f3).
+      # Removing exception.obj left std::terminate and five other symbols
+      # unresolved: libcpmt does not define them, and the deno snapshot build
+      # does not link RocksDB. The six std::exception_ptr duplicates are cleared
+      # in oxrocksdb-sys backup_engine.o instead, so the remaining definition is
+      # V8 obj/buildtools/third_party/libc++/libc++/exception.obj.
+      # A previous run copied a stripped lib into gn_out and left the checksum
+      # file naming the original URL, which would make build.rs keep that file.
       - name: Build the executor and the CLI client
         id: windows-build
         env:
           RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
-          # Local path (not a URL): rusty_v8 build.rs copies it over the prebuilt lib.
-          # Absolute, because the build script opens a relative path from the crate dir.
-          # No /FORCE. A duplicate symbol fails the link. The wrapper records that
-          # /FORCE was not passed and keeps link.exe's output for the check step.
-          RUSTY_V8_ARCHIVE: ${{ github.workspace }}/.v8-stripped/rusty_v8.lib
           RUSTFLAGS: -C target-feature=+crt-static
           VSLANG: "1033"
+          WINB_ROCKSDB_HIDE: ${{ github.workspace }}/.github/workflows/windows_rocksdb_hide.py
+          RUSTC_WRAPPER: ${{ runner.temp }}/rustc-wrap.exe
         shell: cmd
         run: |
           set LINK_LOG=%RUNNER_TEMP%\link.log
@@ -178,8 +153,19 @@ jobs:
           echo VSCMD_ARG_VCVARS_VER=%VSCMD_ARG_VCVARS_VER%>> "%LINK_LOG%"
           echo VCToolsInstallDir=%VCToolsInstallDir%>> "%LINK_LOG%"
           echo RUSTFLAGS=%RUSTFLAGS%>> "%LINK_LOG%"
-          echo RUSTY_V8_ARCHIVE=%RUSTY_V8_ARCHIVE%>> "%LINK_LOG%"
           cl /nologo /O2 /W3 /Fo%RUNNER_TEMP%\link-log.obj /Fe%RUNNER_TEMP%\link-log.exe .github\workflows\windows-link-log.c
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /W3 /Fo%RUNNER_TEMP%\rustc-wrap.obj /Fe%RUNNER_TEMP%\rustc-wrap.exe .github\workflows\windows-rustc-wrap.c
+          if errorlevel 1 exit /b 1
+          if exist target (
+            for /r target %%F in (rusty_v8.lib rusty_v8.sum) do (
+              if exist "%%F" (
+                echo removed %%F
+                del /f /q "%%F"
+              )
+            )
+          )
+          python .github\workflows\windows_rocksdb_hide.py
           if errorlevel 1 exit /b 1
           cargo rustc --release -p ad4m --bin ad4m-executor -- -C linker=%RUNNER_TEMP%\link-log.exe -C link-arg=/WX:NO
           if errorlevel 1 goto link_failed
@@ -209,14 +195,6 @@ jobs:
           path: ${{ runner.temp }}/link.log
           if-no-files-found: warn
           retention-days: 3
-
-      - name: Save the stripped V8 library
-        if: ${{ always() && steps.v8-strip.outcome == 'success' && steps.v8-cache.outputs.cache-hit != 'true' }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: .v8-stripped
-          key: v8-no-exception-${{ env.V8_LIB_SHA256 }}
 
       - uses: actions/upload-artifact@v4
         with:

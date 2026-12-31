@@ -1,14 +1,13 @@
 """Fail the Windows link when /FORCE is in use or any symbol is duplicated.
 
-V8's libc++ exception.obj is removed before the link, and RUSTFLAGS does not
-pass /FORCE:MULTIPLE. A clean link has no LNK4006. Any LNK4006 means the
-linker ignored a second definition, so this step fails whether or not the
-symbol is in the std::exception_ptr family.
+RUSTFLAGS does not pass /FORCE:MULTIPLE. V8's exception.obj stays in the
+link: it is the one remaining definition of the six std::exception_ptr
+symbols. oxrocksdb-sys backup_engine.o must have had those definitions turned
+into references before the link. A clean link has no LNK4006. Any LNK4006
+fails the build, whether or not the symbol is in the exception_ptr family.
 
-The object the old /FORCE link kept was oxrocksdb-sys backup_engine.o. That
-is the copy that remains from the clash. The wrapper records force-scan lines
-and refuses to start link.exe when /FORCE is on the command line or in a
-response file.
+The link wrapper records force-scan lines and refuses to start link.exe when
+/FORCE is on the command line or in a response file.
 """
 
 import os
@@ -21,7 +20,15 @@ LINE = re.compile(
 )
 SCAN = re.compile(r"^force-scan argv=(\d+) response=(\d+)$")
 EXPECTED_RUSTFLAGS = "-C target-feature=+crt-static"
-EXPECTED_MEMBER = "obj/buildtools/third_party/libc++/libc++/exception.obj"
+WINNER = "obj/buildtools/third_party/libc++/libc++/exception.obj"
+DUPLICATES = (
+    "??0exception_ptr@std@@QEAA@XZ",
+    "??0exception_ptr@std@@QEAA@AEBV01@@Z",
+    "??4exception_ptr@std@@QEAAAEAV01@AEBV01@@Z",
+    "??1exception_ptr@std@@QEAA@XZ",
+    "??Bexception_ptr@std@@QEBA_NXZ",
+    "?rethrow_exception@std@@YAXVexception_ptr@1@@Z",
+)
 
 
 def in_family(symbol):
@@ -95,9 +102,7 @@ def main(argv):
         text = handle.read().replace("\r\n", "\n").replace("\r", "\n")
 
     rustflags = field(text, "RUSTFLAGS")
-    archive = field(text, "RUSTY_V8_ARCHIVE")
     print(f"RUSTFLAGS={rustflags[-1] if rustflags else '<missing>'}")
-    print(f"RUSTY_V8_ARCHIVE={archive[-1] if archive else '<missing>'}")
     if rustflags != [EXPECTED_RUSTFLAGS]:
         print(
             f"ERROR: RUSTFLAGS must be exactly {EXPECTED_RUSTFLAGS}",
@@ -107,8 +112,25 @@ def main(argv):
     if "FORCE" in rustflags[0].upper():
         print("ERROR: RUSTFLAGS still passes /FORCE", file=sys.stderr)
         return 1
-    if len(archive) != 1 or not archive[0].replace("\\", "/").endswith(".v8-stripped/rusty_v8.lib"):
-        print("ERROR: RUSTY_V8_ARCHIVE is not the stripped V8 library", file=sys.stderr)
+    if "RUSTY_V8_ARCHIVE=" in text:
+        print("ERROR: RUSTY_V8_ARCHIVE is set; the build must use the published V8 library", file=sys.stderr)
+        return 1
+    hidden = []
+    for name in DUPLICATES:
+        if f"undefined: {name}" in text or f"already hidden: {name}" in text:
+            hidden.append(name)
+            continue
+        if f"not in this object: {name}" in text:
+            print(f"note: {name} was not defined in backup_engine.o")
+            continue
+        print(f"ERROR: link log does not record hiding {name}", file=sys.stderr)
+        return 1
+    if not hidden:
+        print("ERROR: none of the six exception_ptr symbols were hidden", file=sys.stderr)
+        return 1
+    print(f"exception_ptr definitions removed from oxrocksdb-sys: {len(hidden)}")
+    if f"which copy remains: V8 {WINNER}" not in text:
+        print("ERROR: link log does not name V8 exception.obj as the remaining copy", file=sys.stderr)
         return 1
 
     scans = []
@@ -160,10 +182,9 @@ def main(argv):
         )
         return 1
     print("no duplicated symbols. /FORCE:MULTIPLE was not passed to link.exe.")
-    print(f"V8 member removed before the link: {EXPECTED_MEMBER}")
+    print(f"which copy wins: V8 {WINNER}")
     print(
-        "which copy remains: oxrocksdb-sys backup_engine.o "
-        "(the copy the /FORCE link kept). The V8 exception.obj copy is not in the link."
+        "oxrocksdb-sys backup_engine.o keeps references to those six symbols, not definitions."
     )
     return 0
 
