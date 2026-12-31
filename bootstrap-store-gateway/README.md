@@ -40,7 +40,8 @@ The workflow does these steps:
 1. It builds `identity-wasm` and runs both test files (Test, below).
 2. It stops when `STORE_KEYS` of `[env.<universe>]` in `wrangler.toml` is empty (`scripts/require-store-keys.mjs`). A gateway with no store key refuses every write. So production deploys only after its `STORE_KEYS` holds the production store's keys.
 3. It runs `wrangler deploy --env <universe>` with this folder's `wrangler`. The version message names the branch, the commit and the run.
-4. It checks the gateway. A write with no pass must get `401 membrane-required`. Each language of `seeds/<universe>.json` must read from the gateway (`.github/actions/check-seed-published`).
+4. It checks the gateway. A write with no pass must get `401 membrane-required` (it tries for one minute, while the edge takes up the new version). Each language of `seeds/<universe>.json` must read from the gateway (`.github/actions/check-seed-published`).
+5. When a check fails after the upload, it runs `wrangler rollback --env <universe>`: the version before this deploy serves again, and the run stays red. To go back by hand, run `npx wrangler deployments list --env <universe>` in this folder, then `npx wrangler rollback <version id> --env <universe>`.
 
 ### First-time setup (a human with the Cloudflare account)
 
@@ -76,6 +77,18 @@ gh api -X POST repos/coasys/ad4m/environments/gateway-<universe>/deployment-bran
 gh secret set CLOUDFLARE_API_TOKEN --repo coasys/ad4m --env gateway-<universe>    # paste the token
 gh secret set CLOUDFLARE_ACCOUNT_ID --repo coasys/ad4m --env gateway-<universe>   # paste the account id
 ```
+
+`gateway-production` also gets required reviewers, so a push to `main` waits for a person:
+
+```bash
+gh api -X PUT repos/coasys/ad4m/environments/gateway-production \
+  -F 'reviewers[][type]=User' -F 'reviewers[][id]=<GitHub user id>' \
+  -F 'deployment_branch_policy[protected_branches]=false' -F 'deployment_branch_policy[custom_branch_policies]=true'
+```
+
+Before approving the first production deploy with `STORE_KEYS`, the reviewer checks that the production identity store issues passes (`POST /v1/pass`) and that an executor release that sends them is out. From that deploy on, an executor or app that sends no pass cannot write to the production gateway.
+
+The token reaches every Worker of its Cloudflare account. When staging and production share one account, the token in `gateway-staging` can also change production's Workers, so a merge to `staging` is as trusted as one to `main`. A separate Cloudflare account for production removes that reach.
 
 A deploy with a secret missing fails and names the environment and the secret.
 

@@ -6,7 +6,8 @@ name: Bootstrap store gateway
 #     -> plan:   the universe of the branch (`staging` -> staging, `main` -> production)
 #     -> deploy: the gateway tests with the real identity-wasm verifier, then
 #                `wrangler deploy --env <universe>`, then a write without a pass (401) and a read of
-#                every language of seeds/<universe>.json (.github/actions/check-seed-published)
+#                every language of seeds/<universe>.json (.github/actions/check-seed-published);
+#                a check that fails after the upload rolls the gateway back (`wrangler rollback`)
 #
 # The development gateway is not deployed here: no workflow deploys dev services
 # (deploy/dev/README.md).
@@ -141,6 +142,7 @@ jobs:
           node --test src/wasm.test.mjs
 
       - name: Deploy
+        id: deploy
         working-directory: bootstrap-store-gateway
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -151,13 +153,27 @@ jobs:
         run: |
           set -euo pipefail
           gateway=$(jq -er .bootstrapStoreGateway "seeds/$UNIVERSE.json")
-          answer=$(curl -sS -m 30 -w ' %{http_code}' -X POST "$gateway/" -H 'content-type: application/json' -d '{}')
-          if [ "$answer" != '{"error":"membrane-required","reason":"missing"} 401' ]; then
-            echo "::error::$gateway answered a write without a pass with '$answer', not 401 membrane-required"
-            exit 1
-          fi
+          # The edge can serve the earlier version for a few seconds after the upload.
+          for attempt in 1 2 3 4 5 6; do
+            answer=$(curl -sS -m 30 -w ' %{http_code}' -X POST "$gateway/" -H 'content-type: application/json' -d '{}' || true)
+            [ "$answer" = '{"error":"membrane-required","reason":"missing"} 401' ] && exit 0
+            sleep 10
+          done
+          echo "::error::$gateway answered a write without a pass with '$answer', not 401 membrane-required"
+          exit 1
 
       - name: Every language of the universe's seed reads from the gateway
         uses: ./.github/actions/check-seed-published
         with:
           seed: seeds/${{ env.UNIVERSE }}.json
+
+      # A check failed after the upload: serve the version before this one again.
+      - name: Roll back
+        if: failure() && steps.deploy.outcome == 'success'
+        working-directory: bootstrap-store-gateway
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          pnpm exec wrangler rollback --env "$UNIVERSE" --yes --message "checks failed after $GITHUB_SHA, run $GITHUB_RUN_ID"
+          echo "::error::the gateway failed its checks after the deploy and serves the version before it again"
