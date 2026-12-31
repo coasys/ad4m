@@ -571,7 +571,8 @@ pub struct ModelQueryInput {
     /// `None` (the default) reads both, subject to the class's `local` flags.
     /// The query reads the dataset of those stores
     /// ([`SparqlStore::for_query`](crate::perspectives::sparql_store::SparqlStore::for_query)),
-    /// so no pattern of the query tests the status.
+    /// so no pattern of the query tests the status, save the class test of a `Local` read:
+    /// it counts the `Shared` links too ([`Self::reads_local`]).
     #[serde(default)]
     pub link_status: Option<crate::types::LinkStatus>,
     /// Return the individual links behind these properties, relations or
@@ -595,6 +596,16 @@ pub struct ModelQueryInput {
     /// Unset, a containment scope reads `has_child` alone. Never on the wire.
     #[serde(skip)]
     pub(crate) containment: Option<super::containment::ContainmentEdges>,
+}
+
+impl ModelQueryInput {
+    /// Whether the query reads `Local` links alone. Its values then come from the caller's
+    /// private store, while its class test counts `Shared` and `Local` links together and needs
+    /// a `Local` link of one of the class's flags or required properties
+    /// (`sparql_builder::class_member`).
+    pub(crate) fn reads_local(&self) -> bool {
+        self.link_status == Some(crate::types::LinkStatus::Local)
+    }
 }
 
 /// Result returned by the model query endpoint.
@@ -1068,11 +1079,6 @@ impl ModelShape {
 /// typically supply a static implementation pre-populated with `ModelShape`
 /// instances.
 pub trait ShapeResolver: Send + Sync {
-    /// Store-backed resolvers check that this shape has a usable membership rule.
-    fn has_type_rule(&self, _class: &str) -> bool {
-        true
-    }
-
     fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error>;
 }
 

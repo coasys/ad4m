@@ -222,12 +222,13 @@ async fn import_queues_every_derived_state_check_a_diff_would_have() {
     );
 }
 
-/// An imported `Local` instance is in its owner's type index, as an imported `Shared` one is in
-/// the shared index: here the owner of a stranger's links is the main agent.
+/// An imported `Local` instance is classified for its owner's reads only, as an imported
+/// `Shared` one is for every read: here the owner of a stranger's links is the main agent.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_imported_local_instance_is_classified_for_its_owner() {
     use crate::perspectives::interpretation_test_support::{ensure_db_init, TASK_SDNA};
-    use crate::perspectives::sparql_store::type_index::{types_of, ALL_GRAPH};
+    use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+    use crate::perspectives::subject_classes_of::subject_class_iris_of_with_pending;
     ensure_db_init();
     let mut perspective = import_test_perspective();
     let main = AgentContext::main_agent();
@@ -256,8 +257,20 @@ async fn an_imported_local_instance_is_classified_for_its_owner() {
         .await
         .expect("retry");
     let owners = perspective.sparql_store.view_for(&owner);
-    assert!(types_of(&owners, ALL_GRAPH, "ad4m://task").contains(&"ns://Task".to_string()));
-    assert!(types_of(&perspective.sparql_store, ALL_GRAPH, "ad4m://task").is_empty());
+    let classes_in = |store: &SparqlStore| {
+        subject_class_iris_of_with_pending(
+            &EvalStop::none(),
+            store,
+            &perspective.shape_resolver(),
+            &["ad4m://task".to_string()],
+            &[],
+        )
+        .unwrap()
+        .remove("ad4m://task")
+        .unwrap_or_default()
+    };
+    assert!(classes_in(&owners).contains(&"ns://Task".to_string()));
+    assert!(classes_in(&perspective.sparql_store).is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

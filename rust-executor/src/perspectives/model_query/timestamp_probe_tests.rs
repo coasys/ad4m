@@ -38,7 +38,7 @@ fn position(probe: &str, needle: &str) -> usize {
 fn the_flag_probe_binds_the_plain_triple_before_the_reifier() {
     let s = shape("Task", vec![flag("type", "pt://type", "pt://Task")]);
     {
-        let probe = build_timestamp_probe(&s);
+        let probe = build_timestamp_probe(&s, false);
         let plain = position(&probe, "?source <pt://type> <pt://Task> .");
         let reifier = position(&probe, RDF_REIFIES);
         assert!(plain < reifier, "the plain triple must come first: {probe}");
@@ -55,7 +55,7 @@ fn the_required_probe_binds_the_plain_triple_before_the_reifier() {
     title.is_required = true;
     let s = shape("Note", vec![title]);
     {
-        let probe = build_timestamp_probe(&s);
+        let probe = build_timestamp_probe(&s, false);
         let plain = position(&probe, "?source <pt://title> ?_cf_title .");
         let reifier = position(&probe, RDF_REIFIES);
         assert!(plain < reifier, "the plain triple must come first: {probe}");
@@ -71,7 +71,7 @@ fn the_required_probe_binds_the_plain_triple_before_the_reifier() {
 #[test]
 fn the_probe_reifier_carries_no_verdict_or_status_condition() {
     let s = shape("Task", vec![flag("type", "pt://type", "pt://Task")]);
-    let probe = build_timestamp_probe(&s);
+    let probe = build_timestamp_probe(&s, false);
     for name in ["proofValid", "linkVerdict", "status"] {
         assert!(!probe.contains(name), "`{name}` in the probe: {probe}");
     }
@@ -112,16 +112,15 @@ fn the_paged_id_phase_starts_with_the_probe_plain_triple() {
         "the probe's plain triple must open the WHERE: {sub}"
     );
     assert!(
-        position(&sub, "<<( ?source <pt://type> <pt://Space> )>>")
-            < position(&sub, "GRAPH <ad4m://derived/all>"),
+        position(&sub, "<<( ?source <pt://type> <pt://Space> )>>") < position(&sub, "?_member_"),
         "the probe must come before the membership triple: {sub}"
     );
 }
 
-/// A page also counts its instances (`totalCount`). Membership is the one type-index
-/// triple, so the count joins no flag or required-property link.
+/// A page also counts its instances (`totalCount`). Membership is the class's own flag and
+/// required-property triples, as the ids ask it.
 #[test]
-fn the_count_asks_membership_with_the_type_index_alone() {
+fn the_count_asks_membership_with_the_class_triples() {
     let mut name = prop("name", "pt://name");
     name.is_required = true;
     let s = shape(
@@ -131,12 +130,12 @@ fn the_count_asks_membership_with_the_type_index_alone() {
     let count = build_count_sparql(&s, &ModelQueryInput::default(), None).unwrap();
     let body = count[position(&count, " WHERE {") + " WHERE {".len()..].trim_start();
     assert!(
-        body.starts_with("GRAPH <ad4m://derived/all> { ?source a <pt://Space> }"),
-        "membership is the index triple: {count}"
+        body.starts_with("?source <pt://name> ?_member_"),
+        "membership opens with the flag triple: {count}"
     );
     assert!(
-        !count.contains("<pt://name>") && !count.contains("<pt://type>"),
-        "no structural join: {count}"
+        count.contains("?source <pt://type> ?_member_"),
+        "and joins the required property: {count}"
     );
 }
 

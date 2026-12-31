@@ -208,7 +208,7 @@ async fn a_local_link_is_its_authors_in_every_read_path() {
     );
     assert!(!contains(&bob_memos, "ns://memo/2"), "{bob_memos}");
 
-    // querySparql, over the links and over the derived type graph.
+    // querySparql, over the links and over the class flag.
     let sparql = |user: User, query: &'static str| {
         let s = &s;
         async move {
@@ -219,7 +219,7 @@ async fn a_local_link_is_its_authors_in_every_read_path() {
     let note = "SELECT ?o WHERE { <ns://memo/1> <ns://memo_note> ?o }";
     assert!(contains(&sparql(clone(&s.alice), note).await, NOTE));
     assert!(!contains(&sparql(clone(&s.bob), note).await, NOTE));
-    let classified = "SELECT ?s WHERE { GRAPH <ad4m://derived/all> { ?s a <ns://Memo> } }";
+    let classified = "SELECT ?s WHERE { ?s a <ns://Memo> }";
     assert!(contains(
         &sparql(clone(&s.alice), classified).await,
         "ns://memo/2"

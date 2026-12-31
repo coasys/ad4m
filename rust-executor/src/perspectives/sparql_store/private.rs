@@ -23,12 +23,6 @@
 //! of another agent, so no query text, filter or forgotten guard can show a `Local` link to
 //! someone else.
 //!
-//! **Derived graphs.** A private store keeps its own `rdf:type` and current-value graphs
-//! ([`type_index`](super::type_index)): classes for the subjects it holds a flag or
-//! required-property link of, current values also for those it holds a single-valued property
-//! link of. It computes them from its links and the shared links of the same subject, so a
-//! class whose instance has properties in both stores still classifies. A write of the shared store recomputes the
-//! subjects it touched in every private store ([`SparqlStore::refresh_private_derived`]).
 
 use super::SparqlStore;
 use anyhow::{anyhow, Error};
@@ -275,10 +269,6 @@ impl<'scope, 'env> PrivateLoads<'scope, 'env> {
                                 loader.load_quads(quads)?;
                             }
                             LoadStep::Commit => {
-                                store.invalidate_types();
-                                store
-                                    .rebuild_all_owed
-                                    .store(true, std::sync::atomic::Ordering::Relaxed);
                                 loader.commit()?;
                                 store.widen_table_cache();
                                 return Ok(());
@@ -360,8 +350,6 @@ impl SparqlStore {
                         Some(self.as_peer()),
                         super::MAX_TOTAL_WAL_BYTES,
                     )?;
-                    *opened.type_rules.write().unwrap_or_else(|e| e.into_inner()) =
-                        self.type_rules();
                     write_agent_file(&dir, new)?;
                     Ok(opened)
                 })();
