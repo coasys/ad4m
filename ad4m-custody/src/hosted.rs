@@ -1,5 +1,6 @@
-//! Add a cloud device: the host's side of the step (`IdentityStep::AddCloudDevice`). A host is an
-//! executor that takes tenants (AR-05). Here live the parts that need no identity flow: which
+//! Add a hosted device: the host's side of the step (`IdentityStep::AddHostedDevice`). A host is
+//! any executor that takes tenants (AR-05): a friend's computer, a community server, or the host
+//! Coasys runs, which is one host among many. Here live the parts that need no identity flow: which
 //! address a host has, what `host.info` says, how an invite is read, how a refusal of `host.join`
 //! is worded, and how the join is followed until the host serves the person.
 //!
@@ -13,16 +14,18 @@ use ad4m_identity_client::ExecutorRpc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// Coasys cloud (AR-05 4.11). `WE_COASYS_CLOUD_URL` replaces it (staging, a local host).
-pub const DEFAULT_CLOUD_URL: &str = "https://cloud.coasys.app";
+/// The address of the host Coasys runs (AR-05 4.11). `COASYS_HOST_URL` replaces it (staging, a
+/// local host).
+pub const DEFAULT_COASYS_HOST_URL: &str = "https://cloud.coasys.app";
 
-/// The environment variable that sets Coasys cloud's address.
-pub const CLOUD_URL_VAR: &str = "WE_COASYS_CLOUD_URL";
+/// The environment variable that sets the address of the host Coasys runs.
+pub const COASYS_HOST_URL_VAR: &str = "COASYS_HOST_URL";
 
-/// Coasys cloud's address: `WE_COASYS_CLOUD_URL` when it is set, else [`DEFAULT_CLOUD_URL`]; an error
-/// when that is not an address. The one place the address is read, so a change of domain is one edit.
+/// The address of the host Coasys runs: `COASYS_HOST_URL` when it is set, else
+/// [`DEFAULT_COASYS_HOST_URL`]; an error when that is not an address. The one place the address is
+/// read, so a change of domain is one edit.
 pub fn coasys_url() -> Result<String, String> {
-    CloudHost::Coasys.url(std::env::var(CLOUD_URL_VAR).ok().as_deref())
+    HostChoice::Coasys.url(std::env::var(COASYS_HOST_URL_VAR).ok().as_deref())
 }
 
 /// How long the host may take to activate a join after the holder confirmed: the host checks the
@@ -32,28 +35,28 @@ pub const ACTIVATION_WAIT: Duration = Duration::from_secs(120);
 /// How long the host may take to finish the WebSocket handshake.
 pub const CONNECT_WAIT: Duration = Duration::from_secs(15);
 
-/// Which host the person adds.
+/// Which host the person adds: any executor that takes tenants, such as a friend's computer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
-pub enum CloudHost {
-    /// Coasys cloud.
+pub enum HostChoice {
+    /// The host Coasys runs, one host among many.
     Coasys,
     /// A host the person types the address of.
     Address { url: String },
 }
 
-impl CloudHost {
+impl HostChoice {
     /// The host's address, as `https://name[:port]`, or `http://…` for a host on this computer.
-    /// `cloud_url` is what `WE_COASYS_CLOUD_URL` holds, when it is set.
-    pub fn url(&self, cloud_url: Option<&str>) -> Result<String, String> {
+    /// `coasys_host_url` is what `COASYS_HOST_URL` holds, when it is set.
+    pub fn url(&self, coasys_host_url: Option<&str>) -> Result<String, String> {
         match self {
-            CloudHost::Coasys => host_url(cloud_url.unwrap_or(DEFAULT_CLOUD_URL)),
-            CloudHost::Address { url } => host_url(url),
+            HostChoice::Coasys => host_url(coasys_host_url.unwrap_or(DEFAULT_COASYS_HOST_URL)),
+            HostChoice::Address { url } => host_url(url),
         }
     }
 }
 
-/// The origin of the address a person typed: `cloud.example.org` is `https://cloud.example.org`.
+/// The origin of the address a person typed: `friend.example.org` is `https://friend.example.org`.
 /// A path, query or fragment is dropped, because the host's RPC is at the origin. A plain `http`
 /// or `ws` address is refused unless it is this computer's own.
 pub fn host_url(typed: &str) -> Result<String, String> {
@@ -408,14 +411,14 @@ mod tests {
     #[test]
     fn a_typed_address_becomes_the_origin_of_the_host() {
         for (typed, url) in [
-            ("cloud.example.org", "https://cloud.example.org"),
+            ("friend.example.org", "https://friend.example.org"),
             (
-                "  https://cloud.example.org/  ",
-                "https://cloud.example.org",
+                "  https://friend.example.org/  ",
+                "https://friend.example.org",
             ),
             (
-                "wss://cloud.example.org/api/v1/ws",
-                "https://cloud.example.org",
+                "wss://friend.example.org/api/v1/ws",
+                "https://friend.example.org",
             ),
             ("http://localhost:12000", "http://localhost:12000"),
             ("ws://localhost:12000/x?y=1#z", "http://localhost:12000"),
@@ -430,8 +433,8 @@ mod tests {
     #[test]
     fn a_plain_address_is_refused_unless_it_is_this_computer() {
         for typed in [
-            "http://cloud.example.org",
-            "ws://cloud.example.org:12000",
+            "http://friend.example.org",
+            "ws://friend.example.org:12000",
             "http://192.168.1.5:12000",
             "http://localhost.example.org",
         ] {
@@ -480,19 +483,19 @@ mod tests {
     }
 
     #[test]
-    fn coasys_cloud_has_its_own_address_and_a_staging_one_replaces_it() {
+    fn the_coasys_host_has_its_own_address_and_a_staging_one_replaces_it() {
         assert_eq!(
-            CloudHost::Coasys.url(None).as_deref(),
+            HostChoice::Coasys.url(None).as_deref(),
             Ok("https://cloud.coasys.app")
         );
         assert_eq!(
-            CloudHost::Coasys
+            HostChoice::Coasys
                 .url(Some("https://staging.example.org"))
                 .as_deref(),
             Ok("https://staging.example.org")
         );
         assert_eq!(
-            CloudHost::Address {
+            HostChoice::Address {
                 url: "host.example.org".into()
             }
             .url(None)
@@ -503,13 +506,13 @@ mod tests {
 
     #[test]
     fn the_host_step_crosses_ipc_in_the_windows_shape() {
-        let coasys: CloudHost = serde_json::from_value(json!({ "kind": "coasys" })).unwrap();
-        assert_eq!(coasys, CloudHost::Coasys);
-        let address: CloudHost =
+        let coasys: HostChoice = serde_json::from_value(json!({ "kind": "coasys" })).unwrap();
+        assert_eq!(coasys, HostChoice::Coasys);
+        let address: HostChoice =
             serde_json::from_value(json!({ "kind": "address", "url": "a.example.org" })).unwrap();
         assert_eq!(
             address,
-            CloudHost::Address {
+            HostChoice::Address {
                 url: "a.example.org".into()
             }
         );
@@ -629,7 +632,7 @@ mod tests {
         let host = FakeHost::new(vec![(
             "host.info",
             Ok(
-                json!({ "multiUser": true, "signup": "by_invite", "name": "Coasys cloud",
+                json!({ "multiUser": true, "signup": "by_invite", "name": "Coasys",
                        "runByCoasys": true, "full": false }),
             ),
         )]);

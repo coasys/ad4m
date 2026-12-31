@@ -126,7 +126,7 @@ and every claim of it is cancelled, including one whose event has not reached cu
 that cannot finish answers `{screen, outcome}` instead, and the host shows that screen and keeps the
 window open. That happens when the executor did not answer in 10 seconds, when it refused the call
 or gave an unknown answer before custody saw a claim, when this computer had already joined, or
-when the add of a host was already published (`cloud-added`, with its `note`). The retry of
+when the add of a host was already published (`hosted-added`, with its `note`). The retry of
 pending pushes after an add runs beside that wait: neither the add's reply nor a cancel waits for it.
 The reply goes first, and the retry then runs to its end, so the mark of a push that failed is never
 lost half way. A cancel that comes meanwhile is answered at once (`null`), a state read too, and any other request is refused as busy. A keychain unlock that blocks inside the retry still holds the custody thread.
@@ -353,7 +353,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 | ------------------ | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `add-device`       | a computer with the master key | gives a server an offer link (QR and text), then the match code, then signs the `add`                                                                                                                                                                                             |
 | `add-bot`          | a computer with the master key | `add-device` with a bot offer, which the bot claims itself; its key joins the log marked as a bot                                                                                                                                                                                 |
-| `add-cloud-device` | a computer with the master key | adds a host (Coasys cloud, or one by address, with an optional `invite`, the secret of a pasted invite link) as a device: asks for an invite where the host wants one and none was sent, then the host's managed agent claims the offer, the match code, and the `add` (see Cloud devices and hosts)                                                               |
+| `add-hosted-device` | a computer with the master key | adds a host (the host Coasys runs, or any other by address, with an optional `invite`, the secret of a pasted invite link) as a device: asks for an invite where the host wants one and none was sent, then the host's managed agent claims the offer, the match code, and the `add` (see Hosted devices and hosts)                                                               |
 | `scan-device`      | a computer with the master key | "Enter code": takes the `coasys:device:1:…` code a new device shows and sends it the offer Also takes a browser's link (`https://<auth domain>/link#<code>`). The code says what shows it (`DeviceString::kind`): for a browser's the match screen carries `browser: true`, and the device is listed as a Browser that never gets the master key |
 | `show-code`        | a computer of no identity yet  | "Show code": its device code as a QR code and a copyable link, until a holder links it                                                                                                                                                                                            |
 | `take-master`      | a linked device                | "Accept master key": keeps the master key another device sent here                                                                                                                                                                                                                |
@@ -635,44 +635,45 @@ request that also asks to rotate the master key goes on, after the yes, to the 1
 answer is the same: a `rotate` that unlinks the targets, then a `revoke` of them signed by the new
 master key.
 
-## Cloud devices and hosts
+## Hosted devices and hosts
 
-A host is an executor that takes tenants. The `add-cloud-device` step adds one as a device of the
+A host is any executor that takes tenants: a friend's computer, a community server, or the host
+Coasys runs, which is one host among many. The `add-hosted-device` step adds one as a device of the
 identity, and the same identity then signs in to it as a tenant. The step is
-`{ kind: 'add-cloud-device', host: { kind: 'coasys' } }` for Coasys cloud, or
-`{ kind: 'add-cloud-device', host: { kind: 'address', url } }` for a host the person types. Either
+`{ kind: 'add-hosted-device', host: { kind: 'coasys' } }` for the host Coasys runs, or
+`{ kind: 'add-hosted-device', host: { kind: 'address', url } }` for a host the person types. Either
 takes `invite`, a pasted invite link or its secret. The link is
-`https://<identity site>/invite#host=<origin>&secret=<secret>`; `cloud::invite_secret` reads the secret
-from it, from the older `https://…#<secret>` or from the secret alone, and `cloud::invite_secret_for`
+`https://<identity site>/invite#host=<origin>&secret=<secret>`; `hosted::invite_secret` reads the secret
+from it, from the older `https://…#<secret>` or from the secret alone, and `hosted::invite_secret_for`
 also refuses a link in which any `host=` is another origin than the host being joined (compared as
 `host_url` reads them), sending no secret. The client may send the host in `host` and the secret or
 the link in `invite`. The secret goes with the first `host.join`, and the invite screen (where the
 person pastes the link or the secret) shows only when the host refuses it (a host that takes anyone
 gets none) and answers "This invite link is for another host." to such a link; an `invite` that holds
 no secret, or a link for another host, ends the step with a `failed` screen. The
-identity window shows four screens for it: the invite (`cloud-invite`), the wait while the host sets
-up (`cloud-joining`), the match code the holder confirms (`cloud-match`) and the end (`cloud-added`). The first three carry
+identity window shows four screens for it: the invite (`host-invite`), the wait while the host sets
+up (`host-joining`), the match code the holder confirms (`host-match`) and the end (`hosted-added`). The first three carry
 `address`, the URL the person opened, and the window shows it next to the host's own name. The
 service keeps the `joinHandle` of a join that did not end, per person and host, and a retry sends it,
 so the host replaces its own pending record.
 The master key stays on the person's own devices: the host gets a device key only.
 
 `host.info`, `host.join` and `host.joinStatus` go to the host with no credential, because each
-carries its own proof (`src/cloud.rs`). The service reads an invite from a link or from its code
+carries its own proof (`src/hosted.rs`). The service reads an invite from a link or from its code
 alone, words every refusal of `host.join` for the person, and follows the join until the host serves
 them (`ACTIVATION_WAIT`, one deadline for the calls and the pauses; the connection has its own,
 `CONNECT_WAIT`, and a cancel ends either wait, as it ends the first `host.joinStatus` look). A host that kept the person's data serves them as
 `host.join` returns, so the step ends there with no code to confirm. The invite's secret goes over
 the socket, so `host_url` refuses a plain `http` or `ws` address unless it is this computer's. If
-the confirm's record write fails, `cloud-added` carries a `note`; the add stands, and a cancel while the host sets up after the confirm ends on `cloud-added` too, with the `note` and `active: false`: the pending step and the `cancel` request both get that screen, so a host that closes the window on `cancel`'s reply still shows the note. **The host's sign-up policy alone decides who joins**: the service asks for
+the confirm's record write fails, `hosted-added` carries a `note`; the add stands, and a cancel while the host sets up after the confirm ends on `hosted-added` too, with the `note` and `active: false`: the pending step and the `cancel` request both get that screen, so a host that closes the window on `cancel`'s reply still shows the note. **The host's sign-up policy alone decides who joins**: the service asks for
 an invite only where `host.info` says `by_invite`, and checks no email. A host that is closed or not
 a host is refused before the person unlocks anything. `host.info` takes no identity; a full host
 refuses at `host.join`.
 
-**Coasys cloud's address is one value.** `DEFAULT_CLOUD_URL` in `src/cloud.rs` is
-`https://cloud.coasys.app`, and `coasys_url()` is the only place it is read. `WE_COASYS_CLOUD_URL`
+**The address of the host Coasys runs is one value.** `DEFAULT_COASYS_HOST_URL` in `src/hosted.rs` is
+`https://cloud.coasys.app`, and `coasys_url()` is the only place it is read. `COASYS_HOST_URL`
 replaces it (a staging host, or one on this computer); a value that is not an address is an error,
-not a fall back to the default. The service passes the address to the app as `cloudUrl` in its public
+not a fall back to the default. The service passes the address to the app as `coasysHostUrl` in its public
 state, so the app holds no copy.
 
 **The tenant session is the app's, not the service's.** The app signs in to a host with its own
@@ -691,7 +692,7 @@ session. A host that holds a tenant answers every call except reading, exporting
 - **Restore's default lock-out ticks are a hint.** Which devices `restore` ticks to lock out by
   default comes from the private record's `kind` for each device (`locked_out_by_default` in the
   identity client: an app, or a device the record does not name, is ticked; a server, a community
-  host, Coasys cloud or a bot is not), and any linked device can write the private record, so a
+  host, the host Coasys runs (`coasys-cloud`) or a bot is not), and any linked device can write the private record, so a
   device that calls itself a server starts unticked. The person sees every device and decides; the
   default is not proof of what a device is.
 - **Removing the master key is logical removal, not secure erasure.** `remove-master` deletes the

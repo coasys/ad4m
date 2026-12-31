@@ -659,7 +659,7 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   unopened, and announced (`inbox-message {id}`, audience `Audience::LocalOperator`) once per
   run of the executor (`Inbox::seen` is in memory); the
   pull deletes nothing (only the custody service, which can open it, judges it). **Without it** (a server, a
-  host, Coasys cloud) the executor keeps no master key, and a master key is the only body a
+  host, the host Coasys runs) the executor keeps no master key, and a master key is the only body a
   joined inbox carries, so each message is deleted at the pull unopened, with an error in the
   log, and nothing is listed or announced.
 - **`identity.inboxSealed`** (custody channel, `custody::admit`, `.read()`) answers the joined

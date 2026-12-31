@@ -124,14 +124,14 @@ pub enum IdentityStep {
     Create,
     /// The holder adds a server by an offer link it gives.
     AddDevice,
-    /// The holder adds a host (Coasys cloud, or one by its address) as a device: the host's
+    /// The holder adds a host (the host Coasys runs, or any other by its address) as a device: the host's
     /// managed agent claims an offer, the person confirms the match code, and the key log lists the
     /// host's key (AR-05 4.5). Asks for an invite where the host wants one; the host's sign-up
     /// policy alone decides who joins. `invite`: the invite link the person pasted, or its secret
-    /// (`cloud::invite_secret_for` reads it, and refuses a link for another host); its secret goes with the join only when
+    /// (`hosted::invite_secret_for` reads it, and refuses a link for another host); its secret goes with the join only when
     /// the host wants an invite, so the invite screen shows only when the host refuses it.
-    AddCloudDevice {
-        host: crate::cloud::CloudHost,
+    AddHostedDevice {
+        host: crate::hosted::HostChoice,
         #[serde(default)]
         invite: Option<String>,
     },
@@ -219,15 +219,15 @@ pub enum Screen {
     /// The host asks for an invite. `error`: why the last one did not work. On this screen and
     /// the two after it, `host` is the name the host gives itself and `address` the URL the
     /// person opened: the name is the host's claim, the address is what they chose.
-    CloudInvite {
+    HostInvite {
         host: String,
         address: String,
         error: Option<String>,
     },
     /// Nothing to ask: the window sends `WaitClaim`, and the host is asked to claim the offer.
-    CloudJoining { host: String, address: String },
+    HostJoining { host: String, address: String },
     /// The host claimed the offer. Both show this code; the person confirms when they match.
-    CloudMatch {
+    HostMatch {
         code: String,
         host: String,
         address: String,
@@ -235,7 +235,7 @@ pub enum Screen {
     /// The key log lists the host's key. `active`: the host serves the person now; false while it
     /// is still setting up, which the Devices page shows too. `note`: the device list could not
     /// be written, so the host is in the key log but not yet in the list.
-    CloudAdded {
+    HostedAdded {
         host: String,
         active: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -496,7 +496,7 @@ impl Screen {
             | Screen::MasterRotated { .. }
             | Screen::Restored { .. }
             | Screen::MasterRemoved
-            | Screen::CloudAdded { .. } => Some(StepOutcome::Done),
+            | Screen::HostedAdded { .. } => Some(StepOutcome::Done),
             Screen::Failed { .. } => Some(StepOutcome::Failed),
             _ => None,
         }
@@ -582,7 +582,7 @@ pub enum StepInput {
         #[serde(default)]
         this_name: Option<String>,
     },
-    /// On `CloudInvite`: the invite link, or its secret alone.
+    /// On `HostInvite`: the invite link, or its secret alone.
     Invite {
         code: String,
     },
@@ -727,8 +727,8 @@ pub struct CustodyPublic {
     /// warns by: the record's `holdsMaster` alone is any linked device's to write. False when the
     /// record or the log cannot be read now.
     pub another_copy: bool,
-    /// Coasys cloud's address ([`crate::cloud::coasys_url`]), for the window's tenant view of it.
-    pub cloud_url: String,
+    /// The address of the host Coasys runs ([`crate::hosted::coasys_url`]), for the window's tenant view of it.
+    pub coasys_host_url: String,
     /// The key log lets this computer keep the master key but lists an enc key for it that is not
     /// the one kept here ([`CustodyEncKey`]): lost or replaced. Nothing sealed to this computer
     /// opens any more — no master key it is sent, no device list — and that key cannot be made
@@ -1309,8 +1309,8 @@ async fn run_step(step: IdentityStep, reads: &mut StateReads<'_>, rx: &mut Rx, r
             let flow = run_link(vault, address, &mut flow_rx, reply, OfferKind::Node);
             beside(reads, rx, to_flow, flow).await
         }
-        IdentityStep::AddCloudDevice { host, invite } => {
-            let flow = run_cloud_link(vault, address, &mut flow_rx, reply, &host, invite);
+        IdentityStep::AddHostedDevice { host, invite } => {
+            let flow = run_host_link(vault, address, &mut flow_rx, reply, &host, invite);
             beside(reads, rx, to_flow, flow).await
         }
         IdentityStep::ScanDevice => {
@@ -1664,7 +1664,7 @@ async fn public_state_on<R: ExecutorRpc>(
         record_owed,
         another_copy,
         enc_mismatch,
-        cloud_url: crate::cloud::coasys_url().unwrap_or_default(),
+        coasys_host_url: crate::hosted::coasys_url().unwrap_or_default(),
     }
 }
 
@@ -2582,20 +2582,20 @@ async fn run_link(
 }
 
 /// The holder adds a host the person chose as a device: the host's managed agent claims the
-/// offer ([`follow_cloud`]) where [`run_link`] shows it as a link.
-async fn run_cloud_link(
+/// offer ([`follow_host`]) where [`run_link`] shows it as a link.
+async fn run_host_link(
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
-    host: &crate::cloud::CloudHost,
+    host: &crate::hosted::HostChoice,
     invite: Option<String>,
 ) {
     // A secret or link that holds no secret ends the step; the host a link names is checked once
     // the host is reached.
     if invite
         .as_deref()
-        .is_some_and(|text| crate::cloud::invite_secret(text).is_none())
+        .is_some_and(|text| crate::hosted::invite_secret(text).is_none())
     {
         return answer(
             reply,
@@ -2608,11 +2608,11 @@ async fn run_cloud_link(
         Ok(e) => e,
         Err(message) => return answer(reply, Ok(Screen::Failed { message })),
     };
-    let target = match reach_host(host, crate::cloud::CONNECT_WAIT, vault, address, rx).await {
+    let target = match reach_host(host, crate::hosted::CONNECT_WAIT, vault, address, rx).await {
         Some(Ok(target)) => {
             // A link names its host: one for another host sends no secret.
             let invite = match invite {
-                Some(text) => match crate::cloud::invite_secret_for(&text, &target.url) {
+                Some(text) => match crate::hosted::invite_secret_for(&text, &target.url) {
                     Ok(secret) => Some(secret),
                     Err(message) => {
                         return answer(
@@ -2625,7 +2625,7 @@ async fn run_cloud_link(
                 },
                 None => None,
             };
-            CloudTarget { invite, ..target }
+            HostTarget { invite, ..target }
         }
         Some(Err(message)) => return answer(reply, Ok(Screen::Failed { message })),
         None => return answer(reply, Err(CustodyError::NoStep)),
@@ -2645,7 +2645,7 @@ async fn run_cloud_link(
 
 /// The host a person chose, reached with no credential: `host.info`, `host.join` and
 /// `host.joinStatus` are open to anyone and carry their own proof.
-struct CloudTarget<H> {
+struct HostTarget<H> {
     rpc: H,
     url: String,
     coasys: bool,
@@ -2655,44 +2655,45 @@ struct CloudTarget<H> {
 
 /// [`connect_host`], ended early by the window's cancel (`None`; the cancel is answered).
 async fn reach_host(
-    host: &crate::cloud::CloudHost,
+    host: &crate::hosted::HostChoice,
     wait: Duration,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
-) -> Option<Result<CloudTarget<WsRpcClient>, String>> {
+) -> Option<Result<HostTarget<WsRpcClient>, String>> {
     tokio::select! {
         target = connect_host(host, wait) => Some(target),
         () = wait_cancel(vault, address, rx) => None,
     }
 }
 
-/// Reaches the host at its address (Coasys cloud's is [`crate::cloud::DEFAULT_CLOUD_URL`]), or
+/// Reaches the host at its address (the host Coasys runs is at
+/// [`crate::hosted::DEFAULT_COASYS_HOST_URL`]), or
 /// gives up after `wait`: a host that accepts the connection and never finishes the handshake
 /// would hold the step open.
 async fn connect_host(
-    host: &crate::cloud::CloudHost,
+    host: &crate::hosted::HostChoice,
     wait: Duration,
-) -> Result<CloudTarget<WsRpcClient>, String> {
+) -> Result<HostTarget<WsRpcClient>, String> {
     let url = match host {
-        crate::cloud::CloudHost::Coasys => crate::cloud::coasys_url()?,
+        crate::hosted::HostChoice::Coasys => crate::hosted::coasys_url()?,
         address => address.url(None)?,
     };
     let rpc = match tokio::time::timeout(wait, WsRpcClient::connect(&url, "")).await {
         Ok(Ok(rpc)) => rpc,
         Ok(Err(e)) => {
             log::warn!("custody: the host at {url} did not answer: {e}");
-            return Err(crate::cloud::UNREACHABLE.to_string());
+            return Err(crate::hosted::UNREACHABLE.to_string());
         }
         Err(_) => {
             log::warn!("custody: the host at {url} did not finish connecting in {wait:?}");
-            return Err(crate::cloud::UNREACHABLE.to_string());
+            return Err(crate::hosted::UNREACHABLE.to_string());
         }
     };
-    Ok(CloudTarget {
+    Ok(HostTarget {
         rpc,
         url,
-        coasys: matches!(host, crate::cloud::CloudHost::Coasys),
+        coasys: matches!(host, crate::hosted::HostChoice::Coasys),
         invite: None,
     })
 }
@@ -2711,12 +2712,12 @@ async fn link_on<R: ExecutorRpc>(
     link_with::<R, WsRpcClient>(executor, None, vault, address, rx, reply, clock, kind).await
 }
 
-/// [`link_on`], or with a `target` host the offer is handed to ([`follow_cloud`]) instead of
+/// [`link_on`], or with a `target` host the offer is handed to ([`follow_host`]) instead of
 /// being shown as a link.
 #[allow(clippy::too_many_arguments)]
 async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
     executor: &ViaExecutor<R>,
-    target: Option<CloudTarget<H>>,
+    target: Option<HostTarget<H>>,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
@@ -2735,9 +2736,9 @@ async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
     };
     // A host is asked before the person unlocks anything: one that is closed or not a host
     // costs no passphrase.
-    let cloud = match target {
-        Some(target) => match cloud_prelude(target, vault, address, rx, reply).await {
-            Some(cloud) => Some(cloud),
+    let joining = match target {
+        Some(target) => match host_prelude(target, vault, address, rx, reply).await {
+            Some(joining) => Some(joining),
             None => return,
         },
         None => None,
@@ -2777,9 +2778,9 @@ async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
             Err(e) => return answer(reply, Ok(failed(&e))),
         }
     };
-    if let Some(cloud) = cloud {
-        return follow_cloud(
-            &flow, executor, &unlocking, &did, cloud, vault, address, rx, reply,
+    if let Some(joining) = joining {
+        return follow_host(
+            &flow, executor, &unlocking, &did, joining, vault, address, rx, reply,
         )
         .await;
     }
@@ -2811,8 +2812,8 @@ async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
 }
 
 /// The host a person adds, asked what anyone may ask before the flow goes on.
-struct CloudJoin<H> {
-    target: CloudTarget<H>,
+struct HostJoin<H> {
+    target: HostTarget<H>,
     name: String,
     needs_invite: bool,
 }
@@ -2821,15 +2822,15 @@ struct CloudJoin<H> {
 /// screen said why) or the window cancelled meanwhile (answered). The host's sign-up policy alone
 /// decides who joins: nothing here checks the person's email. Whether it is full is left to
 /// `host.join`, which admits the person's own pending join and refuses the rest.
-async fn cloud_prelude<H: ExecutorRpc>(
-    target: CloudTarget<H>,
+async fn host_prelude<H: ExecutorRpc>(
+    target: HostTarget<H>,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
-) -> Option<CloudJoin<H>> {
+) -> Option<HostJoin<H>> {
     let asked = tokio::select! {
-        info = crate::cloud::info(&target.rpc) => Some(info),
+        info = crate::hosted::info(&target.rpc) => Some(info),
         () = wait_cancel(vault, address, rx) => None,
     };
     let Some(info) = asked else {
@@ -2847,10 +2848,10 @@ async fn cloud_prelude<H: ExecutorRpc>(
         answer(reply, Ok(Screen::Failed { message }));
         return None;
     }
-    Some(CloudJoin {
+    Some(HostJoin {
         target,
         name: info.name,
-        needs_invite: info.signup == crate::cloud::Signup::ByInvite,
+        needs_invite: info.signup == crate::hosted::Signup::ByInvite,
     })
 }
 
@@ -2858,26 +2859,30 @@ async fn cloud_prelude<H: ExecutorRpc>(
 /// (the host's managed agent claims the offer), the match code, and the holder's confirm, which
 /// publishes the add. Ends when the host serves the person, or says it is still setting up.
 #[allow(clippy::too_many_arguments)]
-async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
+async fn follow_host<R: ExecutorRpc, H: ExecutorRpc>(
     flow: &LinkFlow<'_, R>,
     executor: &ViaExecutor<R>,
     unlocking: &Unlocking<'_>,
     did: &str,
-    cloud: CloudJoin<H>,
+    joining: HostJoin<H>,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
 ) {
-    use crate::cloud::{self, JoinRefused};
-    let host = cloud.name.clone();
+    use crate::hosted::{self, JoinRefused};
+    let host = joining.name.clone();
     // A host that takes anyone gets no secret.
-    let mut invite: Option<String> = cloud.target.invite.clone().filter(|_| cloud.needs_invite);
+    let mut invite: Option<String> = joining
+        .target
+        .invite
+        .clone()
+        .filter(|_| joining.needs_invite);
     // The host may start to ask for an invite after `host.info` said it did not.
-    let mut needs_invite = cloud.needs_invite;
-    let ask_invite = |error: Option<&str>| Screen::CloudInvite {
+    let mut needs_invite = joining.needs_invite;
+    let ask_invite = |error: Option<&str>| Screen::HostInvite {
         host: host.clone(),
-        address: cloud.target.url.clone(),
+        address: joining.target.url.clone(),
         error: error.map(str::to_string),
     };
     answer(
@@ -2885,9 +2890,9 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
         Ok(if needs_invite && invite.is_none() {
             ask_invite(None)
         } else {
-            Screen::CloudJoining {
+            Screen::HostJoining {
                 host: host.clone(),
-                address: cloud.target.url.clone(),
+                address: joining.target.url.clone(),
             }
         }),
     );
@@ -2898,14 +2903,14 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
         };
         match input {
             StepInput::Invite { code } if needs_invite && claimed.is_none() => {
-                match cloud::invite_secret_for(&code, &cloud.target.url) {
+                match hosted::invite_secret_for(&code, &joining.target.url) {
                     Ok(secret) => {
                         invite = Some(secret);
                         answer(
                             reply,
-                            Ok(Screen::CloudJoining {
+                            Ok(Screen::HostJoining {
                                 host: host.clone(),
-                                address: cloud.target.url.clone(),
+                                address: joining.target.url.clone(),
                             }),
                         );
                     }
@@ -2920,10 +2925,10 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 // the handle, and answers "already a tenant" to any other until it expires. So
                 // the handle of the first call is kept and sent with the next call to this host.
                 let offer = flow.offer_string();
-                let earlier = cloud::pending_join(did, &cloud.target.url);
+                let earlier = hosted::pending_join(did, &joining.target.url);
                 let asked = tokio::select! {
-                    joined = cloud::join(
-                        &cloud.target.rpc,
+                    joined = hosted::join(
+                        &joining.target.rpc,
                         did,
                         &offer,
                         invite.as_deref(),
@@ -2936,7 +2941,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 };
                 let joined = match asked {
                     Ok(joined) => joined,
-                    Err(e) => match cloud::join_refused(&e) {
+                    Err(e) => match hosted::join_refused(&e) {
                         JoinRefused::Invite => {
                             invite = None;
                             needs_invite = true;
@@ -2953,32 +2958,33 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                         }
                     },
                 };
-                cloud::keep_join(did, &cloud.target.url, &joined.join_handle);
+                hosted::keep_join(did, &joining.target.url, &joined.join_handle);
                 // A host that kept this person's data serves them again at once and claims no
                 // offer: there is no device to confirm.
                 // Only a join the host confirms pending waits for the claim: a status that
                 // could not be read says nothing of whether this offer is claimed at all.
                 let Some(state) =
-                    first_status(&cloud.target.rpc, &joined.join_handle, vault, address, rx).await
+                    first_status(&joining.target.rpc, &joined.join_handle, vault, address, rx)
+                        .await
                 else {
                     return answer(reply, Err(CustodyError::NoStep));
                 };
                 match state {
-                    Ok(cloud::JoinState::Pending) => {}
-                    Ok(cloud::JoinState::Active) => {
-                        cloud::forget_join(did, &cloud.target.url);
+                    Ok(hosted::JoinState::Pending) => {}
+                    Ok(hosted::JoinState::Active) => {
+                        hosted::forget_join(did, &joining.target.url);
                         return answer(
                             reply,
-                            Ok(Screen::CloudAdded {
+                            Ok(Screen::HostedAdded {
                                 host,
                                 active: true,
                                 note: None,
                             }),
                         );
                     }
-                    Ok(cloud::JoinState::Ended(why)) => {
+                    Ok(hosted::JoinState::Ended(why)) => {
                         log::warn!("custody: the host ended the join: {why}");
-                        cloud::forget_join(did, &cloud.target.url);
+                        hosted::forget_join(did, &joining.target.url);
                         return answer(
                             reply,
                             Ok(Screen::Failed {
@@ -2991,7 +2997,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                         return answer(
                             reply,
                             Ok(Screen::Failed {
-                                message: cloud::unreachable_host(&e),
+                                message: hosted::unreachable_host(&e),
                             }),
                         );
                     }
@@ -3002,10 +3008,10 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 };
                 match outcome {
                     Some(Ok(claim)) => {
-                        let screen = Screen::CloudMatch {
+                        let screen = Screen::HostMatch {
                             code: claim.match_code.clone(),
                             host: host.clone(),
-                            address: cloud.target.url.clone(),
+                            address: joining.target.url.clone(),
                         };
                         claimed = Some((claim, joined.join_handle));
                         answer(reply, Ok(screen));
@@ -3016,7 +3022,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
             }
             StepInput::Confirm { name, .. } if claimed.is_some() => {
                 let (claim, handle) = claimed.take().expect("checked above");
-                let (kind, place) = if cloud.target.coasys {
+                let (kind, place) = if joining.target.coasys {
                     (DeviceKind::CoasysCloud, Place::CoasysCloud)
                 } else {
                     (DeviceKind::CommunityHost, Place::CommunityHost)
@@ -3025,7 +3031,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                     name: given_name(name).unwrap_or_else(|| host.clone()),
                     kind,
                     place: Some(place),
-                    address: Some(cloud.target.url.clone()),
+                    address: Some(joining.target.url.clone()),
                     runs_executor: true,
                     holds_master: Holds::No,
                     master_index: None,
@@ -3041,11 +3047,11 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 let note = host_listed_note(&linked.record);
                 // The add stands: the host serves the person once it sees it, and a join of
                 // this person later is a new one.
-                cloud::forget_join(did, &cloud.target.url);
+                hosted::forget_join(did, &joining.target.url);
                 // The pending pushes run beside the wait for the host, not before it: the
                 // window's reply and its cancel do not wait on an unlock or an executor call.
-                return finish_cloud_add(
-                    &cloud.target.rpc,
+                return finish_hosted_add(
+                    &joining.target.rpc,
                     &handle,
                     host,
                     note,
@@ -3070,9 +3076,9 @@ async fn status_unless_cancelled<H: ExecutorRpc>(
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
-) -> Option<Result<crate::cloud::JoinState, ad4m_identity_client::RpcError>> {
+) -> Option<Result<crate::hosted::JoinState, ad4m_identity_client::RpcError>> {
     tokio::select! {
-        state = crate::cloud::status(rpc, handle) => Some(state),
+        state = crate::hosted::status(rpc, handle) => Some(state),
         () = wait_cancel(vault, address, rx) => None,
     }
 }
@@ -3088,7 +3094,7 @@ async fn first_status<H: ExecutorRpc>(
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
-) -> Option<Result<crate::cloud::JoinState, ad4m_identity_client::RpcError>> {
+) -> Option<Result<crate::hosted::JoinState, ad4m_identity_client::RpcError>> {
     let mut state = status_unless_cancelled(rpc, handle, vault, address, rx).await?;
     for _ in 1..FIRST_STATUS_LOOKS {
         if state.is_ok() {
@@ -3104,14 +3110,14 @@ async fn first_status<H: ExecutorRpc>(
 }
 
 /// The end of the add, once the holder's confirm published it: follows the host's join until it
-/// serves the person. A cancel during the wait is answered with the same `cloud-added` screen as the
+/// serves the person. A cancel during the wait is answered with the same `hosted-added` screen as the
 /// pending step, with its `note`: the add stands, only whether the host serves yet is left unknown
 /// (`active: false`), and a host that closes the window on the cancel's reply must not lose the note.
 /// `retry` (the retry of pushes that wait for the network) runs beside the wait, so neither the
 /// reply of the add nor a cancel waits for it; what the wait leaves of it runs on after the reply,
 /// as a push it delivered is off the retry list and its mark would never be written.
 #[allow(clippy::too_many_arguments)]
-async fn finish_cloud_add<H: ExecutorRpc>(
+async fn finish_hosted_add<H: ExecutorRpc>(
     rpc: &H,
     handle: &str,
     host: String,
@@ -3122,7 +3128,8 @@ async fn finish_cloud_add<H: ExecutorRpc>(
     rx: &mut Rx,
     reply: &mut Reply,
 ) {
-    let follow = crate::cloud::until_active(rpc, handle, JOIN_POLL, crate::cloud::ACTIVATION_WAIT);
+    let follow =
+        crate::hosted::until_active(rpc, handle, JOIN_POLL, crate::hosted::ACTIVATION_WAIT);
     tokio::pin!(follow, retry);
     // `retry` (the pushes on the retry list) is best effort: the reply and a cancel never wait
     // for it, and it is never dropped half way (see the end).
@@ -3142,7 +3149,7 @@ async fn finish_cloud_add<H: ExecutorRpc>(
         }
         None => false,
     };
-    let screen = Screen::CloudAdded { host, active, note };
+    let screen = Screen::HostedAdded { host, active, note };
     let mut cancels: Vec<CancelReply> = cancel.into_iter().collect();
     // Cancels queued by now are this cancel's too: a second left to the idle service would be
     // answered with no screen, and the window would close over the note.
@@ -8618,7 +8625,7 @@ mod tests {
             record_owed: true,
             another_copy: true,
             enc_mismatch: true,
-            cloud_url: "https://cloud.example.org".into(),
+            coasys_host_url: "https://friend.example.org".into(),
             pending: Some("did:scid:coasys:1:Qm".into()),
             unsent: true,
             master_left: true,
@@ -8628,7 +8635,7 @@ mod tests {
         assert_eq!(public["unsent"], true);
         assert_eq!(public["masterLeft"], true);
         assert_eq!(public["anotherCopy"], true);
-        assert_eq!(public["cloudUrl"], "https://cloud.example.org");
+        assert_eq!(public["coasysHostUrl"], "https://friend.example.org");
         assert_eq!(public["devices"][0]["keyId"], "d1");
         assert_eq!(public["devices"][0]["kind"], "desktop-app");
         assert_eq!(public["devices"][0]["holdsMaster"], "offered");
@@ -14107,23 +14114,23 @@ mod tests {
     }
 
     #[test]
-    fn the_add_cloud_device_step_and_its_screens_cross_ipc_in_the_windows_shapes() {
+    fn the_add_hosted_device_step_and_its_screens_cross_ipc_in_the_windows_shapes() {
         let step: IdentityStep = serde_json::from_value(
-            json!({ "kind": "add-cloud-device", "host": { "kind": "address", "url": "h.example.org" } }),
+            json!({ "kind": "add-hosted-device", "host": { "kind": "address", "url": "h.example.org" } }),
         )
         .unwrap();
         assert!(matches!(
             &step,
-            IdentityStep::AddCloudDevice { host: crate::cloud::CloudHost::Address { url }, invite: None } if url == "h.example.org"
+            IdentityStep::AddHostedDevice { host: crate::hosted::HostChoice::Address { url }, invite: None } if url == "h.example.org"
         ));
         let coasys: IdentityStep = serde_json::from_value(
-            json!({ "kind": "add-cloud-device", "host": { "kind": "coasys" } }),
+            json!({ "kind": "add-hosted-device", "host": { "kind": "coasys" } }),
         )
         .unwrap();
         assert!(matches!(
             coasys,
-            IdentityStep::AddCloudDevice {
-                host: crate::cloud::CloudHost::Coasys,
+            IdentityStep::AddHostedDevice {
+                host: crate::hosted::HostChoice::Coasys,
                 invite: None
             }
         ));
@@ -14133,63 +14140,63 @@ mod tests {
         // The invite is a credential: the debug form never prints it.
         assert_eq!(format!("{input:?}"), "invite");
         assert_eq!(
-            serde_json::to_value(Screen::CloudInvite {
-                host: "Coasys cloud".into(),
+            serde_json::to_value(Screen::HostInvite {
+                host: "Coasys".into(),
                 address: "https://cloud.coasys.app".into(),
                 error: None
             })
             .unwrap(),
-            json!({ "screen": "cloud-invite", "host": "Coasys cloud",
+            json!({ "screen": "host-invite", "host": "Coasys",
                     "address": "https://cloud.coasys.app", "error": null })
         );
         assert_eq!(
-            serde_json::to_value(Screen::CloudJoining {
+            serde_json::to_value(Screen::HostJoining {
                 host: "H".into(),
                 address: "https://h.example".into()
             })
             .unwrap(),
-            json!({ "screen": "cloud-joining", "host": "H", "address": "https://h.example" })
+            json!({ "screen": "host-joining", "host": "H", "address": "https://h.example" })
         );
         assert_eq!(
-            serde_json::to_value(Screen::CloudMatch {
+            serde_json::to_value(Screen::HostMatch {
                 code: "R7K Q2M".into(),
                 host: "H".into(),
                 address: "https://h.example".into()
             })
             .unwrap(),
-            json!({ "screen": "cloud-match", "code": "R7K Q2M", "host": "H",
+            json!({ "screen": "host-match", "code": "R7K Q2M", "host": "H",
                     "address": "https://h.example" })
         );
-        let added = Screen::CloudAdded {
+        let added = Screen::HostedAdded {
             host: "H".into(),
             active: true,
             note: None,
         };
         assert_eq!(
             serde_json::to_value(&added).unwrap(),
-            json!({ "screen": "cloud-added", "host": "H", "active": true })
+            json!({ "screen": "hosted-added", "host": "H", "active": true })
         );
         assert_eq!(
-            serde_json::to_value(Screen::CloudAdded {
+            serde_json::to_value(Screen::HostedAdded {
                 host: "H".into(),
                 active: false,
                 note: Some("n".into())
             })
             .unwrap(),
-            json!({ "screen": "cloud-added", "host": "H", "active": false, "note": "n" })
+            json!({ "screen": "hosted-added", "host": "H", "active": false, "note": "n" })
         );
         assert_eq!(added.outcome(), Some(StepOutcome::Done));
         for open in [
-            Screen::CloudInvite {
+            Screen::HostInvite {
                 host: "H".into(),
                 address: "https://h.example".into(),
                 error: None,
             },
-            Screen::CloudJoining {
+            Screen::HostJoining {
                 host: "H".into(),
                 address: "https://h.example".into(),
             },
-            Screen::CloudMatch {
+            Screen::HostMatch {
                 code: "c".into(),
                 host: "H".into(),
                 address: "https://h.example".into(),
@@ -14214,14 +14221,14 @@ mod tests {
     }
 
     /// A host that answers `host.info` as `signup` says.
-    fn host_with(signup: &'static str, full: bool) -> (CloudTarget<SharedHost>, Rc<FakeExecutor>) {
+    fn host_with(signup: &'static str, full: bool) -> (HostTarget<SharedHost>, Rc<FakeExecutor>) {
         let host = Rc::new(FakeExecutor::new());
         host.answer(
             "host.info",
             json!({ "multiUser": true, "signup": signup, "name": "Garden host",
                     "runByCoasys": false, "full": full }),
         );
-        let target = CloudTarget {
+        let target = HostTarget {
             rpc: SharedHost(host.clone()),
             url: "https://garden.example".into(),
             coasys: false,
@@ -14296,7 +14303,7 @@ mod tests {
                     })
                     .await;
                 assert!(
-                    matches!(&other, Screen::CloudInvite { error: Some(m), .. }
+                    matches!(&other, Screen::HostInvite { error: Some(m), .. }
                         if m == "This invite link is for another host."),
                     "{other:?}"
                 );
@@ -14325,24 +14332,24 @@ mod tests {
             }
         );
         assert!(
-            matches!(&screens[0], Screen::CloudInvite { host, address, error: None }
+            matches!(&screens[0], Screen::HostInvite { host, address, error: None }
                 if host == "Garden host" && address == "https://garden.example"),
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("isn't an invite")),
+            matches!(&screens[1], Screen::HostInvite { error: Some(m), .. } if m.contains("isn't an invite")),
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[2], Screen::CloudJoining { .. }),
+            matches!(&screens[2], Screen::HostJoining { .. }),
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[3], Screen::CloudInvite { error: Some(m), .. } if m.contains("doesn't work")),
+            matches!(&screens[3], Screen::HostInvite { error: Some(m), .. } if m.contains("doesn't work")),
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[4], Screen::CloudJoining { .. }),
+            matches!(&screens[4], Screen::HostJoining { .. }),
             "{screens:?}"
         );
         assert!(
@@ -14373,7 +14380,7 @@ mod tests {
     async fn a_pasted_invite_is_sent_with_the_join_and_asked_again_only_when_refused() {
         let (executor, vault) = holder_with_head();
         let (target, host) = host_with("by_invite", false);
-        let target = CloudTarget {
+        let target = HostTarget {
             invite: Some("abc-123".into()),
             ..target
         };
@@ -14407,11 +14414,11 @@ mod tests {
             }
         );
         assert!(
-            matches!(&screens[0], Screen::CloudJoining { host, .. } if host == "Garden host"),
+            matches!(&screens[0], Screen::HostJoining { host, .. } if host == "Garden host"),
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("doesn't work")),
+            matches!(&screens[1], Screen::HostInvite { error: Some(m), .. } if m.contains("doesn't work")),
             "{screens:?}"
         );
         assert!(
@@ -14429,7 +14436,7 @@ mod tests {
     async fn a_pasted_invite_is_not_sent_to_a_host_that_takes_anyone() {
         let (executor, vault) = holder_with_head();
         let (target, host) = host_with("anyone", true);
-        let target = CloudTarget {
+        let target = HostTarget {
             invite: Some("abc-123".into()),
             ..target
         };
@@ -14460,12 +14467,12 @@ mod tests {
             let vault = holder_with_head().1;
             let (address, mut rx, mut reply, _window, first) = opened();
             let ((), shown) = tokio::join!(
-                run_cloud_link(
+                run_host_link(
                     &vault,
                     &address,
                     &mut rx,
                     &mut reply,
-                    &crate::cloud::CloudHost::Coasys,
+                    &crate::hosted::HostChoice::Coasys,
                     Some(bad.into()),
                 ),
                 async { first.await.unwrap().unwrap() }
@@ -14481,24 +14488,24 @@ mod tests {
     #[test]
     fn the_add_hosted_device_step_takes_an_invite_and_still_reads_the_old_form() {
         let old: IdentityStep =
-            serde_json::from_str(r#"{"kind":"add-cloud-device","host":{"kind":"coasys"}}"#)
+            serde_json::from_str(r#"{"kind":"add-hosted-device","host":{"kind":"coasys"}}"#)
                 .unwrap();
         assert_eq!(
             old,
-            IdentityStep::AddCloudDevice {
-                host: crate::cloud::CloudHost::Coasys,
+            IdentityStep::AddHostedDevice {
+                host: crate::hosted::HostChoice::Coasys,
                 invite: None
             }
         );
         // WE sends the host's address and the secret it read from the pasted link.
         let with: IdentityStep = serde_json::from_str(
-            r#"{"kind":"add-cloud-device","host":{"kind":"address","url":"https://h.example"},"invite":"abc-123"}"#,
+            r#"{"kind":"add-hosted-device","host":{"kind":"address","url":"https://h.example"},"invite":"abc-123"}"#,
         )
         .unwrap();
         assert_eq!(
             with,
-            IdentityStep::AddCloudDevice {
-                host: crate::cloud::CloudHost::Address {
+            IdentityStep::AddHostedDevice {
+                host: crate::hosted::HostChoice::Address {
                     url: "https://h.example".into()
                 },
                 invite: Some("abc-123".into())
@@ -14549,11 +14556,11 @@ mod tests {
             }
         );
         assert!(
-            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("doesn't work")),
+            matches!(&screens[1], Screen::HostInvite { error: Some(m), .. } if m.contains("doesn't work")),
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[2], Screen::CloudJoining { .. }),
+            matches!(&screens[2], Screen::HostJoining { .. }),
             "{screens:?}"
         );
         assert_eq!(host.called("host.join")[1]["inviteSecret"], "abc-123");
@@ -14593,7 +14600,7 @@ mod tests {
         assert!(
             matches!(
                 &last,
-                Screen::CloudAdded {
+                Screen::HostedAdded {
                     active: true,
                     note: None,
                     ..
@@ -14614,8 +14621,8 @@ mod tests {
         let (address, mut rx, mut reply, window, first) = opened();
         let (cancel, cancelled) = oneshot::channel();
         window.tx.send(Request::Cancel(cancel)).unwrap();
-        let cloud = cloud_prelude(target, &vault, &address, &mut rx, &mut reply).await;
-        assert!(cloud.is_none());
+        let joining = host_prelude(target, &vault, &address, &mut rx, &mut reply).await;
+        assert!(joining.is_none());
         assert_eq!(first.await.unwrap(), Err(CustodyError::NoStep));
         assert_eq!(cancelled.await.unwrap(), None);
     }
@@ -14657,7 +14664,7 @@ mod tests {
 
     /// A join the window cancelled after the host took it stays pending at the host, which
     /// replaces it only for the call that holds its handle: the retry sends the handle the first
-    /// call got, and the cloud screens carry the address the person opened.
+    /// call got, and the host screens carry the address the person opened.
     #[tokio::test]
     async fn a_retry_of_a_cancelled_join_sends_the_handle_of_the_first_and_screens_show_the_address(
     ) {
@@ -14711,7 +14718,7 @@ mod tests {
             }
         );
         assert!(
-            matches!(&shown, Screen::CloudJoining { address, .. } if address == "https://retry.example"),
+            matches!(&shown, Screen::HostJoining { address, .. } if address == "https://retry.example"),
             "{shown:?}"
         );
         assert_eq!(step, Err(CustodyError::NoStep));
@@ -14751,7 +14758,7 @@ mod tests {
             }
         );
         assert_eq!(host.called("host.join")[1]["joinHandle"], "h-cancel");
-        crate::cloud::forget_join(
+        crate::hosted::forget_join(
             host.called("host.join")[1]["didScid"].as_str().unwrap(),
             "https://retry.example",
         );
@@ -14790,7 +14797,7 @@ mod tests {
             }
         );
         assert!(
-            matches!(&last, Screen::CloudAdded { active: true, .. }),
+            matches!(&last, Screen::HostedAdded { active: true, .. }),
             "{last:?}"
         );
         assert_eq!(host.called("host.joinStatus").len(), 2);
@@ -14846,7 +14853,7 @@ mod tests {
         let (two, two_reply) = oneshot::channel();
         window.tx.send(Request::Cancel(one)).unwrap();
         window.tx.send(Request::Cancel(two)).unwrap();
-        finish_cloud_add(
+        finish_hosted_add(
             &SharedHost(host.clone()),
             "h1",
             "Garden host".into(),
@@ -14858,7 +14865,7 @@ mod tests {
             &mut reply,
         )
         .await;
-        let added = Screen::CloudAdded {
+        let added = Screen::HostedAdded {
             host: "Garden host".into(),
             active: false,
             note: Some(HOST_NOT_LISTED.into()),
@@ -14894,15 +14901,15 @@ mod tests {
             status_unless_cancelled(&SharedHost(host.clone()), "h1", &vault, &address, &mut rx)
                 .await;
         assert!(
-            matches!(read, Some(Ok(crate::cloud::JoinState::Active))),
+            matches!(read, Some(Ok(crate::hosted::JoinState::Active))),
             "{read:?}"
         );
     }
 
     /// The add is published once the holder confirmed: a cancel while the host is still setting up
-    /// ends on `cloud-added` with its note, not on a step that shows nothing.
+    /// ends on `hosted-added` with its note, not on a step that shows nothing.
     #[tokio::test]
-    async fn a_cancel_while_the_host_sets_up_ends_on_cloud_added_with_its_note() {
+    async fn a_cancel_while_the_host_sets_up_ends_on_hosted_added_with_its_note() {
         let (_target, host) = host_with("anyone", false);
         host.answer(
             "host.joinStatus",
@@ -14912,7 +14919,7 @@ mod tests {
         let (address, mut rx, mut reply, window, first) = opened();
         let (cancel, cancelled) = oneshot::channel();
         window.tx.send(Request::Cancel(cancel)).unwrap();
-        finish_cloud_add(
+        finish_hosted_add(
             &SharedHost(host.clone()),
             "h1",
             "Garden host".into(),
@@ -14924,7 +14931,7 @@ mod tests {
             &mut reply,
         )
         .await;
-        let added = Screen::CloudAdded {
+        let added = Screen::HostedAdded {
             host: "Garden host".into(),
             active: false,
             note: Some(HOST_NOT_LISTED.into()),
@@ -14935,9 +14942,9 @@ mod tests {
     }
 
     /// Pending master-key pushes that wait for an unlock do not hold the add's reply: the host
-    /// serves the person, so the window gets `cloud-added` while the pushes are still waiting.
+    /// serves the person, so the window gets `hosted-added` while the pushes are still waiting.
     #[tokio::test(start_paused = true)]
-    async fn the_cloud_added_reply_does_not_wait_for_pending_pushes() {
+    async fn the_hosted_added_reply_does_not_wait_for_pending_pushes() {
         let (_target, host) = host_with("anyone", false);
         host.answer(
             "host.joinStatus",
@@ -14946,7 +14953,7 @@ mod tests {
         let vault = memory_vault(crate::store::StoreKind::Keychain);
         let (address, mut rx, mut reply, _window, first) = opened();
         let shared = SharedHost(host.clone());
-        let add = finish_cloud_add(
+        let add = finish_hosted_add(
             &shared,
             "h1",
             "Garden host".into(),
@@ -14963,7 +14970,7 @@ mod tests {
         };
         assert_eq!(
             screen,
-            Screen::CloudAdded {
+            Screen::HostedAdded {
                 host: "Garden host".into(),
                 active: true,
                 note: None,
@@ -14984,7 +14991,7 @@ mod tests {
         let (cancel, cancelled) = oneshot::channel();
         window.tx.send(Request::Cancel(cancel)).unwrap();
         let shared = SharedHost(host.clone());
-        let add = finish_cloud_add(
+        let add = finish_hosted_add(
             &shared,
             "h1",
             "Garden host".into(),
@@ -14999,7 +15006,7 @@ mod tests {
             () = add => panic!("the add ends only with its retry"),
             screen = first => screen.unwrap().unwrap(),
         };
-        let added = Screen::CloudAdded {
+        let added = Screen::HostedAdded {
             host: "Garden host".into(),
             active: false,
             note: None,
@@ -15028,7 +15035,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 marked.set(true);
             };
-            finish_cloud_add(
+            finish_hosted_add(
                 &SharedHost(host.clone()),
                 "h1",
                 "Garden host".into(),
@@ -15062,7 +15069,7 @@ mod tests {
             marked.set(true);
         };
         let shared = SharedHost(host.clone());
-        let add = finish_cloud_add(
+        let add = finish_hosted_add(
             &shared,
             "h1",
             "Garden host".into(),
@@ -15101,7 +15108,7 @@ mod tests {
     #[tokio::test]
     async fn a_host_that_never_finishes_connecting_is_given_up_on_or_cancelled() {
         let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let host = crate::cloud::CloudHost::Address {
+        let host = crate::hosted::HostChoice::Address {
             url: format!("http://{}", stalled.local_addr().unwrap()),
         };
         let vault = memory_vault(crate::store::StoreKind::Keychain);
@@ -15109,7 +15116,7 @@ mod tests {
         let gave_up =
             reach_host(&host, Duration::from_millis(100), &vault, &address, &mut rx).await;
         assert!(
-            matches!(&gave_up, Some(Err(m)) if m == crate::cloud::UNREACHABLE),
+            matches!(&gave_up, Some(Err(m)) if m == crate::hosted::UNREACHABLE),
             "{:?}",
             gave_up.map(|r| r.err())
         );
@@ -15152,7 +15159,7 @@ mod tests {
             }
         );
         assert!(
-            matches!(&first_screen, Screen::CloudJoining { host, address }
+            matches!(&first_screen, Screen::HostJoining { host, address }
                 if host == "Garden host" && address == "https://garden.example"),
             "{first_screen:?}"
         );
