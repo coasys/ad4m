@@ -136,8 +136,9 @@ jobs:
           # defined by libv8 (exception.obj) and again by oxrocksdb-sys (backup_engine.o).
           # /FORCE:MULTIPLE keeps the first definition. The link log must list every
           # duplicate (LNK4006); the check step fails the job when one is outside that family.
-          # RUSTFLAGS stay as in run 2 so the crate cache is reused. The wrapper linker is
-          # passed only to the two final binaries (cargo rustc), which relinks them.
+          # RUSTFLAGS stay as in run 2 so the crate cache is reused. The wrapper linker
+          # and /WX:NO are passed only to the two final binaries (cargo rustc), which
+          # relinks them and lets LNK4006 through as warnings.
           RUSTFLAGS: -C target-feature=+crt-static -C link-arg=/FORCE:MULTIPLE
           VSLANG: "1033"
         shell: cmd
@@ -148,9 +149,9 @@ jobs:
           echo VCToolsInstallDir=%VCToolsInstallDir%>> "%LINK_LOG%"
           cl /nologo /O2 /W3 /Fo%RUNNER_TEMP%\link-log.obj /Fe%RUNNER_TEMP%\link-log.exe .github\workflows\windows-link-log.c
           if errorlevel 1 exit /b 1
-          cargo rustc --release -p ad4m --bin ad4m-executor -- -C linker=%RUNNER_TEMP%\link-log.exe
+          cargo rustc --release -p ad4m --bin ad4m-executor -- -C linker=%RUNNER_TEMP%\link-log.exe -C link-arg=/WX:NO
           if errorlevel 1 goto link_failed
-          cargo rustc --release -p ad4m --bin ad4m -- -C linker=%RUNNER_TEMP%\link-log.exe
+          cargo rustc --release -p ad4m --bin ad4m -- -C linker=%RUNNER_TEMP%\link-log.exe -C link-arg=/WX:NO
           if errorlevel 1 goto link_failed
           exit /b 0
           :link_failed

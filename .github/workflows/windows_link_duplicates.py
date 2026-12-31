@@ -4,8 +4,12 @@ link.exe with /FORCE:MULTIPLE warns LNK4006 for each duplicate. The object
 named after "already defined in" is the first copy in link order: the linker
 keeps that one and ignores the later copy (the object named before the warning).
 
-A symbol is in the family when its (decorated) name contains
-`exception_ptr@std@@` or `__ExceptionPtr`. Anything else fails the run.
+A symbol is in the family when it is std::exception_ptr, an
+__ExceptionPtr helper, or std::rethrow_exception / std::current_exception
+(the functions in the same header). MSVC writes a repeated `std` as a
+backref, so std::rethrow_exception(std::exception_ptr) is
+`?rethrow_exception@std@@YAXVexception_ptr@1@@Z` and does not contain the
+literal `exception_ptr@std@@`. Anything else fails the run.
 """
 
 import os
@@ -19,7 +23,9 @@ LINE = re.compile(
 
 
 def in_family(symbol):
-    return "exception_ptr@std@@" in symbol or "__ExceptionPtr" in symbol
+    if "exception_ptr@std@@" in symbol or "__ExceptionPtr" in symbol:
+        return True
+    return "rethrow_exception@std@@" in symbol or "current_exception@std@@" in symbol
 
 
 def loser_of(line):
