@@ -108,7 +108,7 @@ impl PerspectiveInstance {
         };
         if let Some(expected) = &entry.entry.shapes_version {
             if expected != version {
-                log::info!(
+                log::debug!(
                     "perspective {}: {lang_address} reports shapes version {version}, the \
                      neighbourhood's entry names {expected}; keeping the neighbourhood's shapes",
                     self.uuid
