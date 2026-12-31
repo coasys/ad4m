@@ -847,8 +847,9 @@ fn entanglement_proof() -> Value {
 }
 
 /// The params of `method` naming `target` (the id of a perspective, task, grant or request):
-/// as the `uuid` param of a perspective method, and wherever its [`EXTRA_PARAMS`] put
-/// [`TARGET`], inside a string too.
+/// wherever its [`EXTRA_PARAMS`] put [`TARGET`], inside a string too, else as the `uuid`
+/// param of a perspective method. Params refuse a field their method does not take, so a
+/// method that names its perspective otherwise (`neighbourhood.publish`) gets no `uuid`.
 fn params(method: &str, target: Option<&str>, uuid_param: bool) -> Value {
     fn replace(value: &mut Value, target: &str) {
         match value {
@@ -863,8 +864,9 @@ fn params(method: &str, target: Option<&str>, uuid_param: bool) -> Value {
         .find(|(name, _)| *name == method)
         .map_or_else(|| json!({}), |(_, extra)| extra());
     if let Some(target) = target {
+        let names_target = params.to_string().contains(TARGET);
         replace(&mut params, target);
-        if uuid_param {
+        if uuid_param && !names_target {
             params["uuid"] = json!(target);
         }
     }

@@ -87,6 +87,14 @@ map.method::<AiIdParams, bool>("ai.removeTask", remove_task)
 (400) → the guard's capability (403) → the guard's rule (403, or 404 for a resource) → the
 handler. `HandlerMap::admit` runs the steps before the handler alone.
 
+A params struct `P` carries `#[serde(deny_unknown_fields)]`, so a field it does not name is a
+400 naming the field instead of a filter dropped in silence. Serde cannot combine it with
+`#[serde(flatten)]`: a `P` that flattens (the link mutations, the batch calls,
+`perspective.update`, `perspective.getSubjectData`, `runtime.updateNotification`,
+`ai.sessionUpdate`) accepts extra fields. A struct a handler
+parses from the same params for a part of them (`AddLinkRequest` above) sees every field and
+does not carry it.
+
 | Guard | Rule after the capability |
 |---|---|
 | `Open` | no capability and no rule: every caller, anonymous included, reaches the handler, which decides |

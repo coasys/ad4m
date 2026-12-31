@@ -113,7 +113,6 @@ impl RuntimeClient {
     pub async fn verify_string_signed_by_did(
         &self,
         did: String,
-        did_signing_key_id: String,
         data: String,
         signed_data: String,
     ) -> Result<bool> {
@@ -122,7 +121,6 @@ impl RuntimeClient {
                 "runtime.verifySignature",
                 serde_json::json!({
                     "did": did,
-                    "didSigningKeyId": did_signing_key_id,
                     "data": data,
                     "signedData": signed_data,
                 }),
@@ -152,5 +150,35 @@ impl RuntimeClient {
         self.ws
             .call("runtime.restartHolochain", serde_json::json!({}))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::FakeExecutor;
+    use serde_json::json;
+
+    /// `runtime.verifySignature` takes `did`, `data` and `signedData` only;
+    /// the executor refuses any other field.
+    #[tokio::test]
+    async fn verify_signature_sends_the_contract_fields_only() {
+        let fake = FakeExecutor::start().await;
+        let ws = Arc::new(WsRpcClient::connect(fake.url(), "").await.unwrap());
+        let client = RuntimeClient::new(ws);
+        let call = tokio::spawn(async move {
+            client
+                .verify_string_signed_by_did("did:key:z6Mk".into(), "hello".into(), "sig".into())
+                .await
+        });
+
+        let req = fake.next_request().await;
+        assert_eq!(req["type"], "runtime.verifySignature");
+        assert_eq!(
+            req["params"],
+            json!({ "did": "did:key:z6Mk", "data": "hello", "signedData": "sig" })
+        );
+        fake.reply(&req, json!(true)).await;
+        assert!(call.await.unwrap().unwrap());
     }
 }
