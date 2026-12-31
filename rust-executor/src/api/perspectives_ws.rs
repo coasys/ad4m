@@ -2446,7 +2446,7 @@ pub struct PerspectiveMountParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveLanguageLogParams {
     pub uuid: String,
