@@ -644,7 +644,7 @@ identity, and the same identity then signs in to it as a tenant. The step is
 takes `invite`, a pasted invite link or its secret. The link is
 `https://<identity site>/invite#host=<origin>&secret=<secret>`; `cloud::invite_secret` reads the secret
 from it, from the older `https://…#<secret>` or from the secret alone, and `cloud::invite_secret_for`
-also refuses a link whose `host=` is another origin than the host being joined (compared as
+also refuses a link in which any `host=` is another origin than the host being joined (compared as
 `host_url` reads them), sending no secret. The client may send the host in `host` and the secret or
 the link in `invite`. The secret goes with the first `host.join`, and the invite screen (where the
 person pastes the link or the secret) shows only when the host refuses it (a host that takes anyone

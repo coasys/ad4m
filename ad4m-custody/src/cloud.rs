@@ -186,15 +186,16 @@ pub const INVITE_FOR_ANOTHER_HOST: &str = "This invite link is for another host.
 pub const NOT_AN_INVITE: &str = "That isn't an invite. Check it and try again.";
 
 /// [`invite_secret`] of `typed` for the host at `host` (an origin as [`host_url`] gives it). A
-/// link that names a host (`host=`) must name this one; a secret alone or an older link names
-/// none. The error is what the person reads.
+/// link that names a host (`host=`) must name this one in every `host=` it holds; a secret alone
+/// or an older link names none. The error is what the person reads.
 pub fn invite_secret_for(typed: &str, host: &str) -> Result<String, &'static str> {
     let secret = invite_secret(typed).ok_or(NOT_AN_INVITE)?;
-    if let Some(named) = fragment_value(invite_fragment(typed), "host") {
-        let same = matches!((host_url(&named), host_url(host)), (Ok(a), Ok(b)) if a == b);
-        if !same {
-            return Err(INVITE_FOR_ANOTHER_HOST);
-        }
+    let this_host = host_url(host);
+    let names_another = url::form_urlencoded::parse(invite_fragment(typed).as_bytes())
+        .filter(|(key, _)| key == "host")
+        .any(|(_, named)| !matches!((host_url(&named), &this_host), (Ok(a), Ok(b)) if &a == b));
+    if names_another {
+        return Err(INVITE_FOR_ANOTHER_HOST);
     }
     Ok(secret)
 }
@@ -574,6 +575,18 @@ mod tests {
             invite_secret_for(link, "https://h.example:8443"),
             Err(INVITE_FOR_ANOTHER_HOST)
         );
+        // Every `host=` counts: a second one cannot hide behind a first that names this host.
+        for twice in [
+            "https://x/invite#host=https%3A%2F%2Fh.example&host=https%3A%2F%2Fother.example&secret=s1",
+            "https://x/invite#host=https%3A%2F%2Fother.example&host=https%3A%2F%2Fh.example&secret=s1",
+            "https://x/invite#host=&host=https%3A%2F%2Fh.example&secret=s1",
+        ] {
+            assert_eq!(
+                invite_secret_for(twice, "https://h.example"),
+                Err(INVITE_FOR_ANOTHER_HOST),
+                "{twice}"
+            );
+        }
         let unreadable = "https://x/invite#host=ftp%3A%2F%2Fh&secret=s1";
         assert_eq!(
             invite_secret_for(unreadable, "https://h.example"),

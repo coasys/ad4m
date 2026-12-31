@@ -89,7 +89,14 @@ fn public_origin(host: &str) -> Result<String, LinkRefused> {
                 || name.to_ascii_lowercase().ends_with(".localhost")
         }
         Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        // `to_ipv4` also reads the IPv4 address inside `::ffff:a.b.c.d` and `::a.b.c.d`.
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip
+                    .to_ipv4()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
         None => return Err(LinkRefused::NotAnOrigin),
     };
     if loopback {
@@ -299,6 +306,9 @@ mod tests {
             "https://localhost",
             "https://127.0.0.1:12000",
             "https://[::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://[::127.0.0.1]",
+            "https://[::]",
             "https://0.0.0.0",
             "https://app.localhost",
         ] {
