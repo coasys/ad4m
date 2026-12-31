@@ -1,5 +1,5 @@
 import { ApiClient } from './apiClient'
-import { planWsDial, tokenFitsSubprotocol, wsAuthMode, AUTH_PROTOCOL, TOKEN_PROTOCOL_PREFIX } from './wsAuth'
+import { planWsDial, tokenFitsSubprotocol, wsAuthMode, AUTH_PROTOCOL, TOKEN_PROTOCOL_PREFIX, type WsAuthMode } from './wsAuth'
 
 /** What `GET /health` answered before `wsAuth` existed. */
 const OLD_HEALTH = { status: 'ok' }
@@ -26,29 +26,18 @@ class Sock {
     close() { this.readyState = 3 }
 }
 
-function healthFetch(body: unknown | 'fail'): typeof fetch {
-    return (async () => {
-        if (body === 'fail') throw new Error('no health')
-        return new Response(JSON.stringify(body), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-        })
-    }) as typeof fetch
-}
-
-function dial(token: string, body: unknown | 'fail'): Sock {
+function dial(token: string, wsAuth?: WsAuthMode): Sock {
     Sock.all = []
     const client = new ApiClient(
         'http://executor.test',
         token,
         Sock as unknown as new (url: string, protocols?: string[]) => WebSocket,
-        healthFetch(body),
+        undefined,
+        wsAuth,
     )
     client.on('agent-updated', () => {})
     return Sock.all[0]
 }
-
-const flush = () => new Promise((r) => setTimeout(r, 0))
 
 describe('wsAuthMode', () => {
     it('reads a recorded old /health as the query form', () => {
@@ -87,47 +76,32 @@ describe('planWsDial', () => {
     })
 })
 
-describe('ApiClient dials from /health before the socket', () => {
-    afterEach(() => {
-        // The client opened above is left to the process; nothing keeps a timer.
+describe('ApiClient dials the form its caller chose (the default is the query form)', () => {
+    it('keeps the token in the query and offers no protocol by default, whatever /health says', () => {
+        for (const socket of [dial(TOKEN), dial(TOKEN, 'query'), dial(TOKEN, wsAuthMode(OLD_HEALTH))]) {
+            expect(socket.url).toBe(`ws://executor.test/api/v1/ws?token=${encodeURIComponent(TOKEN)}`)
+            expect(socket.protocols).toBeUndefined()
+        }
     })
 
-    it('a recorded old /health keeps the token in the query and offers no protocol', async () => {
-        const socket = dial(TOKEN, OLD_HEALTH)
-        expect(socket).toBeUndefined()
-        await flush()
-        const socketAfter = Sock.all[0]
-        expect(socketAfter.url).toBe(`ws://executor.test/api/v1/ws?token=${encodeURIComponent(TOKEN)}`)
-        expect(socketAfter.protocols).toBeUndefined()
-        expect(socketAfter.url.includes('token=')).toBe(true)
-    })
-
-    it('a /health that lists subprotocol dials the two protocols and the address has no token', async () => {
-        dial(TOKEN, NEW_HEALTH)
-        await flush()
-        const socket = Sock.all[0]
+    it('dials the two protocols with no token in the address when the caller read subprotocol from /health', () => {
+        const socket = dial(TOKEN, wsAuthMode(NEW_HEALTH))
         expect(socket.url).toBe('ws://executor.test/api/v1/ws')
         expect(socket.url.includes(TOKEN)).toBe(false)
-        expect(socket.url.includes('token=')).toBe(false)
         expect(socket.protocols).toEqual([AUTH_PROTOCOL, TOKEN_PROTOCOL_PREFIX + TOKEN])
     })
 
-    it('a token that does not fit stays on the query form even when /health lists subprotocol', async () => {
-        const token = 'not a token'
-        const socket = dial(token, NEW_HEALTH)
-        // No wait: the query form does not ask /health, so the socket exists at once.
-        expect(socket).toBeDefined()
-        expect(socket.url).toContain(`token=${encodeURIComponent(token)}`)
+    it('keeps a token that does not fit on the query form even in subprotocol mode', () => {
+        const socket = dial('not a token', 'subprotocol')
+        expect(socket.url).toContain(`token=${encodeURIComponent('not a token')}`)
         expect(socket.protocols).toBeUndefined()
-        await flush()
-        expect(Sock.all).toHaveLength(1)
     })
 
-    it('a /health that fails keeps the query form and does not offer a protocol', async () => {
-        dial(TOKEN, 'fail')
-        await flush()
-        const socket = Sock.all[0]
-        expect(socket.url).toContain(`token=${encodeURIComponent(TOKEN)}`)
-        expect(socket.protocols).toBeUndefined()
+    it('dials without a token as before, in either mode', () => {
+        for (const mode of ['query', 'subprotocol'] as const) {
+            const socket = dial(undefined as unknown as string, mode)
+            expect(socket.url).toBe('ws://executor.test/api/v1/ws')
+            expect(socket.protocols).toBeUndefined()
+        }
     })
 })

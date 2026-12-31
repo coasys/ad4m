@@ -1,3 +1,4 @@
+import type { WsAuthMode } from './wsAuth'
 import { AgentClient } from './agent/AgentClient'
 import { LanguageClient } from './language/LanguageClient'
 import { NeighbourhoodClient } from './neighbourhood/NeighbourhoodClient'
@@ -41,11 +42,16 @@ export class Ad4mClient {
     constructor(
         baseUrl: string,
         token?: string,
-        options?: { webSocketImpl?: new (url: string) => WebSocket; fetchImpl?: typeof fetch }
+        options?: {
+            webSocketImpl?: new (url: string, protocols?: string[]) => WebSocket
+            fetchImpl?: typeof fetch
+            /** `subprotocol`: the socket token travels in `Sec-WebSocket-Protocol`, not the URL (see wsAuthMode). Default `query`. */
+            wsAuth?: WsAuthMode
+        }
     ) {
         this.#baseUrl = baseUrl
         this.#token = token
-        this.#apiClient = new ApiClient(baseUrl, token, options?.webSocketImpl, options?.fetchImpl)
+        this.#apiClient = new ApiClient(baseUrl, token, options?.webSocketImpl, options?.fetchImpl, options?.wsAuth)
         this.#agentClient = new AgentClient(baseUrl, token, this.#apiClient)
         this.#expressionClient = new ExpressionClient(baseUrl, token, this.#apiClient)
         this.#languageClient = new LanguageClient(baseUrl, token, this.#apiClient)
