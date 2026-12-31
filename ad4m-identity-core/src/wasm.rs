@@ -26,18 +26,30 @@
 //!   { signedOffer: object, offerString: string };
 //! signStoreRequest(master, events: object[], store: string, method: string, path: string,
 //!                  body: Uint8Array, nowSeconds: number): string;  // the X-Coasys-Request value
+//! verifyMembrane(header: string, aud: string, method: string, path: string, body: Uint8Array,
+//!                nowSeconds: number, storeKeys: string[]): { did: string, key: string, exp: number };
+//!                // the X-Coasys-Membrane check of a service; throws { code: "membrane-required", reason, detail }
+//! turnCredential(secret: string, member: string, expirySeconds: number):
+//!                { username: string, credential: string };
+//!                // the coturn REST login (`use-auth-secret`) of `member` that ends at `expirySeconds`
 //! checkClaim(signedOffer: object, claimView: object):
 //!   { matchCode: string, deviceKey: string, encKey: string, canKeepMaster: boolean, hint?: string };
 //! signAdd(master, events: object[], signedOffer: object, claimView: object): object;  // the `add` event
+//! openBotOffer(master, events: object[], storeUrl: string, nowSeconds: number):
+//!   { signedOffer: object, offerString: string, offerLink: string };   // the link is for the bot
+//! checkBotClaim(signedOffer, claimView): as checkClaim;            // for a bot's offer only
+//! signBotAdd(master, events: object[], signedOffer: object, claimView: object): object;
 //! signWebLogin(master, statement: object): { statement: object, sig: string };
 //! ```
 //!
-//! "Link this browser", on the page that holds the master key (`crate::browser_link`):
+//! "Link this browser" and "link this app", on the page that holds the master key
+//! (`crate::device_link`):
 //!
 //! ```ts
-//! class BrowserLink {
+//! deviceStringKind(device: string): "sign-in" | "device";       // a browser's code, or an app's
+//! class DeviceLink {
 //!   static open(master, events: object[], device: string, storeUrl: string, store: string,
-//!               nowSeconds: number, allowKeepMaster?: boolean): BrowserLink;   // default false
+//!               nowSeconds: number, expects: "sign-in" | "device"): DeviceLink;
 //!   requests(): { signedOffer: object, inboxPath: string, inboxBody: string, inboxHeader: string };
 //!   readonly offerId: string; readonly expires: number;
 //!   checkClaim(claimView: object, nowSeconds: number):
@@ -69,7 +81,7 @@
 //! bodyHash(body: Uint8Array): string;
 //! requestBytes(req): Uint8Array;  requestHeader(req, sig): string;
 //! openRecord(sealed, receipt, chain: KelHandle, stores: string[], seen: Seen | undefined, keyId, enc: EncKey): { record: PrivateRecord, seen: Seen };
-//! pickerDevices(record): { keyId, name, kind, address }[];
+//! pickerDevices(record, chain: KelHandle): { keyId, name, kind, address }[];
 //! statementBytes(statement): Uint8Array;  signedStatement(statement, sig): { statement, sig }; // client.kind "web" only
 //! ```
 //!
@@ -87,10 +99,11 @@ use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
-use crate::browser_link;
 use crate::device::{self, EncKey as Enc};
+use crate::device_link;
 use crate::holder::{self, Failure, MasterKey};
 use crate::inbox::Accept;
+use crate::link::ShownBy;
 use crate::record::Seen;
 use crate::{error_code, KelChain as Chain};
 
@@ -354,6 +367,32 @@ pub fn open_node_offer(
     json_of(&json!({ "signedOffer": opened.signed_offer, "offerString": opened.offer_string }))
 }
 
+/// Opens an offer of kind `bot`, signed by the master key at the head of `events`:
+/// `{ signedOffer, offerString, offerLink }`. The page `POST`s `signedOffer` to the store and the
+/// person gives `offerLink` to the bot. String and link carry the secret: never log them.
+#[wasm_bindgen(js_name = openBotOffer)]
+pub fn open_bot_offer(
+    master: JsValue,
+    events: JsValue,
+    store_url: &str,
+    now_seconds: f64,
+) -> Result<JsValue, JsValue> {
+    let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
+    let opened = holder::open_bot_offer(
+        &master_of(&master)?,
+        &events_of(&events)?,
+        store_url,
+        now,
+        &mut rand_core::OsRng,
+    )
+    .map_err(failed)?;
+    json_of(&json!({
+        "signedOffer": opened.signed_offer,
+        "offerString": opened.offer_string,
+        "offerLink": opened.offer_link,
+    }))
+}
+
 /// The `X-Coasys-Request` header value of a store request, signed by the master key at the head
 /// of `events`. `store` is the `did:key` of the store; `body` is empty for a read.
 #[wasm_bindgen(js_name = signStoreRequest)]
@@ -380,12 +419,73 @@ pub fn sign_store_request(
     .map_err(failed)
 }
 
+/// Checks the `X-Coasys-Membrane` header of a write (`crate::membrane::verify_header`): the
+/// service `aud`, the write's `method`, `path` (as received, without the query) and `body`, the
+/// time `nowSeconds` and the store keys of the universe's seed. Answers the pass `{ did, key,
+/// exp }`; throws `{ code: "membrane-required", reason }` where `reason` names the failed check.
+#[wasm_bindgen(js_name = verifyMembrane)]
+pub fn verify_membrane(
+    header: &str,
+    aud: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    now_seconds: f64,
+    store_keys: Vec<String>,
+) -> Result<JsValue, JsValue> {
+    let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
+    let pass = crate::membrane::verify_header(
+        header,
+        &crate::membrane::Expected {
+            aud,
+            method,
+            path,
+            body,
+            now,
+            store_keys: &store_keys,
+        },
+    )
+    .map_err(|e| {
+        thrown(json!({
+            "code": "membrane-required",
+            "reason": e.name(),
+            "detail": e.to_string(),
+        }))
+    })?;
+    json_of(&pass)
+}
+
+/// Mints the TURN REST API login of `member` that ends at `expirySeconds`
+/// (`crate::turn::turn_credential`): `{ username, credential }`. The relay-login service calls it
+/// with its `TURN_SECRET`.
+#[wasm_bindgen(js_name = turnCredential)]
+pub fn turn_credential(
+    secret: &str,
+    member: &str,
+    expiry_seconds: f64,
+) -> Result<JsValue, JsValue> {
+    let expiry =
+        seq_of(expiry_seconds).ok_or_else(|| malformed("expiry must be a safe integer"))?;
+    let (username, credential) = crate::turn::turn_credential(secret.as_bytes(), member, expiry);
+    json_of(&json!({ "username": username, "credential": credential }))
+}
+
 /// Checks the claim the store listed (`claimView`) against `signedOffer`; throws when the
 /// device's co-signature does not cover it. `{ matchCode, deviceKey, encKey, canKeepMaster, hint? }`.
 #[wasm_bindgen(js_name = checkClaim)]
 pub fn check_claim(signed_offer: JsValue, claim_view: JsValue) -> Result<JsValue, JsValue> {
-    let checked =
-        holder::check_claim(&typed(&signed_offer)?, &typed(&claim_view)?).map_err(failed)?;
+    checked_js(holder::check_claim(&typed(&signed_offer)?, &typed(&claim_view)?).map_err(failed)?)
+}
+
+/// `checkClaim` for the claim of a bot offer; throws `NotABotOffer` for any other.
+#[wasm_bindgen(js_name = checkBotClaim)]
+pub fn check_bot_claim(signed_offer: JsValue, claim_view: JsValue) -> Result<JsValue, JsValue> {
+    checked_js(
+        holder::check_bot_claim(&typed(&signed_offer)?, &typed(&claim_view)?).map_err(failed)?,
+    )
+}
+
+fn checked_js(checked: holder::Checked) -> Result<JsValue, JsValue> {
     let mut out = json!({
         "matchCode": checked.match_code,
         "deviceKey": checked.device_key,
@@ -416,6 +516,25 @@ pub fn sign_add(
     json_of(&event)
 }
 
+/// `signAdd` for a bot offer: the key joins the log with the bot mark. Throws `NotABotOffer` for
+/// any other offer.
+#[wasm_bindgen(js_name = signBotAdd)]
+pub fn sign_bot_add(
+    master: JsValue,
+    events: JsValue,
+    signed_offer: JsValue,
+    claim_view: JsValue,
+) -> Result<JsValue, JsValue> {
+    let event = holder::sign_bot_add(
+        &master_of(&master)?,
+        &events_of(&events)?,
+        &typed(&signed_offer)?,
+        &typed(&claim_view)?,
+    )
+    .map_err(failed)?;
+    json_of(&event)
+}
+
 /// `{ statement, sig }`, the `SignedKeyStatement` of a web login or renewal that the master key
 /// signs; throws for a native statement or a key other than `master`'s.
 #[wasm_bindgen(js_name = signWebLogin)]
@@ -432,24 +551,49 @@ pub fn sign_revoke(
     key_ids: Vec<String>,
 ) -> Result<JsValue, JsValue> {
     json_of(
-        &browser_link::sign_revoke(&master_of(&master)?, &events_of(&events)?, &key_ids)
+        &device_link::sign_revoke(&master_of(&master)?, &events_of(&events)?, &key_ids)
             .map_err(failed)?,
     )
 }
 
-/// One "link this browser" on the page that holds the master key ([`crate::browser_link`]). Kept
-/// in memory only; `approve` ends it, right or wrong.
-#[wasm_bindgen(js_name = BrowserLink)]
-pub struct BrowserLinkJs {
-    link: browser_link::BrowserLink,
-    requests: browser_link::Requests,
+/// A page's word for [`ShownBy`], the name serde already gives it (`"sign-in"`, `"device"`). Any
+/// other word is malformed.
+fn shown_by_of(name: &str) -> Result<ShownBy, JsValue> {
+    serde_json::from_value(Value::String(name.to_string()))
+        .map_err(|_| malformed("expects is \"sign-in\" or \"device\""))
 }
 
-#[wasm_bindgen(js_class = BrowserLink)]
-impl BrowserLinkJs {
+/// The serde name of `kind` (`"sign-in"` or `"device"`).
+fn shown_by_name(kind: ShownBy) -> Result<String, JsValue> {
+    let value = serde_json::to_value(kind).map_err(|e| malformed(&e.to_string()))?;
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| malformed("the kind has no name"))
+}
+
+/// What shows the scanned `device` (a device string or link), by its own word: `"sign-in"` for a
+/// browser, `"device"` for an app. It opens and sends nothing.
+#[wasm_bindgen(js_name = deviceStringKind)]
+pub fn device_string_kind(device: &str) -> Result<String, JsValue> {
+    shown_by_name(device_link::shown_by(device).map_err(failed)?)
+}
+
+/// One "link this browser" or "link this app" on the page that holds the master key ([`crate::device_link`]). Kept
+/// in memory only; `approve` ends it, right or wrong.
+#[wasm_bindgen(js_name = DeviceLink)]
+pub struct DeviceLinkJs {
+    link: device_link::DeviceLink,
+    requests: device_link::Requests,
+}
+
+#[wasm_bindgen(js_class = DeviceLink)]
+impl DeviceLinkJs {
     /// The person scanned `device` (a device string or link): opens an offer bound to it.
-    /// `store` is the `did:key` of the store at `store_url`. `allow_keep_master` is false when
-    /// absent; `true` throws `MasterNotAllowed` while no browser may keep the master key.
+    /// `store` is the `did:key` of the store at `store_url`. `expects` is what the person was asked
+    /// about (`deviceStringKind`): a code of the other kind throws `NotASignIn` or `NotAnApp`.
+    /// Nothing here sends the master key.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         master: JsValue,
         events: JsValue,
@@ -457,21 +601,22 @@ impl BrowserLinkJs {
         store_url: &str,
         store: &str,
         now_seconds: f64,
-        allow_keep_master: Option<bool>,
-    ) -> Result<BrowserLinkJs, JsValue> {
+        expects: &str,
+    ) -> Result<DeviceLinkJs, JsValue> {
         let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
-        let (link, requests) = browser_link::BrowserLink::open(
+        let expects = shown_by_of(expects)?;
+        let (link, requests) = device_link::DeviceLink::open(
             &master_of(&master)?,
             &events_of(&events)?,
             device,
             store_url,
             store,
-            allow_keep_master.unwrap_or(false),
+            expects,
             now,
             &mut rand_core::OsRng,
         )
         .map_err(failed)?;
-        Ok(BrowserLinkJs { link, requests })
+        Ok(DeviceLinkJs { link, requests })
     }
 
     /// What to send, in this order: `signedOffer` as `POST /v1/offers/{scid}`, then `inboxBody`
@@ -812,9 +957,10 @@ pub fn open_record(
 }
 
 /// The devices of an opened record that run an executor: `{ keyId, name, kind, address }[]`.
+/// `chain` is the log the record was opened with; a key with the bot mark is left out.
 #[wasm_bindgen(js_name = pickerDevices)]
-pub fn picker_devices(record: JsValue) -> Result<JsValue, JsValue> {
-    json_of(&device::picker_devices(&typed(&record)?))
+pub fn picker_devices(record: JsValue, chain: &KelHandle) -> Result<JsValue, JsValue> {
+    json_of(&device::picker_devices(&typed(&record)?, &chain.chain))
 }
 
 /// The bytes the device key signs for a key statement (login or renew).

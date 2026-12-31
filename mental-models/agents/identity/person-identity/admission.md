@@ -29,6 +29,7 @@ The **identity services** are an external Worker. Its page `/email?did=…&state
 
 - A log that has no note can get one later: `POST /v1/notes/{scid} {token}`, signed by a device key without the bot or sign-in mark, or by the current master key (`Store::attach_note`). A log with a note answers `409 already-vouched` before the redeem.
 - A proof of work is a 16-byte `nonce` where `sha256("coasys:pow" ‖ scid ‖ nonce)` has `POW_BITS` leading zero bits. It binds to one SCID. `GET /v1/pow` tells the bits.
+- A vouched identity also gets **membrane passes**: `POST /v1/pass`, signed by a device key (a bot key too; not a sign-in key, not the master key), answers `{pass: {did, key, exp}, sig}`, the store key's signature of the pass for that key (3300 s). It refuses a sign-in key (`sign-in-key`), a DID in `DENY_DIDS` (`denied`, the one deny list) and a log without a verifying note (`not-vouched`) with `403`. The services of a universe (the bootstrap store gateway, the link server for a new room or an auto-admit join, the identity store for a `did:key` agent record) accept those writes only with a pass and a request signature by its key; the executor adds the header to every write to a service of its seed, and a service ignores it on a route that needs none ([Universes](../../executor/universes.md)), and the relay-login service (`relay-login/`) gives a TURN login only with them, for 12 hours (the pass is the proof at the door, not the length of the login); they check both offline against `identityStore.keys` (`Store::make_pass`, `ad4m_identity_core::membrane`; section 18 of the spec).
 - `export` writes the note with the log. `import` keeps it only when it verifies under `VOUCH_KEYS`; it never fetches the service key. Without a match, the log is imported with `vouched` false.
 
 </details>
@@ -36,9 +37,11 @@ The **identity services** are an external Worker. Its page `/email?did=…&state
 <details><summary>Where in the code</summary>
 
 - [vouch.rs](../../../../identity-store/src/vouch.rs): `Store::redeem`, `Store::attach_note`, `fetch_service_key`, `note_vouches`, `put_note`, `log_page_vouched`.
+- [relay-login.js](../../../../relay-login/src/relay-login.js): the relay login a pass admits to.
 - [log.rs](../../../../identity-store/src/log.rs): `Store::append`, `Admission`, `admit_new_log`.
 - [transfer.rs](../../../../identity-store/src/transfer.rs): notes in export and import.
-- [lib.rs](../../../../identity-store/src/lib.rs) and [main.rs](../../../../identity-store/src/main.rs): `Settings` and the env vars `IDENTITY_SERVICES`, `VOUCH_CREDENTIAL`, `VOUCH_KEYS`, `VOUCH_REQUIRED`, `POW_BITS`.
+- [pass.rs](../../../../identity-store/src/pass.rs): `Store::make_pass`. [membrane.rs](../../../../ad4m-identity-core/src/membrane.rs): the pass, the request and `verify_header`.
+- [lib.rs](../../../../identity-store/src/lib.rs) and [main.rs](../../../../identity-store/src/main.rs): `Settings` and the env vars `IDENTITY_SERVICES`, `VOUCH_CREDENTIAL`, `VOUCH_KEYS`, `VOUCH_REQUIRED`, `POW_BITS`, `DENY_DIDS`.
 - [vouch.rs](../../../../ad4m-identity-core/src/vouch.rs), [pow.rs](../../../../ad4m-identity-core/src/pow.rs): the note signature and the proof of work.
 - [email_page.rs](../../../../ad4m-custody/src/email_page.rs): the email page's URL and the loopback listener for its answer.
 - [create.rs](../../../../ad4m-identity-client/src/flows/create.rs): `CreateFlow::vouched_by`.

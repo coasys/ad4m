@@ -1,4 +1,4 @@
-# The Coasys web app, built from this commit and, when it deploys, published to the Netlify
+# The Coasys browser's web app (coasys/coasys-browser at browser.ref), built from this commit and, when it deploys, published to the Netlify
 # site of its universe. The job `build` runs the repository's code and holds no secret; the job
 # `deploy` holds the Netlify secrets and runs no repository code. Three callers:
 # - a push to `dev` runs it here, on the development universe, and deploys (dev.coasys.app);
@@ -59,19 +59,18 @@ jobs:
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
-      - uses: ./.github/actions/setup-build-we
+      - uses: ./.github/actions/setup-build-browser
 
       - name: Build the Coasys web app
-        env:
-          # Developer features everywhere but production.
-          WE_DEV_FEATURES: ${{ env.CHANNEL != 'production' }}
-        run: scripts/build-we.sh web
+        run: scripts/build-browser.sh web
 
       - name: Keep the build for the deploy job
         uses: actions/upload-artifact@v4
         with:
           name: web-dist-${{ env.CHANNEL }}
-          path: we/apps/we-web/dist
+          # target/browser/web is the browser's out/web with its _headers and _redirects, which
+          # Netlify applies from the folder it deploys.
+          path: target/browser/web
           retention-days: 1
           if-no-files-found: error
           # "Re-run all jobs" uploads this name again in the same run.
@@ -133,8 +132,9 @@ jobs:
             echo "stale=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # Deployed from a folder of its own: inside WE's workspace the Netlify CLI asks which
-      # package is meant. The redirects travel in the build output.
+      # Deployed from a folder of its own: inside a workspace the Netlify CLI asks which package is
+      # meant. _headers and _redirects travel in the build output (build-browser.sh checks that they
+      # are there).
       - name: Deploy to Netlify
         if: steps.head.outputs.stale != 'true'
         env:

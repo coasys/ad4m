@@ -44,7 +44,7 @@
 //! (`VAULT_NOTE`, key id `"vault"`) is kept the same way, since key ids are never read here. And
 //! this vault's **id** per identity ([`Vault::vault_id`]): 16 random bytes drawn at the first ask
 //! and written in the same step, so every handle answers one id, kept beside the master keys and
-//! never dropped. The rules are WE's desktop vault's (`ad4m-custody/src/vault.rs`): the
+//! never dropped. The rules are the desktop vault's (`ad4m-custody/src/vault.rs`): the
 //! kept key never goes back a generation (a store or promote under a higher kept index answers
 //! `AlreadyNewer`), a forget is a compare-and-delete on the epoch, and the epoch moves on every
 //! successful store, promote and forget, a same-index re-store included, and when a removal is

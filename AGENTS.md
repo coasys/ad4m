@@ -17,6 +17,7 @@ before you work there.
 | `web-executor/` | the web executor: `ad4m-executor` for wasm32 behind `boot`, `dispatch`, `on_event`; build `scripts/web-executor/build.sh`, smoke `node tests/web-executor/smoke.mjs`. Empty on native |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
 | `ad4m-custody/`, `ad4m-phone-custody/`, `ad4m-identity-steps/` | their own `AGENTS.md` (the master key's custody: the desktop service and sidecar, the phone's uniffi library, the identity steps both share; none may link the executor) |
+| `scripts/local-universe/` | `pnpm local up`: every service of the `local` universe on loopback (identity store, identity services and site, mail catcher, hosting index, link server, gateway; spaces of the seed's server link language sync through the link server); `scripts/local-universe/README.md` |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
 | `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
 | `connect/` | `@coasys/ad4m-connect`, deprecated (still built and published; its email sign-in does not work with this executor; depends on the published `@coasys/ad4m` 0.13.1-staging.31); `@coasys/connect` replaces it |
@@ -25,6 +26,7 @@ before you work there.
 | `bootstrap-languages/` | `bootstrap-languages/AGENTS.md` (system Languages) |
 | `link-server/` | `link-server/AGENTS.md` (self-hosted link server) |
 | `bootstrap-store-gateway/` | `bootstrap-store-gateway/README.md` (each universe's store of language bundles: a Cloudflare Worker over R2) |
+| `relay-login/` | `relay-login/README.md` (the TURN login of a universe: a Cloudflare Worker that holds the relay's secret and gives a login to a member with a membrane pass) |
 | `ad4m-ldk/` | Language Development Kit (Rust + JS crates) |
 | `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK |
 | `ui/` | Launcher UI (Tauri) |
@@ -33,22 +35,22 @@ before you work there.
 | `docs-src/` | `docs-src/README.md` (the docs site, built and deployed by the release workflows, never committed) and the language interface specs (`language-interface-spec.md`, `host-contract.md`) |
 | `mental-models/` | `mental-models/README.md` (the mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code) |
 | `planning/` | Dated design specs |
-| `we.ref`, `we/` | `we.ref` pins the commit of WE (the Coasys apps, https://github.com/coasys/we). `we/` is a git-ignored checkout of it, not part of this repo's pnpm or Cargo workspace; its own `AGENTS.md` |
+| `browser.ref` | pins the commit of the Coasys browser (the Coasys apps, https://github.com/coasys/coasys-browser). Its checkout lives outside this tree (`~/.cache/coasys-browser/<commit>`, or `BROWSER_DIR`): inside it, pnpm would install this workspace instead of the browser's |
 
-## The WE pin
+## The browser pin
 
-ad4m pins the WE commit in `we.ref` (one line); the release builds the Coasys app from that
-commit against this checkout's packages. WE releases and deploys WE itself (its own Electron
-app, its Netlify site, its phone CI, `@we/agent-tools`); ad4m ships only the Coasys app. WE's own ad4m pin (`pnpm.overrides` in WE) serves only WE's
-development and CI. WE is not a submodule: the jobs that build it fetch it
-(`.github/actions/setup-build-we`), and `scripts/build-we.sh` clones the pinned commit into
-an empty `we/` (or `WE_DIR`). `scripts/build-we.sh <target>`
-(`web`, `electron-linux`, `electron-mac`, `android`, `verify`) builds the Coasys
-app (WE with `seeds/coasys.seed.json`) or tests WE against the ad4m code of this checkout: the
-`@coasys/*` packages, the phone's Rust and the executor all come from here, not
-from the versions WE pins. The release workflows, the PR check and CircleCI's
-`we-live` job all run it; its header lists the environment it reads. Change WE in
-coasys/we, then move the pin (`bump-we.yml` does so daily).
+ad4m pins the commit of the Coasys browser (coasys/coasys-browser) in `browser.ref` (one line);
+the release builds the Coasys app from that commit against this checkout's packages and
+executor. The browser is not a submodule: the jobs that build it fetch it
+(`.github/actions/setup-build-browser`), and `scripts/build-browser.sh` clones the pinned commit
+(`scripts/fetch-browser.sh`) into `~/.cache/coasys-browser/<commit>` (or `BROWSER_DIR`, which may not be inside this checkout). `scripts/build-browser.sh <target>` (`web`,
+`electron-linux`, `electron-mac`) builds the `@coasys/*` packages of this checkout, then runs the
+browser's `scripts/release.sh <target>` with the universe of `seeds/default-universe.txt`, this
+checkout's executor and `ad4m-custody`; it checks the result (`scripts/check-browser-build.sh`) and
+copies it to `target/browser/<target>/`. The release workflows, the PR check
+(`build-browser.yml`) and CircleCI's `browser-live` job run it; its header lists the environment it
+reads. Change the browser in coasys/coasys-browser, then move the pin (`bump-browser.yml` does so
+daily). There is no phone app until the browser has a phone build.
 
 There is no `executor/` package any more: ignore references to it in older docs.
 

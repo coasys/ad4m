@@ -32,6 +32,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **AI task** (`AITask`, `ai.addTask`, `tasks` table): A stored system prompt with examples, bound to one AI model. `ai.prompt` sends a prompt through a task. Example: "The AI task `summarise` holds the system prompt for summaries." [AI service](agents/executor/services/ai.md)
 
+**Admitted link** (`proofValid` true, the store's default graph): A link whose verdict is `valid`. The store keeps it in its default graph and every other link in the graph `ad4m://graph/unadmitted`, so a client sees only admitted links unless the read is widened. Example: "A link with the verdict `cantCheck` is not admitted until a re-check judges it `valid`." [Oxigraph store](perspectives/links/oxigraph-store.md)
+
 **ALDK** (`ad4m-ldk/`, `defineLanguage`, `ad4m_language!`): The AD4M Language Development Kit. Developers use it to write languages in TypeScript or in Rust compiled to WASM. Example: "This link language uses the ALDK `defineLanguage`." [Language interface](languages/runtime/interface.md)
 
 **Alias** (`LanguageController::language_aliases`): One of the names `did`, `lang`, `neighbourhood`, `perspective` and `file-storage`, each of which stands for the address of a system language. Example: "`did://<did>` is an expression URL with the alias `did`." [Language addresses](languages/expressions/addresses.md)
@@ -48,7 +50,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Billing** (`rust-executor/src/billing.rs`, `deduct_credits_and_log`, `host_rates` table, `get_free_hosting_enabled`): The charge of compute credits to a managed agent for link writes and AI calls, at the prices in `host_rates`. Free hosting is on by default and bills nothing. Example: "Billing deducts credits for each link write of a managed agent." [Billing and hosting](agents/executor/services/billing-and-hosting.md)
 
-**Bootstrap languages** (`bootstrap-languages/`, `bootstrap-languages/local/`): The language packages in this repository that bootstrap seeds point at. `bootstrap-languages/local/` holds plain JavaScript system languages that need no Holochain and no central service. Example: "The tests use the bootstrap languages in `bootstrap-languages/local/`." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
+**Bootstrap languages** (`bootstrap-languages/`, `bootstrap-languages/local/`): The language packages in this repository that bootstrap seeds point at. `bootstrap-languages/local/` holds the languages of the `local` universe: plain JavaScript system languages that need no Holochain, and builds of the real language language, neighbourhood language and file storage language for the loopback gateway. Example: "The tests use the bootstrap languages in `bootstrap-languages/local/`." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
 **Bootstrap seed** (`BootstrapSeed`, `seeds/<universe>.json`, one per universe): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
@@ -68,7 +70,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Consensus rule** (`ConsensusRule` in `shacl_parser.rs`, `ConsensusRule.from_role`): The number of different DIDs that must sign a transition proposal before the transition settles. An optional role is a model query that each voter must match at the time of the vote. Example: "The consensus rule needs two DIDs with the role `reviewer`." [Flows](perspectives/social-dna/flows/README.md)
 
-**Current value** (`current.rs`, `supersedes`, `ad4m://derived/current`, `ad4m://derived/current-shared`): The one value of a single-valued property that the executor selects from the links: the latest timestamp (compared as instants), then the greater target. Example: "The query reads the current value of the title." [Current values](perspectives/querying/current-values.md)
+**Current value** (`current.rs`, `supersedes`, `ad4m://derived/current`): The one value of a single-valued property that the executor selects from the links: the latest timestamp (compared as instants), then the greater target. Example: "The query reads the current value of the title." [Current values](perspectives/querying/current-values.md)
 
 **Custody epoch** (`Vault::custody_epoch`): A value in the vault that changes each time the vault stores, promotes or forgets the kept master key of an identity, and each time a removal reserves it. A flow compares it to learn whether the kept key changed, or its removal began, during its work. Example: "The removal forgets the key only at the custody epoch that it read." [Master key](agents/identity/person-identity/master-key/README.md)
 
@@ -288,8 +290,6 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Tombstone** (`ad4m://retracted`, `retraction_for`, `retraction_effects`): A signed link `<source> ad4m://retracted literal:string:<signature>` with which the author of a `Shared` link under a monotonic predicate ends that link. Each executor removes the named link from its store and stores no later copy of it. "Removal" is the local act of deleting a link; a tombstone is the signed link that other executors apply. Example: "The author's tombstone ends the accepted link on every executor." [Flows](perspectives/social-dna/flows/README.md)
 
-**Tool bundle** (`tool_bundles/`, `BundleSandbox`, `tool_bundles::builtin`): The JavaScript of an app's agent tools, which the executor runs in a sandbox isolate with no access to the executor. The executor compiles in one tool bundle, WE's, behind `template_read` and `template_update`. Example: "The tool bundle runs `template_read` in a sandbox isolate." [MCP server](agents/interfaces/mcp-server.md)
-
 **Transition guard** (`requires` on `FlowState`): A model query on a flow state. The executor proposes a transition into that state only when the query matches. Example: "The transition guard needs a `Deliverable` instance in the scope." [Flow spawn and transition guards](perspectives/social-dna/flows/spawn-and-guards.md)
 
 **Transition proposal** (`FlowTransitionProposal`): A set of signed links that proposes to move a flow instance to a state and carries the votes on it. Example: "Two DIDs voted on the transition proposal." [Flow consensus](perspectives/social-dna/flows/consensus.md)
@@ -298,7 +298,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Trusted seq** (`KelCache::trusted`): The seq of the last key-log head that one of `identity.storeKeys` signed and the executor accepted. The executor checks device keys against the log up to this seq, not against a newer event it has not accepted. Example: "The new device key signs only after the trusted seq reaches its event." [Person identity](agents/identity/person-identity/README.md)
 
-**Type index** (`type_index.rs`, `ad4m://derived/shared`, `ad4m://derived/all`): The derived `rdf:type` triples that the executor keeps for the instances of subject classes. Example: "The model query reads membership from the type index." [Type index](perspectives/querying/type-index.md)
+**Type index** (`type_index.rs`, `ad4m://derived/all`): The derived `rdf:type` triples that the executor keeps for the instances of subject classes. Example: "The model query reads membership from the type index." [Type index](perspectives/querying/type-index.md)
 
 **TypeScript SDK** (`@coasys/ad4m`, `core/`, `Ad4mClient`, `ApiClient`): The TypeScript client of the RPC API, with the shared types and the model class decorators. Example: "The app uses `Ad4mClient` from the TypeScript SDK." [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
 

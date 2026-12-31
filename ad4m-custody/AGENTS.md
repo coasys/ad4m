@@ -252,7 +252,7 @@ forbidden: "vouch"`: spent or expired) or wants one (`400 invalid: vouch-require
 `needs_vouch` in `ad4m-identity-steps`, neither is refused for good) during a new identity's
 create, the check starts again for the same DID, with a `note`. The one-use token goes with event #0 as `identity.publish`'s
 `vouchToken`; the incept kept by a failed publish is published again with the new token
-(`CreateFlow` `finish`). A universe without `identityServices` (`local`) asks for no email. A kept
+(`CreateFlow` `finish`). A universe without `identityServices` (a custom seed) asks for no email. A kept
 incept that is published again (see below) goes without a token until the store answers
 `vouch-required` or `vouch`: `create` then runs the same check for the pending DID and publishes
 the incept with the new token. The vouching service answers the same note for the same address

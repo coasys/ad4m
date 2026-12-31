@@ -1346,7 +1346,7 @@ fn a_master_key_push_that_failed_goes_after_the_next_confirmed_flow() {
 }
 
 // A computer that adds the phone through a node offer cannot tell it is a phone (a claim carries
-// no kind) and writes it as a server, as WE's desktop does. The phone's first read of its devices
+// no kind) and writes it as a server, as a desktop app does. The phone's first read of its devices
 // writes its own entry as a phone app, keeping its name, and every device reads it so after.
 #[test]
 fn the_phone_writes_itself_as_a_phone_where_it_was_added_as_a_server() {

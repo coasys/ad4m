@@ -81,7 +81,7 @@ pub(crate) fn system_prompt(session: &AiSession) -> String {
     }
     if let Some(uuid) = &session.library_perspective {
         prompt.push_str(&format!(
-            "\n\nYour WE template library lives in perspective {uuid}: read and update \
+            "\n\nYour template library lives in perspective {uuid}: read and update \
              templates there."
         ));
     }
