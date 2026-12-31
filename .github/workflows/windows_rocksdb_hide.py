@@ -7,9 +7,12 @@ member makes every V8 link fail, including the deno snapshot build script,
 which does not link RocksDB.
 
 The six symbols are the hard duplicates link.exe reported. They stay defined
-in exception.obj. In backup_engine.o they become undefined externals, so that
-object's relocations resolve to V8's copy. The archive symbol index stops
-advertising them. The edit does not change the size of the archive.
+in exception.obj, which is the only external definition. In backup_engine.o
+they become static, so the linker does not treat them as a second public
+definition. Their section numbers stay put: those sections are COMDATs, and
+clearing the section number makes link.exe report LNK1143. The archive symbol
+index stops advertising the public names. The edit does not change the size
+of the archive.
 """
 
 import glob
@@ -67,40 +70,81 @@ def coff_layout(data):
     return symptr, nsym, 18, 12, 16, 17
 
 
+def symbol_section(data, off, stride, sec_at):
+    if stride == 18:
+        return struct.unpack_from("<h", data, off + sec_at)[0]
+    return struct.unpack_from("<i", data, off + sec_at)[0]
+
+
+def duplicate_key(name):
+    """Return the public symbol name, including after the in-place rename."""
+    if name in DUPLICATES:
+        return name
+    if len(name) > 1 and name[0] == "_" and ("?" + name[1:]) in DUPLICATES:
+        return "?" + name[1:]
+    return None
+
+
+def rename_symbol(data, sym_off, strtab):
+    """Same-length rename so relocations, which use the symbol index, stay valid."""
+    raw = data[sym_off : sym_off + 8]
+    if raw[:4] != b"\x00\x00\x00\x00":
+        raise HideError("duplicate symbol is not a long name")
+    index = struct.unpack_from("<I", raw, 4)[0]
+    at = strtab + index
+    if at >= len(data) or data[at] != ord("?"):
+        raise HideError("duplicate symbol name does not start with ?")
+    data[at] = ord("_")
+
+
 def hide_in_object(data):
-    """Set the duplicate symbols to undefined. Returns (changed, already, found)."""
+    """Make the duplicate symbols private. Returns (changed, already, found, corrupt).
+
+    The section number stays. Those sections are COMDATs, and clearing it makes
+    link.exe report LNK1143. The public name is renamed in place and the
+    storage class becomes static, so the name no longer matches V8's copy.
+    A previous edit that set the section number to 0 cannot be repaired.
+    """
     symptr, nsym, stride, sec_at, class_at, aux_at = coff_layout(data)
     if symptr <= 0 or nsym < 0 or symptr + nsym * stride > len(data):
         raise HideError(f"bad symbol table ptr={symptr} count={nsym} stride={stride}")
     strtab = symptr + nsym * stride
-    changed = []
-    already = []
-    found = set()
+    rows = []
     index = 0
     while index < nsym:
         off = symptr + index * stride
         name = symbol_name(data, off, strtab)
+        key = duplicate_key(name)
         naux = data[off + aux_at]
-        if name in DUPLICATES:
-            found.add(name)
-            storage = data[off + class_at]
-            if stride == 18:
-                section = struct.unpack_from("<h", data, off + sec_at)[0]
-            else:
-                section = struct.unpack_from("<i", data, off + sec_at)[0]
-            if naux != 0 or storage != 2:
-                raise HideError(f"{name} is not a plain external (class={storage} aux={naux})")
-            if section == 0:
-                already.append(name)
-            else:
-                struct.pack_into("<I", data, off + 8, 0)
-                if stride == 18:
-                    struct.pack_into("<h", data, off + sec_at, 0)
-                else:
-                    struct.pack_into("<i", data, off + sec_at, 0)
-                changed.append(name)
+        if key is not None:
+            rows.append(
+                (
+                    off,
+                    name,
+                    key,
+                    data[off + class_at],
+                    symbol_section(data, off, stride, sec_at),
+                    naux,
+                )
+            )
         index += 1 + naux
-    return changed, already, found
+    found = {row[2] for row in rows}
+    if any(section == 0 for _off, _name, _key, _storage, section, _naux in rows):
+        return [], [], found, True
+    changed = []
+    already = []
+    for off, name, key, storage, _section, naux in rows:
+        if naux != 0 or storage not in (2, 3):
+            raise HideError(f"{key} is not a plain external (class={storage} aux={naux})")
+        if storage == 3 and name[0] == "_":
+            already.append(key)
+            continue
+        if storage != 2 or name not in DUPLICATES:
+            raise HideError(f"{key} is in an unexpected state (class={storage} name={name})")
+        data[off + class_at] = 3
+        rename_symbol(data, off, strtab)
+        changed.append(key)
+    return changed, already, found, False
 
 
 def c_string_count(region):
@@ -211,7 +255,11 @@ def patch_rlib(path):
         raise HideError(f"{path} has {len(objects)} backup_engine.o members; nearby {names[:12]}")
     _name, body_at, body_end = objects[0]
     obj = bytearray(blob[body_at:body_end])
-    changed, already, found = hide_in_object(obj)
+    changed, already, found, corrupt = hide_in_object(obj)
+    if corrupt:
+        os.remove(path)
+        emit(f"removed corrupt rlib {path}")
+        return 0, 0
     blob[body_at:body_end] = obj
     index_rewrites = 0
     for name, start, end in members:
@@ -240,13 +288,13 @@ def patch_rlib(path):
         raise HideError(f"could not replace {path}")
     emit(f"patched {path}")
     for name in changed:
-        emit(f"  undefined: {name}")
+        emit(f"  localized: {name}")
     for name in already:
         emit(f"  already hidden: {name}")
     for name in missing:
         emit(f"  not in this object: {name}")
     emit(f"  linker index entries rewritten: {index_rewrites}")
-    emit(f"  which copy remains: V8 {WINNER}")
+    emit(f"  which copy wins: V8 {WINNER} (only external definition)")
     return len(changed), len(already)
 
 
@@ -313,19 +361,19 @@ def self_test():
     keep = "?terminate@std@@YAXXZ"
     victim = DUPLICATES[0]
     obj = make_object(keep, victim)
-    changed, already, found = hide_in_object(obj)
-    if changed != [victim] or already or victim not in found or keep in found:
-        raise SystemExit(f"object edit failed {changed} {already} {found}")
-    _symptr, _nsym, stride, sec_at, _class_at, _aux_at = coff_layout(obj)
+    changed, already, found, corrupt = hide_in_object(obj)
+    if corrupt or changed != [victim] or already or victim not in found or keep in found:
+        raise SystemExit(f"object edit failed {changed} {already} {found} {corrupt}")
+    _symptr, _nsym, stride, sec_at, class_at, _aux_at = coff_layout(obj)
     victim_off = 20 + stride
     victim_sec = struct.unpack_from("<h", obj, victim_off + sec_at)[0]
     keep_sec = struct.unpack_from("<h", obj, 20 + sec_at)[0]
-    victim_val = struct.unpack_from("<I", obj, victim_off + 8)[0]
-    if victim_sec != 0 or victim_val != 0 or keep_sec != 7:
-        raise SystemExit(f"sections victim={victim_sec} value={victim_val} keep={keep_sec}")
-    changed2, already2, _found2 = hide_in_object(obj)
-    if changed2 or already2 != [victim]:
-        raise SystemExit(f"second edit failed {changed2} {already2}")
+    victim_class = obj[victim_off + class_at]
+    if victim_sec != 4 or victim_class != 3 or keep_sec != 7:
+        raise SystemExit(f"sections victim={victim_sec} class={victim_class} keep={keep_sec}")
+    changed2, already2, _found2, corrupt2 = hide_in_object(obj)
+    if corrupt2 or changed2 or already2 != [victim]:
+        raise SystemExit(f"second edit failed {changed2} {already2} {corrupt2}")
 
     aux = make_object(keep, victim)
     aux[20 + stride + 17] = 1
@@ -351,11 +399,17 @@ def self_test():
     strings = keep.encode("ascii") + b"\x00" + victim.encode("ascii") + b"\x00"
     struct.pack_into("<I", big, 76, 4 + len(strings))
     big[80 : 80 + len(strings)] = strings
-    changed_b, already_b, found_b = hide_in_object(big)
-    if changed_b != [victim] or victim not in found_b:
-        raise SystemExit(f"bigobj edit failed {changed_b} {found_b}")
-    if struct.unpack_from("<i", big, 68)[0] != 0:
-        raise SystemExit("bigobj section was not cleared")
+    changed_b, already_b, found_b, corrupt_b = hide_in_object(big)
+    if corrupt_b or changed_b != [victim] or victim not in found_b:
+        raise SystemExit(f"bigobj edit failed {changed_b} {found_b} {corrupt_b}")
+    if struct.unpack_from("<i", big, 68)[0] != 4 or big[74] != 3:
+        raise SystemExit("bigobj symbol was not localized")
+    cleared = bytearray(obj)
+    # The normal-object victim is the second symbol. Section 0 cannot be repaired.
+    struct.pack_into("<h", cleared, 20 + 18 + 12, 0)
+    _c, _a, _f, corrupt_c = hide_in_object(cleared)
+    if not corrupt_c:
+        raise SystemExit("cleared section was not treated as corrupt")
 
     victim_b = victim.encode("ascii")
     other = b"keep_symbol"
@@ -369,7 +423,7 @@ def self_test():
     patched = open(path, "rb").read()
     plain = victim_b
     hidden = b"_" + victim_b[1:]
-    if patched.count(plain) != 1 or patched.count(hidden) != 2:
+    if patched.count(plain) != 0 or patched.count(hidden) != 3:
         raise SystemExit(f"index rewrite counts plain={patched.count(plain)} hidden={patched.count(hidden)}")
     patch_rlib(path)
     os.remove(path)

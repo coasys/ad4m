@@ -117,7 +117,11 @@ def main(argv):
         return 1
     hidden = []
     for name in DUPLICATES:
-        if f"undefined: {name}" in text or f"already hidden: {name}" in text:
+        if (
+            f"localized: {name}" in text
+            or f"undefined: {name}" in text
+            or f"already hidden: {name}" in text
+        ):
             hidden.append(name)
             continue
         if f"not in this object: {name}" in text:
@@ -129,8 +133,8 @@ def main(argv):
         print("ERROR: none of the six exception_ptr symbols were hidden", file=sys.stderr)
         return 1
     print(f"exception_ptr definitions removed from oxrocksdb-sys: {len(hidden)}")
-    if f"which copy remains: V8 {WINNER}" not in text:
-        print("ERROR: link log does not name V8 exception.obj as the remaining copy", file=sys.stderr)
+    if f"which copy wins: V8 {WINNER}" not in text and f"which copy remains: V8 {WINNER}" not in text:
+        print("ERROR: link log does not name V8 exception.obj as the winning copy", file=sys.stderr)
         return 1
 
     scans = []
@@ -184,7 +188,8 @@ def main(argv):
     print("no duplicated symbols. /FORCE:MULTIPLE was not passed to link.exe.")
     print(f"which copy wins: V8 {WINNER}")
     print(
-        "oxrocksdb-sys backup_engine.o keeps references to those six symbols, not definitions."
+        "oxrocksdb-sys backup_engine.o keeps those six symbols as private definitions. "
+        "The only external definition is V8's exception.obj."
     )
     return 0
 

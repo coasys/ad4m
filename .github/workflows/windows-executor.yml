@@ -133,8 +133,9 @@ jobs:
       # sha256 45c41fabdcb154e9760476908d498c2d3c2c7ca5e6e7ffed31d7a4e01b4519f3).
       # Removing exception.obj left std::terminate and five other symbols
       # unresolved: libcpmt does not define them, and the deno snapshot build
-      # does not link RocksDB. The six std::exception_ptr duplicates are cleared
-      # in oxrocksdb-sys backup_engine.o instead, so the remaining definition is
+      # does not link RocksDB. The six std::exception_ptr duplicates are made
+      # private in oxrocksdb-sys backup_engine.o (their COMDAT sections stay),
+      # so the only external definition is
       # V8 obj/buildtools/third_party/libc++/libc++/exception.obj.
       # A previous run copied a stripped lib into gn_out and left the checksum
       # file naming the original URL, which would make build.rs keep that file.
