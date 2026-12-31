@@ -347,6 +347,8 @@ export class SfuManager {
     private callbacks: Map<SfuEvent, SfuEventCallback[]> = new Map()
     /** The ICE servers of the newest config read: see `refreshIceServers`. */
     private iceServers: RTCIceServer[]
+    /** Counts the reads of the ICE servers: only the newest one may set `iceServers`. */
+    private iceServersRead = 0
     /** How long a connection waits for the executor's ICE servers before it goes on with those it has. */
     private static readonly ICE_SERVERS_TIMEOUT_MS = 5_000
     /** When each rebuild of this call started, those within the last
@@ -482,12 +484,21 @@ export class SfuManager {
      * a read and does not wait for it: the servers go to its connection when
      * the read ends, if that connection is still the call's. A read that
      * fails or takes too long keeps the servers the call has: it never holds
-     * up a join.
+     * up a join. A reply changes the list only while its read is the newest
+     * one and still waited on. A late reply of an older read must not replace
+     * a newer list. A reply after the wait was given up is not applied either:
+     * its connection went on with the list it had, and the next connection or
+     * restart reads again. Resolves true when this read set the list.
      */
-    private refreshIceServers(): Promise<void> {
-        return this.timeBoxed(async () => {
-            this.iceServers = iceServersOf(await this.neighbourhood.sfuGetConfig(this.neighbourhoodUrl))
-        }, SfuManager.ICE_SERVERS_TIMEOUT_MS)
+    private refreshIceServers(): Promise<boolean> {
+        const read = ++this.iceServersRead
+        let applied = false
+        return this.timeBoxed(async (waited) => {
+            const servers = iceServersOf(await this.neighbourhood.sfuGetConfig(this.neighbourhoodUrl))
+            if (!waited() || read !== this.iceServersRead) return
+            this.iceServers = servers
+            applied = true
+        }, SfuManager.ICE_SERVERS_TIMEOUT_MS).then(() => applied)
     }
 
     /**
@@ -601,9 +612,10 @@ export class SfuManager {
         // again: with the login read now, not the one the call began with. The
         // read goes out first, and the restart never waits for it. If its reply
         // lands after ICE gathers, a refused allocation fails ICE, and the
-        // rebuild that follows reads the servers again.
-        void this.refreshIceServers().then(() => {
-            if (this.state.peerConnection !== pc) return
+        // rebuild that follows reads the servers again. A read that a newer
+        // read replaced, or that answered too late, does not touch the connection.
+        void this.refreshIceServers().then((applied) => {
+            if (!applied || this.state.peerConnection !== pc) return
             try {
                 pc.setConfiguration({ iceServers: this.iceServers })
             } catch (err) {
@@ -1211,17 +1223,20 @@ export class SfuManager {
     }
 
     /** Run one bounded RPC wait — a read of the ICE servers;
-     *  after `withinMs` whoever waits on it goes on without it. Never an SDP step: one given up on
-     *  would go on changing the connection. */
-    private timeBoxed(step: () => Promise<void>, withinMs: number): Promise<void> {
+     *  after `withinMs` whoever waits on it goes on without it. The step keeps running, so it
+     *  checks `waited()` before it changes state: false once the wait was given up. Never an SDP
+     *  step: one given up on would go on changing the connection. */
+    private timeBoxed(step: (waited: () => boolean) => Promise<void>, withinMs: number): Promise<void> {
         let timer: ReturnType<typeof setTimeout> | undefined
+        let givenUp = false
         const timeout = new Promise<void>((resolve) => {
             timer = setTimeout(() => {
+                givenUp = true
                 console.warn(`SFU: an RPC wait took over ${withinMs} ms; going on without it`)
                 resolve()
             }, withinMs)
         })
-        const run = step().catch((err) => console.warn("SFU: an RPC step failed:", err))
+        const run = step(() => !givenUp).catch((err) => console.warn("SFU: an RPC step failed:", err))
         return Promise.race([run, timeout]).finally(() => clearTimeout(timer))
     }
 

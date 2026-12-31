@@ -21,9 +21,8 @@ use super::types::IceServer;
 use crate::agent::AgentContext;
 use crate::identity::membrane::{self, Membrane, STORE_UNREACHABLE};
 
-/// A cached grant is used until this long before its `expires_at`: the SDK keeps the
-/// credentials of a session for its ICE restarts, so a grant that is about to expire is not
-/// handed out.
+/// A cached grant is used until this long before its `expires_at`: the executor stops handing
+/// out a login five minutes before it ends, so a list that a new allocation reads still has life.
 const REFRESH_BEFORE_EXPIRY: Duration = Duration::from_secs(5 * 60);
 /// How long the service may take to answer. `sfu.getConfig` waits for it.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5);

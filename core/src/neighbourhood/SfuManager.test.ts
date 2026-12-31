@@ -454,6 +454,56 @@ test("an ICE restart gives its connection the executor's current ICE servers", a
     await manager.leave()
 })
 
+test("a late reply of an older ICE server read does not replace a newer one", async () => {
+    const api = fakeApi()
+    const manager = new SfuManager(api, ROOM, ME, URL)
+    await manager.join(fakeStream())
+    const older = deferred<SfuConfig>()
+    api.sfuGetConfig.mockImplementationOnce(() => older.promise).mockResolvedValueOnce(callConfig(turn(3)))
+
+    api.emitNetworkChange()
+    await flush()
+    api.emitNetworkChange()
+    await flush()
+    expect(currentPc().configurations).toEqual([{ iceServers: turn(3) }])
+
+    // The executor answers `[]` when its relay login failed.
+    older.resolve(callConfig([]))
+    await flush()
+    expect(currentPc().configurations).toEqual([{ iceServers: turn(3) }])
+
+    // The next connection keeps the newer list when its own read fails.
+    api.sfuGetConfig.mockRejectedValueOnce(new RpcError(408, "no reply"))
+    await iceState("failed")
+    expect(currentPc().configuration).toEqual({ iceServers: turn(3) })
+    await manager.leave()
+})
+
+test("an ICE server read that answers after its wait was given up changes nothing", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
+    try {
+        const api = fakeApi()
+        const manager = new SfuManager(api, ROOM, ME, URL, callConfig(turn(1)))
+        const late = deferred<SfuConfig>()
+        api.sfuGetConfig.mockImplementationOnce(() => late.promise)
+        const joining = manager.join(fakeStream())
+        await jest.advanceTimersByTimeAsync(5_000)
+        await joining
+
+        late.resolve(callConfig(turn(2)))
+        await flush()
+        expect(currentPc().configurations).toEqual([])
+
+        // The next connection keeps the list the call went on with when its own read fails.
+        api.sfuGetConfig.mockRejectedValueOnce(new RpcError(408, "no reply"))
+        await iceState("failed")
+        expect(currentPc().configuration).toEqual({ iceServers: turn(1) })
+        await manager.leave()
+    } finally {
+        jest.useRealTimers()
+    }
+})
+
 test("an ICE restart still goes out when the ICE server read fails", async () => {
     const api = fakeApi()
     const manager = new SfuManager(api, ROOM, ME, URL)
@@ -464,8 +514,8 @@ test("an ICE restart still goes out when the ICE server read fails", async () =>
     await flush()
 
     expect(api.sfuCallRestartIce).toHaveBeenCalledTimes(1)
-    // The connection keeps the servers the call has.
-    expect(currentPc().configurations.at(-1)).toEqual(currentPc().configuration)
+    // The connection keeps the servers it has.
+    expect(currentPc().configurations).toEqual([])
     await manager.leave()
 })
 

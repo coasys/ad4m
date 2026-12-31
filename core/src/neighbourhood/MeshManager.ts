@@ -768,6 +768,7 @@ export class MeshManager {
         this.iceRead ??= (async () => {
             let timer: ReturnType<typeof setTimeout> | undefined
             try {
+                // The race subscribes to `fetch()`, so a rejection after the timeout won is handled.
                 const servers = await Promise.race([
                     fetch(),
                     new Promise<never>((_, reject) => {
@@ -805,15 +806,16 @@ export class MeshManager {
         })
     }
 
-    /** Restart ICE on `pc`. With a server read, the restart waits for it, so its new allocation uses a live login. */
-    private restartIceOf(pc: RTCPeerConnection, onError: (error: unknown) => void): boolean {
+    /** Restart ICE on `peerId`'s `pc`. With a server read, the restart waits for it, so its new allocation
+     *  uses a live login. A connection closed or replaced during the read gets no restart and no error. */
+    private restartIceOf(peerId: string, pc: RTCPeerConnection, onError: (error: unknown) => void): boolean {
         const fresh = this.freshIce(pc)
         if (!fresh) {
             try { pc.restartIce() } catch (error) { onError(error); return false }
             return true
         }
         void fresh.then(() => {
-            if (this.closed) return
+            if (this.closed || this.slots.get(peerId)?.pc !== pc || pc.connectionState === "closed") return
             try { pc.restartIce() } catch (error) { onError(error) }
         })
         return true
@@ -2096,7 +2098,7 @@ export class MeshManager {
         const canRestart = typeof slot.pc.restartIce === "function"
 
         if ((state === "failed" || state === "disconnected") && canRestart && slot.remoteReady) {
-            if (this.restartIceOf(slot.pc, (error) => this.fail(`restarting ice with ${peerId}`, error))) {
+            if (this.restartIceOf(peerId, slot.pc, (error) => this.fail(`restarting ice with ${peerId}`, error))) {
                 this.emit("peer-recovery", peerId, { rung: "ice-restart", attempts })
                 return
             }
@@ -2139,7 +2141,7 @@ export class MeshManager {
             // Spaced from the sweep's next rung, but not charged to the pair's
             // budget: a network change judges no pair lost.
             slot.lastAttempt = at
-            if (this.restartIceOf(slot.pc, (error) => this.fail(`restarting ice with ${peerId}`, error))) {
+            if (this.restartIceOf(peerId, slot.pc, (error) => this.fail(`restarting ice with ${peerId}`, error))) {
                 this.emit("peer-recovery", peerId, { rung: "ice-restart", attempts: slot.attempts })
             }
         }

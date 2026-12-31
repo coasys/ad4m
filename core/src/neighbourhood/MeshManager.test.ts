@@ -4177,6 +4177,64 @@ describe("ICE servers in a call longer than the TURN login", () => {
         }
     })
 
+    it("raises no unhandled rejection when a read fails after its wait was given up", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {})
+        const unhandled = jest.fn()
+        process.on("unhandledRejection", unhandled)
+        jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
+        try {
+            let fail!: (error: Error) => void
+            const fetchIceServers = jest.fn(() => new Promise<RTCIceServer[]>((_, reject) => { fail = reject }))
+            const alice = await makeMesh(bus, "did:alice", CALL_ID, { iceServers: login(0), fetchIceServers })
+            alice.mesh.setRoster(["did:alice", "did:bob"])
+            await jest.advanceTimersByTimeAsync(5_000)
+            expect(kinds(alice.sent)).toContain("description")
+
+            fail(new Error("timed out after 30 s"))
+            await jest.advanceTimersByTimeAsync(0)
+            await new Promise((resolve) => setImmediate(resolve))
+            expect(unhandled).not.toHaveBeenCalled()
+            expect(alice.errors).toEqual([])
+        } finally {
+            jest.useRealTimers()
+            process.off("unhandledRejection", unhandled)
+            warn.mockRestore()
+        }
+    })
+
+    it("does not restart ICE on a connection closed while the read was out", async () => {
+        const listeners = new Set<() => void>()
+        const onNetworkChange = (cb: () => void) => {
+            listeners.add(cb)
+            return () => { listeners.delete(cb) }
+        }
+        let answer!: (servers: RTCIceServer[]) => void
+        const fetchIceServers = jest.fn(async () => login(1))
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, { onNetworkChange, iceServers: login(0), fetchIceServers })
+        const bob = await makeMesh(bus, "did:bob", CALL_ID)
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        bob.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+        const old = alice.live()
+        // A browser refuses an ICE restart on a closed connection.
+        old.restartIce = () => {
+            if (old.closed) throw new Error("InvalidStateError: the connection is closed")
+            old.restartIceCalls += 1
+        }
+        fetchIceServers.mockImplementation(() => new Promise<RTCIceServer[]>((resolve) => { answer = resolve }))
+
+        for (const cb of listeners) cb()
+        await settle()
+        alice.mesh.setRoster(["did:alice"])
+        await settle()
+        expect(old.closed).toBe(true)
+
+        answer(login(2))
+        await settleAll()
+        expect(old.restartIceCalls).toBe(0)
+        expect(alice.errors).toEqual([])
+    })
+
     it("falls back to the default servers when the source answers none", async () => {
         const fetchIceServers = source([])
         const alice = await makeMesh(bus, "did:alice", CALL_ID, { iceServers: login(0), fetchIceServers })
