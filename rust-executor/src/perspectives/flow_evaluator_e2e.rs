@@ -62,7 +62,7 @@ pub(super) async fn seed_fixture(semantic_check: Option<&str>) -> Fixture {
     .await
 }
 
-async fn seed_fixture_with_requires(
+pub(super) async fn seed_fixture_with_requires(
     requires: serde_json::Value,
     semantic_check: Option<&str>,
 ) -> Fixture {

@@ -116,7 +116,7 @@ use crate::perspectives::flow_spawn::initial_state_of;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::shacl_parser::SHACLFlow;
 use fold::{rule_for, Contention, DerivedState, ResolvedRule};
-use roles::resolve_role_grants;
+use roles::{resolve_role_grants, resolve_role_population};
 use std::collections::{BTreeSet, HashMap};
 
 /// A running flow: its identity instance plus the definition it runs. Built once
@@ -206,6 +206,7 @@ impl<'a> FlowInstance<'a> {
             genesis,
             proposals,
             role_grants: Vec::new(),
+            role_populations: Vec::new(),
         };
 
         // One role resolution per gated target state, over the union of the
@@ -234,6 +235,15 @@ impl<'a> FlowInstance<'a> {
             read_set.role_grants.extend(
                 resolve_role_grants(perspective, to_state, role, &record, &candidates).await?,
             );
+            // A `ratio` rule divides by the whole role population, which the
+            // voters' own grants do not cover: holders who never vote must
+            // count too. The electorate is resolved once, over every
+            // instance the role query matches.
+            if rule.ratio.is_some() {
+                read_set
+                    .role_populations
+                    .extend(resolve_role_population(perspective, to_state, role, &record).await?);
+            }
         }
         Ok(read_set)
     }

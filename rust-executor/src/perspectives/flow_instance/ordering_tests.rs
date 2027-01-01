@@ -135,6 +135,7 @@ fn settlement_time_is_the_nth_instant_across_mixed_formats() {
         "review",
         &n2_flow(),
         &[vouched("p1", &[(ALICE, OFFSET_FORM), (BOB, POINT_ONE)])],
+        &Default::default(),
     );
     assert_eq!(derived.state, "approved");
     assert_eq!(

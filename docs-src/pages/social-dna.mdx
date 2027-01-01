@@ -407,6 +407,8 @@ deliveryFlow.addTransition({ actionName: "Submit",    fromState: "InProgress", t
 deliveryFlow.addTransition({ actionName: "Accept",    fromState: "Review",     toState: "Done",       actions: [] });
 
 // Optional: require n distinct DIDs to co-sign a proposal before it fires.
+// A `ratio` threshold instead counts a fraction of a role's holders:
+// { ratio: { num: 1, den: 2, strict: true }, fromRole: { className: "Reviewer", didProperty: "agent" } }
 deliveryFlow.consensusRule = { n: 2 };
 ```
 

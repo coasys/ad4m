@@ -168,6 +168,21 @@ export interface ProducedByFlow {
  * - `{ n: 1 }` — any agent's proposal advances (default).
  * - `{ n: 2 }` — two distinct agents must agree.
  * - `{ n, fromRole }` — only agents matching the role query count.
+ * - `{ ratio, fromRole }` — a fraction of the role's members must agree:
+ *   `{ ratio: { num: 1, den: 1 } }` is `every` member,
+ *   `{ ratio: { num: 1, den: 2, strict: true } }` a strict majority.
+ *
+ * Exactly one of `n` and `ratio` is set. `ratio` needs a `fromRole` whose
+ * members the engine can enumerate (`didProperty`, not the per-candidate
+ * `$did` form), whose `count`, when set, has a `min` of at least 1, and
+ * whose grants carry an authority: a `where.author` (on the role or on
+ * every `or` arm) or `didProperty: "author"`. The
+ * holders are counted as of the proposal's time, but not before the flow
+ * reached the state the transition leaves, and only their votes count; over
+ * several proposals, those of the latest one voted on. A size of zero, or one
+ * that cannot be determined, never passes. Holders are counted per DID and
+ * voters per person, so a person who holds the role under two DIDs raises the
+ * threshold.
  *
  * `fromRole` reuses `ModelQuery` (design §7.2) so role definitions live
  * entirely in the ontology — communities can invent roles like
@@ -175,12 +190,22 @@ export interface ProducedByFlow {
  */
 export interface ConsensusRule {
   /** Required count of distinct qualifying DIDs. */
-  n: number;
+  n?: number;
+  /**
+   * Threshold relative to the number of holders of `fromRole`:
+   * `num`/`den` of the role's members must sign (`strict: true` asks for
+   * strictly more than the fraction — `1/2` strict is a majority, not a
+   * half). Mutually exclusive with `n`.
+   */
+  ratio?: ConsensusRatio;
   /**
    * Optional role restriction. When set, only DIDs returned by the role
-   * query are counted. Two evaluation shapes (design §7.2):
+   * query are counted — and for a `ratio` rule, the count of its holders
+   * is the population the fraction applies to. Two evaluation shapes
+   * (design §7.2):
    *   Shape 1 — `didProperty` present: run once, extract DIDs from matches.
    *   Shape 2 — `$did` templated in `where`: run per candidate.
+   * A `ratio` rule admits only shape 1.
    *
    * The executor refuses a rule with a key it does not know, anywhere in
    * the rule (a misspelt `fromRole`, or `grantedByFlow` inside it), and a
@@ -191,6 +216,23 @@ export interface ConsensusRule {
    * gate.
    */
   fromRole?: ModelQuery;
+}
+
+/**
+ * A `ConsensusRule` threshold relative to the size of the role the rule
+ * gates on (`fromRole`): `num`/`den` of its holders must sign. `every` is
+ * `{ num: 1, den: 1 }`; a strict majority is `{ num: 1, den: 2,
+ * strict: true }` — `strict` asks for strictly more than the fraction
+ * rather than at least it.
+ */
+export interface ConsensusRatio {
+  /** Fraction numerator — at least 1, and at most `den`. */
+  num: number;
+  /** Fraction denominator — at least 1. */
+  den: number;
+  /** `true` = strictly more than `num`/`den` (a strict majority of four is
+   * three, not two). Absent reads as `false`. */
+  strict?: boolean;
 }
 
 /**
@@ -350,19 +392,23 @@ function isModelQueryShape(v: unknown): v is ModelQuery {
 }
 
 /**
- * Runtime shape check for a decoded `ConsensusRule`. Enforces the one
- * mandatory field (`n: number` with a sane range) and, when `fromRole`
- * is present, that it's a valid ModelQuery. A malformed literal (e.g.
- * `{ n: "many" }` or `{ n: 1, fromRole: null }`) leaves the field unset
- * rather than becoming corrupt flow metadata that downstream engines
- * would trip over.
+ * Runtime shape check for a decoded `ConsensusRule`: `n` an integer `>= 0`,
+ * and a `fromRole`, when present, with a `className`. A malformed literal
+ * (e.g. `{ n: "many" }` or `{ n: 1, fromRole: null }`) leaves the field unset
+ * rather than becoming corrupt flow metadata that downstream engines would
+ * trip over.
+ *
+ * A rule with a `ratio` is kept as written, also when the executor would
+ * refuse it (`consensus_rule_semantics_ok`). Dropped here, it would read as
+ * "no rule", and `addFlow` of the flow that was read would remove the stored
+ * gate and leave `{ n: 1 }`. Kept, `addFlow` gets the executor's error. For
+ * the same reason `{ n: 0 }`, which the executor reads as "never", is kept.
  */
 function isConsensusRuleShape(v: unknown): v is ConsensusRule {
   if (typeof v !== "object" || v === null) return false;
+  if ((v as { ratio?: unknown }).ratio !== undefined) return true;
   const n = (v as { n?: unknown }).n;
-  if (typeof n !== "number" || !Number.isFinite(n) || n < 1 || !Number.isInteger(n)) {
-    return false;
-  }
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0 || !Number.isInteger(n)) return false;
   const fromRole = (v as { fromRole?: unknown }).fromRole;
   if (fromRole !== undefined && !isModelQueryShape(fromRole)) return false;
   return true;

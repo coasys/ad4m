@@ -376,6 +376,7 @@ mod tests {
             genesis: "open".to_string(),
             proposals: vec![proposal(to, at, outputs)],
             role_grants,
+            role_populations: Vec::new(),
         }
     }
 

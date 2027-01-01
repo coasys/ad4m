@@ -32,7 +32,8 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
 
-const RULE_KEYS: &[&str] = &["n", "fromRole"];
+const RULE_KEYS: &[&str] = &["n", "ratio", "fromRole"];
+const RATIO_KEYS: &[&str] = &["num", "den", "strict"];
 const QUERY_KEYS: &[&str] = &[
     "className",
     "where",
@@ -125,6 +126,9 @@ pub(super) fn role_gate_key_errors(rule: &Value) -> Vec<String> {
     let mut errors = Vec::new();
     if let Some(rule) = rule.as_object() {
         unknown_keys(rule, RULE_KEYS, "", &mut errors);
+        if let Some(ratio) = rule.get("ratio").and_then(Value::as_object) {
+            unknown_keys(ratio, RATIO_KEYS, "ratio", &mut errors);
+        }
         if let Some(query) = rule.get("fromRole").and_then(Value::as_object) {
             query_key_errors(query, "fromRole", &mut errors);
         }
@@ -204,8 +208,8 @@ fn unknown_keys(object: &Map<String, Value>, known: &[&str], path: &str, errors:
 #[cfg(test)]
 mod tests {
     use super::super::{
-        parse_flow_from_links, ConsensusRule, ConsensusRuleSlot, FlowState, ModelQuery,
-        ModelQueryCount, ProducedByFlow, PropertyCondition,
+        parse_flow_from_links, ConsensusRatio, ConsensusRule, ConsensusRuleSlot, FlowState,
+        ModelQuery, ModelQueryCount, ProducedByFlow, PropertyCondition,
     };
     use super::{
         role_gate_key_errors, CONDITION_KEYS, COUNT_KEYS, PRODUCED_BY_FLOW_KEYS, QUERY_KEYS,
@@ -342,7 +346,7 @@ mod tests {
             "or":[{"className":"ns://Role","where":{"author":"did:key:admin"}}]}}"#;
         let state = state_with(rule);
         assert!(
-            matches!(state.consensus_rule_slot(), ConsensusRuleSlot::Rule(r) if r.n == 2),
+            matches!(state.consensus_rule_slot(), ConsensusRuleSlot::Rule(r) if r.n == Some(2)),
             "got {:?}",
             state.consensus_rule_slot()
         );
@@ -422,7 +426,12 @@ mod tests {
             }),
         };
         let rule = ConsensusRule {
-            n: 1,
+            n: Some(1),
+            ratio: Some(ConsensusRatio {
+                num: 2,
+                den: 3,
+                strict: true,
+            }),
             from_role: Some(query(Some(vec![query(None)]))),
         };
         // The same for a new `PropertyCondition` variant: this match stops

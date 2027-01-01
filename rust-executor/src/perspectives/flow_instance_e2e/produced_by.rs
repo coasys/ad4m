@@ -873,6 +873,7 @@ async fn fixture_receipt_with(
         genesis: "identified".to_string(),
         proposals: vec![ProposalLinks { uri, links }],
         role_grants: Vec::new(),
+        role_populations: Vec::new(),
     };
     FlowReceipt::mint(flow, read_set, outputs, Vec::new()).expect("the fixture run mints")
 }

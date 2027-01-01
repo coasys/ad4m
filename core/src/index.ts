@@ -53,7 +53,7 @@ export * from "./runtime/RuntimeTypes"
 export type { Model as AIModel } from "./ai/AITypes"
 export * from "./ai/recommendedModels"
 export * from './shacl/SHACLShape'
-export { SHACLFlow, FlowState, FlowTransition, LinkPattern, ModelQuery, PropertyCondition, ConsensusRule } from './shacl/SHACLFlow'
+export { SHACLFlow, FlowState, FlowTransition, LinkPattern, ModelQuery, PropertyCondition, ConsensusRule, ConsensusRatio } from './shacl/SHACLFlow'
 export * from './shacl/NodeExpression'
 export * from './shacl/builders'
 export { fileToDataUri } from './shacl/index'
