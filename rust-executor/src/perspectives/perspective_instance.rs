@@ -7550,7 +7550,9 @@ impl PerspectiveInstance {
     ///      skip IDs already in this processor's `InterpretationRun.sources`
     ///      (windowed by `ran_at` only when `source_window_ms` is set).
     ///   3. Per config, `drain_ready_batch(cfg, now_ms)` — if a batch is ready
-    ///      (i.e. `debounce_ms` elapsed since the last `record_item`), run
+    ///      (`debounce_ms` quiet since the last new turn and the queue meets
+    ///      `batch_min`, or the oldest turn still queued has waited
+    ///      `max_wait_ms` from its own enqueue time), run
     ///      `run_one_pass` in-line. `Won` writes `processor` + `sources` on the
     ///      new run node (the durable cursor). `BackedOff` holds the ids back
     ///      locally for `claim_ttl_ms` — the winner's sources are what really

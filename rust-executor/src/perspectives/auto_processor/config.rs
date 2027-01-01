@@ -177,10 +177,13 @@ pub struct AutoProcessorConfig {
     /// Cap on how many items a single pass may include, so a large paste
     /// doesn't blow the LLM context window.
     pub batch_max: usize,
-    /// Safety valve for [`Self::batch_min`]: once the oldest pending item has
-    /// waited this long, a sub-threshold batch drains anyway so it is never
-    /// orphaned. `None` (the default) = pure Flux parity: wait indefinitely
-    /// until `batch_min` items accumulate.
+    /// Safety valve: once the oldest pending item has waited this long, the
+    /// batch drains even while it is below [`Self::batch_min`] or new items
+    /// are still arriving. Later arrivals reset [`Self::debounce_ms`] only.
+    /// `None` waits until `batch_min` items have arrived and the quiet window
+    /// has elapsed; a processor created through `addAutoProcessor` gets
+    /// [`DEFAULT_MAX_WAIT_MS`] unless the caller sets one (see
+    /// [`max_wait_or_default`]).
     pub max_wait_ms: Option<i64>,
     /// TTL passed to [`super::claim::try_claim`] — how long a Won claim is
     /// treated as authoritative before other peers may re-claim.
@@ -760,6 +763,15 @@ fn config_from_instance(instance: &serde_json::Value) -> Option<AutoProcessorCon
         max_tool_calls,
         emit_debug_events,
     })
+}
+
+/// A lively talk is read at least once a minute unless the caller says otherwise.
+pub const DEFAULT_MAX_WAIT_MS: i64 = 60_000;
+
+/// The `maxWaitMs` a newly created processor stores: the caller's value
+/// (including `0`) when given, else [`DEFAULT_MAX_WAIT_MS`].
+pub fn max_wait_or_default(requested: Option<i64>) -> Option<i64> {
+    requested.or(Some(DEFAULT_MAX_WAIT_MS))
 }
 
 #[cfg(test)]
@@ -1460,5 +1472,14 @@ mod tests {
             .expect("write off");
         let loaded = load_processors(&p).await.expect("load off");
         assert!(!loaded[0].emit_debug_events);
+    }
+
+    /// A processor created without `maxWaitMs` is read at least once a minute
+    /// while a talk keeps going; a value the caller sets (even 0) is kept.
+    #[test]
+    fn a_new_processor_gets_a_sixty_second_max_wait_unless_set() {
+        assert_eq!(max_wait_or_default(None), Some(60_000));
+        assert_eq!(max_wait_or_default(Some(1_500)), Some(1_500));
+        assert_eq!(max_wait_or_default(Some(0)), Some(0));
     }
 }

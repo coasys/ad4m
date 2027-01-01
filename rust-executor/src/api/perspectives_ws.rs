@@ -1682,7 +1682,9 @@ async fn add_auto_processor_handler(
         debounce_ms: body.debounce_ms,
         batch_min: body.batch_min.unwrap_or(1),
         batch_max: body.batch_max,
-        max_wait_ms: body.max_wait_ms,
+        max_wait_ms: crate::perspectives::auto_processor::config::max_wait_or_default(
+            body.max_wait_ms,
+        ),
         claim_ttl_ms: body.claim_ttl_ms,
         dedup_strategy_json: body.dedup_strategy_json,
         source_window_ms: body.source_window_ms,

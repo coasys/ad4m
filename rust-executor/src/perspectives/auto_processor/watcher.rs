@@ -4,8 +4,10 @@
 //!
 //! Split into two layers so each is trivially testable in isolation:
 //! * [`WatcherState`] — pure observation state: record item arrivals, drain a
-//!   ready batch when the debounce window has elapsed. No I/O; unit-tested
-//!   deterministically.
+//!   ready batch when the quiet window has elapsed and the queue meets
+//!   `batch_min`, or the oldest turn still queued has waited `max_wait_ms`
+//!   from its own enqueue time. No I/O; unit-tested deterministically with
+//!   `now_ms`.
 //! * [`run_one_pass`] — the async pass itself: `try_claim`, load shapes,
 //!   interpret the drained [`PendingTurn`] payload (no second SPARQL), run
 //!   `run_interpretation_with_strategy` with the deserialized dedup strategy.
@@ -235,10 +237,24 @@ pub struct ProcessorPending {
     /// Wall-clock (unix millis) of the most recent [`WatcherState::record_item`]
     /// for this processor. Used to compare against `debounce_ms`.
     pub last_touched_ms: i64,
-    /// Wall-clock (unix millis) of the *oldest* still-pending item — i.e. the
-    /// first `record_item` after the queue was last emptied. Used to compare
-    /// against `max_wait_ms` so a sub-`batch_min` batch is not orphaned.
+    /// Wall-clock (unix millis) when the oldest turn still in `items` was
+    /// enqueued. Compared with `max_wait_ms`. A later arrival does not move
+    /// it. A partial drain or a prune sets it to the enqueue time of the
+    /// oldest turn that remains; it does not start again from now.
     pub first_touched_ms: i64,
+    /// Enqueue time of each entry in `items`, in the same order.
+    enqueued_ms: Vec<i64>,
+}
+
+impl ProcessorPending {
+    /// `first_touched_ms` is the oldest remaining enqueue time. An empty
+    /// queue leaves the clock; the next [`WatcherState::record_item`] starts
+    /// it from that arrival.
+    fn note_oldest_enqueue(&mut self) {
+        if let Some(oldest) = self.enqueued_ms.iter().copied().min() {
+            self.first_touched_ms = oldest;
+        }
+    }
 }
 
 /// Container that observes source item arrivals across every declared
@@ -519,6 +535,8 @@ impl WatcherState {
     /// each turn, so if a duplicate re-emit bumped the clock, the debounce
     /// window would reset every tick and a batch would never drain. Debounce
     /// therefore means "quiet for `debounce_ms` since the last *new* item".
+    /// The enqueue time used for `max_wait_ms` is stored with that new id, so
+    /// the same re-gather does not restart a turn's wait.
     pub fn record_item(&mut self, processor_id: &str, turn: PendingTurn, now_ms: i64) {
         let entry = self
             .per_processor
@@ -526,12 +544,16 @@ impl WatcherState {
             .or_default();
         let id = QueuedId(turn.id.clone());
         if !entry.ids.contains(&id) {
-            if entry.items.is_empty() {
-                // First item of a fresh window — start the max-wait clock.
-                entry.first_touched_ms = now_ms;
-            }
+            // An insert only ever adds one candidate for the oldest enqueue time, so
+            // it takes a min, not a scan of the queue; full scans stay with removals.
+            entry.first_touched_ms = if entry.enqueued_ms.is_empty() {
+                now_ms
+            } else {
+                entry.first_touched_ms.min(now_ms)
+            };
             entry.ids.insert(id);
             entry.items.push(turn);
+            entry.enqueued_ms.push(now_ms);
             entry.last_touched_ms = now_ms;
         }
     }
@@ -540,6 +562,8 @@ impl WatcherState {
     /// A turn queued at an earlier tick can since have been consumed by a
     /// completed run (here or on a peer) or have left the source window; the
     /// drain hands the queue over as it is, so the tick prunes it first.
+    /// The max-wait clock then follows the oldest turn that remains, at that
+    /// turn's original enqueue time.
     pub fn retain_pending(
         &mut self,
         processor_id: &str,
@@ -548,14 +572,17 @@ impl WatcherState {
         let Some(entry) = self.per_processor.get_mut(processor_id) else {
             return;
         };
-        let ids = &mut entry.ids;
-        entry.items.retain(|turn| {
-            let kept = keep(turn);
-            if !kept {
-                ids.remove(&QueuedId(turn.id.clone()));
+        let items = std::mem::take(&mut entry.items);
+        let times = std::mem::take(&mut entry.enqueued_ms);
+        for (turn, enqueued) in items.into_iter().zip(times) {
+            if keep(&turn) {
+                entry.items.push(turn);
+                entry.enqueued_ms.push(enqueued);
+            } else {
+                entry.ids.remove(&QueuedId(turn.id.clone()));
             }
-            kept
-        });
+        }
+        entry.note_oldest_enqueue();
     }
 
     /// Read-only view of a processor's pending state (tests + observability).
@@ -565,17 +592,23 @@ impl WatcherState {
 
     /// Drain a ready batch, or `None` if the processor should keep waiting.
     ///
-    /// A batch is ready when **all** of:
-    /// 1. pending is non-empty;
-    /// 2. the debounce has settled (`now - last_touched >= debounce_ms`) — no
-    ///    fresh arrival in the quiet window;
-    /// 3. the size threshold is met — either `items.len() >= batch_min` (the
-    ///    Flux "wait for N inputs" rule) **or** the oldest pending item has
-    ///    waited past `max_wait_ms` (the safety valve, when configured).
+    /// Pending must be non-empty, and then either:
+    /// * the oldest pending item has waited at least `max_wait_ms` (when
+    ///   set). That deadline is [`ProcessorPending::first_touched_ms`], the
+    ///   enqueue time of the oldest turn still queued. A new item moves
+    ///   `last_touched_ms` and so resets the quiet window, and it does not
+    ///   move this deadline. A partial drain or a prune moves the deadline
+    ///   forward to the oldest turn that remains, so a stream that never
+    ///   pauses for `debounce_ms` still drains once that turn's own wait has
+    ///   elapsed; or
+    /// * the quiet window has elapsed (`now - last_touched >= debounce_ms`)
+    ///   and `items.len() >= batch_min`.
     ///
-    /// On drain it takes up to `batch_max` ids (FIFO); any overflow stays for
-    /// the next window. Draining the queue empty resets the `max_wait_ms`
-    /// clock (the next `record_item` re-arms `first_touched_ms`).
+    /// On drain it takes up to `batch_max` ids (FIFO). Overflow stays queued,
+    /// and its deadline is its own enqueue time: a turn already past
+    /// `max_wait_ms` is ready on the next drain, and a younger one is not.
+    /// Draining the queue empty leaves the clock; the next `record_item`
+    /// starts it again.
     pub fn drain_ready_batch(
         &mut self,
         cfg: &AutoProcessorConfig,
@@ -585,24 +618,29 @@ impl WatcherState {
         if entry.items.is_empty() {
             return None;
         }
-        if now_ms.saturating_sub(entry.last_touched_ms) < cfg.debounce_ms {
-            return None;
-        }
-        let threshold_met = entry.items.len() >= cfg.batch_min.max(1);
         let wait_expired = cfg
             .max_wait_ms
             .is_some_and(|w| now_ms.saturating_sub(entry.first_touched_ms) >= w);
-        if !threshold_met && !wait_expired {
-            return None;
+        // Checked before the quiet window: a new item resets `last_touched_ms`
+        // and would otherwise postpone this deadline for as long as turns arrive.
+        if !wait_expired {
+            if now_ms.saturating_sub(entry.last_touched_ms) < cfg.debounce_ms {
+                return None;
+            }
+            if entry.items.len() < cfg.batch_min.max(1) {
+                return None;
+            }
         }
         // `batch_max.max(1)`: defence-in-depth against a 0 cap (config loading
         // already rejects it) — a 0 would take nothing, drain nothing, and the
         // caller would run an empty pass every tick without the queue emptying.
         let take = entry.items.len().min(cfg.batch_max.max(1));
         let batch: Vec<PendingTurn> = entry.items.drain(..take).collect();
+        drop(entry.enqueued_ms.drain(..take));
         for turn in &batch {
             entry.ids.remove(&QueuedId(turn.id.clone()));
         }
+        entry.note_oldest_enqueue();
         Some(batch)
     }
 
@@ -2261,6 +2299,207 @@ mod tests {
         c.max_wait_ms = Some(2_000);
         // 1_500-1_000 = 500 < 2_000 → still waiting (debounce already settled).
         assert_eq!(w.drain_ready_batch(&c, 1_500), None);
+    }
+
+    /// A lively stream resets the 15s pause on every new turn, so the quiet
+    /// window never elapses. The oldest turn's `max_wait_ms` is a deadline,
+    /// not another pause: it still reads the batch. `last_touched_ms` moves
+    /// on each new id; `first_touched_ms` does not. A batch that then goes
+    /// quiet is still read once the 15s pause elapses, and not before.
+    #[test]
+    fn drain_reads_at_max_wait_while_turns_keep_arriving() {
+        let mut w = WatcherState::new();
+        let mut c = cfg("p", 15_000, 32);
+        c.max_wait_ms = Some(60_000);
+
+        let mut seen = Vec::new();
+        // t = 0, 5s, …, 55s. Each arrival resets the 15s pause, and the
+        // oldest turn is still inside the 60s longest wait.
+        for i in 0..=11 {
+            let now = i * 5_000;
+            let id = format!("t{i}");
+            rec(&mut w, "p", &id, now);
+            seen.push(id);
+            assert_eq!(
+                w.drain_ready_batch(&c, now),
+                None,
+                "no read at t={now}: the pause just reset and max_wait has not elapsed"
+            );
+        }
+        assert_eq!(
+            w.drain_ready_batch(&c, 59_999),
+            None,
+            "one millisecond before the longest wait, still no read"
+        );
+
+        // A turn lands as the oldest one reaches max_wait, so the pause has
+        // had no quiet time at all.
+        rec(&mut w, "p", "t12", 60_000);
+        seen.push("t12".into());
+        let batch = w
+            .drain_ready_batch(&c, 60_000)
+            .expect("the longest wait reads the batch although a turn just arrived");
+        assert_eq!(ids(&batch), seen);
+
+        // The queue drained empty, so the next turn arms a fresh deadline.
+        // Nothing further arrives: the 15s pause still reads it, and not early.
+        rec(&mut w, "p", "quiet", 70_000);
+        assert_eq!(
+            w.drain_ready_batch(&c, 84_999),
+            None,
+            "a quiet batch waits out the 15s pause"
+        );
+        let quiet = w
+            .drain_ready_batch(&c, 85_000)
+            .expect("a quiet batch is read after the 15s pause");
+        assert_eq!(ids(&quiet), vec!["quiet".to_string()]);
+    }
+
+    /// A peer already read the older turns, so `retain_pending` drops them
+    /// while a younger turn stays queued. The deadline moves to that turn's
+    /// own enqueue time: it is not read on the expired deadline of the turns
+    /// that left, and the wait does not start again from the prune.
+    #[test]
+    fn prune_keeps_the_younger_turns_own_wait() {
+        let mut w = WatcherState::new();
+        let mut c = cfg("p", 15_000, 32);
+        c.batch_min = 5;
+        c.max_wait_ms = Some(60_000);
+
+        rec(&mut w, "p", "old-a", 0);
+        rec(&mut w, "p", "old-b", 1_000);
+        rec(&mut w, "p", "young", 50_000);
+        w.retain_pending("p", |t| t.id == "young");
+        assert_eq!(
+            ids(&w.pending_for("p").unwrap().items),
+            vec!["young".to_string()]
+        );
+
+        // The pruned turns' deadline (t = 0 + 60s) has passed. `young` has
+        // waited 10s: under its 15s pause and under its own 60s.
+        assert_eq!(
+            w.drain_ready_batch(&c, 60_000),
+            None,
+            "a pruned deadline must not read the younger turn"
+        );
+        assert_eq!(
+            w.drain_ready_batch(&c, 64_999),
+            None,
+            "still inside the younger turn's own pause"
+        );
+        // Pause elapsed (50_000 + 15_000). Under batch_min, and its own
+        // max wait (110_000) has not, so the queue stays.
+        assert_eq!(
+            w.drain_ready_batch(&c, 65_000),
+            None,
+            "the pause alone does not read a queue under batch_min"
+        );
+        assert_eq!(
+            w.drain_ready_batch(&c, 109_999),
+            None,
+            "one millisecond before the younger turn's own max wait"
+        );
+        let batch = w
+            .drain_ready_batch(&c, 110_000)
+            .expect("the younger turn is read at its own enqueue time plus max_wait");
+        assert_eq!(ids(&batch), vec!["young".to_string()]);
+
+        // batch_min 1: the same prune reads on the younger turn's own pause,
+        // not before it and not on the pruned turns' deadline.
+        let mut w = WatcherState::new();
+        let mut c = cfg("p", 15_000, 32);
+        c.max_wait_ms = Some(60_000);
+        rec(&mut w, "p", "old", 0);
+        rec(&mut w, "p", "young", 50_000);
+        w.retain_pending("p", |t| t.id == "young");
+        assert_eq!(
+            w.drain_ready_batch(&c, 60_000),
+            None,
+            "the pruned deadline has passed but the younger pause has not"
+        );
+        assert_eq!(w.drain_ready_batch(&c, 64_999), None);
+        let batch = w
+            .drain_ready_batch(&c, 65_000)
+            .expect("the younger turn is read when its own pause elapses");
+        assert_eq!(ids(&batch), vec!["young".to_string()]);
+    }
+
+    /// `batch_max` drains only the oldest turn. The overflow keeps its own
+    /// enqueue time as the deadline. debounce 15s, max wait 60s, batch_max 1:
+    /// A at t = 0, B at t = 59s. Draining A at t = 60s must not read B at
+    /// t = 60.5s (B has waited 1.5s). B is read at its own enqueue plus the
+    /// max wait, not from the drain and not from A's enqueue.
+    #[test]
+    fn partial_drain_keeps_the_overflow_turns_own_wait() {
+        let mut w = WatcherState::new();
+        let mut c = cfg("p", 15_000, 1);
+        c.batch_min = 5;
+        c.max_wait_ms = Some(60_000);
+
+        rec(&mut w, "p", "A", 0);
+        rec(&mut w, "p", "B", 59_000);
+
+        let batch = w
+            .drain_ready_batch(&c, 60_000)
+            .expect("A has waited max_wait");
+        assert_eq!(ids(&batch), vec!["A".to_string()]);
+
+        assert_eq!(
+            w.drain_ready_batch(&c, 60_500),
+            None,
+            "B has waited 1.5s, not the pause and not its own max wait"
+        );
+        // B's pause elapsed (59_000 + 15_000). The queue is under batch_min
+        // and B's own max wait (119_000) has not.
+        assert_eq!(
+            w.drain_ready_batch(&c, 74_000),
+            None,
+            "the pause alone does not read a queue under batch_min"
+        );
+        assert_eq!(
+            w.drain_ready_batch(&c, 118_999),
+            None,
+            "one millisecond before B's own max wait"
+        );
+        let b = w
+            .drain_ready_batch(&c, 119_000)
+            .expect("B is read at its own enqueue time plus max_wait, not restarted at the drain");
+        assert_eq!(ids(&b), vec!["B".to_string()]);
+    }
+
+    /// Overflow that has already waited its own `max_wait_ms` is read on the
+    /// next drain, at once. A younger overflow turn is not: after the older
+    /// overflow leaves, the deadline is the younger turn's enqueue time.
+    #[test]
+    fn partial_drain_reads_an_overflow_turn_already_past_its_own_wait() {
+        let mut w = WatcherState::new();
+        let mut c = cfg("p", 15_000, 1);
+        c.batch_min = 5;
+        c.max_wait_ms = Some(60_000);
+
+        rec(&mut w, "p", "old", 0);
+        rec(&mut w, "p", "also-old", 0);
+        rec(&mut w, "p", "young", 59_000);
+
+        let first = w
+            .drain_ready_batch(&c, 60_000)
+            .expect("the oldest turn is due");
+        assert_eq!(ids(&first), vec!["old".to_string()]);
+
+        let second = w
+            .drain_ready_batch(&c, 60_000)
+            .expect("an overflow turn enqueued at the same time is already past its own max wait");
+        assert_eq!(ids(&second), vec!["also-old".to_string()]);
+
+        assert_eq!(
+            w.drain_ready_batch(&c, 60_000),
+            None,
+            "the younger overflow turn has waited 1s, not its own 60s"
+        );
+        assert_eq!(
+            ids(&w.pending_for("p").unwrap().items),
+            vec!["young".to_string()]
+        );
     }
 
     /// Per-processor state is isolated: draining one processor's queue does
