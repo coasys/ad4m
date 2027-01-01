@@ -379,7 +379,11 @@ async fn a_getter_named_author_does_not_change_who_is_attributed() {
         .await
         .expect("the tool answers");
     let generated = parse(&tool_text(&generated));
-    assert_eq!(generated["__reserved_author"], person.did.as_str(), "{generated}");
+    assert_eq!(
+        generated["__reserved_author"],
+        person.did.as_str(),
+        "{generated}"
+    );
     assert_ne!(generated["author"], person.did.as_str(), "{generated}");
 }
 

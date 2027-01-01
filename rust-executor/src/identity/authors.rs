@@ -553,7 +553,10 @@ pub(crate) mod tests {
         accept_signed(&family.resolver_cache(), &other.events).await;
         family.age();
         let then = now() - ADMIT_FRESHNESS - 5;
-        family.resolver.key_map().note_confirmed(&other.scid(), then);
+        family
+            .resolver
+            .key_map()
+            .note_confirmed(&other.scid(), then);
         family.resolver_cache().note_refreshed(&other.scid(), then);
         let stalled = Arc::new(tokio::sync::Notify::new());
         family
@@ -571,7 +574,10 @@ pub(crate) mod tests {
             Duration::from_millis(500),
         )
         .await;
-        assert_eq!(facts[&family.person].same_identity_as_you, SameIdentity::Yes);
+        assert_eq!(
+            facts[&family.person].same_identity_as_you,
+            SameIdentity::Yes
+        );
     }
 
     /// One answer about many links costs one lookup for each author, and the next one none.
