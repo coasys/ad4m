@@ -138,7 +138,9 @@ fn learn_key(conn: &Connection, key: &str, now: u64) -> Result<(), ApiError> {
 /// again: not from a fetch that was in flight, and not from a service that still answers it. The
 /// notes it signed stop passing, and each such identity may take a fresh note. True when the
 /// store held it. The operator runs it (`identity-store forget-vouch-key`); `VOUCH_KEYS` can
-/// still list the key, because the operator's list alone decides when it is set.
+/// still list the key, because the operator's list alone decides when it is set. A learned key
+/// stays learned when the operator removes it from `VOUCH_KEYS` only, and passes again once
+/// `VOUCH_KEYS` is unset: after a leak, forget it here also when `VOUCH_KEYS` is set.
 pub fn forget_key(conn: &Connection, key: &str, now: u64) -> Result<bool, ApiError> {
     conn.execute(
         "INSERT OR IGNORE INTO forgotten_vouch_keys (key, forgotten_at) VALUES (?1, ?2)",

@@ -263,11 +263,20 @@ fn vouch_keys(args: &[String]) -> Result<ExitCode, String> {
 }
 
 /// `forget-vouch-key <multikey>`: drops a learned vouching key and keeps the store from learning
-/// it again. A key the store has not learned yet is recorded as forgotten too.
+/// it again. A key the store has not learned yet is recorded as forgotten too. It takes the bare
+/// multikey or `did:key:<multikey>`, and refuses anything else.
 fn forget_vouch_key(args: &[String]) -> Result<ExitCode, String> {
     let Some((key, rest)) = args.split_first() else {
         return Err("forget-vouch-key needs the multikey".into());
     };
+    // A note names its voucher as `did:key:<multikey>`: take that form too.
+    let key = key.strip_prefix("did:key:").unwrap_or(key);
+    if !ad4m_identity_core::is_ed25519_multikey(key) {
+        return Err(format!(
+            "forget-vouch-key: {key:?} is not an Ed25519 multikey (z6Mk…, or did:key:z6Mk…); \
+             nothing was changed"
+        ));
+    }
     let db = Db::open(db_path(rest)?).map_err(|e| format!("{:?}", e.body))?;
     let conn = db.lock().map_err(|e| format!("{:?}", e.body))?;
     let held = vouch::forget_key(&conn, key, identity_store::system_clock()())

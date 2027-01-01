@@ -222,7 +222,14 @@ async fn a_forgotten_learned_key_ends_its_notes_in_the_running_store_and_a_fresh
         sorted(out.lines().map(String::from).collect()),
         sorted(vec![old.clone(), new.clone()])
     );
-    assert!(run_cli(&t, &["forget-vouch-key", &old]).0);
+    // Anything but a multikey is refused, and changes nothing.
+    for junk in ["junk", "did:key:junk", ""] {
+        assert!(!run_cli(&t, &["forget-vouch-key", junk]).0);
+    }
+    let (_, out) = run_cli(&t, &["vouch-keys"]);
+    assert_eq!(out.lines().count(), 2);
+    // The form a note names its voucher in.
+    assert!(run_cli(&t, &["forget-vouch-key", &voucher(&old)]).0);
     // A key the store no longer holds: the command still records it as forgotten.
     assert!(run_cli(&t, &["forget-vouch-key", &old]).0);
     let (_, out) = run_cli(&t, &["vouch-keys"]);
