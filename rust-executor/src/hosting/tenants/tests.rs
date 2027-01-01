@@ -301,6 +301,16 @@ fn open(signup: SignupPolicy) {
     .unwrap();
 }
 
+/// Signups open to anyone, one tenant slot; live rows (held guests) are kept.
+fn open_one_slot() {
+    open(SignupPolicy::Anyone);
+    policy::set(HostPolicyPatch {
+        max_tenants: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+}
+
 /// The identity of the test person `name`: a valid sha2-256 SCID made from the name.
 fn did(name: &str) -> String {
     did_of(&scid(name))
@@ -555,12 +565,7 @@ async fn check_6_anyone_takes_a_join_without_an_invite() {
 #[tokio::test]
 async fn check_7_the_cap_counts_active_and_pending() {
     fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
+    open_one_slot();
     let env = FakeEnv::new();
     env.knows(&did("a"));
     env.knows(&did("b"));
@@ -782,12 +787,7 @@ async fn a_new_join_replaces_a_pending_record_of_the_same_identity_even_on_the_s
 #[tokio::test]
 async fn a_pending_replacement_does_not_count_against_the_cap_twice() {
     fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
+    open_one_slot();
     let env = FakeEnv::new();
     env.knows(&did("a"));
     let first = join_as(&env, "a", None).await.unwrap();
@@ -1327,12 +1327,7 @@ async fn a_claimed_guest_is_held_when_the_setting_or_the_capacity_does_not_admit
         "a held guest is not a joined tenant"
     );
 
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
+    open_one_slot();
     env.knows(&did("h"));
     let first = admit_claimed_guest(&env, "did:key:guest-2", &did("h")).await;
     assert!(matches!(first, ClaimAdmission::Admitted { .. }));
@@ -1565,12 +1560,7 @@ async fn an_invite_that_expires_during_the_key_check_is_not_spent() {
 #[tokio::test]
 async fn a_held_tenant_does_not_take_a_slot_that_filled_during_the_key_check() {
     fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
+    open_one_slot();
     let env = FakeEnv::new();
     env.knows(&did("x"));
     env.knows(&did("g"));
@@ -2542,12 +2532,7 @@ async fn a_move_that_starts_during_the_sweeps_store_call_keeps_the_row_for_the_n
 #[tokio::test]
 async fn a_claimed_guest_whose_bind_fails_leaves_no_record_and_can_try_again() {
     fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
+    open_one_slot();
     let env = FakeEnv::new();
     env.knows(&did("g"));
     *env.fail_bind.lock().unwrap() = true;
@@ -2616,12 +2601,7 @@ async fn a_guest_whose_bind_fails_is_not_held_and_one_who_binds_is_held_when_the
 #[tokio::test]
 async fn the_replaced_pending_record_is_removed_under_the_admission_lock() {
     fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
+    open_one_slot();
     let env = FakeEnv::new();
     env.knows(&did("a"));
     env.knows(&did("b"));

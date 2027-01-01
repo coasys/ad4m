@@ -793,7 +793,7 @@ pub async fn join(
         };
         match standing {
             KeyStanding::Unknown => return Err(HostRefusal::StoreUnreachable),
-            KeyStanding::Gone => detach(env, &held.row, "revoked").await?,
+            KeyStanding::Gone => detach(env, &held.row)?,
             KeyStanding::Valid => {
                 // The invite is spent in the write that activates the record, so a join that
                 // does not happen leaves it unspent.
@@ -1108,7 +1108,7 @@ async fn sweep_row(
         TenantState::Active | TenantState::Held if check_active => {
             if let Some(device) = t.row.device_did.clone() {
                 if env.key_standing(&t.row.did_scid, &device).await == KeyStanding::Gone {
-                    detach(env, &t.row, "revoked").await?;
+                    detach(env, &t.row)?;
                     report.detached.push(t.row.id.clone());
                 }
             }
@@ -1125,7 +1125,7 @@ async fn sweep_row(
 }
 
 /// The tenant's device key is gone: end its sessions and key, keep its data, `Detached`.
-async fn detach(env: &dyn HostEnv, row: &TenantRow, cause: &str) -> Result<(), HostRefusal> {
+fn detach(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> {
     if let (Some(did), Some(key)) = (&row.device_did, &row.device_key_name) {
         env.end_device(did, key).map_err(HostRefusal::internal)?;
     }
@@ -1143,7 +1143,7 @@ async fn detach(env: &dyn HostEnv, row: &TenantRow, cause: &str) -> Result<(), H
             tenant_id: row.id.clone(),
             did_scid: row.did_scid.clone(),
             kept: true,
-            cause: cause.into(),
+            cause: "revoked".into(),
         });
     }
     Ok(())
