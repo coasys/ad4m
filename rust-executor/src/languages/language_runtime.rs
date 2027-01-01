@@ -330,7 +330,7 @@ impl LanguageRuntime {
     ///    `linkSyncAddSyncStateChangeCallback` — and the telepresence
     ///    callback via `telepresenceRegisterSignalCallback`. They are
     ///    effectively setters: the runtime hands in a closure that forwards
-    ///    to `LANGUAGE_CONTROLLER.{perspectiveDiffReceived,syncStateChanged,
+    ///    to `LANGUAGE_CONTROLLER.{perspectiveDiffApplied,syncStateChanged,
     ///    telepresenceSignalReceived}`, and the language calls it from
     ///    `handleHolochainSignal` (or wherever) when new data arrives.
     ///    Without this step no cross-peer diff ever lands in the runtime's

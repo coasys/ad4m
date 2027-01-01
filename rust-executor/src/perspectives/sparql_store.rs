@@ -4358,17 +4358,19 @@ impl SparqlStore {
             #[cfg(test)]
             remote_tx_op()?;
             let status = explicit_status(link)?;
-            outcomes.push(if *status != LinkStatus::Shared || self.private_holds(link)? {
-                RemoteWrite::Local
-            } else {
-                let held = tx_holds(&tx, link)?;
-                write_link_quads(&mut tx, link, status, false)?;
-                if held {
-                    RemoteWrite::Unchanged
+            outcomes.push(
+                if *status != LinkStatus::Shared || self.private_holds(link)? {
+                    RemoteWrite::Local
                 } else {
-                    RemoteWrite::Changed
-                }
-            });
+                    let held = tx_holds(&tx, link)?;
+                    write_link_quads(&mut tx, link, status, false)?;
+                    if held {
+                        RemoteWrite::Unchanged
+                    } else {
+                        RemoteWrite::Changed
+                    }
+                },
+            );
         }
         self.commit_indexed(
             tx,
