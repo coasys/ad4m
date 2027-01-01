@@ -17,6 +17,8 @@ Sandbox (`JsCore::new_for_language`):
 | import | only `ad4m.language` (the bundle's own URL) | same |
 | env, run, ffi, sys | denied | denied |
 
+`net` is not narrowed (`allow_net: Some(vec![])`, no `deny_net`): it covers loopback and private addresses as well as public hosts, for `fetch`, `Deno.connect` and `Deno.listen`. So a language can call any service on the executor's machine and network, the executor's own API included (which still asks for a token), and can open a listening port. This is the scope for now; narrowing it (a deny list for loopback and private ranges, and no `listen`) is planned.
+
 `ad4m:host` exports (from `host.js`):
 
 | Area | Exports |
