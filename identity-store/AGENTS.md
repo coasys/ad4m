@@ -16,13 +16,13 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 
 | File | What |
 |---|---|
-| `src/main.rs` | `identity-store [serve]`, `keygen`, `export`, `import`; configuration from the environment |
+| `src/main.rs` | `identity-store [serve]`, `keygen`, `export`, `import`, `vouch-keys`, `forget-vouch-key`; configuration from the environment |
 | `src/transfer.rs` | `export` (NDJSON, one line per identity) and `import` (replay through `Store::import_log`, `import_agent`, `import_record`) |
 | `src/lib.rs` | `Store` (database, head key, clock, settings, the change signal for waits), `Settings`, `Clock`, `Fault` |
-| `src/db.rs` | the schema (the module's `chain_*` tables, type `coasys:kel`, and `logs`, `heads`, `keys`, `agents`, `nonces`, `feed`, `offers`, `claims`, `fork_signers`, `inbox`, `records`, `requests`, `buckets`, `notes`), log replay, the key index (key rows with each master marked, the next-key commitment in `logs.next`) and its lookups |
+| `src/db.rs` | the schema (the module's `chain_*` tables, type `coasys:kel`, and `logs`, `heads`, `keys`, `agents`, `nonces`, `feed`, `offers`, `claims`, `fork_signers`, `inbox`, `records`, `requests`, `buckets`, `notes`, `vouch_keys`, `forgotten_vouch_keys`), log replay, the key index (key rows with each master marked, the next-key commitment in `logs.next`) and its lookups |
 | `src/held.rs` | `HeldLogs`: the folds of recently used logs at their stored heads, bounded, least recently used out; `Store::held_chain`; `fold_bytes_of` (a fold's whole heap and its live part, for the bound and the per-log budget); `state_before` (a log's state before a seq, rebuilt from a later state) |
 | `src/log.rs` | `POST …/events` with the admission checks (below), log pages, heads, the key index; `admit_new_log` (the proof-of-work and `vouch-required` gate, and the brake's place) |
-| `src/vouch.rs` | vouching notes: the redeem at the identity services' vouching service, the service key (`VOUCH_KEYS`, or fetched from `GET /api/vouch/key` and kept), the `notes` table, `POST /notes/{scid}`, `vouched` on pages |
+| `src/vouch.rs` | vouching notes: the redeem at the identity services' vouching service, the trusted keys (`VOUCH_KEYS`, or every key fetched from `GET /api/vouch/key`, kept in `vouch_keys`; `forget_key`), the `notes` table, `POST /notes/{scid}` (a fresh note replaces one that no longer verifies), `vouched` on pages |
 | `src/pass.rs` | `POST /v1/pass`: the membrane pass, the store's signed statement that a device key speaks for a vouched identity (`Store::make_pass`, `PassAnswer`, `PASS_TTL_S`); `DENY_DIDS` is checked here |
 | `src/offers.rs` | the offer routes, the claim route, the device's state poll, the store's side of the claim check (`check_spend`, `spend`, `supersede`) |
 | `src/request.rs` | signed requests (`X-Coasys-Request`): checks, nonce replay guard (`take_nonce`, shared with pre-join reads), `SignedTx` (the transaction that keeps a spent nonce when its route refuses), `percent_decode` |
@@ -38,6 +38,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `tests/common/agent.rs` | a test person: fixed keys, a log built with the core's builders, offers, claims, signed requests, records |
 | `tests/common/mod.rs` | `TestStore`: a real store on a temp file with an injected clock, called through the router |
 | `tests/notes.rs`, `tests/common/vouch.rs` | admission by a vouching token against a local fake vouching service (`common::vouch::VouchServer`: redeem and key routes, spent, failing and corrupt-note switches): a note with event #0, the required and the optional policy, the replayed, spent and unknown token, a service that fails or signs wrongly, the fetched and the configured key, `POST /notes/{scid}` and its signers, `vouched` after a restart, no note on a settled page |
+| `tests/vouch_keys.rs` | the vouching keys across a rotation of the service key: an old fetched key's note still passes (after a restart too), `VOUCH_KEYS` with the old and the new key, a key removed from `VOUCH_KEYS` or forgotten with `forget-vouch-key` on a running store ends its notes and a fresh note replaces one, a note that still passes is `409` with no token spent, two fresh notes at once store one |
 | `tests/logs.rs`, `tests/offers.rs`, `tests/devices.rs` | the store's acceptance tests: logs, heads, the key index, signed requests, limits and agent records; offers, claims, the state poll and the claim check; the inbox, the record, the request box, the purges, the sweeper and the identity bucket |
 | `tests/pass.rs` | the pass: a vouched device key and a vouched bot key get one that `verify_header` takes; no note, a note of another service, a sign-in key, a denied identity and a frozen log are refused; a master key and a replayed nonce are refused |
 | `tests/unlink.rs` | `unlink` signed by the key itself or the master, a third device's unlink refused (and a device-signed rival no fork), an unlinked key's requests refused and a revoke after it, the `since` bounds against the store's append time |
@@ -62,7 +63,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `GET /keys/{multikey}?wait=0..8` | `200 KeyIndexEntry` · `404` (at once, or at the timeout) · `400` wait > 8 |
 | `GET /pow` | `200 {bits, previousBits, changedAt}` |
 | `POST /pass` (signed request, `Signer::Device`: a bot key included, a master key refused) | `200 {pass: {did, key, exp}, sig}` (`sig`: the store key's `coasys:membrane-pass` signature; the pass lasts 3300 s) · `403 signer`/`store` · `403 sign-in-key` · `403 denied` (`DENY_DIDS`) · `403 not-vouched` (no note under a vouching key) · `409 forked` |
-| `POST /notes/{scid}` `{token}` + signed request | `201 VouchNote` · `400 malformed` · `403 signer`/`store` · `403 vouch` · `409 already-vouched` (checked before the redeem, so no token is spent) · `503 vouch-unavailable` |
+| `POST /notes/{scid}` `{token}` + signed request | `201 VouchNote` (it replaces a stored note that no longer verifies) · `400 malformed` · `403 signer`/`store` · `403 vouch` · `409 already-vouched` when the stored note verifies (checked before the redeem, so no token is spent) · `503 vouch-unavailable` |
 | `GET /agents/{did}` | `200 AgentRecord` · `404` |
 | `PUT /agents/{did}` (a `did:key` record also needs `X-Coasys-Membrane` when `MEMBRANE_AUD` is set) | `200` · `400 malformed`/`anchor`/`version` · `401 membrane-required` (`reason` as at the other services, `missing` without a header, `denied` for a `DENY_DIDS` identity) · `403 signer`/`store` · `409 {version}` · `409 forked` |
 | `POST /offers/{scid}` `SignedOffer` | `201 {offerId}` · `400` · `403 signer` · `404` · `409 {head}` · `409 offer-exists` · `429 identity` (5 open offers, or the identity bucket) |
@@ -207,9 +208,11 @@ tests name them by these names.
   runs every check of the append without committing (`Admission::VouchCheck`), redeems the
   token at `IDENTITY_SERVICES` (`Store::redeem`, outside the database lock, so a token is spent
   only on an append that would pass), then commits the log and the note in one transaction
-  with `admitted_by = 'vouch'`. A note that does not verify under the service key is `503
+  with `admitted_by = 'vouch'`. A note that does not verify under the trusted keys is `503
   vouch-unavailable` and commits nothing. `POST /notes/{scid}` attaches a note to a log the
-  store holds (at most one per log).
+  store holds (at most one per log). A stored note that no longer verifies (its key was removed
+  from `VOUCH_KEYS` or forgotten) does not hold the slot: a fresh note replaces it, checked
+  again in the transaction that writes it (`Store::put_note`).
 - **Without a token** a `#0` is admitted with `admitted_by = 'brake'` when `VOUCH_REQUIRED` is
   off: a `pow` that is sent must meet `POW_BITS` (`403 pow` otherwise). With `VOUCH_REQUIRED`
   on it is `403 vouch-required`, a proof of work included. No address or global buckets, no
@@ -385,7 +388,8 @@ tests name them by these names.
     transaction; the agent and private records follow, one write each.
   - **Vouch notes**: a log's note is exported with it (`note`, optional, so an export of a
     build that did not export notes still imports). `import` keeps the note only when it
-    verifies for the log's DID under the keys known without a network call (`VOUCH_KEYS`). A
+    verifies for the log's DID under the keys known without a network call (`VOUCH_KEYS`, else
+    the keys the new database learned, none in a fresh file). A
     note that does not verify is not imported: the log is, with no note (`vouched: false`), and
     `identity-store:` with the scid goes to stderr. Set `VOUCH_KEYS` for the `import` run to
     keep the notes.
@@ -529,7 +533,7 @@ tests name them by these names.
 | `POW_BITS` | `22` | what `GET /v1/pow` publishes and a sent proof must meet |
 | `IDENTITY_SERVICES` | none | base URL of the identity services (no path, e.g. `https://coasys.id`); the vouching service is `{IDENTITY_SERVICES}/api/vouch` |
 | `VOUCH_CREDENTIAL_FILE` / `VOUCH_CREDENTIAL` | none | the store's bearer credential at the vouching service (the file wins); never logged |
-| `VOUCH_KEYS` | none | comma-separated multikeys a note must verify under; without it the store fetches the service key from `GET /api/vouch/key`, keeps it, and refetches once when a note does not verify |
+| `VOUCH_KEYS` | none | comma-separated multikeys a note must verify under: the operator's full list. To rotate, list the old key and the new one; remove the old one when its notes should stop passing. Without it the store fetches the service key from `GET /api/vouch/key` when it knows none, and once more when a redeemed note does not verify, and keeps every key it fetched in the table `vouch_keys` (a restart keeps them). `identity-store vouch-keys` lists the learned keys; `identity-store forget-vouch-key <multikey>` drops one for good (on a running store's file too): the key goes into `forgotten_vouch_keys`, and the store never learns it again, not from a fetch in flight and not from a service that still answers it. It takes the bare multikey or `did:key:<multikey>` and refuses anything else. A key removed from `VOUCH_KEYS` only stays learned and passes again once `VOUCH_KEYS` is unset: after a leak, run `forget-vouch-key` also when `VOUCH_KEYS` is set |
 | `VOUCH_REQUIRED` | `false` | `true` makes a vouching token necessary for a new log (`403 vouch-required`); needs `IDENTITY_SERVICES`, else `serve` refuses to start |
 | `MEMBRANE_AUD` | none | the store's own authority as the seed's identity store URL gives it (`host` or `host:port`). Set: `PUT /v1/agents/{did}` of a `did:key` needs a membrane (a pass of this store's key, a request signature for this `aud`; the pass's identity may differ from the record's, and must not be in `DENY_DIDS`); a `did:scid` record needs none. Unset: no membrane is asked (self-hosted, tests). Set but blank (spaces or tabs only): the store does not start. **Required for a Coasys store: `deploy/services/deploy.sh` refuses an env file without it, or with an empty or blank value** |
 | `DENY_DIDS` | none | comma-separated `did:scid` DIDs that get no membrane pass (`403 denied`); the one deny list of the universe, the services keep none |

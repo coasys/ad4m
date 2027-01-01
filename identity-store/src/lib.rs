@@ -98,7 +98,9 @@ pub struct Settings {
     /// vouching service. Never logged.
     pub vouch_credential: Option<vouch::Credential>,
     /// `VOUCH_KEYS`: comma-separated multikeys of the vouching keys whose notes the store takes
-    /// and reads as `vouched`. Empty: the store takes the key the service answers at `GET /key`.
+    /// and reads as `vouched`: the operator's full list (during a rotation, the old key and the
+    /// new one). Empty: the store trusts every key the service answered at `GET /key`, which it
+    /// keeps in the table `vouch_keys` (`vouch.rs`).
     pub vouch_keys: Vec<String>,
     /// `VOUCH_REQUIRED`: a new log needs a vouching token (`403 vouch-required` without one; a
     /// proof of work does not replace it). Off: a proof of work (or none, with no brake) admits.
@@ -198,8 +200,6 @@ pub struct Store {
     fault: AtomicU8,
     /// The client of the vouching service.
     http: reqwest::Client,
-    /// The vouching key fetched from the service (`vouch.rs`), when `VOUCH_KEYS` lists none.
-    service_key: Mutex<Option<String>>,
     /// Run once by [`Store::checked`].
     #[cfg(test)]
     after_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -218,7 +218,6 @@ impl Store {
             waits: Mutex::new(Waits::default()),
             fault: AtomicU8::new(Fault::None as u8),
             http: vouch::client(),
-            service_key: Mutex::new(None),
             #[cfg(test)]
             after_check: Mutex::new(None),
         })

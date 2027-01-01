@@ -7,6 +7,12 @@
 //! file `IDENTITY_STORE_KEY`, which must be the old store's. That is how identities cross a
 //! change the new build cannot read (the store has no migrations); see `transfer.rs`.
 //!
+//! `identity-store vouch-keys [--db <file>]` prints the vouching keys the store learned from
+//! the service, one per line; `identity-store forget-vouch-key <multikey> [--db <file>]` drops
+//! one for good, so the notes it signed stop passing and the store never learns it again
+//! (`vouch.rs`). Both work on the file of a running
+//! store, which reads the keys at every check.
+//!
 //! Configuration (environment):
 //!
 //! | Variable | Default | |
@@ -23,7 +29,7 @@
 //! | `LOG_FOLD_BYTES` | 16 MiB | the per-log budget: the most heap one log's fold may take without revoked keys; the whole fold at most twice it |
 //! | `IDENTITY_SERVICES` | none | base URL of the identity services (`https://coasys.id`, no path): vouching tokens are redeemed at `{it}/api/vouch/redeem` |
 //! | `VOUCH_CREDENTIAL`, `VOUCH_CREDENTIAL_FILE` | none | the store's bearer at the vouching service (the file wins; the secret is never logged) |
-//! | `VOUCH_KEYS` | none | comma-separated vouching multikeys; empty: the key at `{IDENTITY_SERVICES}/api/vouch/key` |
+//! | `VOUCH_KEYS` | none | comma-separated vouching multikeys, the full list the store trusts (in a rotation, old and new); empty: every key `{IDENTITY_SERVICES}/api/vouch/key` answered, kept in the database |
 //! | `MEMBRANE_AUD` | none | the store's own authority (`id-store.example` or `host:port`, as in the seed's identity store URL): `PUT /v1/agents/{did}` of a `did:key` then needs a membrane (`401 membrane-required`); set but blank: the store does not start; required for a Coasys store |
 //! | `VOUCH_REQUIRED` | `false` | `true`: a new log needs a vouching token (`403 vouch-required`); needs `IDENTITY_SERVICES` |
 //!
@@ -34,7 +40,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use identity_store::{
-    db::Db, router, system_clock, transfer, Settings, Store, StoreKey, SWEEP_EVERY_S,
+    db::Db, router, system_clock, transfer, vouch, Settings, Store, StoreKey, SWEEP_EVERY_S,
 };
 
 fn env_or(name: &str, default: &str) -> String {
@@ -246,6 +252,47 @@ fn import(args: &[String]) -> Result<ExitCode, String> {
     })
 }
 
+/// `vouch-keys`: the learned vouching keys of the database, one per line.
+fn vouch_keys(args: &[String]) -> Result<ExitCode, String> {
+    let db = Db::open(db_path(args)?).map_err(|e| format!("{:?}", e.body))?;
+    let conn = db.lock().map_err(|e| format!("{:?}", e.body))?;
+    for key in vouch::learned_keys(&conn).map_err(|e| format!("{:?}", e.body))? {
+        println!("{key}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `forget-vouch-key <multikey>`: drops a learned vouching key and keeps the store from learning
+/// it again. A key the store has not learned yet is recorded as forgotten too. It takes the bare
+/// multikey or `did:key:<multikey>`, and refuses anything else.
+fn forget_vouch_key(args: &[String]) -> Result<ExitCode, String> {
+    let Some((key, rest)) = args.split_first() else {
+        return Err("forget-vouch-key needs the multikey".into());
+    };
+    // A note names its voucher as `did:key:<multikey>`: take that form too.
+    let key = key.strip_prefix("did:key:").unwrap_or(key);
+    if !ad4m_identity_core::is_ed25519_multikey(key) {
+        return Err(format!(
+            "forget-vouch-key: {key:?} is not an Ed25519 multikey (z6Mk…, or did:key:z6Mk…); \
+             nothing was changed"
+        ));
+    }
+    let db = Db::open(db_path(rest)?).map_err(|e| format!("{:?}", e.body))?;
+    let conn = db.lock().map_err(|e| format!("{:?}", e.body))?;
+    let held = vouch::forget_key(&conn, key, identity_store::system_clock()())
+        .map_err(|e| format!("{:?}", e.body))?;
+    let what = if held {
+        "removed the learned vouching key"
+    } else {
+        "the store had not learned the vouching key"
+    };
+    eprintln!(
+        "identity-store: {what} {key}; it is forgotten and never learned again. This does not \
+         change VOUCH_KEYS: when VOUCH_KEYS is set, it alone decides which keys pass"
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -256,8 +303,11 @@ async fn main() -> ExitCode {
         "keygen" => keygen().map(|()| ExitCode::SUCCESS),
         "export" => export(rest),
         "import" => import(rest),
+        "vouch-keys" => vouch_keys(rest),
+        "forget-vouch-key" => forget_vouch_key(rest),
         other => Err(format!(
-            "unknown command {other}; use serve, keygen, export or import"
+            "unknown command {other}; use serve, keygen, export, import, vouch-keys or \
+             forget-vouch-key"
         )),
     };
     match result {

@@ -246,3 +246,46 @@ fn an_inbox_page_reads_the_clock_once_it_holds_the_database_lock() {
     assert!(store.inbox_list("pre/zAddress", 0).is_ok());
     assert_eq!(*held.lock().unwrap(), [true]);
 }
+
+/// The redeem checks a note under the keys trusted then. An operator may forget its key before the
+/// write's transaction: the write checks the note again there and stores nothing.
+#[test]
+fn a_note_whose_key_is_not_trusted_at_the_write_is_not_stored() {
+    use ad4m_identity_core::build::Signer;
+    use ad4m_identity_core::sign_note;
+    use ad4m_identity_core::vouch::METHOD_EMAIL;
+    use ed25519_dalek::SigningKey;
+
+    let forgotten = SigningKey::from_bytes(&[7; 32]);
+    let trusted = SigningKey::from_bytes(&[8; 32]);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(
+        Db::open(dir.path().join("store.sqlite")).unwrap(),
+        StoreKey::from_secret(TEST_STORE_SECRET),
+        Arc::new(|| NOW),
+        Settings {
+            vouch_keys: vec![trusted.key()],
+            ..Settings::default()
+        },
+    );
+    let alice = Person::new("alice");
+    let (scid, did) = (alice.scid(), alice.did());
+
+    // The note as the store reads it from the service's answer.
+    let note = |key: &SigningKey| -> ad4m_ldk::identity::VouchNote {
+        serde_json::from_value(json!(sign_note(&did, METHOD_EMAIL, NOW, key).unwrap())).unwrap()
+    };
+    let stale = note(&forgotten);
+    let refused = {
+        let conn = store.db.lock().unwrap();
+        store.put_note(&conn, &scid, &stale, NOW).unwrap_err()
+    };
+    assert_eq!(refused.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(count(&store, "notes"), 0);
+
+    let fresh = note(&trusted);
+    let conn = store.db.lock().unwrap();
+    store.put_note(&conn, &scid, &fresh, NOW).unwrap();
+    drop(conn);
+    assert_eq!(count(&store, "notes"), 1);
+}
