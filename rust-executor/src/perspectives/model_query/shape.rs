@@ -126,15 +126,23 @@ fn class_of_shape(index: &[(String, String)], uri: &str) -> Option<String> {
         .cloned()
 }
 
+/// What [`unreserved`] puts before a name.
+const RESERVED_PREFIX: &str = "__reserved_";
+
 /// The name a property or relation of a reserved name reads as; `None` for every other name.
 ///
 /// Registration refuses `id`, `baseExpression` and `__links`, but a shape can also arrive by
 /// sync. A value of one of them would replace the instance's own key, and readers tell whose
 /// record it is by its `id`. It is renamed, not dropped: its flag and `min_count` still say who
-/// is an instance. Every place that names a shape's property asks here: the loader, and an
-/// abstract class's view, whose aliases rename after it.
+/// is an instance. Every place that names a shape's property asks here: the loader, the
+/// abstract-class index (which keys aliases by the loader's name), and an abstract class's
+/// view, whose aliases rename after it.
+///
+/// A name that already starts with `__reserved_` is renamed too, so no two names of one shape
+/// meet: every renamed name starts with the prefix and no unchanged name does.
 pub(super) fn unreserved(name: &str) -> Option<String> {
-    (ALWAYS_KEPT.contains(&name) || name == "__links").then(|| format!("__reserved_{name}"))
+    (ALWAYS_KEPT.contains(&name) || name == "__links" || name.starts_with(RESERVED_PREFIX))
+        .then(|| format!("{RESERVED_PREFIX}{name}"))
 }
 
 /// Load a model shape from the SHACL links stored in the Oxigraph store.
@@ -309,8 +317,8 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
             });
         if let Some(renamed) = unreserved(&name) {
             log::warn!(
-                "SHACL shape for class '{class_name}': property '{prop_uri}' takes a key every \
-                 instance carries; it reads as '{renamed}'"
+                "SHACL shape for class '{class_name}': property '{prop_uri}' takes a reserved \
+                 name; it reads as '{renamed}'"
             );
             name = renamed;
         }

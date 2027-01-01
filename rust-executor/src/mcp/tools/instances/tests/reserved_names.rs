@@ -275,3 +275,124 @@ async fn an_alias_cannot_give_a_record_another_records_id() {
         );
     }
 }
+
+/// A block whose only text is `zzz`, aliased `text` for `TextContent`. The test renames `zzz` to
+/// a name registration refuses.
+const RESERVED_ALIASED_SDNA: &str = r#"{
+  "target_class": "we://Block",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
+  ],
+  "properties": [
+    {"path":"we://kind","name":"kind","has_value":"we://block","min_count":1,"max_count":1},
+    {"path":"we://body","name":"zzz","datatype":"xsd:string","max_count":1,
+     "alias":{"TextContent":"text"}}
+  ]
+}"#;
+
+/// A property the loader renames keeps its alias: the class still conforms to `TextContent`, and
+/// the value reads as `text`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_property_keeps_its_alias() {
+    use crate::agent::signatures::TestSigner;
+
+    let peer = TestSigner::generate();
+    let thread = "ad4m://renamed-thread";
+    let (_handler, uuid, _guard) = setup_with(&[], false).await;
+    let mut links = peer_class_links(&peer, RESERVED_ALIASED_SDNA, &[("zzz", "id")]);
+    links.extend([
+        signed_link(&peer, thread, "ad4m://has_child", "ad4m://block", 1),
+        signed_link(&peer, "ad4m://block", "we://kind", "we://block", 1),
+        signed_link(
+            &peer,
+            "ad4m://block",
+            "we://body",
+            "literal:string:hello",
+            1,
+        ),
+    ]);
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    perspective
+        .diff_from_link_language(crate::types::PerspectiveDiff::from_additions(links))
+        .await
+        .expect("diff_from_link_language");
+
+    let raw = perspective
+        .model_query_classes_stopped(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            &crate::perspectives::model_query::QueryClasses::One("ad4m://TextContent".into()),
+            &json!({ "parent": { "id": thread } }).to_string(),
+        )
+        .await
+        .unwrap();
+    let raw = parse(&raw);
+    let rows: Vec<_> = raw["instances"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| json!([row["id"], row["text"]]))
+        .collect();
+    assert_eq!(rows, vec![json!(["ad4m://block", "hello"])], "{raw}");
+}
+
+/// A block with two properties the test renames: one to `id`, one to the name the loader gives
+/// `id`.
+const PREFIXED_SDNA: &str = r#"{
+  "target_class": "we://Block",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
+  ],
+  "properties": [
+    {"path":"we://kind","name":"kind","has_value":"we://block","min_count":1,"max_count":1},
+    {"path":"we://first","name":"zzz","datatype":"xsd:string","max_count":1},
+    {"path":"we://second","name":"yyy","datatype":"xsd:string","max_count":1}
+  ]
+}"#;
+
+/// The rename meets no other name: `id` and `__reserved_id` of one class keep a value each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_property_meets_no_other_name() {
+    use crate::agent::signatures::TestSigner;
+
+    let peer = TestSigner::generate();
+    let (handler, uuid, _guard) = setup_with(&[], false).await;
+    let mut links = peer_class_links(
+        &peer,
+        PREFIXED_SDNA,
+        &[("zzz", "id"), ("yyy", "__reserved_id")],
+    );
+    links.extend([
+        signed_link(&peer, "ad4m://block", "we://kind", "we://block", 1),
+        signed_link(&peer, "ad4m://block", "we://first", "literal:string:one", 1),
+        signed_link(
+            &peer,
+            "ad4m://block",
+            "we://second",
+            "literal:string:two",
+            1,
+        ),
+    ]);
+    crate::perspectives::get_perspective(&uuid)
+        .unwrap()
+        .diff_from_link_language(crate::types::PerspectiveDiff::from_additions(links))
+        .await
+        .expect("diff_from_link_language");
+
+    let queried = parse(
+        &handler
+            .instance_query(Parameters(InstanceQueryParams {
+                perspective_id: uuid.clone(),
+                class_name: "Block".into(),
+                filter: None,
+                parent: None,
+                limit: None,
+                offset: None,
+                include_unverified: None,
+            }))
+            .await,
+    );
+    let row = &queried["instances"][0];
+    assert_eq!(row["id"], "ad4m://block", "{queried}");
+    assert_eq!(row["__reserved_id"], "one", "{queried}");
+    assert_eq!(row["__reserved___reserved_id"], "two", "{queried}");
+}
