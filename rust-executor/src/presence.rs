@@ -310,6 +310,9 @@ mod tests {
             main_agent_last_active().unwrap() > 10,
             "the operator's status beat counts"
         );
+        // Back to the seed stamp: the app's request, not the operator's beat,
+        // must be what moves it past 10.
+        note_main_agent_activity_at(10);
         note_main_agent_activity(&app);
         assert!(
             main_agent_last_active().unwrap() > 10,
