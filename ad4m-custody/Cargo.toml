@@ -49,7 +49,7 @@ log = "0.4"
 bs58 = "0.5"
 # Where the custody folder is (`host::custody_dir`), the same in every desktop app.
 dirs = "5"
-# Reads the address of a host the person types (`cloud::host_url`).
+# Reads the address of a host the person types (`hosted::host_url`).
 url = "2"
 # Opens the email page in the system browser (`email_page::open_in_browser`).
 open = "5"

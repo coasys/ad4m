@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test src/relay-login.test.mjs"
+    "test": "node --test src/relay-login.test.mjs scripts/relay-config.test.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.127.1"

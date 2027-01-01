@@ -25,7 +25,7 @@ pub struct RestoreDevice {
     pub name: Option<String>,
     pub kind: Option<DeviceKind>,
     /// Ticked by default: apps, and a device the record does not name; not servers, community
-    /// hosts, Coasys cloud or bots.
+    /// hosts, the host Coasys runs or bots.
     pub lock_out: bool,
 }
 

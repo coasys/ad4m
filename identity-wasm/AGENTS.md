@@ -2,7 +2,7 @@
 
 `ad4m-identity-core`'s `wasm` feature built with wasm-bindgen for the `web` target. The
 coasys.id site uses it for the master key holder's steps: a new master and its words, the key
-log, the cloud-device link (node offer, claim check, `add`), the master-signed web login, and
+log, the hosted-device link (node offer, claim check, `add`), the master-signed web login, and
 "link this browser": a page with the master key (`DeviceLink`, `signRevoke`) gives another
 coasys.id page a device key of its own (the `device` exports), and with the same class an app.
 There is no Rust and no crypto in this directory: the code is
