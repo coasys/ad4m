@@ -138,7 +138,8 @@ const RESERVED_PREFIX: &str = "__reserved_";
 /// is an instance. Every place that names a shape's property asks here, through
 /// [`loaded_name`]: the loader, the abstract-class index (which keys aliases by the loader's
 /// name), an abstract class's view, whose aliases rename after it, and the writers that find a
-/// property's SHACL node (its setter, adder, remover, resolve language) by the name a read gave.
+/// property's SHACL node (its setter, adder, remover, resolve language) by the name a read gave,
+/// and the generated MCP tool `<class>_get`, which reads a class's SHACL nodes itself.
 ///
 /// A name that already starts with `__reserved_` is renamed too, so no two names of one shape
 /// meet: every renamed name starts with the prefix and no unchanged name does.

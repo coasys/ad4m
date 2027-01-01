@@ -457,4 +457,19 @@ async fn a_renamed_property_is_written_through_its_new_name() {
     );
     assert_eq!(got["id"], "ad4m://block", "{got}");
     assert_eq!(got["__reserved_id"], "written", "{got}");
+
+    // The generated `<class>_get` reads it under the same name as its `<class>_set_…` tool.
+    let generated = handler
+        .handle_dynamic_tool(
+            "block_get",
+            Some(props(&[
+                ("perspective_id", json!(uuid)),
+                ("expression_address", json!("ad4m://block")),
+            ])),
+        )
+        .await
+        .expect("the tool answers");
+    let generated = parse(&tool_text(&generated));
+    assert_eq!(generated["__reserved_id"], "written", "{generated}");
+    assert_ne!(generated["id"], "written", "{generated}");
 }
