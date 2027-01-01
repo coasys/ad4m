@@ -25,7 +25,7 @@
 //! `@Model({ implements })` is an SDK check; the executor matches by
 //! structure.
 
-use super::shape::unreserved;
+use super::shape::loaded_name;
 use super::types::{ModelShape, ShapeResolver};
 use crate::perspectives::shacl_parser::{class_name_of, ABSTRACT_PREDICATE, ALIAS_PREDICATE};
 use crate::perspectives::sparql_store::EvalStop;
@@ -110,7 +110,7 @@ impl AbstractIndex {
                 continue;
             };
             // Keyed by the name the shape loader gives the property, which views look up.
-            let prop = unreserved(prop).map_or(Cow::Borrowed(prop), Cow::Owned);
+            let prop = loaded_name(prop);
             let json = super::shape::decode_literal_string_target(raw);
             match serde_json::from_str::<BTreeMap<String, String>>(&json) {
                 Ok(map) => {
@@ -140,7 +140,7 @@ impl AbstractIndex {
     /// The name `property` of `class` (a target class IRI) answers to read
     /// through `abstract_class`: its alias for it, or its own name. `property` is
     /// the shape loader's name; an alias renames after the loader did, so it is held
-    /// to the loader's rule for reserved names ([`unreserved`]).
+    /// to the loader's rule for reserved names ([`loaded_name`]).
     fn name_through<'a>(
         &'a self,
         class: &str,
@@ -153,7 +153,7 @@ impl AbstractIndex {
             .and_then(|props| props.get(property))
             .and_then(|map| map.get(abstract_class))
         {
-            Some(alias) => unreserved(alias).map_or(Cow::Borrowed(alias.as_str()), Cow::Owned),
+            Some(alias) => loaded_name(alias),
             None => Cow::Borrowed(property),
         }
     }

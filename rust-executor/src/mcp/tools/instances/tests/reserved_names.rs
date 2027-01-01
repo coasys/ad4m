@@ -396,3 +396,65 @@ async fn a_renamed_property_meets_no_other_name() {
     assert_eq!(row["__reserved_id"], "one", "{queried}");
     assert_eq!(row["__reserved___reserved_id"], "two", "{queried}");
 }
+
+/// A block whose writable `zzz` has a setter. The test renames `zzz` to a name registration
+/// refuses.
+const WRITABLE_RESERVED_SDNA: &str = r#"{
+  "target_class": "we://Block",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
+  ],
+  "properties": [
+    {"path":"we://kind","name":"kind","has_value":"we://block","min_count":1,"max_count":1},
+    {"path":"we://body","name":"zzz","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://body","target":"value"}]}
+  ]
+}"#;
+
+/// A write goes through the name a read gives: the renamed property's setter runs, and the value
+/// reads back under `__reserved_id`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_property_is_written_through_its_new_name() {
+    use crate::agent::signatures::TestSigner;
+
+    let peer = TestSigner::generate();
+    let (handler, uuid, _guard) = setup_with(&[], false).await;
+    let mut links = peer_class_links(&peer, WRITABLE_RESERVED_SDNA, &[("zzz", "id")]);
+    links.push(signed_link(
+        &peer,
+        "ad4m://block",
+        "we://kind",
+        "we://block",
+        1,
+    ));
+    crate::perspectives::get_perspective(&uuid)
+        .unwrap()
+        .diff_from_link_language(crate::types::PerspectiveDiff::from_additions(links))
+        .await
+        .expect("diff_from_link_language");
+
+    let updated = parse(
+        &handler
+            .instance_update(Parameters(InstanceUpdateParams {
+                perspective_id: uuid.clone(),
+                class_name: "Block".into(),
+                base_uri: "ad4m://block".into(),
+                properties: props(&[("__reserved_id", json!("written"))]),
+            }))
+            .await,
+    );
+    assert_eq!(updated["success"], true, "{updated}");
+
+    let got = parse(
+        &handler
+            .instance_get(Parameters(InstanceGetParams {
+                perspective_id: uuid.clone(),
+                class_name: "Block".into(),
+                base_uri: "ad4m://block".into(),
+                include_unverified: None,
+            }))
+            .await,
+    );
+    assert_eq!(got["id"], "ad4m://block", "{got}");
+    assert_eq!(got["__reserved_id"], "written", "{got}");
+}
