@@ -15,7 +15,7 @@ pnpm build                 # deno snapshot (scripts/build-deno-snapshot.sh). Run
 cargo build --release      # Rust-only change
 pnpm test                  # = cargo test --release -- --test-threads=1  (serial: global singletons)
 cargo test --release -- --test-threads=1 <name>   # one test
-cd .. && pnpm run test-main                        # JS integration suites against built binary; pkill -9 ad4m-executor first
+cd .. && pnpm run test-main                        # JS integration suites against built binary; stop only executors this run started (tests/js/AGENTS.md, Port Conflicts); never kill by name
 ```
 
 **Formatting:** run `scripts/fmt.sh` from the repo root (`--check` before a push), not
