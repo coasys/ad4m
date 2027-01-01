@@ -561,7 +561,8 @@ commands:
           # In this job's own folder: `..` is shared by every job slot of the runner.
           # The commit is pinned in .circleci/identity-services.ref, so a bad push to identity-services `dev` cannot
           # stop every ad4m workflow (`fail_fast`). To move it: write a newer `dev` commit that passes the
-          # integration-tests-local-universe and browser-live jobs there.
+          # integration-tests-local-universe and browser-live jobs there (it is fetched by sha, so a commit of an
+          # open identity-services PR works until that PR merges; then move it to the merged `dev` commit).
           name: Check out coasys/identity-services at the pinned commit
           command: |
             IDENTITY_SERVICES_SHA="$(tr -d '[:space:]' < .circleci/identity-services.ref)"
@@ -1437,8 +1438,8 @@ jobs:
   # its web app built by scripts/build-browser.sh with this commit's SDK, a typecheck of the page against
   # that SDK (the browser's own CI runs its other checks), and a live test that opens the built
   # page headless against the first of two executors `build` made (scripts/browser-smoke.mjs). The world
-  # is scripts/browser-live-world.mjs: the local universe of the identity-services checkout without the
-  # hosting index, as in integration-tests-local-universe, and each executor with an identity made through
+  # is scripts/browser-live-world.mjs: the local universe of the identity-services checkout, as in
+  # integration-tests-local-universe, and each executor with an identity made through
   # ad4m-custody (built here), since the link server and the gateway take only a vouched identity.
   # The page connects, writes, shows the write after a reload, and the second executor gets it.
   browser-live:
@@ -1801,13 +1802,14 @@ jobs:
   # The local universe (`pnpm local`): the identity services (public coasys/identity-services,
   # checked out beside this repository), the identity store, the mail catcher and the identity
   # site, with an identity made through the custody service and a check that the store holds it as
-  # vouched, then `down` with the ports free. It has no hosting index: that repository is private;
-  # a job that has a read token for coasys/adam-executor-index clones it beside this one and drops
-  # --no-hosting-index. The identity services are on their `dev` branch (CAPTCHA=local is there). The e2e
+  # vouched, then `down` with the ports free. The identity services are on their `dev` branch (CAPTCHA=local is there). The e2e
   # makes the identity with the captcha off, and checks the default captcha (`local`) through the Worker's
   # API only (--api-only): the custody built here asks for the email in its own window, which sends no
   # captcha token. A custody that opens the email page in the browser needs no --api-only.
-  # It also runs the sync phase: two executors share a space through the link server.
+  # It also runs the sync phase (two executors share a space through the link server) and the Unyt phase:
+  # an executor with a Coasys ID joins HoloFuel through the Worker's /api/unyt/join and a local stand-in of
+  # Unyt's joining service (scripts/local-universe/unyt-joining.mjs), and the refusals (no Coasys ID, an
+  # email the store does not vouch for) are checked.
   integration-tests-local-universe:
     machine: true
     resource_class: coasys/marvin-light
@@ -1825,11 +1827,11 @@ jobs:
       # an older `pkg/` from another branch, which the e2e would not rebuild.
       - build_identity_wasm
       - run:
-          name: Local universe end to end (identity with the email check, the local captcha, spaces syncing through the link server and the gateway, down)
+          name: Local universe end to end (identity with the email check, the local captcha, spaces syncing through the link server and the gateway, the Unyt join, down)
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
-            pnpm run local:e2e --captcha off,local --api-only --no-hosting-index --identity-services "$PWD/.ci/identity-services" 2>&1 | tee "$TEST_ARTIFACTS/local-universe.log"
+            pnpm run local:e2e --captcha off,local --api-only --identity-services "$PWD/.ci/identity-services" 2>&1 | tee "$TEST_ARTIFACTS/local-universe.log"
           no_output_timeout: 20m
       - store_artifacts:
           when: always

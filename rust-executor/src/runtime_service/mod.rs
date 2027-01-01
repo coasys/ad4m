@@ -42,14 +42,13 @@ pub struct BootstrapSeed {
     pub holochain_bootstrap: String,
     #[serde(rename = "holochainRelay")]
     pub holochain_relay: String,
-    #[serde(rename = "hostingIndex")]
-    pub hosting_index: String,
     #[serde(rename = "linkServer")]
     pub link_server: String,
     #[serde(rename = "bootstrapStoreGateway")]
     pub bootstrap_store_gateway: String,
     /// The base URL (no path) of the universe's identity services: `{url}/api/vouch` checks the
-    /// email address a new identity needs.
+    /// email address a new identity needs, and `{url}/api/unyt/join` gives the Unyt joining
+    /// provision (`unyt_join::request_provision`).
     #[serde(
         rename = "identityServices",
         default,
@@ -92,15 +91,14 @@ pub struct BootstrapSeed {
 
 impl BootstrapSeed {
     /// The URLs of the universe's own services that a language may write to: the bootstrap store
-    /// gateway, the link server, the hosting index, the identity store, and the identity-services
-    /// and relay-login services when the seed names them. A write to one of them carries the
+    /// gateway, the link server, the identity store, and the identity-services and relay-login
+    /// services when the seed names them. A write to one of them carries the
     /// membrane (`identity::membrane`). A new service URL of the seed goes into this list. The
     /// Holochain and Unyt URLs name network infrastructure, not services of the universe.
     pub fn service_urls(&self) -> impl Iterator<Item = &str> {
         [
             Some(self.bootstrap_store_gateway.as_str()),
             Some(self.link_server.as_str()),
-            Some(self.hosting_index.as_str()),
             Some(self.identity_store.url.as_str()),
             self.identity_services.as_deref(),
             self.relay_login.as_deref(),
@@ -315,7 +313,6 @@ pub fn universe_info() -> crate::types::UniverseDescriptor {
         seed_hash: hash,
         holochain_bootstrap: public_url(&bootstrap),
         holochain_relay: public_url(&relay),
-        hosting_index: public_url(&seed.hosting_index),
         identity_store: Some(crate::types::UniverseIdentityStore {
             url: identity_store.url.as_deref().map(public_url),
             keys: identity_store.keys,
@@ -390,7 +387,6 @@ pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
                 &seed.holochain_relay,
                 &embedded.holochain_relay,
             ),
-            ("hostingIndex", &seed.hosting_index, &embedded.hosting_index),
             ("linkServer", &seed.link_server, &embedded.link_server),
             (
                 "bootstrapStoreGateway",
@@ -824,7 +820,6 @@ mod tests {
         for url in [
             info.holochain_bootstrap,
             info.holochain_relay,
-            info.hosting_index,
             info.link_server,
             info.bootstrap_store_gateway,
         ] {
@@ -927,7 +922,7 @@ mod tests {
             serde_json::from_str(embedded_seed(selected_universe())).unwrap();
         seed.holochain_bootstrap = mark("boot.seed", "1");
         seed.holochain_relay = mark("relay.seed", "2");
-        seed.hosting_index = mark("index.seed", "3");
+        seed.identity_services = Some(mark("services.seed", "3"));
         seed.link_server = mark("links.seed", "4");
         seed.bootstrap_store_gateway = mark("gateway.seed", "5");
         seed.identity_store.url = mark("store.seed", "6");
@@ -957,7 +952,7 @@ mod tests {
                 "{json}"
             );
             assert!(
-                json.contains("index.seed") && json.contains("links.seed"),
+                json.contains("services.seed") && json.contains("links.seed"),
                 "{json}"
             );
             assert!(json.contains("gateway.seed"), "{json}");
@@ -1059,7 +1054,6 @@ mod tests {
             assert_eq!(seed.universe, universe);
             assert!(!seed.holochain_bootstrap.is_empty());
             assert!(!seed.holochain_relay.is_empty());
-            assert!(!seed.hosting_index.is_empty());
             assert!(!seed.unyt_trusted_signers.is_empty());
             assert!(hashes.insert(seed_hash(text).unwrap()));
         }
@@ -1129,7 +1123,9 @@ mod tests {
             &seed.identity_store.url,
             &seed.holochain_bootstrap,
             &seed.holochain_relay,
-            &seed.hosting_index,
+            seed.identity_services
+                .as_ref()
+                .expect("the local seed names identity services"),
             &seed.link_server,
             &seed.bootstrap_store_gateway,
         ] {
@@ -1264,11 +1260,23 @@ mod tests {
                 "fileStorageLanguage": "",
                 "languageLanguageBundle": "", "network": "development",
                 "holochainBootstrap": "https://b", "holochainRelay": "https://r",
-                "hostingIndex": "https://i", "linkServer": "https://l",
+                "linkServer": "https://l",
                 "bootstrapStoreGateway": "https://g", "unytTrustedSigners": ["s"],
                 "identityStore": store,
             }))
         };
+        // A seed written before the hosting index was retired still names one: it parses, and
+        // the field is dropped.
+        let mut old = serde_json::to_value(
+            seed(serde_json::json!({ "url": "https://s", "keys": ["z6MkA"] })).unwrap(),
+        )
+        .unwrap();
+        old["hostingIndex"] = serde_json::json!("https://i");
+        let parsed: BootstrapSeed = serde_json::from_value(old).expect("an older seed parses");
+        assert!(serde_json::to_value(&parsed)
+            .unwrap()
+            .get("hostingIndex")
+            .is_none());
         assert!(seed(serde_json::json!({ "url": "https://s" })).is_err());
         assert!(seed(serde_json::json!({ "keys": [] })).is_err());
         assert_eq!(

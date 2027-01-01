@@ -912,7 +912,7 @@ pub struct RuntimeInfo {
     /// (the `hosting.payout*` RPCs).
     pub features: Vec<String>,
     /// The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
-    /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
+    /// `holochainBootstrap`, `holochainRelay`, `identityStore`, `linkServer`,
     /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `relayLogin`, `unytBootstrapUrl`,
     /// `unytRelayUrl`, `unytAuthUrl`.
     pub universe: UniverseDescriptor,
@@ -932,8 +932,6 @@ pub struct UniverseDescriptor {
     pub holochain_bootstrap: String,
     /// The Holochain relay URL in use (a configured override included).
     pub holochain_relay: String,
-    /// The hosting index URL (Unyt host accounts, membrane proofs).
-    pub hosting_index: String,
     /// The identity store this executor uses, when the universe names one: its base URL and the
     /// store keys it trusts (`url` is `null` when a configured store names no URL).
     pub identity_store: Option<UniverseIdentityStore>,
@@ -942,7 +940,8 @@ pub struct UniverseDescriptor {
     /// The gateway URL the bootstrap store (language bundles) is fetched through.
     pub bootstrap_store_gateway: String,
     /// The base URL (no path) of the universe's identity services, when it has them: the email
-    /// check a new identity needs (the page `{identityServices}/email`).
+    /// check a new identity needs (the page `{identityServices}/email`) and the Unyt joining
+    /// provision (`runtime.unytJoin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_services: Option<String>,
     /// The base URL (no path) of the universe's relay-login service, when it has one: the TURN

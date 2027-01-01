@@ -3,18 +3,18 @@
  │Unyt  http://127.0.0.1:12000                                                                    │
  └────────────────────────────────────────────────────────────────────────────────────────────────┘
  ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
- │Host account (hosting index)                                                                    │
- │  Host: host-42 on https://hosting.ad4m.dev                                                     │
- │  Email: op@example.org                                                                         │
- │  Email verified: no (press v to enter the code, e to resend)                                   │
+ │Join (identity services of the executor's universe)                                             │
+ │  Press j to join with the email your Coasys ID was vouched with                                │
+ │  (J joins with --replace). The executor must have joined a Coasys ID.                          │
  │                                                                                                │
  │Executor wallet (runtime.unytStatus)                                                            │
  │  installed: false                                                                              │
  │  networkSeed: unyt-beta                                                                        │
- │          ┌Accept the beta terms?────────────────────────────────────────────────────┐          │
- │          │Register op@example.org. Terms version 2026-11:                           │          │
- │          │Beta service. No warranty.                                                │          │
- │          │You may be removed at any time.                                           │          │
+ │                                                                                                │
+ │          ┌Join HoloFuel?────────────────────────────────────────────────────────────┐          │
+ │          │Asks identity services to join with op@example.org                        │          │
+ │          │and installs the wallet. Needs the admin credential                       │          │
+ │          │and a loopback executor.                                                  │          │
  │          │y yes  n/Esc no  j/k/PgUp/PgDn scroll                                     │          │
  │          └──────────────────────────────────────────────────────────────────────────┘          │
  │                                                                                                │
@@ -27,6 +27,6 @@
  │                                                                                                │
  └────────────────────────────────────────────────────────────────────────────────────────────────┘
  ┌Keys────────────────────────────────────────────────────────────────────────────────────────────┐
- │s signup  l login  v verify  e resend  j join  J replace  R reset  ? help  q quit               │
+ │j join  J replace  r refresh  ? help  q quit                                                    │
  └────────────────────────────────────────────────────────────────────────────────────────────────┘
 

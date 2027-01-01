@@ -5,7 +5,6 @@ import { VerificationRequestResult } from "@coasys/ad4m/lib/src/runtime/RuntimeT
 import { checkConnection, setLocal, wsUrlToHttpBase } from "./utils";
 import Ad4mConnect from "./core";
 import { Ad4mLogo, ArrowLeftIcon, CreditIcon } from "./components/icons";
-import { fetchHosts } from "./services/hostIndex";
 import type { RemoteHost, UserInfo } from "./types";
 
 import "./components/views/ConnectionOptions";
@@ -204,8 +203,6 @@ export class Ad4mConnectElement extends LitElement {
   @state() private accountCreationError = false;
 
   // Hosting state
-  @state() private hosts: RemoteHost[] = [];
-  @state() private hostsLoading = false;
   @state() private hostsError: string | null = null;
   @state() private selectedHost: RemoteHost | null = null;
   @state() private userInfo: UserInfo | null = null;
@@ -344,33 +341,9 @@ export class Ad4mConnectElement extends LitElement {
 
   // --- Hosting handlers ---
 
-  private async browseHosts() {
-    this.hostsLoading = true;
+  private browseHosts() {
     this.hostsError = null;
     this.currentView = "host-browser";
-
-    try {
-      this.hosts = await fetchHosts(this.core.hostIndexUrl);
-    } catch (error) {
-      console.error('[Ad4m Connect UI] Failed to fetch hosts:', error);
-      this.hostsError = error instanceof Error ? error.message : "Failed to load hosts";
-    } finally {
-      this.hostsLoading = false;
-    }
-  }
-
-  private async retryFetchHosts() {
-    this.hostsLoading = true;
-    this.hostsError = null;
-
-    try {
-      this.hosts = await fetchHosts(this.core.hostIndexUrl);
-    } catch (error) {
-      console.error('[Ad4m Connect UI] Failed to fetch hosts:', error);
-      this.hostsError = error instanceof Error ? error.message : "Failed to load hosts";
-    } finally {
-      this.hostsLoading = false;
-    }
   }
 
   private selectHost(e: CustomEvent) {
@@ -405,7 +378,7 @@ export class Ad4mConnectElement extends LitElement {
       this.currentView = "remote-authentication";
     } catch (error) {
       console.error('[Ad4m Connect UI] Host connection failed:', error);
-      // Go back to host detail with an error — for now just go back to browser
+      // Back to the URL entry, with the error
       this.hostsError = error instanceof Error ? error.message : "Connection failed";
       this.currentView = "host-browser";
     }
@@ -580,14 +553,10 @@ export class Ad4mConnectElement extends LitElement {
     if (this.currentView === "host-browser") {
       return html`
         <host-browser
-          .hosts=${this.hosts}
-          .loading=${this.hostsLoading}
           .error=${this.hostsError}
-          .lastHostId=${this.core.connectedHost?.id ?? null}
           .defaultUrl=${this.core.options.remoteUrl ?? ''}
           @select-host=${this.selectHost}
           @back=${() => { this.currentView = "connection-options" }}
-          @retry=${this.retryFetchHosts}
         ></host-browser>
       `;
     }

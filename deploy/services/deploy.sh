@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Deploys a service image, named by digest, to this host: the identity store, the link
-# server, the hosting index or the TURN relay (coturn), in one environment (staging or
-# production). The Services and Relay workflows reach it over SSH through the deploy key's
-# forced command (ssh-command.sh); setup, files and rollback by hand:
+# server or the TURN relay (coturn), in one environment (staging or production). The
+# Services and Relay workflows reach it over SSH through the deploy key's forced command
+# (ssh-command.sh); setup, files and rollback by hand:
 # deploy/services/README.md.
 #
 #   deploy.sh <service> <environment> <image@sha256:digest>   deploy that image
@@ -65,21 +65,18 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 declare -A IMAGE_REPO=(
   [identity-store]=ghcr.io/coasys/identity-store
   [link-server]=ghcr.io/coasys/link-server
-  [hosting-index]=ghcr.io/coasys/hosting-index
   [coturn]=docker.io/coturn/coturn
 )
-declare -A CONTAINER_PORT=([identity-store]=8080 [link-server]=3456 [hosting-index]=3000 [coturn]=9641)
-declare -A HEALTH_PATH=([identity-store]=/v1/health [link-server]=/health [hosting-index]=/hosts [coturn]=/metrics)
+declare -A CONTAINER_PORT=([identity-store]=8080 [link-server]=3456 [coturn]=9641)
+declare -A HEALTH_PATH=([identity-store]=/v1/health [link-server]=/health [coturn]=/metrics)
 declare -A FIXED_ENV=(
   [identity-store]="IDENTITY_STORE_LISTEN=0.0.0.0:8080 IDENTITY_STORE_DB=/data/identity-store.sqlite IDENTITY_STORE_KEY=/data/store-key"
   [link-server]="PORT=3456 HOST=0.0.0.0 DATA_DIR=/data"
-  # The index keeps ./data of its working directory, which is / in its image: that is /data.
-  [hosting-index]="PORT=3000"
   # coturn takes its settings from its config file only.
   [coturn]=""
 )
 # Where the data volume goes in the container.
-declare -A DATA_DIR=([identity-store]=/data [link-server]=/data [hosting-index]=/data [coturn]=/var/lib/coturn)
+declare -A DATA_DIR=([identity-store]=/data [link-server]=/data [coturn]=/var/lib/coturn)
 
 CONFIG=${COASYS_DEPLOY_CONFIG:-$HOME/.config/coasys-deploy}
 STATE_ROOT=${COASYS_DEPLOY_STATE:-$HOME/.local/share/coasys-deploy}
@@ -105,7 +102,7 @@ SERVICE=$1
 ENVIRONMENT=$2
 IMAGE_ARG=${3:-}
 
-[[ -v IMAGE_REPO[$SERVICE] ]] || die "unknown service '$SERVICE' (identity-store, link-server, hosting-index or coturn)"
+[[ -v IMAGE_REPO[$SERVICE] ]] || die "unknown service '$SERVICE' (identity-store, link-server or coturn)"
 [[ $ENVIRONMENT =~ ^(staging|production)$ ]] || die "unknown environment '$ENVIRONMENT' (staging or production)"
 REPO=${COASYS_DEPLOY_IMAGE_REPO:-${IMAGE_REPO[$SERVICE]}}
 

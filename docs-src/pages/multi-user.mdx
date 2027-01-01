@@ -209,27 +209,29 @@ under the "Paid Hosting via wHOT" section.
 
 1. **wHOT tokens**: Users pay the host in wHOT for the resources they consume. Earnings
    accrue to the host and can be tracked in the Launcher.
-2. **Membrane proof**: A credential issued by a hosting index that activates the **Unyt
-   Holochain DNA** on the host's executor. Without this proof, the paid hosting DNA cannot
-   join its network.
-3. **Hosting index**: A central registry (e.g. `hosting.ad4m.dev`) that lists available
-   hosts so users can discover them.
+2. **Unyt provision**: The membrane proof and network settings that let the host's executor
+   join the **Unyt Holochain DNA**. The universe's identity services give it to an executor
+   that joined a Coasys ID, for the email that Coasys ID was vouched with. Without it, the
+   paid hosting DNA cannot join its network.
 
-#### Registration Flow
+#### Joining Flow
 
-1. **Ensure your executor is reachable over TLS** — the registration process requires
-   submitting your public URL, and the index will verify connectivity.
+1. **Join a Coasys ID** with the executor (`ad4m-executor claim` or
+   `ad4m-executor link-code`). The identity services check the executor's membrane, so an
+   executor with no Coasys ID is refused.
 2. **Enable "Paid Hosting via wHOT"** in the Launcher settings.
-3. **Register with the hosting index** — the Launcher will guide you through submitting
-   your host details (URL, available resources, pricing) to the index.
-4. **Membrane proof is fetched automatically** — once registered, the hosting index issues
-   a membrane proof and the Launcher installs the Unyt DNA automatically.
-5. **Configure AI models** — if you plan to offer AI inference, configure the available
-   models in the executor settings **before** saving your hosting profile.
+3. **Join the Unyt network**: enter the email your Coasys ID was vouched with and click
+   **Join** (headless: `ad4m unyt join --email <email>`; SDK:
+   `client.runtime.unytJoin(email)`). The executor asks the identity services for its
+   provision, checks it and installs the Unyt DNA in the background.
+4. **Set your prices** in the Launcher's Pricing section. If you plan to offer AI
+   inference, configure the available models in the executor settings first, so each model
+   gets a price.
 
-> **Prerequisites**: TLS must be fully working and the executor publicly reachable before
-> you begin index registration. The index will attempt to connect to your URL as part of
-> the verification process.
+> **Refusals**: an email the identity services did not vouch for, a Coasys ID that already
+> joined as many agents as it may, and an agent key that already joined are refused with
+> their own message. An installed Unyt cell of another DNA is kept unless you join with
+> `ad4m unyt join --email <email> --replace` (the cell's local source chain is lost).
 
 ## User Registration & Authentication
 

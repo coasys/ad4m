@@ -31,7 +31,7 @@ export class RelayLogin {
         try {
             const ctx = stack.createContext({
                 stateDir: dir,
-                skip: ["hosting-index", "identity-services-worker", "identity-site", "captcha-page"],
+                skip: ["identity-services-worker", "identity-site", "captcha-page"],
                 ports: { "relay-login": port },
                 log: () => {},
             });

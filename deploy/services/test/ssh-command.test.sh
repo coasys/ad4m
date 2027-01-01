@@ -14,7 +14,7 @@ export COASYS_DEPLOY_SCRIPT=$STUB
 
 fails=0
 IMG=ghcr.io/coasys/identity-store@sha256:$(printf 'a%.0s' {1..64})
-INDEX_IMG=ghcr.io/coasys/hosting-index@sha256:$(printf 'b%.0s' {1..64})
+LINK_IMG=ghcr.io/coasys/link-server@sha256:$(printf 'b%.0s' {1..64})
 TURN_IMG=docker.io/coturn/coturn@sha256:$(printf 'c%.0s' {1..64})
 
 # passes <authorized_keys words> <client command> <expected stub output>
@@ -40,16 +40,16 @@ refused() {
   fi
 }
 
-# ad4m's own key (the Services workflow) and the index repository's key.
+# ad4m's own key (the Services workflow), and a key for one service.
 AD4M=identity-store,link-server
 
 passes "production $AD4M" "deploy identity-store $IMG" "args: identity-store production $IMG"
 passes "staging $AD4M" "deploy link-server $IMG" "args: link-server staging $IMG"
 passes "production $AD4M" "rollback identity-store" "args: rollback identity-store production"
 passes "staging $AD4M" "status link-server" "args: status link-server staging"
-passes "staging hosting-index" "deploy hosting-index $INDEX_IMG" "args: hosting-index staging $INDEX_IMG"
-passes "production hosting-index" "rollback hosting-index" "args: rollback hosting-index production"
-passes "production hosting-index" "status hosting-index" "args: status hosting-index production"
+passes "staging link-server" "deploy link-server $LINK_IMG" "args: link-server staging $LINK_IMG"
+passes "production link-server" "rollback link-server" "args: rollback link-server production"
+passes "production link-server" "status link-server" "args: status link-server production"
 
 refused "production $AD4M" ""
 refused "production $AD4M" "deploy identity-store"
@@ -58,23 +58,21 @@ refused "production $AD4M" "deploy keygen $IMG"
 refused "production $AD4M" "keygen production $IMG"
 refused "production $AD4M" "deploy identity-store staging $IMG"
 refused "production $AD4M" "status other-service"
-refused "production hosting-index" "status hosting-index2"
-refused "production hosting-index" "deploy hosting-index"
-refused "production hosting-index" "deploy hosting-index staging $INDEX_IMG"
-refused "production hosting-index" "deploy hosting-index $INDEX_IMG extra"
+refused "production link-server" "status link-server2"
+refused "production link-server" "deploy link-server"
+refused "production link-server" "deploy link-server staging $LINK_IMG"
+refused "production link-server" "deploy link-server $LINK_IMG extra"
 refused "production $AD4M" "sh -c id"
 refused "production $AD4M" "status identity-store;id"
 refused "" "status identity-store"
 refused "development $AD4M" "status identity-store"
 
 # Each key reaches only the services its line names.
-refused "production $AD4M" "deploy hosting-index $INDEX_IMG"
-refused "staging $AD4M" "status hosting-index"
-refused "staging hosting-index" "deploy identity-store $IMG"
-refused "production hosting-index" "rollback link-server"
+refused "staging link-server" "deploy identity-store $IMG"
+refused "production link-server" "rollback identity-store"
 refused "production $AD4M" "status identity-store,link-server"
 refused production "status identity-store"
-refused "production hosting-idx" "status hosting-index"
+refused "production link-srv" "status link-server"
 # refusal <authorized_keys words> <client command> <text the refusal must hold>
 refusal() {
   local out key
@@ -94,12 +92,12 @@ refused "production coturn" "deploy identity-store $IMG"
 refused "staging coturn" "status link-server"
 refused "staging coturn" "deploy coturn"
 refused "production $AD4M" "deploy coturn $TURN_IMG"
-refused "production hosting-index" "status coturn"
 refused "production coturn2" "status coturn"
 
 refusal production "status identity-store" "authorized_keys names no service"
-refusal "production hosting-idx" "status hosting-index" "names an unknown service 'hosting-idx'"
-refusal "production $AD4M" "status hosting-index" "this key may only touch $AD4M"
+refusal "production link-srv" "status link-server" "names an unknown service 'link-srv'"
+refusal "production hosting-index" "status hosting-index" "names an unknown service 'hosting-index'"
+refusal "production link-server" "status identity-store" "this key may only touch link-server"
 
 # A word with shell syntax reaches deploy.sh as one plain argument (which refuses it as an
 # image), never a shell.

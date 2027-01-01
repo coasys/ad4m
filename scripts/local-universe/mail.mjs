@@ -1,7 +1,6 @@
 // The local mailbox. The identity services run with their log mail sender (the only one that the
 // captcha test keys and `CAPTCHA=off` allow), which writes every mail, code included, to the
-// Worker's log. The catcher reads that log (and the hosting index's, which logs its codes the same
-// way), keeps each mail as a JSON file in the state folder and shows them on a loopback page.
+// Worker's log. The catcher reads that log, keeps each mail as a JSON file in the state folder and shows them on a loopback page.
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -14,9 +13,8 @@ export function extractCode(text) {
 }
 
 /**
- * A mail from one line of a service log, or null. Two shapes are known:
- * the identity services' log sender (`{"msg":"email (log sender, not delivered)","to":…,"subject":…,"text":…}`) and the
- * hosting index's (`[EMAIL] SMTP not configured, would send verification email to <address> with code <code>`).
+ * A mail from one line of a service log, or null: the line of the identity services' log sender
+ * (`{"msg":"email (log sender, not delivered)","to":…,"subject":…,"text":…}`).
  */
 export function parseMailLine(line) {
   const json = line.indexOf('{"');
@@ -29,10 +27,6 @@ export function parseMailLine(line) {
     } catch {
       return null;
     }
-  }
-  const index = /\[EMAIL\] SMTP not configured, would send verification email to (\S+) with code (\d{6})/.exec(line);
-  if (index) {
-    return { from: 'hosting-index', to: index[1], subject: 'ADAM Hosting verification', text: `Your verification code is ${index[2]}.` };
   }
   return null;
 }

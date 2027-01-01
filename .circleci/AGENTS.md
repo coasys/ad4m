@@ -134,7 +134,7 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   `checks.yml` (units, `cargo test`, `check.mjs`, `check-harm.mjs`) does not depend on ad4m and
   runs in the browser's CI), (3) builds the link server (`link-server/dist`; `build` stashes it for other jobs, this
   job does not restore it) and starts the world of `scripts/browser-live-world.mjs`: the local
-  universe of the `.ci/identity-services` checkout without the hosting index (`startUniverse` of
+  universe of the `.ci/identity-services` checkout (`startUniverse` of
   `scripts/local-universe/stack.mjs`) and two executors of this checkout
   (`target/release/ad4m-executor` and `identity-store`, restored by `restore_binaries`) in it, each
   made by `executorWithIdentity` of that module, as the sync phase of
@@ -310,7 +310,15 @@ This runs all the nightly jobs.
 hosting-and-HoloFuel path on a private network, with no model and no GPU: a
 `kitsune2-bootstrap-srv` from `$PATH`, a stub of the joining service's `/now`, a signer made by
 `ad4m unyt testnet-signer`, and two executors (host and payer) on the bundled alliance DNA
-(`ad4m unyt testnet-provision` signs each provision). The host is the progenitor:
+(`ad4m unyt testnet-provision` signs each provision; the test vouching service stands in for
+the identity services and gives it on `POST /api/unyt/join`). The stand-in checks the agent
+signature as they do: `X-Unyt-Agent-Signature` must verify with the body's `agentKey` over the
+raw body, `did` must be set, `audience` must be its own origin and `issuedAt` within 300 s, or
+it answers `403 agent-signature-invalid`; the suite first proves it refuses a body the key did
+not sign. Then the stand-in refuses one
+join with their `401 membrane-invalid`: `runtime.unytJoin` must answer 403 with their `code`
+and `correlationId` in `data`, and the same client's next calls must still succeed (an RPC 401
+would close the SDK's session). The host is the progenitor:
 `runtime.unytInitializeNetwork` writes the global definition and the HF unit. It then checks
 the free path, the 403 "Insufficient compute credits" of a paid host, the payment errors, and
 a payment: `hosting.requestPayment` (proposal), `runtime.unytIncomingProposals` and
@@ -320,6 +328,10 @@ only. It runs the `ad4m` CLI from `target/release` (`AD4M_PATH` overrides) and s
 the job runs `prepare-test-local` first, for the same reason as `llm-e2e`. The executor logs are in
 `tests/js/tst-tmp/unyt-billing/`; the job stores them. The mechanics of the payment are in
 `mental-models/agents/executor/services/billing-and-hosting.md`.
+
+The join through the real identity services' Worker (membrane, agent signature, vouch, then a
+stand-in of the joining service) runs in the PR pipeline: the Unyt phase of
+`integration-tests-local-universe` (`scripts/local-universe/README.md`, "The Unyt join").
 
 ### Nightly suites before a merge
 

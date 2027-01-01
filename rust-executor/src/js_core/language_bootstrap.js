@@ -8,7 +8,7 @@ import { Buffer } from "node:buffer";
 globalThis.Buffer = Buffer;
 
 // A write to any service that the seed names (gateway, link server, identity store,
-// identity services, hosting index, relay login) carries `X-Coasys-Membrane`: a pass
+// identity services, relay login) carries `X-Coasys-Membrane`: a pass
 // of the identity store and a signature by the device key of the agent this call runs
 // for (identity/membrane.rs). The language does not build it, so the bootstrap
 // languages stay as they are. When the identity store gives no pass, the write goes

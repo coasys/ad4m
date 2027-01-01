@@ -1263,7 +1263,6 @@ mod tests {
             "fileStorageLanguage",
             "holochainBootstrap",
             "holochainRelay",
-            "hostingIndex",
             "linkServer",
             "bootstrapStoreGateway",
             "unytTrustedSigners",

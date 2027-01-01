@@ -14,7 +14,7 @@ ad4mExecutorCommit: string | null, isInitialized: boolean, isUnlocked: boolean,
 features: Array<string>, 
 /**
  * The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
- * `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
+ * `holochainBootstrap`, `holochainRelay`, `identityStore`, `linkServer`,
  * `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `relayLogin`, `unytBootstrapUrl`,
  * `unytRelayUrl`, `unytAuthUrl`.
  */

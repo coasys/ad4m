@@ -1,6 +1,6 @@
 # deploy/services
 
-How the identity store, the link server, the hosting index and the TURN relay (coturn) are deployed. The first two deploy from a GitHub Actions run, by image
+How the identity store, the link server and the TURN relay (coturn) are deployed. The first two deploy from a GitHub Actions run, by image
 digest, on every push to the `staging` branch (staging) and the `main` branch (production). A GitHub-hosted job connects to the host over SSH with
 the environment's deploy key. On the host, that key can run only [`ssh-command.sh`](ssh-command.sh),
 which allows `deploy`, `rollback` and `status` in that one environment, of only the services the
@@ -21,11 +21,7 @@ or read the status of a `ghcr.io/coasys/<service>` image by digest in that envir
 code runs on the host: a change to `deploy.sh` or `ssh-command.sh` reaches a host only when its
 operator updates the host's checkout (step 2).
 
-The hosting index is the third service. Its image comes from the private repository
-`coasys/adam-executor-index`, not from this one, so the Services workflow does not build or deploy
-it. See "The hosting index" below.
-
-The TURN relay is the fourth. The Relay workflow (`.github/workflows/relay.yml`) deploys it with the
+The TURN relay is the third. The Relay workflow (`.github/workflows/relay.yml`) deploys it with the
 universe's relay login, from the GitHub environment `relay-<env>`, with a key of its own. See "The
 TURN relay" below.
 
@@ -108,8 +104,7 @@ the env files, the state and the deploy key's `authorized_keys`; nothing else on
 it. The deploy runs the scripts of this checkout, never a copy from GitHub Actions. To take a new
 version of the scripts, read the change, then
 `sudo -u coasys-deploy git -C ~coasys-deploy/ad4m-scripts pull --ff-only`. A host whose
-`authorized_keys` lines end with `ssh-command.sh <env>` and no service list (the form before the
-hosting index) must add the list in the same step, as in step 6, or `ssh-command.sh` refuses those
+`authorized_keys` lines end with `ssh-command.sh <env>` and no service list (the older form) must add the list in the same step, as in step 6, or `ssh-command.sh` refuses those
 keys: `ssh-command.sh <env> identity-store,link-server`.
 
 ### 3. The env file of each service on this host
@@ -261,7 +256,7 @@ scp deploy-<env>.pub <you>@<host>:/tmp/deploy-<env>.pub
 
 On the host, add it with a forced command, so the key can run nothing else (no shell, no port
 forwarding, no agent). The command names the environment and, comma-separated, the services the
-key may touch: this key deploys the identity store and the link server, not the hosting index. This creates `.ssh` (700) and `authorized_keys` (600) when they are missing
+key may touch: this key deploys the identity store and the link server. This creates `.ssh` (700) and `authorized_keys` (600) when they are missing
 and appends to an existing file:
 
 ```bash
@@ -281,8 +276,8 @@ ssh -i deploy-<env> coasys-deploy@<host> status identity-store
 
 Expect `deploy: no deploy recorded for identity-store <env> yet` before the first deploy. Then
 `ssh -i deploy-<env> coasys-deploy@<host> id` prints `ssh-command: refused 'id': …`, and
-`ssh -i deploy-<env> coasys-deploy@<host> status hosting-index` prints
-`ssh-command: refused 'status hosting-index': this key may only touch identity-store,link-server`. The host's SSH
+`ssh -i deploy-<env> coasys-deploy@<host> status other-service` prints
+`ssh-command: refused 'status other-service': this key may only touch identity-store,link-server`. The host's SSH
 port must accept connections from GitHub-hosted runners. A host that serves both environments has
 two lines, one per key, each with its own `<env>`.
 
@@ -322,7 +317,7 @@ before you set it. Repository variables (Settings → Variables), all optional b
 The host pulls the images with no login, so the packages `ghcr.io/coasys/identity-store` and
 `ghcr.io/coasys/link-server` must be public (Package settings → Change visibility); they hold only
 open-source code. A host that must pull private images needs its own `docker login ghcr.io` as
-`coasys-deploy`, with a token that can only read packages. The hosting index is such an image.
+`coasys-deploy`, with a token that can only read packages.
 
 ### 8. The first deploy, and a backup
 
@@ -371,70 +366,6 @@ means Docker could not confirm that the failed container was removed: check `doc
 
 A rollback, or a deploy of a digest already on the host, works while ghcr.io is down: the script
 starts the local copy of that exact digest when the pull fails.
-
-## The hosting index
-
-The hosting index ("ADAM executor index") is a Node service. Its source and its image build are in
-the private repository `coasys/adam-executor-index`. It runs under the same `deploy.sh`, with the
-same forced command. These steps set up a new, empty index. They do not move the data of an index
-that runs elsewhere.
-
-| | |
-|---|---|
-| Image | `ghcr.io/coasys/hosting-index`, private |
-| Container port | 3000 (`PORT=3000`, fixed by the script) |
-| Health path | `/hosts` (answers 200 with a JSON array) |
-| Data | the volume `coasys-hosting-index-<env>-data`, at `/data`: `index.db` and `uploads/` |
-| User | uid 1000, the owner of `/data` in the image |
-| Host port | `DEPLOY_PORT`: staging 13300, production 13301 when both share a host |
-
-The env file is `~coasys-deploy/.config/coasys-deploy/hosting-index-<env>.env`, mode 600, made like
-the files of step 3. Variables (the full list: `.env.example` of the index repository):
-
-| Variable | Needed | What |
-|---|---|---|
-| `DEPLOY_PORT` | yes | host port, bound to `127.0.0.1` |
-| `DEPLOY_BIND` | no | host address to bind, `127.0.0.1` by default |
-| `JWT_SECRET` | yes | **secret**; signs the host tokens. At least 32 bytes. The service refuses to start without it |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_FROM` | for email | the mail server and sender |
-| `MAILGUN_SMTP_LOGIN`, `MAILGUN_SMTP_PASSWORD` | for email | **`MAILGUN_SMTP_PASSWORD` is a secret**; used when `SMTP_USER` or `SMTP_PASS` is not set |
-| `SMTP_PASS` | for email | **secret**; the mail server's password |
-| `JOINING_SERVICE_URL`, `JOINING_SERVICE_PARTNER_ID` | for joining | the joining service and this partner's id |
-| `JOINING_SERVICE_API_KEY` | for joining | **secret**; the partner's API key |
-| `DISABLE_SEED_DATA`, `MAX_AGENTS_PER_HOST` | no | the index's own settings |
-
-Generate `JWT_SECRET` on the host with `openssl rand -hex 32`. Do not print it.
-
-The image is private. Log the host in once, as `coasys-deploy`, with a token that can only read
-packages: `sudo -u coasys-deploy docker login ghcr.io -u <user>` (paste the token at the prompt).
-
-Deploy by hand, on the host, with the digest of a pushed image
-(`docker buildx imagetools inspect ghcr.io/coasys/hosting-index:<commit sha>`):
-
-```bash
-sudo -u coasys-deploy ~coasys-deploy/ad4m-scripts/deploy/services/deploy.sh hosting-index <env> ghcr.io/coasys/hosting-index@sha256:<digest>
-```
-
-Expect `deploy: deployed: ghcr.io/coasys/hosting-index@sha256:…`. Then
-`curl -fsS http://127.0.0.1:<DEPLOY_PORT>/hosts` prints a JSON array. Rollback and status work as for
-the other services: `deploy.sh rollback hosting-index <env>` and `deploy.sh status hosting-index <env>`.
-Back up the volume as in step 8.
-
-The index repository's own workflow (`.github/workflows/image.yml`) builds the image on each push
-to `main` and deploys it through the same forced command: staging at once, production after a
-reviewer approves. It has its own key per environment, made as in step 6 but named
-`index-<env>`, whose `authorized_keys` line names only `hosting-index`, so the key can touch only
-the index:
-
-```bash
-echo "restrict,command=\"/home/coasys-deploy/ad4m-scripts/deploy/services/ssh-command.sh <env> hosting-index\" $(cat /tmp/index-<env>.pub)" \
-  | sudo -u coasys-deploy tee -a ~coasys-deploy/.ssh/authorized_keys >/dev/null
-```
-
-The environments `staging` and `production` of that repository hold it with the same names
-(`DEPLOY_SSH_KEY`, `DEPLOY_SSH_TARGET`, `DEPLOY_SSH_KNOWN_HOSTS`) and the variable
-`HOSTING_INDEX_URL`. Environments in a private repository need the GitHub Team plan. Until then,
-deploy by hand as above.
 
 ## The TURN relay
 
@@ -596,14 +527,14 @@ its `Digest:` line into `coturn/image`, run `test/coturn.test.sh`, and push; the
 | File | What |
 |---|---|
 | `deploy.sh` | the deploy, `rollback`, `status` and `keygen`; the per-service table is at its top |
-| `ssh-command.sh` | the deploy key's forced command: lets only `deploy`, `rollback` and `status` of the four services through, for the environment and of the services (comma-separated) that `authorized_keys` names; stdin passes through |
+| `ssh-command.sh` | the deploy key's forced command: lets only `deploy`, `rollback` and `status` of the three services through, for the environment and of the services (comma-separated) that `authorized_keys` names; stdin passes through |
 | `coturn/image` | the pinned coturn image |
 | `coturn/turnserver.conf` | the relay's config, with `@…@` values |
 | `coturn/render-config.sh` | fills them from the env file and the secret on stdin; refuses a value that could add a config line |
 | `coturn/scripts-id.sh` | the id of the relay's scripts in a checkout, which `deploy.sh` prints and the Relay workflow compares with its push |
 | `coturn/check-relay.sh` | the workflow's public check of the relay: TLS and a login made from the secret |
 | `http-ok.sh` | the health check of `deploy.sh`'s gate and of the workflow's public check: a full 2xx answer, no redirect followed, no cut-off body |
-| `test/deploy.test.sh` | the script against real Docker: the two service images of this repository (and the hosting index's, when `DEPLOY_TEST_INDEX_IMAGE` names a built one; else a stand-in with its contract), a local registry, health, no-op, rollback of an image that exits, never answers or cannot be pulled, the first failed deploy |
+| `test/deploy.test.sh` | the script against real Docker: the two service images of this repository, a local registry, health, no-op, rollback of an image that exits, never answers or cannot be pulled, the first failed deploy |
 | `test/ssh-command.test.sh` | the forced command against a stub `deploy.sh`: the allowed commands, the environment, refusals; no Docker |
 | `test/http-ok.test.sh` | `http-ok.sh` against a local server: a full 200 passes; a redirect, a 500, a cut-off 200 and a stalled 200 fail; no Docker |
 | `test/coturn-config.test.sh` | `render-config.sh`: the filled config, and the refusal of every unsafe secret, address and range; `scripts-id.sh`; no Docker |
@@ -622,7 +553,6 @@ deploy/services/test/coturn.test.sh        # pulls the pinned coturn image; uses
 
 Expect `all checks passed`; containers and volumes it makes are named `coasys-deploytest-*` and removed
 on exit. `DEPLOY_TEST_STORE_IMAGE` and `DEPLOY_TEST_LINK_IMAGE` name images already built.
-`DEPLOY_TEST_INDEX_IMAGE` names a built hosting-index image (`docker build` in `coasys/adam-executor-index`);
-without it the index cases use a stand-in image with the same port, health path, data folder and user. CI's
+CI's
 `deploy-scripts` job runs shellcheck on these scripts, `ssh-command.test.sh`, `http-ok.test.sh` and
 `coturn-config.test.sh`, not the Docker tests.

@@ -49,7 +49,6 @@ mod util;
 mod bootstrap_publish;
 mod dev;
 mod run_config;
-mod unyt;
 
 use ad4m_ldk::universe::Universe;
 use anyhow::Result;
@@ -140,11 +139,9 @@ enum Domain {
         /// conductor data — everything `run` wrote. Refused while an executor runs on
         /// it, on a dangerous parent directory (the filesystem root, the home or
         /// config/data directory), when the folder shows no executor state of its
-        /// own — a directory merely containing an `ad4m` folder does not qualify —
-        /// or while AD4M_HOSTING_SESSION resolves inside the folder.
-        /// The `ad4m` CLI's login state goes with it: the cached capability token
-        /// and the saved Unyt host session and provisions (an `AD4M_HOSTING_SESSION`
-        /// override included). The next `run` starts from nothing, so `agent
+        /// own — a directory merely containing an `ad4m` folder does not qualify.
+        /// The `ad4m` CLI's login state goes with it: its login for this executor and
+        /// the cached capability token. The next `run` starts from nothing, so `agent
         /// generate` makes a new DID — unless a shared wallet backend answers with
         /// the existing key, which keeps the DID.
         #[arg(long, action)]
@@ -307,18 +304,17 @@ async fn main() -> Result<()> {
             bootstrap_seed,
             operator.as_deref(),
             reset,
-            &crate::unyt::session_path(),
             |data_path, seed| {
                 rust_executor::init::init(data_path, seed)
                     .map_err(|e| anyhow::anyhow!("Failed to initialize AD4M executor: {e}"))?;
                 println!("Successfully initialized AD4M executor!");
                 Ok(())
             },
-            |held, session| {
-                // The `ad4m` side of the wipe: the CLI login for the recorded port,
-                // the legacy capability token, and the saved Unyt host session.
-                // Cleared even when the `init` after the wipe fails.
-                startup::clear_login_state(reset_port, session, held)
+            |held| {
+                // The `ad4m` side of the wipe: the CLI login for the recorded port
+                // and the legacy capability token. Cleared even when the `init`
+                // after the wipe fails.
+                startup::clear_login_state(reset_port, held)
             },
         );
         if let Err(e) = done {

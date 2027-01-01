@@ -11,6 +11,8 @@ import chaiAsPromised from "chai-as-promised";
 import { baseUrl, gracefulShutdown, pollUntil, runHcLocalServices, startExecutor } from "../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "../helpers/ports.js";
 import { TenantFactory } from "../helpers/tenants";
+import { buildIdentityTools, Holder, IdentityStore } from "../helpers/identity";
+import { VouchingService } from "../helpers/vouch";
 
 const expect = chai.expect;
 chai.use(chaiAsPromised);
@@ -27,7 +29,9 @@ const __dirname = path.dirname(__filename);
  *
  * Everything is local and real: the bundled alliance DNA, a `kitsune2-bootstrap-srv`, a
  * joining-service signer of our own (`ad4m unyt testnet-signer`/`testnet-provision`), and a
- * stub of the hc-auth `/now` endpoint. Nothing is mocked.
+ * stub of the hc-auth `/now` endpoint. The identity services are the test vouching service:
+ * the host and payer hold vouched Coasys IDs, and its `POST /api/unyt/join` answers each
+ * executor's membrane-carrying request with the `testnet-provision` of the posted agent key.
  */
 
 const HOST_ADMIN = "unyt-billing-host-admin";
@@ -60,7 +64,7 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
     this.timeout(1_200_000);
 
     const dir = path.join(__dirname, "..", "tst-tmp", "unyt-billing");
-    const seedPath = path.join(__dirname, "..", "bootstrapSeed.json");
+    const seedPath = path.join(dir, "seed.json");
     const signerKeyFile = path.join(dir, "signer.key");
     let authServer: http.Server;
     let services: { process: ChildProcess; proxyUrl: string | null; bootstrapUrl: string | null; relayUrl: string | null };
@@ -75,6 +79,8 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
     let user: Ad4mClient;
     let userDid: string;
     let tenants: TenantFactory;
+    let vouching: VouchingService;
+    let store: IdentityStore;
 
     /** Signs the provision of `agentKey` and returns it; the progenitor is the host's key. */
     function provisionFor(agentKey: string, name: string): Record<string, unknown> {
@@ -96,20 +102,41 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
         }, { timeoutMs: 180_000, intervalMs: 500, label: "alliance DNA installed" });
     }
 
+    /** A vouched Coasys ID for the main agent of the executor at `port`: its writes to the identity services carry a membrane header. */
+    async function createCoasysId(port: number, credential: string) {
+        const holder = new Holder();
+        try {
+            await holder.send({ cmd: "connect", url: baseUrl(port), token: credential });
+            await holder.send({ cmd: "create", vouch: vouching.token() });
+        } finally {
+            await holder.stop();
+        }
+    }
+
     before(async () => {
-        const [hostApi, hostAdmin, hostApp, payerApi, payerAdmin, payerApp, authPort] = await getFreePorts(7);
+        const [hostApi, hostAdmin, hostApp, payerApi, payerAdmin, payerApp, authPort, storePort] = await getFreePorts(8);
         hostApiPort = hostApi;
-        ports = [hostApi, hostAdmin, hostApp, payerApi, payerAdmin, payerApp, authPort];
+        ports = [hostApi, hostAdmin, hostApp, payerApi, payerAdmin, payerApp, authPort, storePort];
         registerPorts(ports);
         fs.rmSync(dir, { recursive: true, force: true });
         fs.mkdirSync(dir, { recursive: true });
+
+        buildIdentityTools();
+        vouching = await VouchingService.start();
+        // The hosted tenant is minted without a vouch.
+        store = await IdentityStore.start(path.join(dir, "identity-store"), storePort, {
+            ...vouching.storeEnv(),
+            VOUCH_REQUIRED: "false",
+        });
+        const seed = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "bootstrapSeed.json"), "utf8"));
+        fs.writeFileSync(seedPath, JSON.stringify({ ...seed, identityServices: vouching.url }));
 
         authServer = await startAuthStub(authPort);
         services = await runHcLocalServices();
         const signer = execFileSync(adBinary(), ["unyt", "testnet-signer", "--key-file", signerKeyFile], { encoding: "utf8" }).trim();
         expect(signer).to.match(/^uhCAk/);
 
-        tenants = await TenantFactory.start("unyt-billing");
+        tenants = TenantFactory.over("unyt-billing", store);
         const env = {
             ...tenants.executorEnv(),
             AD4M_UNYT_TRUSTED_SIGNERS: signer,
@@ -129,6 +156,8 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
         payer = new Ad4mClient(baseUrl(payerApi), PAYER_ADMIN);
         await host.agent.generate("passphrase");
         await payer.agent.generate("passphrase");
+        await createCoasysId(hostApi, HOST_ADMIN);
+        await createCoasysId(payerApi, PAYER_ADMIN);
     });
 
     after(async () => {
@@ -136,19 +165,66 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
         await gracefulShutdown(payerProcess, "payer executor");
         await gracefulShutdown(services?.process, "local services");
         await tenants?.stop();
+        await store?.stop();
+        await vouching?.stop();
         await new Promise<void>((resolve) => (authServer ? authServer.close(() => resolve()) : resolve()));
         deregisterPorts(ports);
     });
 
     describe("the private network", () => {
+        it("has identity services that refuse a join whose body the agent key did not sign", async () => {
+            vouching.unytJoin = () => { throw new Error("an unsigned join gets no provision"); };
+            const agentKey = await host.runtime.unytAgentKey();
+            const body = JSON.stringify({ agentKey, email: "host@example.com", did: "did:scid:x", audience: vouching.url, issuedAt: Math.floor(Date.now() / 1000) });
+            const answer = await fetch(`${vouching.url}/api/unyt/join`, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-coasys-membrane": "m", "x-unyt-agent-signature": crypto.randomBytes(64).toString("base64url") },
+                body,
+            });
+            expect(answer.status).to.equal(403);
+            const refusal = await answer.json();
+            expect(refusal.error.code).to.equal("agent-signature-invalid");
+            expect(refusal.error.message).to.match(/^signature: does not verify/);
+            expect(vouching.unytJoins).to.deep.equal([]);
+        });
+
+        it("answers a membrane refusal of identity services with 403, not 401, and keeps the session", async () => {
+            vouching.unytJoin = () => { throw new Error("a refused join gets no provision"); };
+            const refusal = vouching.refuseNextUnytJoin(401, "membrane-invalid", "signature: the membrane does not verify");
+            const rejection = await host.runtime.unytJoin("host@example.com")
+                .then(() => { throw new Error("A refused join must fail"); }, (error) => error);
+            expect(vouching.unytRefusalPending, "the request reached identity services").to.equal(false);
+            expect(rejection).to.be.instanceOf(RpcError);
+            // A 401 would tell the SDK its session ended, and it would close the socket.
+            expect(rejection.status).to.equal(403);
+            expect(rejection.data).to.deep.equal({ code: "membrane-invalid", correlationId: refusal.correlationId });
+            expect(rejection.message).to.match(/refused the main agent's membrane/);
+            expect(vouching.unytJoins).to.deep.equal([]);
+            // The same client still answers: its session stayed open.
+            expect(await host.runtime.unytAgentKey()).to.match(/^uhCAk/);
+            expect((await host.runtime.info()).isInitialized).to.equal(true);
+        });
+
         it("joins the host as progenitor and the payer to the same seed", async () => {
             hostKey = await host.runtime.unytAgentKey();
             payerKey = await payer.runtime.unytAgentKey();
             expect(hostKey).to.match(/^uhCAk/);
             expect(payerKey).to.match(/^uhCAk/).and.not.equal(hostKey);
 
-            const hostJoin = await host.runtime.unytJoin(provisionFor(hostKey, "host"));
-            const payerJoin = await payer.runtime.unytJoin(provisionFor(payerKey, "payer"));
+            const names: Record<string, string> = { [hostKey]: "host", [payerKey]: "payer" };
+            vouching.unytJoin = ({ agentKey }) => provisionFor(agentKey, names[agentKey] ?? "unknown");
+            const hostJoin = await host.runtime.unytJoin("host@example.com");
+            const payerJoin = await payer.runtime.unytJoin("payer@example.com");
+            // Each executor asked the identity services for its own key, with its membrane, for its
+            // own identity, and signed the body with that key: the service took only verified requests.
+            const hostDid = (await host.identity.status()).did;
+            const payerDid = (await payer.identity.status()).did;
+            expect(hostDid).to.match(/^did:scid:/);
+            expect(payerDid).to.match(/^did:scid:/).and.not.equal(hostDid);
+            expect(vouching.unytJoins.map(({ agentKey, email, did, audience }) => [agentKey, email, did, audience])).to.deep.equal([
+                [hostKey, "host@example.com", hostDid, vouching.url],
+                [payerKey, "payer@example.com", payerDid, vouching.url],
+            ]);
             expect(hostJoin.networkSeed).to.equal(SEED);
             expect(payerJoin.dnaHash).to.equal(hostJoin.dnaHash);
             await Promise.all([joined(host), joined(payer)]);

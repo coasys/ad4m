@@ -268,13 +268,16 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.setUnytMembraneProof', { proof })
     }
 
-    /** Hands the hosting index's `request-membrane-proof` answer to the executor. It checks the
-     *  proof (trusted signer, signature, our agent key, the DNA hash), stores config and proof as
-     *  one value and installs the Unyt DNA in the background. Poll {@link unytStatus}.
+    /** Joins the Unyt network. The executor asks the universe's identity services for its
+     *  provision with its main agent's membrane, for the Coasys ID vouched with `email`; it checks
+     *  the proof (trusted signer, signature, our agent key, the DNA hash), stores config and proof
+     *  as one value and installs the Unyt DNA in the background. Poll {@link unytStatus}.
+     *  An executor with no Coasys ID is refused with 403, and a refusal of identity services keeps
+     *  their status, with their `code` and `correlationId` in the error's data.
      *  `replace: true` removes an installed cell of another or an unknown DNA (its local source
      *  chain is lost); without it such a join is refused with 409. */
-    async unytJoin(provision: Record<string, unknown>, replace?: boolean): Promise<UnytJoinResult> {
-        return this.#apiClient.call('runtime.unytJoin', replace === undefined ? { provision } : { provision, replace })
+    async unytJoin(email: string, replace?: boolean): Promise<UnytJoinResult> {
+        return this.#apiClient.call('runtime.unytJoin', replace === undefined ? { email } : { email, replace })
     }
 
     /** Network seed, DNA hash, peers and own ledger of the Unyt alliance cell. */

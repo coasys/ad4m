@@ -636,7 +636,6 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
     );
     executor.child.kill().unwrap();
     executor.child.wait().unwrap();
-    let session = executor._root.path().join("hosting-session.json");
     // The reset child must not inherit this process's home: cleanup deletes
     // `~/.ad4m-cli/cap_token` (this build's universe's folder) there.
     let home = tempfile::tempdir().unwrap();
@@ -651,7 +650,6 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
         .arg(&data)
         .env("HOME", home.path())
         .env("AD4M_TOKEN_DIR", token_dir.path())
-        .env("AD4M_HOSTING_SESSION", session)
         .output()
         .unwrap();
     assert!(

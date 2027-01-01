@@ -124,9 +124,9 @@ enum Domain {
     },
     /// Print the executor log
     Log,
-    /// Join the HoloFuel (Unyt) network through the AD4M hosting index
+    /// Join the HoloFuel (Unyt) network and use the executor's Unyt wallet
     #[command(
-        long_about = "Join HoloFuel through the AD4M hosting index.\n\nNew account:\n  ad4m unyt host-signup --email you@example.org\n  ad4m unyt verify-email --code 123456        # code from the signup email; --resend sends a new one\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status\n\nExisting account:\n  ad4m unyt login --email you@example.org\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status\n\nsignup, login, verify-email and delete-host talk only to the index. join and the wallet reads need the executor's admin credential, and join must run on the executor machine. request-proof is an advanced/debug step."
+        long_about = "Join HoloFuel through the identity services of the executor's universe.\n\nThe executor must have joined a Coasys ID first (`ad4m-executor claim` or `ad4m-executor link-code`). Then, on the executor machine:\n  ad4m --admin-credential <credential> unyt join --email you@example.org\n  ad4m --admin-credential <credential> unyt status\n\nThe email is the one the Coasys ID was vouched with. join, reset and commit need the executor's admin credential and must run on the executor machine; the wallet reads need the admin credential (or --no-capability on a tokenless loopback executor)."
     )]
     Unyt {
         #[command(subcommand)]
@@ -229,17 +229,16 @@ async fn dispatch(args: ClapApp) -> Result<()> {
     }
 
     if let Domain::Unyt { command } = &args.domain {
-        command.preflight()?;
         command.check_auth(args.admin_credential.as_deref(), args.no_capability)?;
         if command.needs_local_executor() {
-            // unytJoin is local-only: refuse before the index registers a key and issues a proof.
+            // Their RPCs are local-only: refuse before connecting.
             let url = match &args.executor_url {
                 Some(url) => url.clone(),
                 None => crate::startup::get_executor_url()?,
             };
             unyt::require_loopback_executor(&url)?;
         }
-        if command.index_only() {
+        if command.needs_no_executor() {
             if let Domain::Unyt { command } = args.domain {
                 unyt::run(None, command).await?;
             }
@@ -665,24 +664,22 @@ mod command_tests {
 
 #[cfg(test)]
 mod tests {
-    // Lives here, not in unyt.rs: unyt.rs is also compiled into the `ad4m-executor`
-    // binary, whose `ClapApp` has no `unyt` subcommand.
     #[test]
-    fn unyt_help_shows_the_new_and_existing_account_flows() {
+    fn unyt_help_shows_the_join_flow_through_identity_services() {
         use clap::Parser;
         let help = super::ClapApp::try_parse_from(["ad4m", "unyt", "--help"])
             .unwrap_err()
             .to_string();
         for needle in [
-            "New account",
-            "host-signup --email",
-            "verify-email --code",
-            "Existing account",
-            "login --email",
-            "unyt join",
+            "identity services",
+            "Coasys ID",
+            "unyt join --email",
             "unyt status",
         ] {
             assert!(help.contains(needle), "{needle}\n{help}");
+        }
+        for gone in ["host-signup", "verify-email", "--provision-file"] {
+            assert!(!help.contains(gone), "{gone}\n{help}");
         }
     }
 }

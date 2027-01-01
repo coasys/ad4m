@@ -13,7 +13,7 @@
 // `startUniverse`. Nothing here imports another repository's source code.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -30,11 +30,10 @@ const TURNSTILE_TEST_SITE_KEY = '1x00000000000000000000AA';
 const TURNSTILE_TEST_SECRET_KEY = '1x0000000000000000000000000000000AA';
 
 /** The service names in start order. `stop` goes in reverse. */
-export const SERVICE_ORDER = ['mail', 'identity-services-worker', 'store', 'identity-site', 'captcha-page', 'link-server', 'gateway', 'hosting-index', 'holochain', 'executor'];
+export const SERVICE_ORDER = ['mail', 'unyt-joining', 'identity-services-worker', 'store', 'identity-site', 'captcha-page', 'link-server', 'gateway', 'holochain', 'executor'];
 
 const CHECKOUTS = {
   'identity-services': { dirName: 'identity-services', env: 'AD4M_LOCAL_IDENTITY_SERVICES', repo: 'coasys/identity-services', marker: 'wrangler.toml' },
-  'hosting-index': { dirName: 'adam-executor-index', env: 'AD4M_LOCAL_HOSTING_INDEX', repo: 'coasys/adam-executor-index', marker: 'package.json' },
 };
 
 export const CAPTCHA_MODES = ['local', 'turnstile', 'off'];
@@ -82,7 +81,6 @@ export function createContext(options = {}) {
   if (!['identity-services-worker', 'identity-site', 'captcha-page'].every((name) => skip.has(name))) {
     checkouts['identity-services'] = resolveCheckout('identity-services', { flag: options.identityServices, root });
   }
-  if (!skip.has('hosting-index')) checkouts['hosting-index'] = resolveCheckout('hosting-index', { flag: options.hostingIndex, root });
   const port = (name, fallback) => ports[name] ?? fallback;
   return {
     root,
@@ -92,13 +90,14 @@ export function createContext(options = {}) {
     skip,
     log,
     captcha: captchaMode(options.captcha),
-    holochain: Boolean(options.holochain),
+    // The Unyt join needs the conductor's network: the stand-in's provisions name the universe's kitsune2 bootstrap.
+    holochain: Boolean(options.holochain || options.unytJoining),
+    unytJoining: Boolean(options.unytJoining),
     executor: Boolean(options.executor),
     executorPort: options.executorPort ?? 12000,
     ports: {
       store: port('store', universe.store.port),
       'identity-services': port('identity-services', universe['identity-services'].port),
-      'hosting-index': port('hosting-index', universe['hosting-index'].port),
       'link-server': port('link-server', universe['link-server'].port),
       gateway: port('gateway', universe.gateway.port),
       holochain: port('holochain', universe.holochain.port),
@@ -107,6 +106,7 @@ export function createContext(options = {}) {
       'captcha-page': port('captcha-page', universe['identity-services'].port + 1),
       'services-worker': ports['services-worker'],
       'relay-login': ports['relay-login'],
+      'unyt-joining': ports['unyt-joining'],
     },
     running: {},
   };
@@ -130,7 +130,7 @@ function ensureSecrets(stateDir) {
   const file = path.join(stateDir, 'secrets.json');
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const existing = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
-  if (existing?.localCaptchaSecret && existing.gatewayReplaceToken) return existing;
+  if (existing?.localCaptchaSecret && existing.gatewayReplaceToken && existing.unytJoiningApiKey) return existing;
   const secrets = {
     vouchSigningKey: randomBytes(32).toString('hex'),
     vouchSecret: randomBytes(32).toString('hex'),
@@ -141,6 +141,10 @@ function ensureSecrets(stateDir) {
     ...existing,
     storageSecret: existing?.storageSecret ?? randomBytes(32).toString('hex'),
     gatewayReplaceToken: randomBytes(24).toString('hex'),
+    // The partner key the Worker sends the joining service stand-in: a local test key, never Unyt's.
+    unytJoiningApiKey: existing?.unytJoiningApiKey ?? randomBytes(24).toString('hex'),
+    // The Unyt network of this state folder: its alliance DNA differs from every other universe's.
+    unytNetworkSeed: existing?.unytNetworkSeed ?? `ad4m-local-${randomUUID()}`,
   };
   writeFileSync(file, JSON.stringify(secrets), { mode: 0o600 });
   chmodSync(file, 0o600);
@@ -290,7 +294,6 @@ export async function startMail(ctx) {
   const dir = dirOf(ctx, 'mail');
   const port = ctx.ports.mail;
   const tails = [path.join(ctx.stateDir, 'logs', 'identity-services-worker.log')];
-  if (!ctx.skip.has('hosting-index')) tails.push(path.join(ctx.stateDir, 'logs', 'hosting-index.log'));
   const started = spawnService({
     command: process.execPath,
     args: runnerArgs('mail', { port, dir: path.join(dir, 'messages'), tail: tails }),
@@ -308,8 +311,11 @@ function wranglerBinary(ctx) {
   return path.join(dir, 'node_modules', '.bin', 'wrangler');
 }
 
-/** The Worker's variables as an env file: secrets from the state folder, mail to the log, the captcha as asked. */
-function workerVars(ctx, secrets) {
+/**
+ * The Worker's variables as an env file: secrets from the state folder, mail to the log, the captcha as asked, and
+ * `storeKey` (the identity store's multikey) as the store whose passes its membrane takes.
+ */
+function workerVars(ctx, secrets, storeKey) {
   const pageOrigin = url(ctx.ports['captcha-page']);
   const siteOrigin = url(ctx.ports['identity-services']);
   const vars = {
@@ -321,6 +327,12 @@ function workerVars(ctx, secrets) {
     ENVIRONMENT: 'development',
     EMAIL_SENDER: 'log',
     VOUCH_START_DELAY_MS: '100',
+    // The membrane (`/api/unyt/join`) takes only a pass of this universe's identity store.
+    STORE_KEYS: storeKey,
+    // The Unyt join (`POST /api/unyt/join`) asks the joining service stand-in of this universe, when it runs.
+    ...(ctx.running['unyt-joining']
+      ? { JOINING_SERVICE_URL: ctx.running['unyt-joining'].url, JOINING_SERVICE_PARTNER_ID: UNYT_PARTNER_ID, JOINING_SERVICE_API_KEY: secrets.unytJoiningApiKey }
+      : {}),
     ...(ctx.captcha === 'turnstile'
       ? { CAPTCHA: 'turnstile', TURNSTILE_SITE_KEY: TURNSTILE_TEST_SITE_KEY, TURNSTILE_SECRET_KEY: TURNSTILE_TEST_SECRET_KEY, CAPTCHA_PAGE_ORIGIN: pageOrigin, CAPTCHA_SITE_ORIGINS: siteOrigin }
       : ctx.captcha === 'local'
@@ -343,7 +355,8 @@ export async function startServices(ctx) {
   const wrangler = wranglerBinary(ctx);
   const secrets = ensureSecrets(ctx.stateDir);
   const varsFile = path.join(dir, 'worker.vars');
-  writeSecretFile(varsFile, workerVars(ctx, secrets));
+  // The Worker starts before the store (the store reads its vouching key), so the store's key is made here.
+  writeSecretFile(varsFile, workerVars(ctx, secrets, storeMultikey(ctx)));
   const persist = path.join(dir, 'worker-state');
   const logFile = logOf(ctx, 'identity-services-worker');
   runStep(ctx, 'identity-services: apply the D1 migrations', wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', persist], { cwd: checkout, logFile });
@@ -363,6 +376,26 @@ export async function startServices(ctx) {
 // ───────────────────────────── identity store ─────────────────────────────
 
 /**
+ * The identity store's multikey: its head key is made once (`identity-store keygen` into `store/store-key`, the
+ * multikey into `store/store-multikey`) and never remade. Throws when the key exists without its multikey.
+ */
+function storeMultikey(ctx) {
+  const dir = dirOf(ctx, 'store');
+  const keyFile = path.join(dir, 'store-key');
+  const multikeyFile = path.join(dir, 'store-multikey');
+  if (!existsSync(keyFile)) {
+    const out = execFileSync(identityStoreBinary(ctx), ['keygen'], { env: { ...process.env, IDENTITY_STORE_KEY: keyFile }, encoding: 'utf8' });
+    writeFileSync(multikeyFile, `${out.trim()}\n`);
+  }
+  if (!existsSync(multikeyFile)) {
+    throw new Error(`The store's key ${keyFile} exists but its multikey file ${multikeyFile} is missing. Run \`pnpm local reset\` to start with a new key.`);
+  }
+  const multikey = readFileSync(multikeyFile, 'utf8').trim();
+  if (!multikey) throw new Error(`The store's multikey file ${multikeyFile} is empty. Run \`pnpm local reset\` to start with a new key.`);
+  return multikey;
+}
+
+/**
  * ad4m's identity-store on `ctx.ports.store`. It makes its head key once (`identity-store keygen`), admits a
  * new key log only with a vouching token that the identity services redeem (`VOUCH_REQUIRED`), and takes the
  * vouching key from the services' `GET /api/vouch/key`. Its multikey is `service.key`.
@@ -372,17 +405,8 @@ export async function startStore(ctx) {
   const binary = identityStoreBinary(ctx);
   const secrets = ensureSecrets(ctx.stateDir);
   const keyFile = path.join(dir, 'store-key');
-  const multikeyFile = path.join(dir, 'store-multikey');
-  if (!existsSync(keyFile)) {
-    const out = execFileSync(binary, ['keygen'], { env: { ...process.env, IDENTITY_STORE_KEY: keyFile }, encoding: 'utf8' });
-    writeFileSync(multikeyFile, `${out.trim()}\n`);
-  }
-  // Read before the store starts: a store with no known multikey would run unregistered. The key is never remade.
-  if (!existsSync(multikeyFile)) {
-    throw new Error(`The store's key ${keyFile} exists but its multikey file ${multikeyFile} is missing. Run \`pnpm local reset\` to start with a new key.`);
-  }
-  const multikey = readFileSync(multikeyFile, 'utf8').trim();
-  if (!multikey) throw new Error(`The store's multikey file ${multikeyFile} is empty. Run \`pnpm local reset\` to start with a new key.`);
+  // Read before the store starts: a store with no known multikey would run unregistered.
+  const multikey = storeMultikey(ctx);
   const credentialFile = path.join(dir, 'vouch-credential');
   writeSecretFile(credentialFile, secrets.storeCredential);
   const port = ctx.ports.store;
@@ -490,7 +514,50 @@ export async function startCaptchaPage(ctx) {
   return launch(ctx, 'captcha-page', { port, started, health: `${url(port)}/` });
 }
 
-// ───────────────────────────── link server, gateway, hosting index, Holochain ─────────────────────────────
+// ───────────────────────────── the Unyt joining service (stand-in) ─────────────────────────────
+
+/** The partner id the Worker sends the joining service stand-in. */
+export const UNYT_PARTNER_ID = 'coasys-local';
+
+/** The `ad4m` CLI (it makes the test signer and the provisions). Not built here: it builds with the executor. */
+function ad4mCli(ctx) {
+  const binary = findProgram('ad4m', { root: ctx.root });
+  if (!binary) throw new Error('No ad4m CLI found (it signs the provisions of the Unyt joining stand-in). Build it: `cargo build --release -p ad4m`, or set AD4M_TARGET_DIR.');
+  return binary;
+}
+
+/**
+ * The stand-in for Unyt's joining service (unyt-joining.mjs) on a free port: the Worker's `JOINING_SERVICE_*` name it,
+ * so it starts before the Worker. It signs each provision with the test signer of the state folder
+ * (`unyt-joining/signer.key`, made by `ad4m unyt testnet-signer`); `service.signer` is that signer's agent key, which
+ * the executors of the universe trust (their seed's `unytTrustedSigners`). The provisions name the universe's kitsune2
+ * bootstrap and relay. The first agent key that joins becomes the network's progenitor (`unyt-joining/progenitor`).
+ */
+export async function startUnytJoining(ctx) {
+  const dir = dirOf(ctx, 'unyt-joining');
+  const ad4m = ad4mCli(ctx);
+  const secrets = ensureSecrets(ctx.stateDir);
+  const keyFile = path.join(dir, 'signer.key');
+  const signer = execFileSync(ad4m, ['unyt', 'testnet-signer', '--key-file', keyFile], { encoding: 'utf8' }).trim();
+  if (!/^uhCAk/.test(signer)) throw new Error(`\`ad4m unyt testnet-signer\` printed ${JSON.stringify(signer)}, not an agent key`);
+  const apiKeyFile = path.join(dir, 'api-key');
+  writeSecretFile(apiKeyFile, secrets.unytJoiningApiKey);
+  const port = ctx.ports['unyt-joining'] ?? (await freePort(reservedPorts(ctx)));
+  const holochain = url(ctx.ports.holochain);
+  const started = spawnService({
+    command: process.execPath,
+    args: runnerArgs('unyt-joining', {
+      port,
+      partnerId: UNYT_PARTNER_ID,
+      apiKeyFile,
+      provision: { ad4m, keyFile, networkSeed: secrets.unytNetworkSeed, progenitorFile: path.join(dir, 'progenitor'), dir: path.join(dir, 'provisions'), networkConfig: { bootstrap_url: holochain, relay_url: holochain } },
+    }),
+    log: logOf(ctx, 'unyt-joining'),
+  });
+  return launch(ctx, 'unyt-joining', { port, started, health: `${url(port)}/health`, extra: { signer } });
+}
+
+// ───────────────────────────── link server, gateway, Holochain ─────────────────────────────
 
 /**
  * The command line of the link server. It listens on loopback only, and `--auto-admit` admits every agent that proves its
@@ -620,35 +687,6 @@ async function startWorker(ctx, { name, packageName, port, vars, health, persist
   }
 }
 
-/** The hosting index (adam-executor-index, a private repository): built when `dist` is missing; its SQLite file is in the state folder. */
-export async function startHostingIndex(ctx) {
-  const dir = dirOf(ctx, 'hosting-index');
-  const checkout = ctx.checkouts['hosting-index'];
-  ensureInstalled(ctx, checkout, path.join('node_modules', 'better-sqlite3'), 'hosting-index');
-  ensureNativeModule(checkout, 'better-sqlite3', 'hosting-index');
-  if (!existsSync(path.join(checkout, 'dist', 'index.js'))) {
-    runStep(ctx, 'hosting-index: pnpm build', 'pnpm', ['build'], { cwd: checkout, logFile: logOf(ctx, 'build-hosting-index') });
-  }
-  // The index reads `data/` and `terms/` from its working folder: the state folder's own `data/`, and the checkout's `terms/`.
-  const terms = path.join(dir, 'terms');
-  try {
-    if (readlinkSync(terms) !== path.join(checkout, 'terms')) rmSync(terms);
-  } catch {
-    // Not a link yet.
-  }
-  if (!existsSync(terms)) symlinkSync(path.join(checkout, 'terms'), terms);
-  const port = ctx.ports['hosting-index'];
-  const secrets = ensureSecrets(ctx.stateDir);
-  const started = spawnService({
-    command: process.execPath,
-    args: [path.join(checkout, 'dist', 'index.js')],
-    cwd: dir,
-    env: { PORT: String(port), JWT_SECRET: createHash('sha256').update(`hosting-index${secrets.vouchSecret}`).digest('hex'), DISABLE_SEED_DATA: 'true' },
-    log: logOf(ctx, 'hosting-index'),
-  });
-  return launch(ctx, 'hosting-index', { port, started, health: `${url(port)}/hosts` });
-}
-
 /** The `kitsune2-bootstrap-srv` program: `AD4M_KITSUNE2_BOOTSTRAP_SRV`, else the pinned one of `.hc-toolchain/bin`. Throws with the install step when there is none. */
 function holochainBinary(ctx) {
   const pinned = path.join(ctx.root, '.hc-toolchain', 'bin', 'kitsune2-bootstrap-srv');
@@ -711,16 +749,20 @@ export function executorLaunch({ data, port, origin, holochain, multiUser, custo
 }
 
 /**
- * The binary's own local seed with the identity services and the link server of this universe named in it. The executor
- * adds a membrane to a write to a service its seed names, and a universe on free ports has them elsewhere than the
- * built-in seed's default ports. The gateway stays as the seed has it: the bundles of the seed's languages post to that
- * address, so it is the gateway's port (`startExecutor` checks it).
+ * The binary's own local seed with the identity services, the link server and the Holochain bootstrap and relay of this
+ * universe named in it. The executor adds a membrane to a write to a service its seed names, and a universe on free ports
+ * has them elsewhere than the built-in seed's default ports. The gateway stays as the seed has it: the bundles of the
+ * seed's languages post to that address, so it is the gateway's port (`startExecutor` checks it). With `unytSigner` (the
+ * joining service stand-in's test signer) the seed trusts that signer for the Unyt join instead of the built-in
+ * placeholder, as a universe's seed names the signer of its joining service.
  */
-export function universeSeed(builtIn, ports) {
+export function universeSeed(builtIn, ports, { unytSigner } = {}) {
   return {
     ...builtIn,
     identityServices: url(ports['identity-services']),
     linkServer: url(ports['link-server']),
+    ...(ports.holochain ? { holochainBootstrap: url(ports.holochain), holochainRelay: url(ports.holochain) } : {}),
+    ...(unytSigner ? { unytTrustedSigners: [unytSigner] } : {}),
   };
 }
 
@@ -746,7 +788,7 @@ export async function startExecutor(ctx, { name = 'executor', port = ctx.executo
     rmSync(scratch, { recursive: true, force: true });
     runStep(ctx, 'executor: init', binary, ['init', '--data-path', scratch, '--universe', 'local'], { cwd: dir, logFile });
     const builtIn = JSON.parse(readFileSync(path.join(scratch, 'mainnet_seed.seed'), 'utf8'));
-    writeFileSync(seedFile, JSON.stringify(universeSeed(builtIn, ctx.ports)));
+    writeFileSync(seedFile, JSON.stringify(universeSeed(builtIn, ctx.ports, { unytSigner: ctx.running['unyt-joining']?.signer })));
     rmSync(scratch, { recursive: true, force: true });
   }
   if (!existsSync(path.join(data, 'ad4m'))) {
@@ -794,12 +836,13 @@ export async function startExecutor(ctx, { name = 'executor', port = ctx.executo
 /** The file that tells the other commands what runs. */
 const stateFile = (stateDir) => path.join(stateDir, 'universe.json');
 
-/** The `AD4M_*` lines an executor on `--universe local` needs, as a shell-sourceable file. */
-function envFileText(store) {
+/** The `AD4M_*` lines an executor on `--universe local` needs, as a shell-sourceable file; `unytSigner` is the joining stand-in's signer. */
+function envFileText(store, unytSigner) {
   return [
     '# Written by `pnpm local up`. Source it before `ad4m-executor run --universe local`.',
     `export AD4M_IDENTITY_STORE_URL='${store.url}'`,
     `export AD4M_IDENTITY_STORE_KEYS='${store.key}'`,
+    ...(unytSigner ? [`export AD4M_UNYT_TRUSTED_SIGNERS='${unytSigner}'`] : []),
     '',
   ].join('\n');
 }
@@ -820,6 +863,7 @@ function writeState(ctx, extra = {}) {
     stateDir: ctx.stateDir,
     captcha: ctx.captcha,
     holochain: ctx.holochain,
+    unytJoining: ctx.unytJoining,
     skipped: [...ctx.skip],
     services,
     ...extra,
@@ -837,10 +881,10 @@ function plannedPorts(ctx) {
     ['identity-site', ctx.ports['identity-services']],
   ];
   if (ctx.captcha !== 'off') planned.push(['captcha-page', ctx.ports['captcha-page']]);
+  if (ctx.unytJoining && ctx.ports['unyt-joining']) planned.push(['unyt-joining', ctx.ports['unyt-joining']]);
   if (ctx.ports['services-worker']) planned.push(['identity-services-worker', ctx.ports['services-worker']]);
   if (!ctx.skip.has('link-server')) planned.push(['link-server', ctx.ports['link-server']]);
   if (!ctx.skip.has('gateway')) planned.push(['gateway', ctx.ports.gateway]);
-  if (!ctx.skip.has('hosting-index')) planned.push(['hosting-index', ctx.ports['hosting-index']]);
   if (ctx.holochain) planned.push(['holochain', ctx.ports.holochain]);
   if (ctx.executor) planned.push(['executor', ctx.executorPort]);
   return planned;
@@ -853,14 +897,15 @@ async function checkPorts(ctx) {
     if (!(await isPortFree(port))) taken.push(`  port ${port} (${name}) is held by ${portOwner(port) ?? 'a process this user cannot see'}`);
   }
   if (taken.length) {
-    throw new Error(`These ports are taken:\n${taken.join('\n')}\nStop that process, or move a port: --port store=<n> (the store's URL reaches the executor through the env file); --no-link-server, --no-gateway and --no-hosting-index leave a service out.`);
+    throw new Error(`These ports are taken:\n${taken.join('\n')}\nStop that process, or move a port: --port store=<n> (the store's URL reaches the executor through the env file); --no-link-server and --no-gateway leave a service out.`);
   }
 }
 
 /**
- * Starts the whole local universe. Options: `stateDir`, `captcha` (false: `CAPTCHA=off`), `holochain`, `executor`,
- * `executorPort`, `identityServices` and `hostingIndex` (checkout paths), `skip` (`'hosting-index'`, `'link-server'`,
- * `'gateway'`), `ports` (`store`, `mail`, `captcha-page`, `services-worker`, and any other service for tests that
+ * Starts the whole local universe. Options: `stateDir`, `captcha` (false: `CAPTCHA=off`), `holochain`, `unytJoining` (the
+ * Unyt joining service stand-in, which the Worker's Unyt join calls; implies `holochain`), `executor`,
+ * `executorPort`, `identityServices` (a checkout path), `skip` (`'link-server'`, `'gateway'`, and the identity services'
+ * `'identity-services-worker'`, `'identity-site'`, `'captcha-page'`), `ports` (`store`, `mail`, `captcha-page`, `services-worker`, `unyt-joining`, and any other service for tests that
  * start no executor), `log` (a function for progress lines).
  * Writes the state file and the env file. On a failure it stops what it started and rethrows.
  * Returns `{ctx, services, env, state, stop()}`; `stop()` stops every service and returns the ports that are still held.
@@ -870,6 +915,7 @@ export async function startUniverse(options = {}) {
   mkdirSync(ctx.stateDir, { recursive: true, mode: 0o700 });
   chmodSync(ctx.stateDir, 0o700);
   if (ctx.holochain) holochainBinary(ctx);
+  if (ctx.unytJoining) ad4mCli(ctx);
   await checkPorts(ctx);
   // Also the executors a caller started with `startExecutor`: the state holds every running service.
   const stop = () => stopFromState(writeState(ctx));
@@ -881,14 +927,14 @@ export async function startUniverse(options = {}) {
   };
   try {
     await step('mail catcher', startMail);
+    if (ctx.unytJoining) await step('Unyt joining service (stand-in)', startUnytJoining);
     await step('identity services (Worker)', startServices);
     await step('identity store', startStore);
-    writeSecretFile(path.join(ctx.stateDir, 'env'), envFileText(ctx.running.store));
+    writeSecretFile(path.join(ctx.stateDir, 'env'), envFileText(ctx.running.store, ctx.running['unyt-joining']?.signer));
     await step('identity site', startSite);
     if (ctx.captcha !== 'off') await step('captcha page', startCaptchaPage);
     if (!ctx.skip.has('link-server')) await step('link server', startLinkServer);
     if (!ctx.skip.has('gateway')) await step('bootstrap store gateway', startGateway);
-    if (!ctx.skip.has('hosting-index')) await step('hosting index', startHostingIndex);
     if (ctx.holochain) await step('Holochain bootstrap and relay', startHolochainBootstrap);
     if (ctx.executor) await step('executor', startExecutor);
   } catch (error) {
@@ -1018,7 +1064,7 @@ export async function localCaptcha(pageUrl, did) {
 export async function freePorts(moved = {}) {
   const ports = { ...moved };
   const taken = new Set(Object.values(moved));
-  for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'hosting-index', 'holochain', 'web-app']) {
+  for (const name of ['store', 'identity-services', 'mail', 'captcha-page', 'link-server', 'holochain', 'web-app']) {
     ports[name] ??= await freePort(taken);
   }
   const executorPort = await freePort(taken);
@@ -1026,13 +1072,13 @@ export async function freePorts(moved = {}) {
 }
 
 /**
- * A single-user executor (`startExecutor` with `executorOptions`: `name`, `port`) with its own `ad4m-custody` and a vouched
+ * A single-user executor (`startExecutor` with `executorOptions`: `name`, `port`, `holochain`, default false) with its own `ad4m-custody` and a vouched
  * identity made through the email check, the way the desktop's first run makes it, with the captcha of the universe
  * (`local` answers it; `off` needs none). The link server takes a room's creator and a joiner by auto-admit only with a
  * pass of the universe's identity store, and the bootstrap store gateway takes a write only with one; the store gives a
  * pass only to a vouched identity, so an executor that shares a space needs one. Throws when the store does not hold the
  * key log as vouched.
- * Returns `{executor, custody, did, screens, vouched}`. The executor runs in the universe (its `stop` stops it); the caller
+ * Returns `{executor, custody, did, email, screens, vouched}` (`email`: the vouched address). The executor runs in the universe (its `stop` stops it); the caller
  * stops `custody` (on a failure here it is stopped before the throw).
  */
 export async function executorWithIdentity(universe, executorOptions = {}) {
@@ -1040,18 +1086,19 @@ export async function executorWithIdentity(universe, executorOptions = {}) {
   const binary = findProgram('ad4m-custody', { root: ctx.root });
   if (!binary) throw new Error('No ad4m-custody found. Set AD4M_CUSTODY or AD4M_TARGET_DIR, or build it: cargo build -p ad4m-custody.');
   const credential = randomUUID();
-  const executor = await startExecutor(ctx, { ...executorOptions, custodyCredential: credential, multiUser: false, holochain: false });
+  const executor = await startExecutor(ctx, { holochain: false, ...executorOptions, custodyCredential: credential, multiUser: false });
+  const email = `${executor.name}-${Date.now()}@example.test`;
   const custody = new Custody({ binary, executorPort: executor.port, credential });
   try {
     const identity = await custody.createIdentity({
-      email: `${executor.name}-${Date.now()}@example.test`,
+      email,
       servicesUrl: services['identity-site'].url,
       codeFor: (address) => codeFor(services.mail.url, address),
       captchaFor: ctx.captcha === 'local' ? ({ did }) => localCaptcha(services['captcha-page'].url, did) : undefined,
     });
     const log = await readLog(services.store.url, scidOf(identity.did));
     if (log.vouched !== true) throw new Error(`the store holds ${identity.did} with vouched=${JSON.stringify(log.vouched)}, not true`);
-    return { executor, custody, did: identity.did, screens: identity.screens, vouched: log.vouched };
+    return { executor, custody, did: identity.did, email, screens: identity.screens, vouched: log.vouched };
   } catch (error) {
     await custody.stop();
     throw error;

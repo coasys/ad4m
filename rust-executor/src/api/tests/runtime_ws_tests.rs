@@ -151,23 +151,109 @@ async fn unyt_wallet_methods_answer_409_without_a_conductor() {
     }
 }
 
-// A provision without the alliance role or its proof is refused before anything is stored.
+// A join names the email its Coasys ID was vouched with: no email, one that is no address,
+// and a provision handed in (the params of before) are refused before anything is asked.
 #[tokio::test]
-async fn unyt_join_refuses_a_malformed_provision() {
-    for provision in [
+async fn unyt_join_refuses_params_without_an_email() {
+    for params in [
         json!({}),
-        json!({ "membrane_proofs": { "uhC0k": "cHJvb2Y=" } }),
-        json!({ "roles": { "alliance": { "dna_modifiers": {
-            "network_seed": "prod-1-0-0",
-            "properties": { "progenitor_pubkey": "uhCAkA", "joining_server_signer": "uhCAkB" }
-        } } } }),
+        json!({ "email": "" }),
+        json!({ "email": "not-an-address" }),
+        json!({ "email": "@example.com" }),
+        json!({ "provision": {} }),
+        json!({ "email": "person@example.com", "provision": {} }),
     ] {
         assert_eq!(
-            error_code("runtime.unytJoin", json!({ "provision": provision }), true).await,
-            400
+            error_code("runtime.unytJoin", params.clone(), true).await,
+            400,
+            "{params}"
         );
     }
-    assert_eq!(error_code("runtime.unytJoin", json!({}), true).await, 400);
+}
+
+// A refusal of identity services keeps its status, and its code and correlation id reach the
+// client in `data`; a join without a Coasys ID is a 403 with no identity-services code.
+#[test]
+fn unyt_join_answers_identity_services_refusals_with_their_status_and_code() {
+    use crate::api::runtime_ws::unyt_join_error;
+    use crate::unyt_join::JoinRequestError;
+    let refused = unyt_join_error(
+        JoinRequestError::Refused {
+            status: 403,
+            code: "email-not-vouched".into(),
+            message: "no".into(),
+            correlation_id: Some("c-1".into()),
+        }
+        .into(),
+    );
+    assert_eq!(refused.code, 403);
+    assert!(
+        refused.message.contains("vouched with"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(
+        refused.data,
+        Some(json!({ "code": "email-not-vouched", "correlationId": "c-1" }))
+    );
+
+    let failed = unyt_join_error(
+        JoinRequestError::Refused {
+            status: 502,
+            code: "joining-failed".into(),
+            message: String::new(),
+            correlation_id: None,
+        }
+        .into(),
+    );
+    assert_eq!(failed.code, 502);
+    assert_eq!(
+        failed.data,
+        Some(json!({ "code": "joining-failed", "correlationId": null }))
+    );
+
+    let bare = unyt_join_error(JoinRequestError::NoCoasysId(Some("not-vouched".into())).into());
+    assert_eq!(bare.code, 403);
+    assert!(
+        bare.message.contains("must join a Coasys ID first"),
+        "{}",
+        bare.message
+    );
+    assert_eq!(bare.data, None);
+
+    let replace = unyt_join_error(
+        crate::unyt_join::ReplaceNeeded {
+            installed: None,
+            new: "uhC0k".into(),
+        }
+        .into(),
+    );
+    assert_eq!(replace.code, 409);
+    assert_eq!(replace.data, Some(json!({ "code": "replace-needed" })));
+}
+
+// The SDK closes a socket that answers 401 (a refused executor session), so identity services'
+// refusal of the membrane answers 403 and keeps its code for the client.
+#[test]
+fn a_membrane_refusal_of_identity_services_is_no_session_401() {
+    use crate::api::runtime_ws::unyt_join_error;
+    use crate::unyt_join::JoinRequestError;
+    for code in ["membrane-required", "membrane-invalid"] {
+        let refused = unyt_join_error(
+            JoinRequestError::Refused {
+                status: 401,
+                code: code.into(),
+                message: "no".into(),
+                correlation_id: Some("c-2".into()),
+            }
+            .into(),
+        );
+        assert_eq!(refused.code, 403, "{code}");
+        assert_eq!(
+            refused.data,
+            Some(json!({ "code": code, "correlationId": "c-2" }))
+        );
+    }
 }
 
 // A recipient that is no agent key is refused before a proposal is made.
@@ -220,7 +306,7 @@ async fn unyt_funds_and_wallet_cell_calls_need_the_admin_credential_on_this_mach
             ("runtime.unytReset", json!({})),
             ("runtime.unytReinstallDna", json!({})),
             ("runtime.unytInitializeNetwork", json!({})),
-            ("runtime.unytJoin", json!({ "provision": {} })),
+            ("runtime.unytJoin", json!({ "email": "person@example.com" })),
             (
                 "runtime.unytCommit",
                 json!({ "proposal": "uhCkkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),

@@ -2,11 +2,10 @@
 //! the confirmation dialog, and the write actions they start.
 //!
 //! Every write runs as a spawned task. The input loop only reads its result
-//! from a channel, so a slow index or executor never blocks a key.
-//! Destructive writes (Unyt reset, join with `--replace`, removing a
-//! perspective or a settings entry) always go through [`Confirm`].
+//! from a channel, so a slow executor never blocks a key.
+//! Binding and destructive writes (a Unyt join, with or without `--replace`,
+//! removing a perspective or a settings entry) always go through [`Confirm`].
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use ad4m_client::types::PerspectiveHandle;
@@ -16,7 +15,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::unyt::{self, BetaTerms, HostSession, IndexClient};
+use crate::unyt;
 
 /// Read-only facts about this CLI, collected once at start.
 #[derive(Clone, Debug, Default)]
@@ -24,18 +23,12 @@ pub(crate) struct CliSettings {
     pub executor_url: String,
     pub auth: String,
     pub token_store: String,
-    pub unyt_session: String,
-    pub unyt_index: String,
     pub executor_data: String,
     pub allow_insecure_remote: bool,
 }
 
 impl CliSettings {
     pub(crate) fn collect(executor_url: &str, auth: String, allow_insecure_remote: bool) -> Self {
-        let session = unyt::session_path();
-        let unyt_index = unyt::load_session(&session)
-            .map(|s| s.index)
-            .unwrap_or_else(|_| format!("{} (default)", unyt::default_index()));
         Self {
             executor_url: super::display_executor_url(executor_url),
             auth,
@@ -43,8 +36,6 @@ impl CliSettings {
                 .join("tokens.json")
                 .display()
                 .to_string(),
-            unyt_session: session.display().to_string(),
-            unyt_index,
             executor_data: crate::startup::executor_data_path().display().to_string(),
             allow_insecure_remote,
         }
@@ -110,28 +101,15 @@ pub(crate) fn perspective_detail(
     rows
 }
 
-/// The Unyt state shown on the Unyt screen. Each half fails on its own.
+/// The Unyt state shown on the Unyt screen.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UnytView {
-    pub session: Option<HostSession>,
-    pub email_verified: Option<bool>,
-    pub host_error: Option<String>,
     pub executor_status: Option<Value>,
     pub executor_error: Option<String>,
 }
 
 pub(crate) async fn fetch_unyt(client: &Ad4mClient) -> UnytView {
     let mut view = UnytView::default();
-    if let Ok(session) = unyt::load_session(&unyt::session_path()) {
-        match IndexClient::new(&session.index) {
-            Ok(index) => match index.me(&session).await {
-                Ok(me) => view.email_verified = me.get("emailVerified").and_then(Value::as_bool),
-                Err(error) => view.host_error = Some(error.to_string()),
-            },
-            Err(error) => view.host_error = Some(error.to_string()),
-        }
-        view.session = Some(session);
-    }
     match client
         .ws()
         .call_value("runtime.unytStatus", json!({}))
@@ -147,23 +125,11 @@ pub(crate) fn unyt_lines(view: Option<&UnytView>) -> Vec<String> {
     let Some(view) = view else {
         return vec!["Unyt: <not loaded>".to_string()];
     };
-    let mut lines = vec!["Host account (hosting index)".to_string()];
-    match &view.session {
-        Some(s) => {
-            lines.push(format!("  Host: {} on {}", s.host_id, s.index));
-            lines.push(format!("  Email: {}", s.email));
-            let verified = match view.email_verified {
-                Some(true) => "yes".to_string(),
-                Some(false) => "no (press v to enter the code, e to resend)".to_string(),
-                None => "<unknown>".to_string(),
-            };
-            lines.push(format!("  Email verified: {verified}"));
-            if let Some(error) = &view.host_error {
-                lines.push(format!("  Index error: {error}"));
-            }
-        }
-        None => lines.push("  Not logged in (press s to sign up, l to log in)".to_string()),
-    }
+    let mut lines = vec![
+        "Join (identity services of the executor's universe)".to_string(),
+        "  Press j to join with the email your Coasys ID was vouched with".to_string(),
+        "  (J joins with --replace). The executor must have joined a Coasys ID.".to_string(),
+    ];
     lines.push(String::new());
     lines.push("Executor wallet (runtime.unytStatus)".to_string());
     match (&view.executor_status, &view.executor_error) {
@@ -317,8 +283,6 @@ pub(crate) fn setting_rows(
                 "refused".to_string()
             },
         ),
-        ro("Unyt session file", cli.unyt_session.clone()),
-        ro("Unyt index", cli.unyt_index.clone()),
         ro("Executor data dir", cli.executor_data.clone()),
         SettingRow::Section("Executor (editable)".to_string()),
     ];
@@ -355,50 +319,16 @@ pub(crate) fn setting_rows(
 /// A write the user asked for. Runs off the input loop.
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
-    UnytFetchTerms {
-        email: String,
-        password: String,
-    },
-    UnytRegister {
-        email: String,
-        password: String,
-        terms: BetaTerms,
-    },
-    UnytLogin {
-        email: String,
-        password: String,
-    },
-    UnytVerify {
-        code: String,
-    },
-    UnytResend,
-    UnytJoin {
-        replace: bool,
-    },
-    UnytReset,
-    AddSetting {
-        kind: ListKind,
-        value: String,
-    },
-    RemoveSetting {
-        kind: ListKind,
-        value: String,
-    },
-    RemovePerspective {
-        uuid: String,
-    },
+    UnytJoin { email: String, replace: bool },
+    AddSetting { kind: ListKind, value: String },
+    RemoveSetting { kind: ListKind, value: String },
+    RemovePerspective { uuid: String },
 }
 
 impl Action {
     pub(crate) fn label(&self) -> &'static str {
         match self {
-            Action::UnytFetchTerms { .. } => "reading the beta terms",
-            Action::UnytRegister { .. } => "registering the host",
-            Action::UnytLogin { .. } => "logging in",
-            Action::UnytVerify { .. } => "verifying the email",
-            Action::UnytResend => "sending a new code",
             Action::UnytJoin { .. } => "joining HoloFuel",
-            Action::UnytReset => "resetting the Unyt host",
             Action::AddSetting { .. } => "adding the entry",
             Action::RemoveSetting { .. } => "removing the entry",
             Action::RemovePerspective { .. } => "removing the perspective",
@@ -412,12 +342,6 @@ pub(crate) enum ActionResult {
     Failed(String),
     /// An intermediate step of a running action (e.g. join); more results follow.
     Progress(String),
-    /// Signup step two: the user must accept these terms first.
-    Terms {
-        email: String,
-        password: String,
-        terms: BetaTerms,
-    },
 }
 
 /// Runs `action`. Intermediate steps go to `sender` as
@@ -434,114 +358,24 @@ pub(crate) async fn run_action(
     }
 }
 
-/// Keep recovery independent from a possibly broken overridden session/cache
-/// directory: exports always live under the CLI config directory.
-fn recovery_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("ad4m")
-        .join("unyt-recovery")
-}
-
-/// Turns a [`unyt::ProvisionNotSaved`] into a notice naming a private export,
-/// since the TUI owns the terminal and cannot print the provision.
-fn recover_unsaved_provision(export_dir: &std::path::Path, error: anyhow::Error) -> anyhow::Error {
-    match error.downcast::<unyt::ProvisionNotSaved>() {
-        Ok(lost) => match unyt::export_recovered_provision(export_dir, &lost.provision) {
-            Ok(file) => anyhow!(
-                "Saved provision: {}. Run `ad4m unyt join --provision-file {}` instead of requesting another proof. Cache error: {lost}",
-                file.display(),
-                file.display()
-            ),
-            Err(e) => anyhow!(
-                "{lost}, and the private export also failed ({e:#}). Fix local storage; the index may need to reissue the proof"
-            ),
-        },
-        Err(e) => e,
-    }
-}
-
 async fn perform(
     client: &Ad4mClient,
     executor_url: &str,
     action: Action,
     sender: &UnboundedSender<ActionResult>,
 ) -> Result<ActionResult> {
-    let path: PathBuf = unyt::session_path();
     Ok(match action {
-        Action::UnytFetchTerms { email, password } => {
-            let terms = IndexClient::new(&unyt::executor_index(client).await)?
-                .terms()
-                .await?;
-            ActionResult::Terms {
-                email,
-                password,
-                terms,
-            }
-        }
-        Action::UnytRegister {
-            email,
-            password,
-            terms,
-        } => {
-            let s = IndexClient::new(&unyt::executor_index(client).await)?
-                .register(&email, &password, &terms)
-                .await?;
-            unyt::save_session(&path, &s)?;
-            ActionResult::Done(format!(
-                "Registered host {}. Press v and enter the code sent to {email}.",
-                s.host_id
-            ))
-        }
-        Action::UnytLogin { email, password } => {
-            let s = IndexClient::new(&unyt::executor_index(client).await)?
-                .login(&email, &password)
-                .await?;
-            unyt::save_session(&path, &s)?;
-            ActionResult::Done(format!("Logged in as host {} on {}.", s.host_id, s.index))
-        }
-        Action::UnytVerify { code } => {
-            let s = unyt::load_session(&path)?;
-            IndexClient::new(&s.index)?
-                .verify_email(&s, code.trim())
-                .await?;
-            ActionResult::Done("Email verified. Press j to join.".to_string())
-        }
-        Action::UnytResend => {
-            let s = unyt::load_session(&path)?;
-            IndexClient::new(&s.index)?.resend_verification(&s).await?;
-            ActionResult::Done(format!("A new code was sent to {}.", s.email))
-        }
-        Action::UnytJoin { replace } => {
+        Action::UnytJoin { email, replace } => {
             unyt::require_loopback_executor(executor_url)?;
-            let ws = client.ws();
-            unyt::join_with(
-                &path,
-                || async { ws.call::<String>("runtime.unytAgentKey", json!({})).await },
-                |provision| async move {
-                    ws.call_value(
-                        "runtime.unytJoin",
-                        json!({ "provision": provision, "replace": replace }),
-                    )
-                    .await
-                },
-                &|message: &str| {
-                    let _ = sender.send(ActionResult::Progress(message.to_string()));
-                },
-            )
-            .await
-            .map_err(|e| recover_unsaved_provision(&recovery_dir(), e))?;
+            let _ = sender.send(ActionResult::Progress(
+                "Asking the identity services of the executor's universe for a joining provision"
+                    .to_string(),
+            ));
+            client
+                .ws()
+                .call_value("runtime.unytJoin", unyt::join_params(&email, replace))
+                .await?;
             ActionResult::Done("Join submitted; installing in the background.".to_string())
-        }
-        Action::UnytReset => {
-            let s = unyt::load_session(&path)?;
-            IndexClient::new(&s.index)?.delete_host(&s).await?;
-            match unyt::remove_session_if_unchanged(&path, &s) {
-                failed @ unyt::SessionRemoval::Failed(_) => {
-                    ActionResult::Failed(failed.notice(&s.host_id))
-                }
-                other => ActionResult::Done(other.notice(&s.host_id)),
-            }
         }
         Action::AddSetting { kind, value } => {
             let value = value.trim().to_string();
@@ -582,9 +416,10 @@ async fn perform(
 /// What a submitted form turns into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FormKind {
-    UnytSignup,
-    UnytLogin,
-    UnytVerify,
+    /// The email of a Unyt join; `replace` is `join --replace`.
+    UnytJoin {
+        replace: bool,
+    },
     AddSetting(ListKind),
 }
 
@@ -592,7 +427,6 @@ pub(crate) enum FormKind {
 pub(crate) struct Field {
     pub label: &'static str,
     pub value: String,
-    pub secret: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -605,34 +439,26 @@ pub(crate) struct Form {
 
 impl Form {
     pub(crate) fn new(kind: FormKind) -> Self {
-        let field = |label, secret| Field {
+        let field = |label| Field {
             label,
             value: String::new(),
-            secret,
         };
         let (title, fields) = match kind {
-            FormKind::UnytSignup => (
-                "Unyt host signup (on the executor's index)".to_string(),
-                vec![field("Email", false), field("Password (min. 8)", true)],
-            ),
-            FormKind::UnytLogin => (
-                "Unyt host login (on the executor's index)".to_string(),
-                vec![field("Email", false), field("Password", true)],
-            ),
-            FormKind::UnytVerify => (
-                "Verify the host email".to_string(),
-                vec![field("6-digit code", false)],
+            FormKind::UnytJoin { replace } => (
+                if replace {
+                    "Join HoloFuel with --replace".to_string()
+                } else {
+                    "Join HoloFuel".to_string()
+                },
+                vec![field("Vouched email")],
             ),
             FormKind::AddSetting(kind) => (
                 format!("Add to {}", kind.title()),
-                vec![field(
-                    match kind {
-                        ListKind::TrustedAgents => "Agent DID",
-                        ListKind::LinkLanguageTemplates => "Language address",
-                        ListKind::Friends => "Friend DID",
-                    },
-                    false,
-                )],
+                vec![field(match kind {
+                    ListKind::TrustedAgents => "Agent DID",
+                    ListKind::LinkLanguageTemplates => "Language address",
+                    ListKind::Friends => "Friend DID",
+                })],
             ),
         };
         Self {
@@ -649,11 +475,7 @@ impl Form {
             .iter()
             .enumerate()
             .map(|(i, f)| {
-                let shown = if f.secret {
-                    "*".repeat(f.value.chars().count())
-                } else {
-                    f.value.clone()
-                };
+                let shown = &f.value;
                 let marker = if i == self.focus { ">" } else { " " };
                 let cursor = if i == self.focus { "_" } else { "" };
                 format!("{marker} {:<18} {shown}{cursor}", format!("{}:", f.label))
@@ -668,30 +490,14 @@ impl Form {
     fn submit(&self) -> std::result::Result<Action, String> {
         let value = |i: usize| self.fields[i].value.trim().to_string();
         match self.kind {
-            FormKind::UnytSignup | FormKind::UnytLogin => {
+            FormKind::UnytJoin { replace } => {
                 let email = value(0);
-                let password = self.fields[1].value.clone();
                 if !email.contains('@') {
-                    return Err("enter an email address".to_string());
+                    return Err(
+                        "enter the email address the Coasys ID was vouched with".to_string()
+                    );
                 }
-                if self.kind == FormKind::UnytSignup && password.chars().count() < 8 {
-                    return Err("the password needs at least 8 characters".to_string());
-                }
-                if password.is_empty() {
-                    return Err("enter the password".to_string());
-                }
-                Ok(if self.kind == FormKind::UnytSignup {
-                    Action::UnytFetchTerms { email, password }
-                } else {
-                    Action::UnytLogin { email, password }
-                })
-            }
-            FormKind::UnytVerify => {
-                let code = value(0);
-                if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
-                    return Err("the code has 6 digits".to_string());
-                }
-                Ok(Action::UnytVerify { code })
+                Ok(Action::UnytJoin { email, replace })
             }
             FormKind::AddSetting(kind) => {
                 let v = value(0);
@@ -713,43 +519,32 @@ pub(crate) struct Confirm {
     pub scroll: std::cell::Cell<usize>,
     pub max_scroll: std::cell::Cell<usize>,
     pub page_rows: std::cell::Cell<usize>,
-    pub read_to_end: std::cell::Cell<bool>,
 }
 
 impl Confirm {
     pub(crate) fn new(action: Action) -> Self {
         let (title, body): (&str, Vec<String>) = match &action {
-            Action::UnytReset => (
-                "Reset Unyt host?",
-                vec![
-                    "Deletes the host account on the hosting index".to_string(),
-                    "and removes the local session file.".to_string(),
-                    "The executor wallet cell is not touched.".to_string(),
-                ],
-            ),
-            Action::UnytJoin { replace: true } => (
+            Action::UnytJoin {
+                email,
+                replace: true,
+            } => (
                 "Join with --replace?",
                 vec![
-                    "Removes an installed wallet cell for another DNA".to_string(),
-                    "and installs the new one. Its local source chain is LOST.".to_string(),
+                    format!("Joins with {email}. Removes an installed wallet"),
+                    "cell for another DNA and installs the new one.".to_string(),
+                    "Its local source chain is LOST.".to_string(),
                 ],
             ),
-            Action::UnytJoin { replace: false } => (
+            Action::UnytJoin {
+                email,
+                replace: false,
+            } => (
                 "Join HoloFuel?",
                 vec![
-                    "Requests a provision for this executor's Unyt key".to_string(),
+                    format!("Asks identity services to join with {email}"),
                     "and installs the wallet. Needs the admin credential".to_string(),
                     "and a loopback executor.".to_string(),
                 ],
-            ),
-            Action::UnytRegister { terms, email, .. } => (
-                "Accept the beta terms?",
-                std::iter::once(format!(
-                    "Register {email}. Terms version {}:",
-                    terms.version
-                ))
-                .chain(terms.text.lines().map(str::to_string))
-                .collect(),
             ),
             Action::RemoveSetting { kind, value } => (
                 "Remove entry?",
@@ -762,12 +557,11 @@ impl Confirm {
                     "and all its local links from this executor.".to_string(),
                 ],
             ),
-            other => ("Confirm", vec![other.label().to_string()]),
+            add @ Action::AddSetting { .. } => ("Confirm", vec![add.label().to_string()]),
         };
         Self {
             title: title.to_string(),
             body,
-            read_to_end: std::cell::Cell::new(!matches!(action, Action::UnytRegister { .. })),
             scroll: std::cell::Cell::new(0),
             max_scroll: std::cell::Cell::new(0),
             page_rows: std::cell::Cell::new(1),
@@ -808,9 +602,7 @@ pub(crate) fn modal_key(mode: &mut Mode, key: &KeyEvent) -> ModalOutcome {
             _ => ModalOutcome::Stay,
         },
         Mode::Confirm(confirm) => match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') if confirm.read_to_end.get() => {
-                ModalOutcome::Run(confirm.action.clone())
-            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => ModalOutcome::Run(confirm.action.clone()),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
                 let step = if key.code == KeyCode::PageDown {
                     confirm.page_rows.get()
@@ -857,6 +649,11 @@ pub(crate) fn modal_key(mode: &mut Mode, key: &KeyEvent) -> ModalOutcome {
                     ModalOutcome::Stay
                 }
                 KeyCode::Enter => match form.submit() {
+                    // A join is binding: it is confirmed before it runs.
+                    Ok(action @ Action::UnytJoin { .. }) => {
+                        *mode = Mode::Confirm(Confirm::new(action));
+                        ModalOutcome::Stay
+                    }
                     Ok(action) => ModalOutcome::Run(action),
                     Err(error) => ModalOutcome::Error(error),
                 },
@@ -881,8 +678,8 @@ pub(crate) const HELP: &[&str] = &[
     "  j/k ↑/↓     move selection",
     "",
     "1 Node        version, DID, health; uptime/network not reported",
-    "2 Unyt        s signup  l login  v verify code  e resend code",
-    "              j join  J join --replace (confirm)  R reset (confirm)",
+    "2 Unyt        j join (vouched email, confirm)",
+    "              J join --replace (vouched email, confirm)",
     "3 Perspectives  metadata only; n neighbourhoods only",
     "              enter raw links  D remove perspective (confirm)",
     "4 Links       raw debug list (max 200); Esc back",
@@ -901,70 +698,58 @@ mod tests {
     }
 
     #[test]
-    fn a_signup_form_checks_its_fields_and_starts_with_the_terms() {
-        let mut mode = Mode::Form(Form::new(FormKind::UnytSignup));
+    fn a_join_form_checks_the_email_and_asks_before_it_runs() {
+        let mut mode = Mode::Form(Form::new(FormKind::UnytJoin { replace: false }));
         assert!(mode.typing());
-        for c in "a@b.c".chars() {
+        for c in "nobody".chars() {
+            modal_key(&mut mode, &key(KeyCode::Char(c)));
+        }
+        assert!(matches!(
+            modal_key(&mut mode, &key(KeyCode::Enter)),
+            ModalOutcome::Error(e) if e.contains("vouched")
+        ));
+        for c in "@example.org".chars() {
             modal_key(&mut mode, &key(KeyCode::Char(c)));
         }
         assert!(matches!(
             modal_key(&mut mode, &key(KeyCode::Enter)),
             ModalOutcome::Stay
         ));
-        for c in "short".chars() {
-            modal_key(&mut mode, &key(KeyCode::Char(c)));
-        }
-        assert!(matches!(
-            modal_key(&mut mode, &key(KeyCode::Enter)),
-            ModalOutcome::Error(e) if e.contains("8")
-        ));
-        for c in "-enough".chars() {
-            modal_key(&mut mode, &key(KeyCode::Char(c)));
-        }
-        let Mode::Form(form) = &mode else { panic!() };
-        assert!(form.lines()[1].contains("************"));
-        assert!(!form.lines().join("").contains("short"));
-        match modal_key(&mut mode, &key(KeyCode::Enter)) {
-            ModalOutcome::Run(Action::UnytFetchTerms { email, password }) => {
-                assert_eq!(email, "a@b.c");
-                assert_eq!(password, "short-enough");
+        let Mode::Confirm(confirm) = &mode else {
+            panic!("a submitted join opens a confirm")
+        };
+        assert_eq!(confirm.title, "Join HoloFuel?");
+        assert!(confirm.body[0].contains("nobody@example.org"));
+        match modal_key(&mut mode, &key(KeyCode::Char('y'))) {
+            ModalOutcome::Run(Action::UnytJoin { email, replace }) => {
+                assert_eq!(email, "nobody@example.org");
+                assert!(!replace);
             }
-            _ => panic!("expected the terms step"),
+            _ => panic!("expected the join"),
         }
     }
 
     #[test]
-    fn tui_cache_failure_exports_the_provision_and_reports_its_private_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let provision = json!({"roles": {"alliance": {"membrane_proof": "private-proof"}}});
-        let error = unyt::ProvisionNotSaved {
-            path: dir.path().join("broken-cache.json"),
-            provision: provision.clone(),
-            cause: "storage failure".into(),
-        };
-        let message = recover_unsaved_provision(dir.path(), error.into()).to_string();
-        let files = std::fs::read_dir(dir.path()).unwrap().collect::<Vec<_>>();
-        assert_eq!(files.len(), 1);
-        let file = files[0].as_ref().unwrap().path();
-        assert!(message.contains(file.to_str().unwrap()));
-        assert!(message.contains("--provision-file"));
-        assert!(!message.contains("private-proof"));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap(),
-            provision
-        );
-        assert_eq!(
-            recovery_dir(),
-            dirs::config_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("ad4m")
-                .join("unyt-recovery")
-        );
+    fn a_replace_join_warns_that_the_source_chain_is_lost() {
+        let mut form = Form::new(FormKind::UnytJoin { replace: true });
+        assert!(form.title.contains("--replace"));
+        form.fields[0].value = " a@b.c ".to_string();
+        let action = form.submit().unwrap();
+        assert!(matches!(
+            &action,
+            Action::UnytJoin { email, replace: true } if email == "a@b.c"
+        ));
+        let confirm = Confirm::new(action);
+        assert!(confirm.body.join(" ").contains("LOST"));
     }
 
     #[test]
     fn a_confirm_runs_only_on_yes() {
-        let mut mode = Mode::Confirm(Confirm::new(Action::UnytReset));
+        let join = Action::UnytJoin {
+            email: "a@b.c".to_string(),
+            replace: false,
+        };
+        let mut mode = Mode::Confirm(Confirm::new(join));
         assert!(matches!(
             modal_key(&mut mode, &key(KeyCode::Enter)),
             ModalOutcome::Stay
@@ -975,17 +760,8 @@ mod tests {
         ));
         assert!(matches!(
             modal_key(&mut mode, &key(KeyCode::Char('y'))),
-            ModalOutcome::Run(Action::UnytReset)
+            ModalOutcome::Run(Action::UnytJoin { replace: false, .. })
         ));
-    }
-
-    #[test]
-    fn the_verify_code_must_be_six_digits() {
-        let mut form = Form::new(FormKind::UnytVerify);
-        form.fields[0].value = "12a456".to_string();
-        assert!(form.submit().is_err());
-        form.fields[0].value = "123456".to_string();
-        assert!(matches!(form.submit(), Ok(Action::UnytVerify { .. })));
     }
 
     #[test]

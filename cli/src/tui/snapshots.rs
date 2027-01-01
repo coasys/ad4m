@@ -19,7 +19,6 @@ use super::admin::{
     Action, CliSettings, Confirm, ExecutorSettings, Form, FormKind, Mode, UnytView,
 };
 use super::{draw, Model, Screen};
-use crate::unyt::{BetaTerms, HostSession};
 
 const WIDTH: u16 = 100;
 const HEIGHT: u16 = 32;
@@ -95,8 +94,6 @@ fn model() -> Model {
         executor_url: "http://127.0.0.1:12000".to_string(),
         auth: "stored token (ad4m login)".to_string(),
         token_store: "~/.config/ad4m-connect/tokens.json".to_string(),
-        unyt_session: "~/.config/ad4m/hosting-session.json".to_string(),
-        unyt_index: "https://hosting.ad4m.dev".to_string(),
         executor_data: "~/.ad4m".to_string(),
         allow_insecure_remote: false,
     };
@@ -136,14 +133,6 @@ fn on(screen: Screen) -> Model {
 fn unyt_model() -> Model {
     let mut model = on(Screen::Unyt);
     model.unyt = Some(UnytView {
-        session: Some(HostSession {
-            index: "https://hosting.ad4m.dev".to_string(),
-            host_id: "host-42".to_string(),
-            auth_token: "never-shown".to_string(),
-            email: "op@example.org".to_string(),
-        }),
-        email_verified: Some(false),
-        host_error: None,
         executor_status: Some(json!({
             "installed": false,
             "networkSeed": "unyt-beta",
@@ -167,54 +156,46 @@ fn node_screen_failing() {
 
 #[test]
 fn unyt_screen() {
-    let model = unyt_model();
-    let text = render(&model);
-    assert!(!text.contains("never-shown"), "the auth token leaked");
-    check("unyt", &model);
+    check("unyt", &unyt_model());
 }
 
 #[test]
-fn unyt_logged_out_without_admin() {
+fn unyt_without_admin() {
     let mut model = on(Screen::Unyt);
     model.unyt = Some(UnytView {
         executor_error: Some("capability denied".to_string()),
         ..UnytView::default()
     });
-    check("unyt-logged-out", &model);
+    check("unyt-without-admin", &model);
 }
 
 #[test]
-fn unyt_signup_form() {
+fn unyt_join_form() {
     let mut model = unyt_model();
-    let mut form = Form::new(FormKind::UnytSignup);
+    let mut form = Form::new(FormKind::UnytJoin { replace: false });
     form.fields[0].value = "op@example.org".to_string();
-    form.fields[1].value = "hunter22".to_string();
-    form.focus = 1;
     model.mode = Mode::Form(form);
-    let text = render(&model);
-    assert!(!text.contains("hunter22"), "the password leaked");
-    check("unyt-signup", &model);
+    check("unyt-join", &model);
 }
 
 #[test]
-fn unyt_terms_confirmation() {
+fn unyt_join_confirmation() {
     let mut model = unyt_model();
-    model.mode = Mode::Confirm(Confirm::new(Action::UnytRegister {
+    model.mode = Mode::Confirm(Confirm::new(Action::UnytJoin {
         email: "op@example.org".to_string(),
-        password: "hunter22".to_string(),
-        terms: BetaTerms {
-            version: "2026-11".to_string(),
-            text: "Beta service. No warranty.\nYou may be removed at any time.".to_string(),
-        },
+        replace: false,
     }));
-    check("unyt-terms", &model);
+    check("unyt-join-confirm", &model);
 }
 
 #[test]
-fn unyt_reset_confirmation() {
+fn unyt_join_replace_confirmation() {
     let mut model = unyt_model();
-    model.mode = Mode::Confirm(Confirm::new(Action::UnytReset));
-    check("unyt-reset", &model);
+    model.mode = Mode::Confirm(Confirm::new(Action::UnytJoin {
+        email: "op@example.org".to_string(),
+        replace: true,
+    }));
+    check("unyt-join-replace", &model);
 }
 
 #[test]

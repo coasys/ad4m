@@ -192,6 +192,29 @@ fn signing_agent(agent: &AgentContext) -> Result<AgentContext, String> {
     })
 }
 
+/// The device position of the key that signs for `agent` ([`signing_agent`]): `None` when it
+/// speaks for no identity.
+async fn signing_position(
+    identity: &IdentityService,
+    agent: &AgentContext,
+) -> Result<Option<DevicePosition>, String> {
+    let signer = signing_agent(agent)?;
+    identity.pass_position(&signer).await.map_err(|e| e.message)
+}
+
+/// The identity (`did`) whose pass the membrane of a write of `agent` carries: the one
+/// [`header_for`] signs for. `Ok(None)` when no key of it speaks for an identity, or the identity
+/// module is not up; `Err` when its position could not be read (a cache or database failure),
+/// which is no answer about the identity.
+pub async fn identity_for(agent: &AgentContext) -> Result<Option<String>, String> {
+    let Ok(identity) = super::service() else {
+        return Ok(None);
+    };
+    Ok(signing_position(&identity, agent)
+        .await?
+        .map(|position| position.did))
+}
+
 /// What a write of `agent` to `url` carries, for the active seed ([`header_in`]).
 pub async fn header_for(agent: &AgentContext, method: &str, url: &str, body: &[u8]) -> Membrane {
     header_in(
@@ -256,12 +279,7 @@ async fn sign(
     url: &url::Url,
     body: &[u8],
 ) -> Result<Membrane, String> {
-    let signer = signing_agent(agent)?;
-    let Some(position) = identity
-        .pass_position(&signer)
-        .await
-        .map_err(|e| e.message)?
-    else {
+    let Some(position) = signing_position(identity, agent).await? else {
         return Ok(Membrane::Unsigned);
     };
     let Some(store) = identity.store_url.clone() else {
@@ -729,7 +747,6 @@ mod tests {
         seed.bootstrap_store_gateway = "https://gw.example".into();
         seed.link_server = "https://link.example".into();
         seed.identity_store.url = "https://ids.example".into();
-        seed.hosting_index = "https://hosting.example".into();
         seed.identity_services = Some("https://services.example".into());
         seed.relay_login = Some("https://relay.example".into());
         seed
@@ -741,8 +758,8 @@ mod tests {
         "https://link.example/rooms/r/auth",
         "https://ids.example/v1/notes/EKYabc",
         "https://ids.example/v1/agents/did:key:z6Mkabc",
-        "https://hosting.example/hosts",
         "https://services.example/api/vouch",
+        "https://services.example/api/unyt/join",
         "https://relay.example/v1/login",
     ];
 

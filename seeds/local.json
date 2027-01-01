@@ -17,7 +17,6 @@
   },
   "holochainBootstrap": "http://127.0.0.1:4433",
   "holochainRelay": "http://127.0.0.1:4433",
-  "hostingIndex": "http://127.0.0.1:8081",
   "linkServer": "http://127.0.0.1:3456",
   "bootstrapStoreGateway": "http://127.0.0.1:8787",
   "unytTrustedSigners": [

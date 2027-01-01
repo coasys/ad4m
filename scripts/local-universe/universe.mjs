@@ -11,7 +11,6 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const KEYS = {
   store: (u) => u.identityStore?.url,
   'identity-services': (u) => u.identityServices,
-  'hosting-index': (u) => u.hostingIndex,
   'link-server': (u) => u.linkServer,
   gateway: (u) => u.bootstrapStoreGateway,
   holochain: (u) => u.holochainBootstrap,
@@ -36,7 +35,7 @@ export function loopbackPort(url, what = 'URL') {
 }
 
 /**
- * The local universe's services: `{name: {url, port}}` for `store`, `identity-services`, `hosting-index`,
+ * The local universe's services: `{name: {url, port}}` for `store`, `identity-services`,
  * `link-server`, `gateway`, `holochain` and `web-app`. `file` is the path of universes.json.
  * Throws when the `local` universe or one of these services is missing.
  */

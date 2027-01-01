@@ -13,7 +13,7 @@ dnaHash: string | null,
  */
 expectedDnaHash: string | null, 
 /**
- * A provision from the hosting index is stored.
+ * A provision from identity services is stored.
  */
 joined: boolean, bootstrapUrl: string, 
 /**

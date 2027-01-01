@@ -52,16 +52,13 @@ which stays until the restored release passes its gate: a restore whose start
 fails can be run again with `rollback`. The next successful deploy replaces the
 rollback copy.
 
-Not done by the script: `index.publish` after the gate (the hosting index is
-outside this slice).
-
 ## The rebuild drill (AR-09 4.12.7)
 
 On a clean machine that is not the production host, with staging's names:
 `install` the staging release, `init --operator` with the drill identity,
 `deploy`, start the drill compose project, make a drill identity on the empty store, join as a new tenant with an
 invite from `host.createInvite`, make a space, record the time. Start the
-drill executor with `hosting_index.enabled = false` and a `link_server_url` of
+drill executor with a `link_server_url` of
 the drill's own link server, then destroy the machine.
 
 ## Tests

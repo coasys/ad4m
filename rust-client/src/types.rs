@@ -154,7 +154,6 @@ pub struct UniverseDescriptor {
     pub seed_hash: String,
     pub holochain_bootstrap: String,
     pub holochain_relay: String,
-    pub hosting_index: String,
     /// The identity store the executor uses, when the universe names one.
     pub identity_store: Option<UniverseIdentityStore>,
     pub link_server: String,

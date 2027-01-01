@@ -1124,6 +1124,16 @@ pub(crate) fn url_origin(url: &str) -> String {
     }
 }
 
+/// The Ed25519 signature (64 bytes) of `data` by the Unyt agent key `agent_key`, made by lair
+/// through the Holochain service: the key never leaves lair.
+pub async fn sign_with_agent_key(
+    agent_key: holochain::prelude::AgentPubKey,
+    data: Vec<u8>,
+) -> Result<[u8; 64], AnyError> {
+    let hc = get_holochain_service().await;
+    Ok(hc.sign_with_key(agent_key, data).await?.0)
+}
+
 /// Create fresh auth material by calling the hc-auth `/now` endpoint, signing
 /// the challenge, and packing everything into base64-encoded JSON.
 async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError> {
@@ -1181,15 +1191,13 @@ async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError>
     }
 
     // Sign the raw 32-byte payload with the unyt agent key
-    let hc = get_holochain_service().await;
-    let signature = hc
-        .sign_with_key(agent_key, payload_bytes)
+    let signature = sign_with_agent_key(agent_key, payload_bytes)
         .await
         .map_err(|e| deno_core::anyhow::anyhow!("Failed to sign /now payload: {}", e))?;
 
     // Build the JSON structure with all fields as base64url-no-pad
     let pubkey_b64url = URL_SAFE_NO_PAD.encode(&raw_pubkey);
-    let sig_b64url = URL_SAFE_NO_PAD.encode(signature.0.as_ref());
+    let sig_b64url = URL_SAFE_NO_PAD.encode(signature);
 
     let auth_json = serde_json::json!({
         "pubKey": pubkey_b64url,

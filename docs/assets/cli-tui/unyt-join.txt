@@ -3,20 +3,20 @@
  │Unyt  http://127.0.0.1:12000                                                                    │
  └────────────────────────────────────────────────────────────────────────────────────────────────┘
  ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
- │Host account (hosting index)                                                                    │
- │  Host: host-42 on https://hosting.ad4m.dev                                                     │
- │  Email: op@example.org                                                                         │
- │  Email verified: no (press v to enter the code, e to resend)                                   │
+ │Join (identity services of the executor's universe)                                             │
+ │  Press j to join with the email your Coasys ID was vouched with                                │
+ │  (J joins with --replace). The executor must have joined a Coasys ID.                          │
  │                                                                                                │
  │Executor wallet (runtime.unytStatus)                                                            │
  │  installed: false                                                                              │
  │  networkSeed: unyt-beta                                                                        │
- │          ┌Unyt host signup (on the executor's index)────────────────────────────────┐          │
- │          │  Email:             op@example.org                                       │          │
- │          │> Password (min. 8): ********_                                            │          │
+ │                                                                                                │
+ │          ┌Join HoloFuel─────────────────────────────────────────────────────────────┐          │
+ │          │> Vouched email:     op@example.org_                                      │          │
  │          │                                                                          │          │
  │          │Enter next/submit  Tab next field  Esc cancel                             │          │
  │          └──────────────────────────────────────────────────────────────────────────┘          │
+ │                                                                                                │
  │                                                                                                │
  │                                                                                                │
  │                                                                                                │
@@ -27,6 +27,6 @@
  │                                                                                                │
  └────────────────────────────────────────────────────────────────────────────────────────────────┘
  ┌Keys────────────────────────────────────────────────────────────────────────────────────────────┐
- │s signup  l login  v verify  e resend  j join  J replace  R reset  ? help  q quit               │
+ │j join  J replace  r refresh  ? help  q quit                                                    │
  └────────────────────────────────────────────────────────────────────────────────────────────────┘
 

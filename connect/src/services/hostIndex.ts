@@ -1,34 +1,7 @@
-import type { RemoteHost, UserInfo } from '../types';
+import type { UserInfo } from '../types';
 import type { Ad4mClient, HostingUserInfo } from '@coasys/ad4m';
 
-const DEFAULT_INDEX_URL = "https://hosting.ad4m.dev";
-
-function isAbsoluteUrl(value: string): boolean {
-  try {
-    // If this doesn't throw, it's an absolute URL
-    new URL(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 // --- Public API ---
-
-/** Fetch available hosts from the central index API */
-export async function fetchHosts(indexUrl?: string): Promise<RemoteHost[]> {
-  const url = indexUrl || DEFAULT_INDEX_URL;
-  const res = await fetch(`${url}/hosts`);
-  if (!res.ok) throw new Error(`Failed to fetch hosts: ${res.status}`);
-  const hosts: RemoteHost[] = await res.json();
-  // Resolve relative profile image URLs against the index API base URL
-  for (const host of hosts) {
-    if (host.profilePicUrl && !isAbsoluteUrl(host.profilePicUrl)) {
-      host.profilePicUrl = new URL(host.profilePicUrl, url).toString();
-    }
-  }
-  return hosts;
-}
 
 /** The executor's `HostingUserInfo` (credits as text) as the `UserInfo` connect shows. */
 export function toUserInfo(info: HostingUserInfo): UserInfo {
