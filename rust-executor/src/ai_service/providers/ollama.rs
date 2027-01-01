@@ -1070,6 +1070,27 @@ mod wire_tests {
             .await
     }
 
+    /// Mock `/api/chat` to answer 200 with a canned "ok"; `body` is the
+    /// `PartialJson` the request must match.
+    async fn mock_chat_ok(
+        server: &mut mockito::ServerGuard,
+        body: serde_json::Value,
+    ) -> mockito::Mock {
+        server
+            .mock("POST", "/api/chat")
+            .match_body(Matcher::PartialJson(body))
+            .with_status(200)
+            .with_body(
+                json!({
+                    "message": {"role": "assistant", "content": "ok"},
+                    "done": true,
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await
+    }
+
     #[tokio::test]
     async fn a_completion_is_posted_to_api_chat() {
         let mut server = mockito::Server::new_async().await;
@@ -1245,23 +1266,15 @@ mod wire_tests {
     async fn num_ctx_comes_from_the_model_via_api_show() {
         let mut server = mockito::Server::new_async().await;
         let _show = mock_show(&mut server, 32768).await;
-        let mock = server
-            .mock("POST", "/api/chat")
-            .match_body(mockito::Matcher::PartialJson(json!({
+        let mock = mock_chat_ok(
+            &mut server,
+            json!({
                 "model": "qwen3:32b",
                 "options": {"num_ctx": 32768},
                 "stream": false,
-            })))
-            .with_status(200)
-            .with_body(
-                json!({
-                    "message": {"role": "assistant", "content": "ok"},
-                    "done": true,
-                })
-                .to_string(),
-            )
-            .create_async()
-            .await;
+            }),
+        )
+        .await;
 
         let client = OllamaChat::new("", Url::parse(&server.url()).unwrap(), None);
         client
@@ -1301,21 +1314,7 @@ mod wire_tests {
     async fn a_modelfile_num_ctx_wins_over_the_base_models_window() {
         let mut server = mockito::Server::new_async().await;
         let _show = mock_show_modelfile_tag(&mut server, 262_144, 49_152).await;
-        let mock = server
-            .mock("POST", "/api/chat")
-            .match_body(mockito::Matcher::PartialJson(json!({
-                "options": {"num_ctx": 49_152},
-            })))
-            .with_status(200)
-            .with_body(
-                json!({
-                    "message": {"role": "assistant", "content": "ok"},
-                    "done": true,
-                })
-                .to_string(),
-            )
-            .create_async()
-            .await;
+        let mock = mock_chat_ok(&mut server, json!({"options": {"num_ctx": 49_152}})).await;
 
         // No `max_num_ctx`: the default cap (131072) is above the tag's window.
         let client = OllamaChat::new("", Url::parse(&server.url()).unwrap(), None);
@@ -1369,21 +1368,11 @@ mod wire_tests {
     async fn large_model_ctx_is_capped_at_max() {
         let mut server = mockito::Server::new_async().await;
         let _show = mock_show(&mut server, 1_048_576).await;
-        let mock = server
-            .mock("POST", "/api/chat")
-            .match_body(mockito::Matcher::PartialJson(json!({
-                "options": {"num_ctx": DEFAULT_MAX_NUM_CTX},
-            })))
-            .with_status(200)
-            .with_body(
-                json!({
-                    "message": {"role": "assistant", "content": "ok"},
-                    "done": true,
-                })
-                .to_string(),
-            )
-            .create_async()
-            .await;
+        let mock = mock_chat_ok(
+            &mut server,
+            json!({"options": {"num_ctx": DEFAULT_MAX_NUM_CTX}}),
+        )
+        .await;
 
         let client = OllamaChat::new("", Url::parse(&server.url()).unwrap(), None);
         client
@@ -1399,21 +1388,11 @@ mod wire_tests {
         let mut server = mockito::Server::new_async().await;
         // Truncated to u32 this is 1024 — a wrap would request a tiny window.
         let _show = mock_show(&mut server, (1u64 << 32) + 1024).await;
-        let mock = server
-            .mock("POST", "/api/chat")
-            .match_body(mockito::Matcher::PartialJson(json!({
-                "options": {"num_ctx": DEFAULT_MAX_NUM_CTX},
-            })))
-            .with_status(200)
-            .with_body(
-                json!({
-                    "message": {"role": "assistant", "content": "ok"},
-                    "done": true,
-                })
-                .to_string(),
-            )
-            .create_async()
-            .await;
+        let mock = mock_chat_ok(
+            &mut server,
+            json!({"options": {"num_ctx": DEFAULT_MAX_NUM_CTX}}),
+        )
+        .await;
 
         let client = OllamaChat::new("", Url::parse(&server.url()).unwrap(), None);
         client
@@ -1428,21 +1407,7 @@ mod wire_tests {
     async fn a_configured_max_num_ctx_overrides_the_default_cap() {
         let mut server = mockito::Server::new_async().await;
         let _show = mock_show(&mut server, 1_048_576).await;
-        let mock = server
-            .mock("POST", "/api/chat")
-            .match_body(mockito::Matcher::PartialJson(json!({
-                "options": {"num_ctx": 8192},
-            })))
-            .with_status(200)
-            .with_body(
-                json!({
-                    "message": {"role": "assistant", "content": "ok"},
-                    "done": true,
-                })
-                .to_string(),
-            )
-            .create_async()
-            .await;
+        let mock = mock_chat_ok(&mut server, json!({"options": {"num_ctx": 8192}})).await;
 
         let client = OllamaChat::new("", Url::parse(&server.url()).unwrap(), Some(8192));
         client
@@ -1457,21 +1422,7 @@ mod wire_tests {
     async fn a_configured_cap_does_not_inflate_a_smaller_model_window() {
         let mut server = mockito::Server::new_async().await;
         let _show = mock_show(&mut server, 4096).await;
-        let mock = server
-            .mock("POST", "/api/chat")
-            .match_body(mockito::Matcher::PartialJson(json!({
-                "options": {"num_ctx": 4096},
-            })))
-            .with_status(200)
-            .with_body(
-                json!({
-                    "message": {"role": "assistant", "content": "ok"},
-                    "done": true,
-                })
-                .to_string(),
-            )
-            .create_async()
-            .await;
+        let mock = mock_chat_ok(&mut server, json!({"options": {"num_ctx": 4096}})).await;
 
         let client = OllamaChat::new("", Url::parse(&server.url()).unwrap(), Some(131_072));
         client
@@ -1486,21 +1437,7 @@ mod wire_tests {
     async fn the_show_fallback_respects_a_configured_ceiling() {
         let mut server = mockito::Server::new_async().await;
         let _show = mock_show_missing(&mut server).await;
-        let mock = server
-            .mock("POST", "/api/chat")
-            .match_body(mockito::Matcher::PartialJson(json!({
-                "options": {"num_ctx": 1024},
-            })))
-            .with_status(200)
-            .with_body(
-                json!({
-                    "message": {"role": "assistant", "content": "ok"},
-                    "done": true,
-                })
-                .to_string(),
-            )
-            .create_async()
-            .await;
+        let mock = mock_chat_ok(&mut server, json!({"options": {"num_ctx": 1024}})).await;
 
         let client = OllamaChat::new("", Url::parse(&server.url()).unwrap(), Some(1024));
         client
@@ -1515,21 +1452,11 @@ mod wire_tests {
     async fn show_failure_falls_back_to_conservative_ctx() {
         let mut server = mockito::Server::new_async().await;
         let _show = mock_show_missing(&mut server).await;
-        let mock = server
-            .mock("POST", "/api/chat")
-            .match_body(mockito::Matcher::PartialJson(json!({
-                "options": {"num_ctx": FALLBACK_NUM_CTX},
-            })))
-            .with_status(200)
-            .with_body(
-                json!({
-                    "message": {"role": "assistant", "content": "ok"},
-                    "done": true,
-                })
-                .to_string(),
-            )
-            .create_async()
-            .await;
+        let mock = mock_chat_ok(
+            &mut server,
+            json!({"options": {"num_ctx": FALLBACK_NUM_CTX}}),
+        )
+        .await;
 
         let client = OllamaChat::new("", Url::parse(&server.url()).unwrap(), None);
         client
