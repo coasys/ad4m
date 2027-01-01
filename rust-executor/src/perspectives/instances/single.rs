@@ -11,16 +11,15 @@ async fn one(
     op: MutateOp,
     batch: Option<String>,
 ) -> Result<mutate::Mutated, InstanceError> {
-    // Tool providers already nest several futures; keep the mutation frame on the heap.
-    let mut results = Box::pin(mutate::mutate_validated(
+    // Tool providers nest several futures; bound both the frame size and trait checking.
+    let write: futures::future::BoxFuture<'_, _> = Box::pin(mutate::mutate_validated(
         perspective,
         agent,
         vec![op],
         batch,
         false,
-    ))
-    .await
-    .map_err(|error| error.error)?;
+    ));
+    let mut results = write.await.map_err(|error| error.error)?;
     Ok(results.remove(0))
 }
 

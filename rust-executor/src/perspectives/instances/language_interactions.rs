@@ -35,6 +35,30 @@ pub(super) struct PreparedCollections {
 }
 
 impl PreparedCollections {
+    /// The refusal `run` applies at dispatch, run early: before the op
+    /// resolves link values, so an unheld call does not leave behind
+    /// expressions a custom `resolve_language` created (they cannot be
+    /// rolled back). `run` groups and authorises again.
+    pub(super) async fn authorise(
+        &self,
+        perspective: &PerspectiveInstance,
+        batch: Option<&str>,
+    ) -> Result<(), InstanceError> {
+        perspective
+            .authorise_collection_language_interactions(
+                self.interactions.clone(),
+                self.action,
+                &self.stored,
+                batch,
+            )
+            .await
+            .map_err(|error| InstanceError::Failed {
+                class_name: self.class_name.clone(),
+                step: WriteStep::UpdateSubject,
+                error,
+            })
+    }
+
     pub(super) async fn run(
         self,
         perspective: &PerspectiveInstance,

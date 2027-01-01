@@ -496,6 +496,7 @@ impl PerspectiveInstance {
                                 Some(base),
                                 one,
                                 &where_,
+                                class,
                             )?;
                         }
                     }
@@ -523,8 +524,17 @@ impl PerspectiveInstance {
                 ));
             }
         }
-        if !interaction_groups.is_empty() {
+        // Refuse before any link value resolves: a custom resolver creates
+        // expressions it cannot undo (M1d), and so does an unheld call
+        // source refused only later.
+        let interactions: Vec<LanguageInteractionRun> = interaction_groups
+            .into_values()
+            .map(LanguageInteractionGroup::into_run)
+            .collect();
+        if !interactions.is_empty() {
             Self::check_language_interaction_admission(batch_id)?;
+            self.authorise_language_interaction_sources(&interactions)
+                .await?;
         }
         for (class, own, op, actions, value) in link_plans {
             if op != Op::Set {
@@ -566,13 +576,7 @@ impl PerspectiveInstance {
                 },
             );
         }
-        Ok(AbstractWrite {
-            runs,
-            interactions: interaction_groups
-                .into_values()
-                .map(LanguageInteractionGroup::into_run)
-                .collect(),
-        })
+        Ok(AbstractWrite { runs, interactions })
     }
 
     /// The actions of `class` that do `op` to its property `own`. Setting a
@@ -818,6 +822,7 @@ impl PerspectiveInstance {
                     Some(&base),
                     serde_json::Map::new(),
                     &where_,
+                    class,
                 )?;
                 // An identical interaction of another class is one interaction that
                 // writes for both: it keeps both classes.

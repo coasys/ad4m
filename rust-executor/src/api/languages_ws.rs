@@ -261,9 +261,10 @@ async fn apply_template(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     })?)
 }
 
-/// `language.applyTemplate` minus the publish: the template data may hold a
-/// secret (an Acorn project passphrase), so nothing is written to the language
-/// language — the templated language is saved and loaded on this machine only.
+/// `language.applyTemplate` minus the publish: save and load on this machine.
+/// Template parameters are public metadata. Language settings are one
+/// settings.json per language address, shared by every user, and
+/// language.all and language.get return them unredacted.
 async fn apply_template_local(
     params: Value,
     _ctx: Arc<RequestContext>,
@@ -380,8 +381,10 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<ApplyTemplateRequest, LanguageRef>("language.applyTemplate", apply_template)
         .long()
         .guard(Guard::Cap(LANGUAGE_CREATE_CAPABILITY.clone()));
-    // The local twin of applyTemplate: same templating, nothing published, so a
-    // secret in the template data stays on this machine.
+    // The local twin of applyTemplate: same templating, nothing published.
+    // Template data is public metadata. Language settings are one settings.json
+    // per language address, shared by every user, and language.all and
+    // language.get return them unredacted.
     map.method::<ApplyTemplateRequest, LanguageRef>(
         "language.applyTemplateLocal",
         apply_template_local,

@@ -5,6 +5,7 @@ use uuid::Uuid;
 use crate::agent::{did_for_context, AgentContext};
 use crate::languages::LanguageController;
 use crate::logging::span;
+use crate::perspectives::perspective_instance::owner_context_of;
 use crate::perspectives::{
     add_perspective, all_perspectives, get_perspective, update_perspective_with,
 };
@@ -45,6 +46,11 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
         ));
     }
 
+    // Early, so a refused publish creates no neighbourhood and claims no room.
+    // `claim_neighbourhood` checks again under the membership lock.
+    let creator_did = did_for_context(context)?;
+    refuse_second_mount_owner(&perspective, uuid, &creator_did).await?;
+
     // The creator's link language loads before the URL exists: loading it is
     // what claims the neighbourhood's backing store (a server-link room makes
     // its first member the admin), so a joiner must not get there first. If
@@ -73,7 +79,6 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
 
     // Add shared perspective to original perspective and then update controller.
     // Initialize owners list with the creator's DID if not already set
-    let creator_did = did_for_context(context)?;
     let updating = span("publish.updateHandle");
     claim_neighbourhood(
         &perspective.uuid,
@@ -86,16 +91,53 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
     Ok(neighbourhood_url)
 }
 
+/// Whether `did` holds `handle` for the single-owner rule: on its owners
+/// list, or the main agent of a perspective that records no owner — an
+/// ownerless perspective's mounts belong to the main agent
+/// (`single_mount_owner`).
+fn holds_mount_ownership(handle: &PerspectiveHandle, did: &str) -> bool {
+    handle.is_owned_by(did)
+        || (handle.is_unowned() && owner_context_of(Some(did.to_string())).is_main_agent())
+}
+
+/// Refuses a publish by an agent who would become a second owner beside a
+/// mount's single owner. The answer holds only while the caller
+/// has `mount_membership_lock`; without it, it is an early hint.
+async fn refuse_second_mount_owner(
+    perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
+    uuid: &str,
+    creator_did: &str,
+) -> Result<(), AnyError> {
+    if !holds_mount_ownership(&perspective.persisted.snapshot(), creator_did)
+        && (perspective.has_local_mount_presence().await?
+            || !perspective.mounts().await?.is_empty())
+    {
+        return Err(anyhow!(
+            "perspective {uuid} has a mount binding, local mount work, or mirror data for its owner on this executor; \
+             another local agent cannot publish it because a mount requires a single owner"
+        ));
+    }
+    Ok(())
+}
+
 /// Makes the perspective the neighbourhood at `url`, in one handle write that
 /// checks `shared_url` again: a publish that raced another one past the first
 /// check fails here and changes nothing, so the perspective keeps the
 /// neighbourhood whose link language attaches.
+///
+/// A creator who is not already an owner joins the owners here — the same
+/// mutation a join makes, under the same `mount_membership_lock` and the same
+/// refusal: mount storage is shared by the perspective, so beside a mount's
+/// single owner nobody else may become an owner.
 async fn claim_neighbourhood(
     uuid: &str,
     url: &str,
     neighbourhood: DecoratedNeighbourhoodExpression,
     creator_did: &str,
 ) -> Result<(), AnyError> {
+    let perspective = get_perspective(uuid).ok_or(anyhow!("Perspective not found"))?;
+    let _membership = perspective.mount_membership_lock().await;
+    refuse_second_mount_owner(&perspective, uuid, creator_did).await?;
     let mut shared_as = None;
     update_perspective_with(uuid, |h| {
         if h.shared_url.is_some() {
@@ -158,6 +200,22 @@ pub async fn install_neighbourhood_with_context(
                 context,
                 url
             );
+            // Keep the check and both owner mutations atomic with reserving a first mount.
+            let _membership = p.mount_membership_lock().await;
+            // Mount storage is shared by the perspective: a second owner would read the
+            // mirror of the first owner's mount. Refuse a NEW owner while a binding is in
+            // force, local work has not retired, or marked mirror data remains — an agent
+            // already in the owners list joins without adding an owner, and an
+            // ownerless perspective's mount belongs to the main agent.
+            let joiner_did = crate::agent::did_for_context(context)?;
+            if !holds_mount_ownership(&p.persisted.snapshot(), &joiner_did)
+                && (p.has_local_mount_presence().await? || !p.mounts().await?.is_empty())
+            {
+                return Err(anyhow!(
+                    "neighbourhood {url} has a mount binding, local mount work, or mirror data for its owner on this executor; \
+                     another local agent cannot join it because a mount requires a single owner"
+                ));
+            }
             if let Some(user_did) = context.managed_did().map(str::to_string) {
                 // Update database
                 crate::db_backend::db_backend().add_owner_to_neighbourhood(&url, &user_did)?;
@@ -501,5 +559,155 @@ mod tests {
             );
         }
         crate::perspectives::remove_perspective(&handle.uuid).await;
+    }
+
+    /// A mount's storage belongs to the perspective's one owner, so the claim
+    /// a publish makes refuses to add a second owner beside it — the same rule
+    /// a join checks. The owner herself still publishes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn publishing_a_mounted_perspective_under_another_agent_is_refused() {
+        crate::test_utils::setup_wallet();
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        AgentService::init_global_test_instance();
+        let lang = crate::languages::mount_tests::load_mount_test_language().await;
+        let (mut p, _shapes, _ctx) =
+            crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+        let alice = crate::test_utils::create_test_user("mounted-owner@publish.test");
+        p.persisted.update(|h| h.add_owner(&alice)).await;
+        p.mount_purpose_by(&lang, Some("things"), &AgentContext::managed(alice.clone()))
+            .await
+            .unwrap();
+        crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
+
+        let bob = crate::test_utils::create_test_user("other-publisher@publish.test");
+        let neighbourhood = || DecoratedNeighbourhoodExpression {
+            data: crate::types::domain::Neighbourhood {
+                link_language: lang.clone(),
+                meta: crate::types::domain::Perspective::default(),
+            },
+            ..Default::default()
+        };
+        let error = claim_neighbourhood(
+            &p.uuid,
+            "neighbourhood://mounted-pub",
+            neighbourhood(),
+            &bob,
+        )
+        .await
+        .expect_err("a second agent's publish claimed a mounted perspective");
+        assert!(error.to_string().contains("single owner"), "{error}");
+        // The whole publish refuses before it installs a language or creates a
+        // neighbourhood: this link language does not exist, so reaching the
+        // install would fail with another error.
+        let error = neighbourhood_publish_from_perspective_with_context(
+            &p.uuid,
+            "no-such-link-language".to_string(),
+            crate::types::Perspective::default(),
+            &AgentContext::managed(bob.clone()),
+        )
+        .await
+        .expect_err("a second agent published a mounted perspective");
+        assert!(error.to_string().contains("single owner"), "{error}");
+        assert!(
+            get_perspective(&p.uuid)
+                .unwrap()
+                .persisted
+                .snapshot()
+                .owners
+                .unwrap()
+                == vec![alice.clone()],
+            "bob must not have become an owner"
+        );
+
+        claim_neighbourhood(
+            &p.uuid,
+            "neighbourhood://mounted-pub",
+            neighbourhood(),
+            &alice,
+        )
+        .await
+        .expect("the owner publishes her mounted perspective");
+        let stored = get_perspective(&p.uuid).unwrap().persisted.snapshot();
+        assert_eq!(
+            stored.shared_url.as_deref(),
+            Some("neighbourhood://mounted-pub")
+        );
+        crate::perspectives::remove_perspective(&p.uuid).await;
+        crate::perspectives::unregister_mount(&lang, &p.uuid);
+    }
+
+    /// A main-agent `perspective.add` records no owner, so a mount the main
+    /// agent makes on that perspective belongs to the main agent
+    /// (`mount_owner` reads an ownerless perspective's single owner as the
+    /// main agent). Publishing that space is the owner publishing, not a
+    /// second owner; a managed agent publishing or joining it still adds an
+    /// owner beside the mount's and is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_main_agent_publishes_its_ownerless_mounted_perspective() {
+        crate::test_utils::setup_wallet();
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        AgentService::init_global_test_instance();
+        let lang = crate::languages::mount_tests::load_mount_test_language().await;
+        let (mut p, _shapes, _ctx) =
+            crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+        p.persisted
+            .update(|h| {
+                crate::db::Ad4mDb::with_global_instance(|db| db.add_perspective(h)).unwrap();
+            })
+            .await;
+        p.mount_purpose_by(&lang, Some("things"), &AgentContext::main_agent())
+            .await
+            .unwrap();
+        crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
+        let main = did_for_context(&AgentContext::main_agent()).unwrap();
+        let url = "neighbourhood://main-mounted";
+        let neighbourhood = || DecoratedNeighbourhoodExpression {
+            data: crate::types::domain::Neighbourhood {
+                link_language: lang.clone(),
+                meta: crate::types::domain::Perspective::default(),
+            },
+            ..Default::default()
+        };
+
+        // A managed agent's publish of the ownerless mounted perspective
+        // would add a second owner beside the mount's: refused.
+        let bob = crate::test_utils::create_test_user("other-publisher@main-mount.test");
+        let error = claim_neighbourhood(&p.uuid, url, neighbourhood(), &bob)
+            .await
+            .expect_err("a managed agent claimed an ownerless mounted perspective");
+        assert!(error.to_string().contains("single owner"), "{error}");
+
+        // The main agent's publish is the owner publishing it.
+        claim_neighbourhood(&p.uuid, url, neighbourhood(), &main)
+            .await
+            .expect("the main agent publishes its mounted perspective");
+        let stored = get_perspective(&p.uuid).unwrap().persisted.snapshot();
+        assert_eq!(stored.shared_url.as_deref(), Some(url));
+        assert_eq!(stored.get_owners(), vec![main.clone()]);
+
+        // A managed agent joining the space adds an owner beside the
+        // mount's: refused.
+        let error =
+            install_neighbourhood_with_context(url.to_string(), &AgentContext::managed(bob))
+                .await
+                .expect_err("a managed agent joined a mounted space");
+        assert!(error.to_string().contains("single owner"), "{error}");
+        assert_eq!(
+            get_perspective(&p.uuid)
+                .unwrap()
+                .persisted
+                .snapshot()
+                .get_owners(),
+            vec![main.clone()],
+            "bob must not have become an owner"
+        );
+
+        // An agent already on the owners list joins again, adding no owner.
+        install_neighbourhood_with_context(url.to_string(), &AgentContext::main_agent())
+            .await
+            .expect("the main agent rejoins its mounted space");
+
+        crate::perspectives::remove_perspective(&p.uuid).await;
+        crate::perspectives::unregister_mount(&lang, &p.uuid);
     }
 }

@@ -1,9 +1,8 @@
 use super::hosted_status;
-use super::model_query::is_safe_iri_target;
 use super::model_query::load_shape_from_store;
 use super::model_query::shape::find_class;
 use super::model_query::types::{ModelShape, ShapeResolver};
-use super::monotonic::{committable, drop_monotonic_removals, refuse_monotonic_removal};
+use super::monotonic::{drop_monotonic_removals, refuse_monotonic_removal};
 use super::sdna::{generic_link_fact, is_sdna_link};
 use super::shacl_parser::check_consensus_rule_links;
 use super::shacl_parser::is_own_link;
@@ -36,6 +35,7 @@ use crate::types::{
     PerspectiveExpression, PerspectiveHandle, PerspectiveLinkEvent, PerspectiveLinkUpdatedEvent,
     PerspectiveState, PerspectiveStateFilter,
 };
+#[cfg(test)]
 use ad4m_literal::Literal;
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
@@ -130,8 +130,26 @@ use uuid::Uuid;
 mod abstract_classes;
 // `interact` commands: shape actions that invoke a language interaction (design §3).
 mod interaction_commands;
+// Mounted languages: the language's records mirrored as Local links
+// (design §1, §2).
+mod mounts;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use mounts::owner_context_of;
+// Each mount's lifecycle phase, generation and apply lock.
+mod mount_lifecycle;
+// Which mount owns which class.
+mod mount_classes;
+// Unsigned Local mirror links and their provenance.
+mod mount_links;
+// The shared mount entry and the log rule: which mounts are in force.
+pub(crate) mod mount_entry;
+// Who may change mounts (H1) and which entries count (H2).
+mod mount_authority;
 pub(crate) use abstract_classes::Staged;
+pub(crate) use mount_lifecycle::next_mount_seq;
 mod containment;
+// Test seam: deterministic pause points in the mount engine's runs.
+pub(crate) mod mount_gates;
 // Class registration and the registry of shapes.
 mod shapes;
 #[cfg(test)]
@@ -157,6 +175,9 @@ pub use persisted_handle::PersistedHandle;
 // Committing a batch only if the links it expects still stand.
 mod expected_links;
 pub use expected_links::{ExpectedLinks, LinksChanged};
+// `link_mutations`: signing, status resolution and the store write of a
+// caller's link additions and removals.
+mod link_mutations;
 // The ordering entry for members just appended to a collection.
 mod order_appended;
 // Tests of ordered relations written one member at a time through the model API.
@@ -195,6 +216,30 @@ mod abstract_tests;
 #[cfg(test)]
 #[path = "perspective_instance/interaction_commands_tests.rs"]
 mod interaction_commands_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mounts_tests.rs"]
+mod mounts_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mount_sync_tests.rs"]
+mod mount_sync_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mount_mirror_tests.rs"]
+mod mount_mirror_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mount_lifecycle_tests.rs"]
+mod mount_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mount_ownership_tests.rs"]
+mod mount_ownership_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mount_shared_tests.rs"]
+mod mount_shared_tests;
 
 #[cfg(test)]
 #[path = "perspective_instance_join_tests.rs"]
@@ -881,6 +926,9 @@ pub struct PerspectiveInstance {
     /// Resource counters of this perspective (`GET /metrics`). They go with the instance:
     /// a removed perspective leaves the output.
     pub metrics: Arc<crate::metrics::PerspectiveCounters>,
+    /// Each mounted language's lifecycle phase, generation and apply lock
+    /// (`mount_lifecycle`).
+    mount_lifecycles: Arc<mount_lifecycle::MountLifecycles>,
     /// The last sync, commit and inbound diff (`perspective.status`). A std mutex: held
     /// for a field write, never across an await.
     status_records: Arc<std::sync::Mutex<status::StatusRecords>>,
@@ -915,6 +963,11 @@ pub struct PerspectiveInstance {
     /// recorded does not.
     #[cfg(test)]
     pub(crate) read_gap_hook: Arc<std::sync::Mutex<Option<MutateGapHook>>>,
+    /// Test-only hook run once by `register_shapes_inner` just before it waits
+    /// on `sdna_change_mutex`, so a test can observe a registration parked
+    /// behind a mount holding the lock.
+    #[cfg(test)]
+    pub(crate) sdna_lock_hook: Arc<std::sync::Mutex<Option<MutateGapHook>>>,
     /// Test-only: makes the next [`Self::commit_batch`] fail, dropping the
     /// batch as a real failure does. Compiled out in non-test builds — see
     /// [`Self::fail_next_commit_batch`].
@@ -1101,6 +1154,7 @@ impl PerspectiveInstance {
             flow_pass_queue: Arc::new(std::sync::Mutex::new(Default::default())),
             flow_pass_lock: Arc::new(Mutex::new(())),
             metrics: Arc::new(Default::default()),
+            mount_lifecycles: Arc::new(Default::default()),
             status_records: Arc::new(Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             language_storage: Arc::new(Default::default()),
@@ -1112,6 +1166,8 @@ impl PerspectiveInstance {
             mutate_gap_hook: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             read_gap_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            sdna_lock_hook: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             fail_next_commit: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -1227,6 +1283,10 @@ impl PerspectiveInstance {
     }
 
     pub async fn start_background_tasks(self) {
+        // `restore_mounts` needs `&mut self` (it writes links), which cannot
+        // share this borrow with the `&self` loops — a clone is the same
+        // instance.
+        let mut mount_restore = self.clone();
         let _ = join!(
             self.ensure_link_language(),
             self.notification_check_loop(),
@@ -1236,6 +1296,8 @@ impl PerspectiveInstance {
             self.fallback_sync_loop(),
             self.auto_processor_supervisor(),
             self.flow_pass_at_load(),
+            mount_restore.restore_mounts(),
+            self.mount_resync_loop(),
         );
     }
 
@@ -2350,9 +2412,16 @@ impl PerspectiveInstance {
                     DecoratedLinkExpression::from((link_from_db, status.clone()));
                 let decorated_diff =
                     DecoratedPerspectiveDiff::from_removals(vec![decorated_link_result.clone()]);
+                let was_mount = self
+                    .sparql_store
+                    .is_mount_link(&decorated_link_result)
+                    .unwrap_or(false);
 
                 // Remove from SPARQL store (primary storage)
                 self.persist_link_diff(&diff, false).await?;
+                if was_mount {
+                    self.forget_mirror_digest(&decorated_link_result.data.source);
+                }
 
                 // Queue the Prolog fact update and the notification + live-query checks
                 self.update_prolog_engines(decorated_diff.clone()).await;
@@ -2639,133 +2708,8 @@ impl PerspectiveInstance {
         status: LinkStatus,
         context: &AgentContext,
     ) -> Result<DecoratedPerspectiveDiff, AnyError> {
-        if !mutations.additions.is_empty() {
-            if let Some(agent_did) = context.managed_did() {
-                crate::billing::check_compute_credits(agent_did)?;
-            }
-        }
-        let addition_links: Vec<Link> = mutations
-            .additions
-            .into_iter()
-            .map(|input| prefixes::expand_link(Link::from(input)))
-            .collect();
-        for link in &addition_links {
-            link.validate()?;
-        }
-        check_consensus_rule_links(&addition_links)?;
-        let anchor = crate::identity::anchor_for(&did_for_context(context)?);
-        let additions = sign_link_batch(addition_links, context, anchor).await?;
-        // `status` applies to the additions. A removal keeps the status of the
-        // link as stored, so removing a Local link never reaches the link
-        // language, and it commits the stored expression, as `remove_link`
-        // does. A removal that matches no stored link is dropped, as
-        // `remove_links` drops it: nothing is removed, so nothing is
-        // persisted, published, committed or returned. The lookup is exact on
-        // author and timestamp, so a Local link sent back with its timestamp
-        // spelled differently must not go out under the call's status.
-        let removals: Vec<LinkExpression> = mutations
-            .removals
-            .into_iter()
-            .map(|removal| {
-                let link = LinkExpression::try_from(removal)?;
-                let stored = self.sparql_store.get_link(
-                    &EvalStop::none(),
-                    &link.data.source,
-                    link.data.predicate.as_deref(),
-                    &link.data.target,
-                    &link.author,
-                    &link.timestamp,
-                )?;
-                if stored.is_none() {
-                    // Not held, so dropped below; under a monotonic predicate
-                    // the call's status decides, and Shared is refused (#1176).
-                    refuse_monotonic_removal(&link, &status)?;
-                }
-                Ok(stored.map(|stored| {
-                    let link_status = stored.status.clone().unwrap_or(LinkStatus::Local);
-                    let mut stored = LinkExpression::from(stored);
-                    stored.status = Some(link_status);
-                    stored
-                }))
-            })
-            .collect::<Result<Vec<Option<LinkExpression>>, AnyError>>()?
-            .into_iter()
-            .flatten()
-            .collect();
-        // A held link's stored status decides (#1176): a Shared monotonic
-        // link ends only as its `monotonic` table entry allows, never by a
-        // removal.
-        for link in &removals {
-            refuse_monotonic_removal(link, link.status.as_ref().unwrap_or(&LinkStatus::Local))?;
-        }
-        let additions: Vec<LinkExpression> = additions
-            .into_iter()
-            .map(|mut l| {
-                l.status = Some(status.clone());
-                l
-            })
-            .collect();
-
-        let store_diff = PerspectiveDiff::from(additions.clone(), removals.clone());
-        let decorated = |l: LinkExpression| {
-            let link_status = l.status.clone().unwrap_or(LinkStatus::Local);
-            DecoratedLinkExpression::from((l, link_status))
-        };
-        let mut decorated_diff = DecoratedPerspectiveDiff {
-            additions: additions.into_iter().map(decorated).collect(),
-            removals: removals.into_iter().map(decorated).collect(),
-        };
-
-        // Write to SPARQL store (primary storage for links)
-        self.persist_link_diff(&store_diff, true)
-            .await?
-            .fold_into(&mut decorated_diff);
-
-        // The reply and the link-added event carry the judgement the store wrote.
-        decorated_diff.additions = self.stored_judgements(decorated_diff.additions);
-
-        self.record_write(decorated_diff.clone(), None);
-        self.pubsub_publish_diff(&decorated_diff).await;
-
-        let shared = |links: &[LinkExpression]| -> Vec<LinkExpression> {
-            links
-                .iter()
-                .filter(|l| l.status == Some(LinkStatus::Shared))
-                .cloned()
-                .collect()
-        };
-        let shared_diff =
-            PerspectiveDiff::from(shared(&store_diff.additions), shared(&store_diff.removals));
-        if !shared_diff.additions.is_empty() || !shared_diff.removals.is_empty() {
-            self.spawn_commit_and_handle_error(&committable(&shared_diff));
-            // Reset fallback sync interval when new shared links are added
-            self.reset_fallback_sync_interval().await;
-        }
-
-        // Bill for additions only (removals are free)
-        let additions_count = decorated_diff.additions.len();
-        if additions_count > 0 {
-            if let Some(agent_did) = context.managed_did() {
-                let uuid = self.uuid.clone();
-                if let Err(e) = crate::billing::bill_compute(
-                    agent_did,
-                    additions_count as f64 * crate::billing::get_link_write_rate(),
-                    "link_write",
-                    Some(&format!(
-                        "{} additions in perspective {}",
-                        additions_count, uuid
-                    )),
-                ) {
-                    log::warn!(
-                        "Call exceeded compute credits (link_mutations, additions={}): {:?}",
-                        additions_count,
-                        e
-                    );
-                }
-            }
-        }
-
-        Ok(decorated_diff)
+        self.link_mutations_presigned(mutations, Vec::new(), status, context, &[])
+            .await
     }
 
     pub async fn update_link(
@@ -2952,9 +2896,22 @@ impl PerspectiveInstance {
                 .collect();
 
             let decorated_diff = DecoratedPerspectiveDiff::from_removals(decorated_links.clone());
+            let mount_sources: Vec<String> = decorated_links
+                .iter()
+                .filter(|link| self.sparql_store.is_mount_link(link).unwrap_or(false))
+                .map(|link| link.data.source.clone())
+                .collect();
+
+            #[cfg(test)]
+            if mount_gates::gates::removal_fails() {
+                return Err(anyhow!("injected mount link removal failure"));
+            }
 
             // Remove from SPARQL store (primary storage)
             self.persist_link_diff(&persist_diff, false).await?;
+            for source in mount_sources {
+                self.forget_mirror_digest(&source);
+            }
 
             // Queue the Prolog fact update and the notification + live-query checks
             self.update_prolog_engines(decorated_diff.clone()).await;
@@ -3113,6 +3070,15 @@ impl PerspectiveInstance {
     pub(crate) fn with_unadmitted(&self) -> PerspectiveInstance {
         let mut view = self.clone();
         view.sparql_store = Arc::new(self.sparql_store.with_unadmitted());
+        view
+    }
+
+    /// This perspective without the links that are not admitted in its
+    /// dataset: a query's `includeUnverified: false` read on a handle that
+    /// was widened. `admitting` only ever widens, so it cannot say this.
+    pub(crate) fn admitted(&self) -> PerspectiveInstance {
+        let mut view = self.clone();
+        view.sparql_store = Arc::new(self.sparql_store.admitted());
         view
     }
 
@@ -4341,9 +4307,31 @@ impl PerspectiveInstance {
         query_json: &str,
         shape_wait: Duration,
     ) -> Result<String, anyhow::Error> {
-        let mut query_input: super::model_query::ModelQueryInput = serde_json::from_str(query_json)
-            .map_err(|e| anyhow::anyhow!("Failed to parse model query: {}", e))?;
+        let query_input: super::model_query::ModelQueryInput = serde_json::from_str(query_json)
+            .map_err(|e| anyhow!("Failed to parse model query: {}", e))?;
+        // The query's own `includeUnverified` scopes the run's dataset:
+        // `true` adds the unadmitted links, `false` reads the admitted
+        // links alone — even on a handle widened for another read, which
+        // `admitting` cannot narrow back.
+        let scoped = match query_input.include_unverified {
+            Some(true) => self.with_unadmitted(),
+            Some(false) => self.admitted(),
+            None => self.clone(),
+        };
+        return scoped
+            .model_query_classes_scoped(stop, classes, query_input, shape_wait)
+            .await;
+    }
 
+    /// [`Self::model_query_classes_within`]'s work, on the dataset
+    /// `includeUnverified` chose.
+    async fn model_query_classes_scoped(
+        &self,
+        stop: &EvalStop,
+        classes: &super::model_query::QueryClasses,
+        mut query_input: super::model_query::ModelQueryInput,
+        shape_wait: Duration,
+    ) -> Result<String, anyhow::Error> {
         // A malformed `after` fails the same way however the query would have
         // been answered: the empty results below (a hard-wired class nothing
         // wrote yet, a producedByFlow filter nothing passes) must not take an
@@ -4601,14 +4589,7 @@ impl PerspectiveInstance {
         diff: &PerspectiveDiff,
         own: bool,
     ) -> Result<super::monotonic::RetractionEffects, AnyError> {
-        // The store judges each link from the key map without I/O: fill it for the
-        // signers first (the key index and their logs, through the agent language).
-        let _signers = crate::identity::prepare_link_signers(&diff.additions).await;
-        let _persisting = self
-            .persist_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.write_link_diff(diff, own)
+        self.persist_link_diff_if(diff, own, &[]).await
     }
 
     /// The store write of [`Self::persist_link_diff`], for a caller that holds `persist_lock`
@@ -4664,12 +4645,25 @@ impl PerspectiveInstance {
                 .chain(additions.iter())
                 .map(|link| &link.data),
         );
+        // The mark is deleted with the link, so read it first. A mount apply
+        // manages its own digests and must not record its own removals.
+        let mirror_drops = if mount_lifecycle::mount_apply_owns_this_task() {
+            Vec::new()
+        } else {
+            removals
+                .iter()
+                .filter_map(|link| self.mirror_drop_of(link))
+                .collect::<Vec<_>>()
+        };
         // Only the links the write changed count: a link added again, or removed when the
         // store did not hold it, does not.
         let (added, removed) = self
             .sparql_store
             .apply_diff(&removals, &additions, own)?
             .counts;
+        for (lang, address) in mirror_drops {
+            self.mount_lifecycles.note_digest_drop(&lang, &address);
+        }
         if touches {
             self.clear_shape_cache();
         }
@@ -6210,52 +6204,9 @@ impl PerspectiveInstance {
                 }
             }
         } else {
-            let uri = match value {
-                serde_json::Value::String(s) => {
-                    // If the value is already a well-formed absolute IRI, store it as a
-                    // raw NamedNode target. Otherwise wrap it in a `literal:string:*`
-                    // URI so link targets are always valid IRIs and stay round-trippable
-                    // through the query side. The predicate is shared with
-                    // `model_query::utils::looks_like_absolute_iri` — see
-                    // `is_safe_iri_target` for why they MUST agree.
-                    if is_safe_iri_target(s) {
-                        s.clone()
-                    } else {
-                        Literal::from_string(s.clone())
-                            .to_url()
-                            .map_err(|e| anyhow!("Failed to encode string as literal URI: {}", e))?
-                    }
-                }
-                serde_json::Value::Number(n) => {
-                    if let Some(f) = n.as_f64() {
-                        Literal::from_number(f)
-                            .to_url()
-                            .map_err(|e| anyhow!("Failed to encode number as literal URI: {}", e))?
-                    } else {
-                        Literal::from_string(value.to_string())
-                            .to_url()
-                            .map_err(|e| anyhow!("Failed to encode number as literal URI: {}", e))?
-                    }
-                }
-                // Booleans become deterministic `literal:boolean:` IRIs, matching
-                // the TS `valueToLiteralIri` / `Literal` encoding. The storage
-                // layer turns these into typed `xsd:boolean` terms for indexed
-                // WHERE matching, and the read path decodes them back to a JSON
-                // bool. The Rust `Literal` helper has no boolean variant, so we
-                // format the wire form directly.
-                serde_json::Value::Bool(b) => format!("literal:boolean:{b}"),
-                // Objects / arrays become deterministic `literal:json:` IRIs so
-                // they round-trip back to JSON values rather than being stored
-                // as raw `value.to_string()` targets (which the storage layer
-                // would keep as opaque NamedNode IRIs and read back as strings).
-                serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                    Literal::from_json(value.clone())
-                        .to_url()
-                        .map_err(|e| anyhow!("Failed to encode JSON as literal URI: {}", e))?
-                }
-                serde_json::Value::Null => value.to_string(),
-            };
-            Ok(uri)
+            // Deterministic `literal:` storage — shared with the mount
+            // engine, which expands records through the same encoding.
+            super::model_query::utils::literal_target(value)
         }
     }
 
@@ -6319,10 +6270,7 @@ impl PerspectiveInstance {
         // Each `collectionSetter`, run after the merged commands with the
         // members as its parameters (as in `update_subject`).
         let mut collection_runs = Vec::new();
-        let mut interaction_groups: BTreeMap<
-            (String, String),
-            interaction_commands::LanguageInteractionGroup,
-        > = BTreeMap::new();
+        let mut interactions: Vec<interaction_commands::LanguageInteractionRun> = Vec::new();
 
         // Handle initial values if provided
         if let Some(serde_json::Value::Object(obj)) = initial_values {
@@ -6330,6 +6278,10 @@ impl PerspectiveInstance {
 
             {
                 let mut link_setters = Vec::new();
+                let mut interaction_groups: BTreeMap<
+                    (String, String),
+                    interaction_commands::LanguageInteractionGroup,
+                > = BTreeMap::new();
                 for (prop, value) in obj.iter() {
                     //let prop_start = std::time::Instant::now();
                     if let Some(setter_commands) =
@@ -6350,6 +6302,7 @@ impl PerspectiveInstance {
                                 Some(&expression_address),
                                 one,
                                 &where_,
+                                &class_name,
                             )?;
                         }
                         link_setters.push((prop, setter_commands, value));
@@ -6378,6 +6331,16 @@ impl PerspectiveInstance {
                 }
                 if !interaction_groups.is_empty() {
                     Self::check_language_interaction_admission(batch_id.as_deref())?;
+                    // Refuse an unheld call before any link value resolves:
+                    // a custom resolver's `expression_create` cannot be
+                    // undone (M1d). Dispatch re-checks in
+                    // `run_interaction_commands`.
+                    interactions = interaction_groups
+                        .into_values()
+                        .map(interaction_commands::LanguageInteractionGroup::into_run)
+                        .collect();
+                    self.authorise_language_interaction_sources(&interactions)
+                        .await?;
                 }
                 for (prop, setter_commands, value) in link_setters {
                     let (collection, setter_commands): (Vec<_>, Vec<_>) = setter_commands
@@ -6474,10 +6437,6 @@ impl PerspectiveInstance {
         //let execute_start = std::time::Instant::now();
         //log::info!("🎯 CREATE SUBJECT: Executing {} commands...", commands.len());
         // The interactions run before the constructor's links, outside any batch.
-        let interactions: Vec<interaction_commands::LanguageInteractionRun> = interaction_groups
-            .into_values()
-            .map(interaction_commands::LanguageInteractionGroup::into_run)
-            .collect();
         self.run_interaction_commands(&interactions, batch_id.as_deref(), context)
             .await?;
         // Execute the merged commands, then each collection setter
@@ -6606,6 +6565,7 @@ impl PerspectiveInstance {
                         Some(&expression_address),
                         one,
                         &where_,
+                        &class_name,
                     )?;
                 }
                 if !setter_commands.is_empty() {

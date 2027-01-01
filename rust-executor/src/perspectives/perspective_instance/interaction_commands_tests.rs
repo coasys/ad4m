@@ -48,6 +48,7 @@ async fn mounted(class_name: &str, shape: String) -> (PerspectiveInstance, Agent
         "{class_name} is not the target class name"
     );
     p.register_shape_json(&shape, &ctx).await.unwrap();
+    p.hold_interaction_purposes(&shape).await;
     (p, ctx)
 }
 
@@ -913,7 +914,8 @@ async fn execute_commands_refuses_an_interaction_before_writing_anything() {
 
 /// Final review P1-1: an interaction knows the classes it writes for, so the
 /// mount engine can check that the interaction's language is held by a purpose
-/// that claims each of them.
+/// that claims each of them. The class is named apart from `where_`: a member
+/// name with a dot would corrupt a class recovered from the label.
 #[test]
 fn a_language_interaction_run_names_the_classes_it_writes_for() {
     let command: Command = serde_json::from_value(json!({
@@ -923,9 +925,14 @@ fn a_language_interaction_run_names_the_classes_it_writes_for() {
         "target": "{}",
     }))
     .unwrap();
-    let run =
-        PerspectiveInstance::language_interaction_run(&command, None, Map::new(), "Task.title")
-            .unwrap();
+    let run = PerspectiveInstance::language_interaction_run(
+        &command,
+        None,
+        Map::new(),
+        "Task.profile.title",
+        "Task",
+    )
+    .unwrap();
     assert_eq!(run.classes, vec!["Task".to_string()]);
 
     let mut groups = BTreeMap::new();
@@ -935,6 +942,7 @@ fn a_language_interaction_run_names_the_classes_it_writes_for() {
         None,
         Map::new(),
         "Task.title",
+        "Task",
     )
     .unwrap();
     PerspectiveInstance::group_language_interaction(
@@ -943,6 +951,7 @@ fn a_language_interaction_run_names_the_classes_it_writes_for() {
         None,
         Map::new(),
         "Note.body",
+        "Note",
     )
     .unwrap();
     let runs: Vec<interaction_commands::LanguageInteractionRun> = groups
@@ -969,6 +978,7 @@ fn an_identical_interaction_of_two_classes_is_one_interaction() {
         Some("l://x"),
         Map::new(),
         "Task.destructor",
+        "Task",
     )
     .unwrap();
     let b = PerspectiveInstance::language_interaction_run(
@@ -976,9 +986,475 @@ fn an_identical_interaction_of_two_classes_is_one_interaction() {
         Some("l://x"),
         Map::new(),
         "Note.destructor",
+        "Note",
     )
     .unwrap();
     assert!(a.same_interaction(&b));
     a.add_classes(&b);
     assert_eq!(a.classes, vec!["Note".to_string(), "Task".to_string()]);
+}
+
+/// Final review P1-1: a shape's call goes only to a language a purpose in
+/// force holds. Registered by hand with no purpose, the call is refused
+/// before the language sees it.
+#[tokio::test]
+async fn a_call_on_a_language_no_purpose_holds_is_refused() {
+    let lang = load_mount_test_language().await;
+    interact(&format!("{lang}://project"), "reset", json!({}))
+        .await
+        .unwrap();
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(&thing_shape(&lang).await, &ctx)
+        .await
+        .unwrap();
+    let error = p
+        .create_subject_raw(
+            class("MountThing"),
+            "ignored".to_string(),
+            Some(json!({"title": "a"})),
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&lang), "{error}");
+    assert!(error.contains("no purpose in force"), "{error}");
+    assert!(
+        interactions(&lang).await.is_empty(),
+        "the language was called"
+    );
+}
+
+/// Final review P1-1: a purpose holds the language but does not claim
+/// the class being written: the call is refused.
+#[tokio::test]
+async fn a_call_for_a_class_its_purpose_does_not_claim_is_refused() {
+    let lang = load_mount_test_language().await;
+    interact(&format!("{lang}://project"), "reset", json!({}))
+        .await
+        .unwrap();
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(&thing_shape(&lang).await, &ctx)
+        .await
+        .unwrap();
+    p.hold_purpose("tasks", &lang, vec!["mounttest://Other".to_string()])
+        .await;
+    let error = p
+        .create_subject_raw(
+            class("MountThing"),
+            "ignored".to_string(),
+            Some(json!({"title": "a"})),
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mounttest://MountThing"), "{error}");
+    assert!(error.contains("does not claim"), "{error}");
+    assert!(
+        interactions(&lang).await.is_empty(),
+        "the language was called"
+    );
+}
+
+/// One language may be held by two purposes. A call
+/// is allowed when any purpose holding its language claims the class, not
+/// only the first one found.
+#[tokio::test]
+async fn a_call_is_allowed_when_any_purpose_holding_its_language_claims_the_class() {
+    let lang = load_mount_test_language().await;
+    interact(&format!("{lang}://project"), "reset", json!({}))
+        .await
+        .unwrap();
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(&thing_shape(&lang).await, &ctx)
+        .await
+        .unwrap();
+    // `a-tasks` sorts before `b-things`: a first-match lookup sees it first.
+    p.hold_purpose("a-tasks", &lang, vec!["mounttest://Other".to_string()])
+        .await;
+    p.hold_purpose(
+        "b-things",
+        &lang,
+        vec!["mounttest://MountThing".to_string()],
+    )
+    .await;
+    p.create_subject_raw(
+        class("MountThing"),
+        "ignored".to_string(),
+        Some(json!({"title": "a"})),
+        None,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !interactions(&lang).await.is_empty(),
+        "the language was not called"
+    );
+}
+
+/// A property's `name` may contain a dot. The run must name the class the
+/// write names, not `where_` cut at its last dot: recovered that way the
+/// class would be `MountThing.profile`, and the mount authorisation would
+/// refuse a write its purpose does allow.
+#[tokio::test]
+async fn a_dotted_property_name_writes_for_its_own_class() {
+    let lang = load_mount_test_language().await;
+    let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
+    let update = shape["properties"][1]["setter"].clone();
+    shape["properties"].as_array_mut().unwrap().push(json!({
+        "path": "mounttest://profile.title",
+        "name": "profile.title",
+        "max_count": 1,
+        "writable": true,
+        "setter": update,
+    }));
+    let (mut p, ctx) = mounted("MountThing", shape.to_string()).await;
+    let base = created_thing(&lang, &ctx, &mut p).await;
+
+    p.update_subject_raw(
+        class("MountThing"),
+        base,
+        json!({"profile.title": "dotted"}),
+        None,
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    let served = interactions(&lang).await;
+    let updates: Vec<&Value> = served.iter().filter(|c| c["name"] == "update").collect();
+    assert_eq!(updates.len(), 1, "the update never ran: {served:?}");
+    assert_eq!(updates[0]["params"], json!({"profile.title": "dotted"}));
+}
+
+/// An abstract write is refused for an unheld call
+/// source before any link value resolves, so no expression is created.
+#[tokio::test]
+async fn an_abstract_write_refuses_an_unheld_call_before_resolving_link_values() {
+    let lang = load_mount_test_language().await;
+    let resolver = load_counting_resolve_language().await;
+    let thing: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
+    // `ns://Linked` writes `TextContent.text` as a link, through a resolve
+    // language; MountThing's `title` answers to it with a call.
+    let linked = json!({
+        "target_class": "ns://Linked",
+        "properties": [
+            {"path": "rdf://type", "name": "type", "has_value": "ns://Linked",
+             "min_count": 1, "max_count": 1},
+            {"path": "ns://text", "name": "text", "max_count": 1, "writable": true,
+             "alias": {"TextContent": "text"}, "resolve_language": resolver,
+             "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ns://text", "target": "value"}]}
+        ]
+    });
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(&thing.to_string(), &ctx)
+        .await
+        .unwrap();
+    p.register_shape_json(&linked.to_string(), &ctx)
+        .await
+        .unwrap();
+    // No purpose holds `lang`.
+    let base = format!("{lang}://t1");
+    // Each class's own type predicate: the mounted shape names the full RDF one.
+    for (predicate, target) in [
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "mounttest://MountThing",
+        ),
+        ("rdf://type", "ns://Linked"),
+    ] {
+        p.add_link(
+            Link {
+                source: base.clone(),
+                predicate: Some(predicate.to_string()),
+                target: target.to_string(),
+            },
+            LinkStatus::Local,
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap();
+    }
+
+    let err = p
+        .update_subject_raw(
+            class("ad4m://TextContent"),
+            base,
+            json!({"text": "some value"}),
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no purpose in force"), "{err}");
+    let resolved = interact(&format!("{resolver}://project"), "count", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved,
+        json!(0),
+        "the refused write resolved a link value"
+    );
+}
+
+/// `mounted` without holding any purpose: every interact source the shape
+/// names is unheld, so each of its interactions must be refused.
+async fn mounted_unheld(class_name: &str, shape: String) -> (PerspectiveInstance, AgentContext) {
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let target: Value = serde_json::from_str(&shape).unwrap();
+    assert!(
+        target["target_class"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/{class_name}")),
+        "{class_name} is not the target class name"
+    );
+    p.register_shape_json(&shape, &ctx).await.unwrap();
+    (p, ctx)
+}
+
+/// The counting resolver's `expressionCreate` invocations so far.
+async fn resolved_count(resolver: &str) -> Value {
+    interact(&format!("{resolver}://project"), "count", json!({}))
+        .await
+        .unwrap()
+}
+
+/// `thing_shape` with a plain-link constructor: a create then reaches the
+/// setter path instead of `create_through_language_interaction`.
+async fn link_constructed_shape(lang: &str) -> Value {
+    let mut shape: Value = serde_json::from_str(&thing_shape(lang).await).unwrap();
+    shape["constructor_actions"] = json!([{
+        "action": "addLink",
+        "source": "this",
+        "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "target": "mounttest://MountThing"
+    }]);
+    shape
+}
+
+/// A concrete create's setter interactions are refused before any link
+/// value resolves: an unheld call must not leave behind expressions a
+/// custom resolve language created (they cannot be rolled back).
+#[tokio::test]
+async fn a_create_refuses_an_unheld_setter_call_before_resolving_link_values() {
+    let lang = load_mount_test_language().await;
+    let resolver = load_counting_resolve_language().await;
+    let mut shape = link_constructed_shape(&lang).await;
+    // `title` interacts on a static record address; `done` resolves through
+    // the counting language.
+    shape["properties"][1]["setter"] = json!([{
+        "action": "interact",
+        "source": format!("{lang}://t1"),
+        "predicate": "update",
+        "target": "{}"
+    }]);
+    shape["properties"][2]["setter"] = json!([{
+        "action": "setSingleTarget",
+        "source": "this",
+        "predicate": "mounttest://done",
+        "target": "value"
+    }]);
+    shape["properties"][2]["resolve_language"] = json!(resolver);
+    let (mut p, ctx) = mounted_unheld("MountThing", shape.to_string()).await;
+
+    let err = p
+        .create_subject_raw(
+            class("MountThing"),
+            "ignored".to_string(),
+            Some(json!({"title": "a", "done": true})),
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no purpose in force"), "{err}");
+    assert_eq!(
+        resolved_count(&resolver).await,
+        json!(0),
+        "the refused create resolved a link value"
+    );
+}
+
+/// The same refusal before a create's collection adders: an unheld call
+/// must not let `create_subject_raw` resolve the create's scalar values.
+#[tokio::test]
+async fn a_create_refuses_an_unheld_adder_call_before_resolving_link_values() {
+    let lang = load_mount_test_language().await;
+    let resolver = load_counting_resolve_language().await;
+    let mut shape = link_constructed_shape(&lang).await;
+    shape["properties"][2]["setter"] = json!([{
+        "action": "setSingleTarget",
+        "source": "this",
+        "predicate": "mounttest://done",
+        "target": "value"
+    }]);
+    shape["properties"][2]["resolve_language"] = json!(resolver);
+    shape["properties"][4]["adder"] = json!([{
+        "action": "interact",
+        "source": format!("{lang}://t1"),
+        "predicate": "update",
+        "target": "{}"
+    }]);
+    let (mut p, _ctx) = mounted_unheld("MountThing", shape.to_string()).await;
+
+    let mut properties = Map::new();
+    properties.insert("done".to_string(), json!(true));
+    properties.insert("children".to_string(), json!([format!("{lang}://k1")]));
+    let err = crate::perspectives::instances::create(
+        &mut p,
+        &AgentContext::main_agent(),
+        crate::perspectives::instances::InstanceCreate {
+            class_name: "MountThing".into(),
+            properties: Some(properties),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    let crate::perspectives::instances::InstanceError::Failed { error, .. } = err else {
+        panic!("expected a store failure: {err:?}");
+    };
+    assert!(error.to_string().contains("no purpose in force"), "{error}");
+    assert_eq!(
+        resolved_count(&resolver).await,
+        json!(0),
+        "the refused create resolved a link value"
+    );
+}
+
+/// A mixed update (`set` scalars beside collection interactions): the
+/// collections are authorized before the scalar setters resolve, so an
+/// unheld call leaves no resolver expression behind.
+#[tokio::test]
+async fn an_update_refuses_an_unheld_adder_call_before_resolving_link_values() {
+    let lang = load_mount_test_language().await;
+    let resolver = load_counting_resolve_language().await;
+    let mut shape = link_constructed_shape(&lang).await;
+    shape["properties"][2]["setter"] = json!([{
+        "action": "setSingleTarget",
+        "source": "this",
+        "predicate": "mounttest://done",
+        "target": "value"
+    }]);
+    shape["properties"][2]["resolve_language"] = json!(resolver);
+    shape["properties"][4]["adder"] = json!([{
+        "action": "interact",
+        "source": format!("{lang}://t1"),
+        "predicate": "update",
+        "target": "{}"
+    }]);
+    let (mut p, ctx) = mounted_unheld("MountThing", shape.to_string()).await;
+    // The instance the update names, created through the plain-link
+    // constructor: no interaction ran for it.
+    let base = "test://thing1".to_string();
+    p.create_subject_raw(class("MountThing"), base.clone(), None, None, &ctx)
+        .await
+        .unwrap();
+
+    let failure = match crate::perspectives::instances::mutate(
+        &mut p,
+        &ctx,
+        serde_json::from_value(json!([
+            {"op":"update","class":"MountThing","id":base,
+             "set":{"done":true},"add":{"children":[format!("{lang}://k1")]}}
+        ]))
+        .unwrap(),
+        None,
+    )
+    .await
+    {
+        Err(failure) => failure,
+        Ok(_) => panic!("an unheld call updated the instance"),
+    };
+    let crate::perspectives::instances::InstanceError::Failed { error, .. } = failure.error else {
+        panic!("expected a store failure: {failure:?}");
+    };
+    assert!(error.to_string().contains("no purpose in force"), "{error}");
+    assert_eq!(
+        resolved_count(&resolver).await,
+        json!(0),
+        "the refused update resolved a link value"
+    );
+}
+
+/// An update that names an interaction-backed collection with no members runs
+/// no interaction, so a caller's batch admits it: the admission check waits for
+/// the grouped runs. A non-empty add in the same batch is still refused.
+#[tokio::test]
+async fn a_caller_batch_admits_a_scalar_set_beside_empty_interaction_collections() {
+    let lang = load_mount_test_language().await;
+    let mut shape = link_constructed_shape(&lang).await;
+    shape["properties"][2]["setter"] = json!([{
+        "action": "setSingleTarget",
+        "source": "this",
+        "predicate": "mounttest://done",
+        "target": "value"
+    }]);
+    shape["properties"][4]["adder"] = json!([{
+        "action": "interact",
+        "source": format!("{lang}://t1"),
+        "predicate": "update",
+        "target": "{}"
+    }]);
+    shape["properties"][4]["remover"] = shape["properties"][4]["adder"].clone();
+    let (mut p, ctx) = mounted("MountThing", shape.to_string()).await;
+    // The instance the update names, created through the plain-link
+    // constructor: no interaction ran for it.
+    let base = "test://thing1".to_string();
+    p.create_subject_raw(class("MountThing"), base.clone(), None, None, &ctx)
+        .await
+        .unwrap();
+
+    let batch = p.create_batch().await;
+    crate::perspectives::instances::mutate(
+        &mut p,
+        &ctx,
+        serde_json::from_value(json!([
+            {"op":"update","class":"MountThing","id":base,
+             "set":{"done":true},"add":{"children":[]}},
+            {"op":"update","class":"MountThing","id":base,
+             "set":{"done":false},"remove":{"children":[]}}
+        ]))
+        .unwrap(),
+        Some(batch.clone()),
+    )
+    .await
+    .unwrap();
+
+    let failure = match crate::perspectives::instances::mutate(
+        &mut p,
+        &ctx,
+        serde_json::from_value(json!([
+            {"op":"update","class":"MountThing","id":base,
+             "add":{"children":[format!("{lang}://k1")]}}
+        ]))
+        .unwrap(),
+        Some(batch.clone()),
+    )
+    .await
+    {
+        Err(failure) => failure,
+        Ok(_) => panic!("a batched interaction ran"),
+    };
+    let crate::perspectives::instances::InstanceError::Failed { error, .. } = failure.error else {
+        panic!("expected a store failure: {failure:?}");
+    };
+    assert!(
+        error.to_string().contains("cannot run inside a batch"),
+        "{error}"
+    );
+    p.discard_batch(&batch).await;
 }

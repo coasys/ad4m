@@ -235,12 +235,15 @@ impl PerspectiveInstance {
     /// Keyed on the `flow/flow_uri` link's author, which the executor signs
     /// for the writing agent. A link authored by a DID this executor does not act
     /// for — a peer's mint arriving by sync — is never seeded: this replica
-    /// did not see that instance start.
+    /// did not see that instance start. Neither is one that does not count:
+    /// a mounted record's mirror link reaches this diff carrying the author
+    /// the language reported and no signature, so its `flow/flow_uri`
+    /// predicate is not a mint.
     pub(crate) async fn seed_minted_flow_instances(&self, diff: &DecoratedPerspectiveDiff) {
         let minted: Vec<(&str, &str)> = diff
             .additions
             .iter()
-            .filter(|l| l.data.predicate.as_deref() == Some(FLOW_URI_PREDICATE))
+            .filter(|l| l.data.predicate.as_deref() == Some(FLOW_URI_PREDICATE) && l.counts())
             .map(|l| (l.data.source.as_str(), l.author.as_str()))
             .collect();
         if minted.is_empty() {

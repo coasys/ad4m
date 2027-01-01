@@ -533,10 +533,14 @@ const ONT_STATUS: &str = "ad4m://ontology/status";
 /// what [`storage_term_to_target_string`] renders for the stored term. See
 /// [`signed_target_annotation`].
 const ONT_WIRE_TARGET: &str = "ad4m://ontology/wireTarget";
+/// The mounted language that wrote a link (`replace_mount_links`): the mount's
+/// ownership ledger. Only the mount engine writes it; a link in this
+/// vocabulary is refused on every write, so no caller can claim it.
+const ONT_MOUNTED_BY: &str = "ad4m://ontology/mountedBy";
+pub(crate) const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 /// The time exactly as the link was signed, kept only when it differs from the text the
 /// stored `xsd:dateTime` reads back as. See [`facts::signed_timestamp_annotation`].
 const ONT_WIRE_TIMESTAMP: &str = "ad4m://ontology/wireTimestamp";
-pub(crate) const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 /// The vocabulary of the facts the store writes about each link on its
 /// reifier: author, timestamp, proof, verdict, status, signed target and time.
 /// The terms are typed ([`facts`]).
@@ -1091,6 +1095,37 @@ fn added_delta(tx: &Transaction<'_>, links: &[LinkExpression]) -> Result<WriteDe
     Ok(WriteDelta::Added(added))
 }
 
+/// Whether `tx` holds a link with `reifier`, its own writes included.
+fn tx_holds_reifier(tx: &Transaction<'_>, reifier: &NamedNode) -> bool {
+    // Only the reifier's own `rdf:reifies` annotation: another link may use this IRI as
+    // its source, and that triple does not mean this link is stored. Both link graphs: an
+    // unsigned (mounted) link is stored in the unadmitted graph.
+    link_graphs().into_iter().any(|graph| {
+        tx.quads_for_pattern(
+            Some(reifier.as_ref().into()),
+            Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
+            None,
+            Some(graph),
+        )
+        .next()
+        .is_some()
+    })
+}
+
+/// Whether `reifier` already carries `lang`'s mount mark, as `tx` reads it.
+/// The mark sits in the link's own graph, so it is read in either.
+fn reifier_marked_by(tx: &Transaction<'_>, reifier: &NamedNode, lang: &str) -> bool {
+    let owner = Literal::new_simple_literal(lang);
+    tx.quads_for_pattern(
+        Some(reifier.as_ref().into()),
+        Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
+        Some(owner.as_ref().into()),
+        None,
+    )
+    .next()
+    .is_some()
+}
+
 /// Which proof annotations an insert may write on `reifier` (#1146), as `tx`
 /// reads the store.
 ///
@@ -1427,12 +1462,16 @@ fn explicit_status(link: &LinkExpression) -> Result<&LinkStatus, Error> {
 /// ([`crate::identity::check_signed_own`]). A link that arrives already signed — a peer's,
 /// one a caller hands in (`perspective.addLinkExpression`, an import), or a stored link
 /// judged again — is not `own`, whichever key signed them.
+///
+/// Returns whether the link's quads live in the default graph (`true`) or
+/// [`UNADMITTED_GRAPH`] (`false`): where a caller's own quads of the same
+/// reifier — the mount ledger's mark — belong.
 fn write_link_quads(
     tx: &mut Transaction<'_>,
     link: &LinkExpression,
     status: &LinkStatus,
     own: bool,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     write_link_quads_proof(tx, link, status, false, own)
 }
 
@@ -1448,7 +1487,7 @@ fn write_link_quads_proof(
     status: &LinkStatus,
     repair: bool,
     own: bool,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let reifier_iri = make_reifier_iri(link);
 
     // The verdict is a read view over the signature and the signer's log: always
@@ -1554,7 +1593,7 @@ fn write_link_quads_proof(
     for quad in &quads {
         tx.insert(quad.as_ref());
     }
-    Ok(())
+    Ok(admitted)
 }
 
 /// Whether the link of `reifier` is admitted, as `tx` holds it: `Some(true)` when its quads are
@@ -2113,6 +2152,10 @@ pub struct SparqlStore {
     /// go through the query log.
     #[cfg(test)]
     link_scans: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: source sets passed to full-record link reads (no predicate
+    /// or target filter), shared across clones. Excludes removal lookups.
+    #[cfg(test)]
+    link_source_reads: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 /// What a private store shares with the shared store it sits beside: the write generation and log, so a private
@@ -3170,6 +3213,8 @@ impl SparqlStore {
             query_rows: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             link_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            link_source_reads: Arc::new(Mutex::new(Vec::new())),
         };
         // Builds a restart interrupted go on from their marks.
         for rule in this.scope_index.unfinished(&this.store)? {
@@ -3510,6 +3555,16 @@ impl SparqlStore {
         }
     }
 
+    /// A handle that reads the admitted links alone, in the same stores as
+    /// this one: a query that sends `includeUnverified: false` on a handle
+    /// already widened.
+    pub(crate) fn admitted(&self) -> SparqlStore {
+        SparqlStore {
+            unadmitted: false,
+            ..self.clone()
+        }
+    }
+
     /// Background computation has no caller and cannot inherit a query override.
     pub(super) fn processing_view(&self) -> Self {
         Self {
@@ -3724,6 +3779,14 @@ impl SparqlStore {
                     .is_some()
             })
         })
+    }
+
+    /// The viewer's private store for the mount ledger reads. A store that
+    /// holds only unadmitted links has no quad in the default graph, so
+    /// `view_private` — which answers what a link read covers — passes it
+    /// by; the ledger still has to look inside it.
+    fn ledger_private(&self) -> Option<SparqlStore> {
+        self.private.get(self.viewer.as_deref()?)
     }
 
     /// Whether the viewer of this handle has a private store holding a member of the class of
@@ -3966,7 +4029,7 @@ impl SparqlStore {
     }
 
     /// A link language's addition: insert `link` unless this store holds it
-    /// as `Local` (#1146). Returns whether it was inserted.
+    /// as `Local`. Returns whether it was inserted.
     pub(crate) fn add_remote_link(&self, link: &LinkExpression) -> Result<RemoteWrite, Error> {
         refuse_link_metadata(link)?;
         if explicit_status(link)? != &LinkStatus::Shared {
@@ -4011,7 +4074,7 @@ impl SparqlStore {
     }
 
     /// A link language's removal: remove `link` unless this store holds it
-    /// as `Local` (#1146). Returns whether it was applied.
+    /// as `Local`. Returns whether it was applied.
     pub(crate) fn remove_remote_link(&self, link: &LinkExpression) -> Result<RemoteWrite, Error> {
         refuse_link_metadata(link)?;
         if !holds_reifier(&self.store, link)? {
@@ -4265,6 +4328,208 @@ impl SparqlStore {
         Ok(DiffResult { counts, deltas })
     }
 
+    /// Remove `removals` and store `additions` as the mount of `lang`, in
+    /// one transaction. An addition whose reifier is already stored, and is
+    /// not already marked for `lang`, is left as stored and omitted from the
+    /// result; a removal drops a reifier only while `lang`'s mark still
+    /// stands on it — a caller's removal list can be stale against the
+    /// marks, and a reifier whose mark went is someone else's link. A
+    /// failure rolls the removals back with the additions.
+    pub(crate) fn replace_mount_links(
+        &self,
+        removals: &[LinkExpression],
+        additions: &[LinkExpression],
+        lang: &str,
+    ) -> Result<(Vec<LinkExpression>, Vec<LinkExpression>), Error> {
+        if self.peer.is_none() {
+            let mut owners = additions
+                .iter()
+                .chain(removals)
+                .map(|link| self.local_owner(&link.author));
+            let Some(did) = owners.next() else {
+                return Ok(Default::default());
+            };
+            if owners.any(|owner| owner != did) {
+                return Err(anyhow!(
+                    "Refusing a mount batch whose links belong to more than one owner"
+                ));
+            }
+            return self
+                .private_for_write(&did)?
+                .replace_mount_links(removals, additions, lang);
+        }
+
+        for link in additions {
+            refuse_link_metadata(link)?;
+        }
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let mut tx = self.store.start_transaction()?;
+        let mounted_by = NamedNodeRef::new_unchecked(ONT_MOUNTED_BY);
+        let owner = Literal::new_simple_literal(lang);
+        let mut removed = Vec::new();
+        for link in removals {
+            let reifier = make_reifier_iri(link);
+            if tx_holds_reifier(&tx, &reifier) && reifier_marked_by(&tx, &reifier, lang) {
+                remove_link_quads(&mut tx, link)?;
+                removed.push(link.clone());
+            }
+        }
+        let mut to_write = Vec::new();
+        for link in additions {
+            let reifier = make_reifier_iri(link);
+            if tx_holds_reifier(&tx, &reifier) && !reifier_marked_by(&tx, &reifier, lang) {
+                continue;
+            }
+            to_write.push(link.clone());
+        }
+        // Classify before the inserts: `added_delta` treats a reifier this
+        // transaction just wrote as already stored.
+        let delta = if !removed.is_empty() {
+            WriteDelta::Other
+        } else {
+            added_delta(&tx, &to_write)?
+        };
+        let mut written = Vec::with_capacity(to_write.len());
+        for link in to_write {
+            let status = link
+                .status
+                .as_ref()
+                .ok_or_else(|| anyhow!("Refusing to store a mount link without a status"))?;
+            let reifier = make_reifier_iri(&link);
+            let admitted = write_link_quads(&mut tx, &link, status, false)?;
+            tx.insert(QuadRef::new(
+                reifier.as_ref(),
+                mounted_by,
+                owner.as_ref(),
+                link_graph(admitted).as_ref(),
+            ));
+            written.push(link.clone());
+        }
+        self.commit_indexed(tx, &diff_of(removals.iter().chain(additions)))?;
+        self.note_write(delta);
+        Ok((written, removed))
+    }
+
+    /// The reifiers the mount of `lang` wrote ([`Self::replace_mount_links`]),
+    /// as [`Self::reifier_of`] names them.
+    pub(crate) fn mount_written(&self, lang: &str) -> Result<HashSet<String>, Error> {
+        if self.peer.is_none() {
+            let Some(private) = self.ledger_private() else {
+                return Ok(Default::default());
+            };
+            return private.mount_written(lang);
+        }
+
+        let owner = Literal::new_simple_literal(lang);
+        self.store
+            .quads_for_pattern(
+                None,
+                Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
+                Some(owner.as_ref().into()),
+                None,
+            )
+            .map(|q| q.map(|quad| quad.subject.to_string()).map_err(Error::from))
+            .collect()
+    }
+
+    /// Whether this exact link carries the mount engine's private ledger mark.
+    /// A language URL or an unsigned local link alone is not mount provenance.
+    pub(crate) fn is_mount_link(&self, link: &DecoratedLinkExpression) -> Result<bool, Error> {
+        if self.peer.is_none() {
+            let Some(private) = self.ledger_private() else {
+                return Ok(Default::default());
+            };
+            return private.is_mount_link(link);
+        }
+
+        let reifier = make_reifier_iri(&LinkExpression::from(link.clone()));
+        Ok(self
+            .store
+            .quads_for_pattern(
+                Some(reifier.as_ref().into()),
+                Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
+                None,
+                None,
+            )
+            .next()
+            .transpose()?
+            .is_some())
+    }
+
+    /// Every link the mount ledger marks for `lang`, read through the mark
+    /// (one query per store; no scan of the perspective's other links).
+    /// The mark sits in the link's own graph, so the query reads the
+    /// unadmitted links too.
+    pub(crate) fn mount_marked_links(
+        &self,
+        lang: &str,
+    ) -> Result<Vec<DecoratedLinkExpression>, Error> {
+        let owner = Literal::new_simple_literal(lang);
+        self.with_unadmitted().query_decorated_links_per_store(
+            &EvalStop::none(),
+            &decorated_links_query(&format!("?reifier <{ONT_MOUNTED_BY}> {owner} ."), "true"),
+        )
+    }
+
+    /// `query_decorated_links` on each store this handle reads, on its own. A
+    /// Shared link and its Local mirror have the same identity, so their one
+    /// reifier carries both stores' annotations: a query over the overlay
+    /// joins them into rows for links that exist in neither store — a mirror
+    /// marked `Local` could be read with the shared copy's verdict metadata.
+    fn query_decorated_links_per_store(
+        &self,
+        stop: &EvalStop,
+        query: &str,
+    ) -> Result<Vec<DecoratedLinkExpression>, Error> {
+        let mut views = Vec::with_capacity(2);
+        if !self.private_only {
+            views.push(self.shared_only());
+        }
+        if self.view_private().is_some() {
+            views.push(self.private_only());
+        }
+        let mut links = Vec::new();
+        for view in views {
+            links.extend(view.query_decorated_links(stop, query)?);
+        }
+        Ok(links)
+    }
+
+    /// Every language whose mount ledger marks at least one link, sorted.
+    pub(crate) fn mounted_languages(&self) -> Result<Vec<String>, Error> {
+        if self.peer.is_none() {
+            let Some(private) = self.ledger_private() else {
+                return Ok(Default::default());
+            };
+            return private.mounted_languages();
+        }
+
+        let mut langs: Vec<String> = self
+            .store
+            .quads_for_pattern(
+                None,
+                Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
+                None,
+                None,
+            )
+            .filter_map(|q| match q.ok()?.object {
+                Term::Literal(l) => Some(l.value().to_string()),
+                _ => None,
+            })
+            .collect();
+        langs.sort();
+        langs.dedup();
+        Ok(langs)
+    }
+
+    /// The name of `link`'s reifier, as [`Self::mount_written`] lists it.
+    pub(crate) fn reifier_of(link: &LinkExpression) -> String {
+        make_reifier_iri(link).to_string()
+    }
+
     /// Return all links in the store using a SPARQL 1.2 reifier query.
     pub fn get_all_links(&self, stop: &EvalStop) -> Result<Vec<DecoratedLinkExpression>, Error> {
         self.with_unadmitted()
@@ -4445,6 +4710,13 @@ impl SparqlStore {
         use std::ops::ControlFlow;
         #[cfg(test)]
         self.count_link_scan();
+        #[cfg(test)]
+        if let Some(source) = source.filter(|_| predicate.is_none() && target.is_none()) {
+            self.link_source_reads
+                .lock()
+                .unwrap()
+                .push(vec![source.to_string()]);
+        }
         // Bail out early on the zero-page case: the closure below pushes first,
         // then checks `links.len() >= lim`, so without this guard `Some(0)`
         // would return one element instead of zero.
@@ -4468,6 +4740,62 @@ impl SparqlStore {
             },
         )?;
         Ok(links)
+    }
+
+    /// Read links for a set of sources, grouped by source. Parseable IRIs
+    /// share one SELECT; other IDs use the index reader, which accepts the
+    /// same unchecked source terms as writes. Empty input reads nothing;
+    /// repeated sources do not duplicate links.
+    ///
+    /// Matches `query_links`' metadata exclusions and decoration. Ordering
+    /// is left to the caller (`get_links` and mount diffs sort by timestamp).
+    pub(crate) fn query_links_by_sources(
+        &self,
+        stop: &EvalStop,
+        sources: &[String],
+    ) -> Result<HashMap<String, Vec<DecoratedLinkExpression>>, Error> {
+        let mut seen = HashSet::new();
+        let (sources, unchecked): (Vec<_>, Vec<_>) = sources
+            .iter()
+            .filter(|s| seen.insert(s.as_str()))
+            .partition(|s| super::model_query::utils::emittable_iri(s));
+        let mut by_source: HashMap<String, Vec<DecoratedLinkExpression>> = HashMap::new();
+        if !sources.is_empty() {
+            let values = sources
+                .iter()
+                .map(|s| format!("<{s}>"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            #[cfg(test)]
+            self.link_source_reads
+                .lock()
+                .unwrap()
+                .push(sources.iter().map(|s| s.to_string()).collect());
+            let query = decorated_links_query(&format!("VALUES ?source {{ {values} }}"), "true");
+            for link in self.query_decorated_links_per_store(stop, &query)? {
+                // The index reader skips empty required metadata as well as
+                // store metadata predicates. Keep exactly that read view.
+                if !link.author.is_empty()
+                    && !link.timestamp.is_empty()
+                    && !is_link_metadata(link.data.predicate.as_deref().unwrap_or(""))
+                {
+                    by_source
+                        .entry(link.data.source.clone())
+                        .or_default()
+                        .push(link);
+                }
+            }
+        }
+        // Do not embed unchecked IDs in SPARQL text: even an otherwise
+        // harmless non-numeric port makes an IRIREF fail to parse. Keeping
+        // these reads separate preserves indexed seeks for the valid IDs.
+        for source in unchecked {
+            let links = self.get_links_by_source(stop, source)?;
+            if !links.is_empty() {
+                by_source.insert(source.clone(), links);
+            }
+        }
+        Ok(by_source)
     }
 
     /// Returns at most `limit` links matching the filters, sorted by RFC3339
@@ -5846,6 +6174,12 @@ impl SparqlStore {
     #[cfg(test)]
     pub(crate) fn link_scans_run(&self) -> usize {
         self.link_scans.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only: source sets read by full-record link queries, in call order.
+    #[cfg(test)]
+    pub(crate) fn link_source_reads(&self) -> Vec<Vec<String>> {
+        self.link_source_reads.lock().unwrap().clone()
     }
 
     #[cfg(test)]
@@ -9441,6 +9775,154 @@ mod tests {
         }
         let object = "SELECT ?o WHERE { <ad4m://neg> <ad4m://pred> ?o }";
         assert_eq!(rows(&svc.with_unadmitted(), object).len(), 1);
+    }
+
+    /// A mount writes its record links unsigned (`Local`, no proof): they
+    /// are not admitted. The ledger's `mountedBy` mark must sit on the
+    /// reifier in the link's own graph: in the default graph
+    /// `stored_link_graph` reads the link as admitted, and a later rewrite
+    /// of it — a sync touching the record, or a forged copy of the
+    /// statement — puts the unverified link's quads into the default
+    /// graph, where a plain read returns it.
+    ///
+    /// Turns red on: `tx.insert` of the mark with `GraphNameRef::DefaultGraph`.
+    #[test]
+    fn mount_mark_stays_in_the_links_own_graph() {
+        let svc = new_service();
+        let lang = "mounttest://lang";
+        let link = LinkExpression {
+            author: "mounttest://user/a".to_string(),
+            timestamp: "2026-11-21T10:00:00.000Z".to_string(),
+            data: Link {
+                source: format!("{lang}/t1"),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
+                target: "mounttest://MountThing".to_string(),
+            },
+            proof: ExpressionProof::default(),
+            status: Some(LinkStatus::Local),
+        };
+        let owner = svc.view_for(&link.author);
+        owner
+            .replace_mount_links(&[], &[link.clone()], lang)
+            .unwrap();
+
+        // Every quad of the reifier — mark included — is in the
+        // unadmitted graph alone, and a plain read does not return it.
+        let private = svc.private.get(&link.author).unwrap();
+        let graphs_of = |store: &Store| -> std::collections::BTreeSet<String> {
+            store
+                .quads_for_pattern(
+                    Some(make_reifier_iri(&link).as_ref().into()),
+                    None,
+                    None,
+                    None,
+                )
+                .map(|q| {
+                    q.unwrap()
+                        .graph_name
+                        .to_string()
+                        .trim_matches(|c| c == '<' || c == '>')
+                        .to_string()
+                })
+                .collect()
+        };
+        assert_eq!(
+            graphs_of(&private.store),
+            [UNADMITTED_GRAPH.to_string()].into_iter().collect(),
+            "the mount mark must sit beside the link's own quads"
+        );
+        let visible = |store: &SparqlStore| {
+            store
+                .query_links(
+                    &EvalStop::none(),
+                    Some(&format!("{lang}/t1")),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        assert!(visible(&owner).is_empty(), "an unverified mount link reads");
+        assert_eq!(visible(&owner.with_unadmitted()).len(), 1);
+
+        // Re-adding the stored marked link, as a sync rewrite does, keeps
+        // it unadmitted; a copy under another proof does not admit it.
+        owner
+            .replace_mount_links(&[], &[link.clone()], lang)
+            .unwrap();
+        let mut forged = link.clone();
+        forged.proof.signature = "deadbeef".to_string();
+        owner.replace_mount_links(&[], &[forged], lang).unwrap();
+        assert_eq!(
+            graphs_of(&private.store),
+            [UNADMITTED_GRAPH.to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+        );
+        assert!(visible(&owner).is_empty());
+        assert_eq!(visible(&owner.with_unadmitted()).len(), 1);
+
+        // A removal leaves nothing of the reifier behind in either graph.
+        owner
+            .replace_mount_links(&[link.clone()], &[], lang)
+            .unwrap();
+        assert!(graphs_of(&private.store).is_empty());
+        assert!(visible(&owner.with_unadmitted()).is_empty());
+    }
+
+    /// On the perspective handle — no viewer — a mount batch routes to the
+    /// private store `local_owner` resolves, and one store transaction
+    /// writes it whole. A batch whose links belong to two owners cannot
+    /// land whole in either's store; the call refuses it instead of
+    /// writing the second owner's links under the first.
+    ///
+    /// Turns red on: `let did = self.local_owner(&first.author)` in
+    /// `replace_mount_links` (`peer.is_none()`), which reads the owner of
+    /// the first link alone.
+    #[test]
+    fn a_mount_batch_of_two_owners_is_refused() {
+        // Two managed agents: `local_owner` resolves each author's DID to
+        // itself, whatever the main agent's.
+        if crate::db::Ad4mDb::global_instance()
+            .lock()
+            .unwrap()
+            .is_none()
+        {
+            crate::db::Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        for did in ["mounttest://owner/one", "mounttest://owner/two"] {
+            crate::db_backend::db_backend()
+                .add_user_prehashed(did, None, None)
+                .unwrap();
+        }
+        let svc = new_service();
+        let lang = "mounttest://lang";
+        let mount_link = |author: &str, target: &str| LinkExpression {
+            author: author.to_string(),
+            timestamp: "2026-11-21T10:00:00.000Z".to_string(),
+            data: Link {
+                source: format!("{lang}/t1"),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
+                target: target.to_string(),
+            },
+            proof: ExpressionProof::default(),
+            status: Some(LinkStatus::Local),
+        };
+        let a = mount_link("mounttest://owner/one", "mounttest://A");
+        let b = mount_link("mounttest://owner/two", "mounttest://B");
+
+        let err = svc
+            .replace_mount_links(&[], &[a.clone(), b.clone()], lang)
+            .unwrap_err();
+        assert!(err.to_string().contains("more than one owner"), "{err}");
+        // The refusal wrote nothing under either owner.
+        for (did, link) in [("mounttest://owner/one", &a), ("mounttest://owner/two", &b)] {
+            if let Some(private) = svc.private.get(did) {
+                assert!(!holds_reifier(&private.store, link).unwrap());
+            }
+        }
     }
 
     /// Data this store did not write — hand-seeded rows, a foreign dump — can

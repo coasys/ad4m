@@ -11,4 +11,9 @@ batch?: string,
 /**
  * Default `ids`.
  */
-returns?: Returns, };
+returns?: Returns, 
+/**
+ * Whether the ops reach unadmitted records too, such as the mounted records in the
+ * caller's private store. Absent: the perspective's `includeUnverifiedByDefault`.
+ */
+includeUnverified?: boolean, };
