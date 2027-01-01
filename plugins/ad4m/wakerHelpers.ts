@@ -72,9 +72,21 @@ export async function postWake(
     `[ad4m-waker] postWake: sub=${sub.id}, type=${sub.type}, mentions=${mentions?.length ?? 0}`,
   );
   const message = buildWakeMessage(config, sub, agentDid, mentions);
-  const body = JSON.stringify({ text: message, mode: "now" });
   logger.debug(`[ad4m-waker] wake body: ${message}`);
+  return sendWake(config, message, logger);
+}
 
+/**
+ * Wakes the gateway's agent `agentId` (its default agent without one) with `text`; false when the
+ * gateway did not take it.
+ */
+export async function sendWake(
+  config: PluginConfig,
+  text: string,
+  logger: any,
+  agentId?: string,
+): Promise<boolean> {
+  const body = JSON.stringify({ text, mode: "now", agentId });
   try {
     const resp = await fetch(config.wakeUrl!, {
       method: "POST",

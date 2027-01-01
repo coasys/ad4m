@@ -12,6 +12,7 @@ Callers reach the executor through two servers. The **RPC API** is one WebSocket
 - [MCP server](mcp-server.md): the tools for AI agents, their login tools, the listeners.
 - [TypeScript SDK](typescript-sdk/README.md): `@coasys/ad4m`, with Connect and model classes below it.
 - [Rust client and CLI](rust-client-and-cli.md): `ad4m-client`, the `ad4m` CLI and the `ad4m-executor` binary.
+- [OpenClaw plugin](openclaw-plugin.md): the executor's MCP tools in an OpenClaw gateway, and the command that joins an identity as a bot.
 
 <details><summary>How it works</summary>
 
