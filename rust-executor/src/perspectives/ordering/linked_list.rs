@@ -186,9 +186,18 @@ impl OrderingStrategy for LinkedListStrategy {
         // they are given the one their links are about to get, which sorts them
         // to the tail — where an unpositioned item goes.
         //
-        // Two things about that stand-in matter, because this projection is
+        // Three things about that stand-in matter, because this projection is
         // what decides whether an entry can be *skipped*, and a projection that
         // errs optimistically ships a wrong order in silence.
+        //
+        // It is the newest timestamp a member already holds, not `now_ms`. The
+        // new links are stamped when they are added, before `now_ms` is read, so
+        // their real timestamp can be the very millisecond of the newest member's
+        // even when `now_ms` is later; projected at `now_ms`, an append whose URI
+        // sorts below that member's is skipped as already last, and reads back
+        // ahead of it. Tied with the newest member, the projection is never
+        // later than the real timestamp, so a skipped entry is one the real
+        // links place at the end whatever millisecond they landed on.
         //
         // It is in the link format. `reconstruct` orders the unpositioned tail
         // by string comparison and links carry RFC3339 milliseconds, so a
@@ -203,7 +212,12 @@ impl OrderingStrategy for LinkedListStrategy {
         // read back by URI. Projecting the collision can write an entry that
         // turns out to have been unnecessary, which is inert. Projecting the
         // spread would skip one that turns out to be needed, which is not.
-        let new_item_ts = rfc3339_millis(now_ms);
+        let new_item_ts = current_members
+            .iter()
+            .map(|(_, ts)| ts.as_str())
+            .max()
+            .map(str::to_string)
+            .unwrap_or_else(|| rfc3339_millis(now_ms));
         let known_ts: HashMap<&str, &str> = current_members
             .iter()
             .map(|(t, ts)| (t.as_str(), ts.as_str()))
