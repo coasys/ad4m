@@ -3726,47 +3726,97 @@ impl SparqlStore {
         })
     }
 
-    /// Whether the viewer of this handle has a private store holding a member of the class of
-    /// the flag triple `(predicate, value)`: a class the scope index serves has the flag alone
-    /// as its membership rule. Such a class does not read through the scope index, which lists
-    /// shared members only.
-    pub(crate) fn viewer_holds_flag(&self, predicate: &str, value: &str) -> bool {
-        let (Ok(predicate), Ok(value)) = (NamedNode::new(predicate), NamedNode::new(value)) else {
+    /// The IRIs at the open end of the links that this handle reads and the scope index does
+    /// not list, that match `<subject> <predicate> <object>` with one end open: the subjects
+    /// of `?s <predicate> <object>` when `subject` is `None`, else the objects of
+    /// `<subject> <predicate> ?o`. These links are the links of the viewer's private store
+    /// (the graphs this handle reads), and the shared store's unadmitted links when this
+    /// handle reads them. Ends that are not IRIs are left out. Added to `out`; `false` when
+    /// `out` would hold more than `max`. Terms that are not IRIs add nothing. The scan checks
+    /// `stop` at every link, the skipped ones included.
+    ///
+    /// The scope index lists the members that admitted shared links make: these are the nodes
+    /// whose membership or flag time the other links of the read can change (see
+    /// `model_query::index_path`).
+    pub(crate) fn unindexed_ends(
+        &self,
+        stop: &EvalStop,
+        subject: Option<&str>,
+        predicate: &str,
+        object: Option<&str>,
+        max: usize,
+        out: &mut HashSet<String>,
+    ) -> Result<bool, Error> {
+        let iri = |s: Option<&str>| s.map(NamedNode::new).transpose();
+        let (Ok(subject), Ok(predicate), Ok(object)) =
+            (iri(subject), NamedNode::new(predicate), iri(object))
+        else {
             // Not IRIs: no link of the store has them.
-            return false;
+            return Ok(true);
         };
-        self.view_private().is_some_and(|p| {
-            self.read_graphs().into_iter().any(|graph| {
-                p.store
-                    .quads_for_pattern(
-                        None,
-                        Some(predicate.as_ref()),
-                        Some(value.as_ref().into()),
-                        Some(graph),
-                    )
-                    .next()
-                    .is_some()
-            })
-        })
+        // The shared store's default graph is the one the index lists.
+        let mut sources: Vec<(Arc<HeldStore>, GraphNameRef<'static>)> = Vec::new();
+        if !self.private_only {
+            sources.extend(
+                self.read_graphs()
+                    .into_iter()
+                    .filter(|graph| !graph.is_default_graph())
+                    .map(|graph| (self.store.clone(), graph)),
+            );
+        }
+        if let Some(private) = self.view_private() {
+            sources.extend(
+                self.read_graphs()
+                    .into_iter()
+                    .map(|graph| (private.store.clone(), graph)),
+            );
+        }
+        for (store, graph) in sources {
+            for quad in store.quads_for_pattern(
+                subject.as_ref().map(|s| s.as_ref().into()),
+                Some(predicate.as_ref()),
+                object.as_ref().map(|o| o.as_ref().into()),
+                Some(graph),
+            ) {
+                let quad = quad?;
+                if let Some(err) = stop.stopped_err("query") {
+                    return Err(err);
+                }
+                let end = match (&subject, quad.subject, quad.object) {
+                    (None, NamedOrBlankNode::NamedNode(s), _) => s.into_string(),
+                    (Some(_), _, Term::NamedNode(o)) => o.into_string(),
+                    _ => continue,
+                };
+                out.insert(end);
+                if out.len() > max {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
-    /// Whether the viewer of this handle has a private store holding a link out of `subject`
-    /// (any predicate) in the graphs this handle reads. Such a subject's `Under` list in the
-    /// scope index, which is made of shared links, may lack members the viewer's dataset has, and
-    /// a holder check of a containment edge on it may pass only on the private links.
-    pub(crate) fn viewer_holds_links_of(&self, subject: &str) -> bool {
-        let Ok(subject) = NamedNode::new(subject) else {
-            // Not an IRI: no link of the store has it as its subject.
-            return false;
-        };
-        self.view_private().is_some_and(|p| {
-            self.read_graphs().into_iter().any(|graph| {
-                p.store
-                    .quads_for_pattern(Some(subject.as_ref().into()), None, None, Some(graph))
-                    .next()
-                    .is_some()
-            })
-        })
+    /// Whether a read through this handle sees the link `<subject> <predicate> <object>`,
+    /// in any store and graph it reads (shared, private, unadmitted). The terms are matched
+    /// as the store holds them, unchecked: a legacy id that is not a valid IRI (such as
+    /// `literal://string:x`) is a named node of the store and matches too.
+    pub(crate) fn reads_link(
+        &self,
+        subject: &str,
+        predicate: &str,
+        object: &str,
+    ) -> Result<bool, Error> {
+        let subject = NamedNodeRef::new_unchecked(subject);
+        let predicate = NamedNodeRef::new_unchecked(predicate);
+        let object = NamedNodeRef::new_unchecked(object);
+        for store in self.read_stores() {
+            for graph in self.read_graphs() {
+                if store.contains(QuadRef::new(subject, predicate, object, graph))? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Close every private store of this perspective and delete their directories (the
