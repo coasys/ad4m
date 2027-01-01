@@ -5626,7 +5626,7 @@ async fn a_restore_locks_out_every_device_by_default() {
         &vault,
         &did,
         &bot,
-        entry("Cloud", DeviceKind::CoasysCloud),
+        entry("Coasys", DeviceKind::CoasysCloud),
         false,
     )
     .await;

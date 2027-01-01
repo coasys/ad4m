@@ -9,7 +9,7 @@
 //!   the record key to it, and the service opens both, so the executor only passes sealed text on.
 //! - [`pending`] keeps the incept of an identity made here until its publish is confirmed, so a
 //!   create the app did not see finish is completed on the next start rather than stranded.
-//! - [`cloud`] is what the add-a-host step asks of a host (`host.info`, `host.join`,
+//! - [`hosted`] is what the add-a-host step asks of a host (`host.info`, `host.join`,
 //!   `host.joinStatus`) and how it words the answers.
 //! - [`service`] runs the identity client's flows — create, add a device, unlink or revoke one — for the identity
 //!   window, and reaches the executor only over its RPC with the custody credential, behind
@@ -25,10 +25,10 @@
 //! No Windows: the desktop app does not ship there. Nothing here links the executor;
 //! `tests/boundary.rs` keeps it so.
 
-pub mod cloud;
 pub mod email_page;
 pub mod enc;
 pub mod host;
+pub mod hosted;
 pub mod keylog;
 pub mod pending;
 pub mod seal;
