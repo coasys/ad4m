@@ -2,7 +2,10 @@
 // `{id, result|error}` back. Node's global `WebSocket`; no dependency on the `@coasys/ad4m` build.
 import { randomUUID } from 'node:crypto';
 
-/** Calls `method` on the executor at `baseUrl` with `token` (the admin credential). Rejects with the executor's error text. */
+/**
+ * Calls `method` on the executor at `baseUrl` with `token` (the admin credential). Rejects with the executor's error text;
+ * an error the executor answered keeps its `code` and `data` on the Error.
+ */
 export function rpcCall(baseUrl, token, method, params = {}, { timeout = 30_000 } = {}) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(`${baseUrl.replace(/^http/, 'ws')}/api/v1/ws?token=${encodeURIComponent(token)}`);
@@ -24,7 +27,7 @@ export function rpcCall(baseUrl, token, method, params = {}, { timeout = 30_000 
     socket.addEventListener('message', (event) => {
       const message = JSON.parse(String(event.data));
       if (message.type !== undefined || message.id !== id) return;
-      if (message.error) finish(new Error(`${method}: ${message.error.message ?? JSON.stringify(message.error)}`));
+      if (message.error) finish(Object.assign(new Error(`${method}: ${message.error.message ?? JSON.stringify(message.error)}`), { code: message.error.code, data: message.error.data }));
       else finish(undefined, message.result);
     });
   });

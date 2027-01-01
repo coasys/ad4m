@@ -561,7 +561,8 @@ commands:
           # In this job's own folder: `..` is shared by every job slot of the runner.
           # The commit is pinned in .circleci/identity-services.ref, so a bad push to identity-services `dev` cannot
           # stop every ad4m workflow (`fail_fast`). To move it: write a newer `dev` commit that passes the
-          # integration-tests-local-universe and browser-live jobs there.
+          # integration-tests-local-universe and browser-live jobs there (it is fetched by sha, so a commit of an
+          # open identity-services PR works until that PR merges; then move it to the merged `dev` commit).
           name: Check out coasys/identity-services at the pinned commit
           command: |
             IDENTITY_SERVICES_SHA="$(tr -d '[:space:]' < .circleci/identity-services.ref)"
@@ -1805,7 +1806,10 @@ jobs:
   # makes the identity with the captcha off, and checks the default captcha (`local`) through the Worker's
   # API only (--api-only): the custody built here asks for the email in its own window, which sends no
   # captcha token. A custody that opens the email page in the browser needs no --api-only.
-  # It also runs the sync phase: two executors share a space through the link server.
+  # It also runs the sync phase (two executors share a space through the link server) and the Unyt phase:
+  # an executor with a Coasys ID joins HoloFuel through the Worker's /api/unyt/join and a local stand-in of
+  # Unyt's joining service (scripts/local-universe/unyt-joining.mjs), and the refusals (no Coasys ID, an
+  # email the store does not vouch for) are checked.
   integration-tests-local-universe:
     machine: true
     resource_class: coasys/marvin-light
@@ -1823,7 +1827,7 @@ jobs:
       # an older `pkg/` from another branch, which the e2e would not rebuild.
       - build_identity_wasm
       - run:
-          name: Local universe end to end (identity with the email check, the local captcha, spaces syncing through the link server and the gateway, down)
+          name: Local universe end to end (identity with the email check, the local captcha, spaces syncing through the link server and the gateway, the Unyt join, down)
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail

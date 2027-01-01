@@ -85,9 +85,10 @@ test('an unknown path answers 404 with the 404 page', async () => {
   assert.equal(await response.text(), 'gone');
 });
 
-test('/api goes to the Worker with the Worker as Host', async () => {
+test('/api goes to the Worker with the site as Host, as on the one origin of Pages', async () => {
   const seen = await (await fetch(`${site.url}/api/vouch/email/start?a=1`, { method: 'POST' })).json();
-  assert.deepEqual([seen.url, seen.method, seen.host], ['/api/vouch/email/start?a=1', 'POST', new URL(upstream.url).host]);
+  assert.deepEqual([seen.url, seen.method, seen.host], ['/api/vouch/email/start?a=1', 'POST', new URL(site.url).host]);
+  assert.notEqual(seen.host, new URL(upstream.url).host);
 });
 
 test('the host proxy keeps the Host header it was sent', async () => {

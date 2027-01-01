@@ -1,8 +1,8 @@
 // The two small HTTP servers the identity services need next to the Worker.
 //
 // `createSiteServer`: the identity site as Cloudflare Pages serves it on the same origin as the Worker.
-// `/api/*` goes to the Worker, everything else is a file of the site's build with the rules of its
-// `_headers` file.
+// `/api/*` goes to the Worker with the request's own `Host` header, everything else is a file of the site's build with
+// the rules of its `_headers` file.
 // `createHostProxy`: forwards every request to the Worker and keeps the request's own `Host`
 // header. The Worker serves its captcha widget page only on the host `CAPTCHA_PAGE_ORIGIN` names, so
 // that page needs a port of its own.
@@ -86,6 +86,8 @@ export function createSiteServer({ dist, upstream }) {
   const headersFile = path.join(dist, '_headers');
   const rules = existsSync(headersFile) ? parseHeaders(readFileSync(headersFile, 'utf8')) : [];
   const upstreamHost = new URL(upstream).host;
+  // The Worker sees the site's own host, as on Pages, where both share one origin: the membrane of a request and the
+  // audience of a Unyt join bind the host the caller sent to.
   return http.createServer((request, response) => {
     // A request target no URL parser takes (`http://[`) gets a 400 instead of ending the server.
     if (!URL.canParse(request.url ?? '/', 'http://127.0.0.1')) {
@@ -93,7 +95,7 @@ export function createSiteServer({ dist, upstream }) {
       return response.end('Bad request');
     }
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
-    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return forward(request, response, upstream, upstreamHost);
+    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return forward(request, response, upstream, request.headers.host ?? upstreamHost);
     const file = resolveFile(dist, url.pathname);
     const notFound = path.join(dist, '404.html');
     const body = file ?? (existsSync(notFound) ? notFound : null);

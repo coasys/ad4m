@@ -329,6 +329,10 @@ the job runs `prepare-test-local` first, for the same reason as `llm-e2e`. The e
 `tests/js/tst-tmp/unyt-billing/`; the job stores them. The mechanics of the payment are in
 `mental-models/agents/executor/services/billing-and-hosting.md`.
 
+The join through the real identity services' Worker (membrane, agent signature, vouch, then a
+stand-in of the joining service) runs in the PR pipeline: the Unyt phase of
+`integration-tests-local-universe` (`scripts/local-universe/README.md`, "The Unyt join").
+
 ### Nightly suites before a merge
 
 A PR that changes code in the left column runs the jobs on its row before the

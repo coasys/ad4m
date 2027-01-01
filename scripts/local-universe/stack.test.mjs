@@ -315,3 +315,24 @@ test('universeSeed: the seed names this universe\'s link server, and keeps the g
   assert.equal(seed.bootstrapStoreGateway, 'http://127.0.0.1:8787');
   assert.equal(seed.webApp, builtIn.webApp);
 });
+
+test('universeSeed: the seed names this universe\'s kitsune2 bootstrap and trusts the joining stand-in\'s signer', () => {
+  const builtIn = { holochainBootstrap: 'http://127.0.0.1:4433', holochainRelay: 'http://127.0.0.1:4433', unytTrustedSigners: ['PLACEHOLDER-local-trusts-no-signer'] };
+  const ports = { 'identity-services': 41001, 'link-server': 41002, holochain: 41004 };
+  const plain = universeSeed(builtIn, ports);
+  assert.equal(plain.holochainBootstrap, 'http://127.0.0.1:41004');
+  assert.equal(plain.holochainRelay, 'http://127.0.0.1:41004');
+  assert.deepEqual(plain.unytTrustedSigners, builtIn.unytTrustedSigners);
+  const signer = 'uhCAkTestSigner';
+  assert.deepEqual(universeSeed(builtIn, ports, { unytSigner: signer }).unytTrustedSigners, [signer]);
+});
+
+test('createContext: the Unyt joining stand-in brings the Holochain bootstrap with it', () => {
+  const skip = ['identity-services-worker', 'identity-site', 'captcha-page'];
+  assert.equal(createContext({ stateDir: tmpdir(), skip }).unytJoining, false);
+  const ctx = createContext({ stateDir: tmpdir(), skip, unytJoining: true, ports: { 'unyt-joining': 41005 } });
+  assert.equal(ctx.unytJoining, true);
+  assert.equal(ctx.holochain, true);
+  assert.equal(ctx.ports['unyt-joining'], 41005);
+  assert.ok(SERVICE_ORDER.indexOf('unyt-joining') < SERVICE_ORDER.indexOf('identity-services-worker'), 'the Worker is started with its URL');
+});
