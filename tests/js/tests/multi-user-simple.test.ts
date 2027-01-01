@@ -1891,6 +1891,7 @@ describe("Multi-User Simple integration tests", () => {
                 });
                 // Every member is hosted here, so `auto` may use this executor's SFU.
                 expect(await client1.neighbourhood.sfuServesAllMembers(perspective1.uuid)).to.be.true;
+                expect(await client1.neighbourhood.sfuServesAgents(perspective1.uuid, [did1, did2])).to.be.true;
             } finally {
                 await call1.session.destroy();
                 await call2.session.destroy();
@@ -2441,6 +2442,10 @@ describe("Multi-User Simple integration tests", () => {
                 // Carol is on node 2, so `auto` must not use node 1's SFU.
                 const perspective1 = (await node1User1Client!.perspective.all()).find(p => p.sharedUrl === neighbourhoodUrl)!;
                 expect(await node1User1Client!.neighbourhood.sfuServesAllMembers(perspective1.uuid)).to.be.false;
+                // By call it may, as long as Carol is not in it.
+                const serves = (dids: string[]) => node1User1Client!.neighbourhood.sfuServesAgents(perspective1.uuid, dids);
+                expect(await serves([node1User1Did, node1User2Did])).to.be.true;
+                expect(await serves([node1User1Did, node1User2Did, node2User1Did])).to.be.false;
             } finally {
                 console.log("rosters:", { alice: [...alice.roster], bob: [...bob.roster], carol: [...carol.roster] });
                 await alice.session.destroy();

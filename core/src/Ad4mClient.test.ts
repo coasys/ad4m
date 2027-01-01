@@ -204,6 +204,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'neighbourhood.onlineAgents': [{ did: 'did:test:1', status: new Perspective() }],
     'sfu.status': { reachability: 'nat', isPublic: false, bindAddress: '127.0.0.1:9000', detail: 'nat', loopIterations: 0, datagramsSent: 0 },
     'sfu.servesAllMembers': true,
+    'sfu.servesAgents': true,
     'neighbourhood.ownOnlineStatus': null,
     'neighbourhood.setOnlineStatus': true,
     'neighbourhood.sendSignal': true,
@@ -1129,6 +1130,12 @@ describe('NeighbourhoodClient', () => {
         expect(await ad4m.neighbourhood.sfuServesAllMembers('uuid-1')).toBe(true);
         expect(lastRpcCall!.type).toBe('sfu.servesAllMembers');
         expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1' });
+    });
+
+    test('sfuServesAgents() asks the executor about these agents', async () => {
+        expect(await ad4m.neighbourhood.sfuServesAgents('uuid-1', ['did:key:a', 'did:key:b'])).toBe(true);
+        expect(lastRpcCall!.type).toBe('sfu.servesAgents');
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1', dids: ['did:key:a', 'did:key:b'] });
     });
 
     test('SFU event subscriptions get only their events and are watched before the next call', async () => {

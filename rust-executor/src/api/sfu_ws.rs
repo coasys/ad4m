@@ -6,7 +6,7 @@
 //!
 //! Two gates, in this order:
 //! - a capability, in each method's guard: reads (`getConfig`, `listRooms`, `sfuPeer*`, `status`,
-//!   `servesAllMembers`, `cascadeStatus`, `qualityPreferences`) need
+//!   `servesAllMembers`, `servesAgents`, `cascadeStatus`, `qualityPreferences`) need
 //!   `NEIGHBOURHOOD_READ`, writes
 //!   (`startRoom`, `stopRoom`, `setConfig`, `call*`, `addIceCandidate`,
 //!   `sendData`) need `NEIGHBOURHOOD_UPDATE`;
@@ -450,6 +450,30 @@ async fn serves_all_members(params: Value, ctx: Arc<RequestContext>) -> Result<V
     Ok(Value::Bool(hosted))
 }
 
+/// Whether all of `dids` can join this executor's SFU for a neighbourhood:
+/// each is one of its members on this node, which is who `sfu.callJoin`
+/// admits. For an app that asks about the people in one call, where
+/// `sfu.servesAllMembers` asks about everybody.
+///
+/// It reads this node's member list alone, never the link language. So a
+/// `true` names only agents this node's members already see in the
+/// neighbourhood, and any other DID, hosted here or not, is `false`.
+async fn serves_agents(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let perspective = super::perspectives_ws::guarded_perspective(&params).await?;
+    let p: SfuServesAgentsParams = parse(params)?;
+    let shared_url = perspective
+        .persisted
+        .load()
+        .shared_url
+        .clone()
+        .ok_or_else(|| WsRpcError::bad_request("Not a neighbourhood".to_string()))?;
+    member_did(&ctx, &shared_url)?;
+    service()?;
+    let members = neighbourhood_members(&shared_url);
+    let served = !p.dids.is_empty() && p.dids.iter().all(|did| members.contains(did));
+    Ok(Value::Bool(served))
+}
+
 /// Read-only query: SFU service status including public reachability.
 /// Clients use this to determine whether this executor can serve as an
 /// SFU relay for remote participants.
@@ -544,7 +568,7 @@ async fn quality_preferences(
 /// Every method checks its capability in its guard. A neighbourhood is named by URL, which
 /// no `Owner` reads, so the handlers that name one check membership on this executor
 /// themselves ([`member_did`], [`require_owner`], the config creator); `servesAllMembers`
-/// names a perspective, which its guard checks.
+/// and `servesAgents` name a perspective, which its guard checks.
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     let read = || Guard::Cap(NEIGHBOURHOOD_READ_CAPABILITY.clone());
     let update = || Guard::Cap(NEIGHBOURHOOD_UPDATE_CAPABILITY.clone());
@@ -598,6 +622,9 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .read()
         .guard(read());
     map.method::<SfuPerspectiveParams, bool>("sfu.servesAllMembers", serves_all_members)
+        .read()
+        .guard(Guard::perspective(neighbourhood_read));
+    map.method::<SfuServesAgentsParams, bool>("sfu.servesAgents", serves_agents)
         .read()
         .guard(Guard::perspective(neighbourhood_read));
     map.method::<NoParams, SfuCascadeStatus>("sfu.cascadeStatus", cascade_status)
@@ -767,6 +794,17 @@ pub struct SfuPerspectiveParams {
     pub uuid: String,
 }
 
+/// `sfu.servesAgents`: the neighbourhood, and the agents asked about.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct SfuServesAgentsParams {
+    pub uuid: String,
+    /// The agents in one call. List the caller too: the answer is about these
+    /// alone, and the executor does not add the caller. An empty list is `false`.
+    pub dids: Vec<String>,
+}
+
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
@@ -833,7 +871,8 @@ pub struct SfuParticipantQualityPreference {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::tests::support::admin_ctx;
+    use crate::agent::capabilities::get_user_default_capabilities;
+    use crate::api::tests::support::{admin_ctx, registered_perspective};
     use crate::api::ws_handler::build_handler_map;
     use serde_json::json;
 
@@ -905,6 +944,65 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    /// `sfu.servesAgents` answers for the DIDs it is given, and only true for
+    /// members of this neighbourhood on this node: who `sfu.callJoin` admits.
+    #[tokio::test]
+    async fn serves_agents_is_about_the_given_members_of_this_node() {
+        crate::sfu::SfuService::install_for_rpc_tests().await;
+        let registered = registered_perspective(&[]).await;
+        let perspective = crate::perspectives::get_perspective(&registered.0).unwrap();
+        let url = format!("neighbourhood://serves-agents-{}", registered.0);
+        perspective
+            .persisted
+            .update(|h| {
+                h.shared_url = Some(url.clone());
+                h.owners = Some(vec!["did:key:alice".into(), "did:key:bob".into()]);
+            })
+            .await;
+        crate::db_backend::db_backend()
+            .add_perspective(&perspective.persisted.snapshot())
+            .unwrap();
+
+        let ask = |caller: &str, dids: serde_json::Value| {
+            let ctx = Arc::new(RequestContext::user_for_test(
+                caller,
+                get_user_default_capabilities(),
+            ));
+            let params = json!({ "uuid": registered.0, "dids": dids });
+            async move {
+                build_handler_map()
+                    .dispatch("sfu.servesAgents", params, ctx)
+                    .await
+            }
+        };
+        // A user of this executor who has not joined the neighbourhood.
+        let hosted = format!("did:key:hosted-{}", registered.0);
+        crate::db_backend::db_backend()
+            .add_user(
+                &hosted,
+                Some(&format!("{}@example.com", registered.0)),
+                Some("pw"),
+            )
+            .unwrap();
+
+        for (dids, served) in [
+            (json!(["did:key:alice"]), true),
+            (json!(["did:key:alice", "did:key:bob"]), true),
+            // One who is not at this node: the call can not go by its SFU.
+            (json!(["did:key:alice", "did:key:data"]), false),
+            // Hosted here is not enough: `sfu.callJoin` admits members.
+            (json!(["did:key:alice", hosted]), false),
+            (json!([]), false),
+        ] {
+            let got = ask("did:key:alice", dids.clone()).await;
+            assert_eq!(got.expect("answered"), json!(served), "{dids}");
+        }
+
+        let refused = ask("did:key:carol", json!(["did:key:alice"])).await;
+        // The guard: a perspective of others reads as not there.
+        assert_eq!(refused.expect_err("not a member").code, 404);
     }
 
     /// `setConfig` takes a partial config: absent fields get their defaults.
@@ -983,6 +1081,7 @@ mod tests {
                 "sfu.getConfig",
                 "sfu.listRooms",
                 "sfu.qualityPreferences",
+                "sfu.servesAgents",
                 "sfu.servesAllMembers",
                 "sfu.sfuPeerForNeighbourhood",
                 "sfu.sfuPeersForNeighbourhood",

@@ -281,6 +281,7 @@ import type { SfuResumeResult } from "./SfuResumeResult";
 import type { SfuRoomInfo } from "./SfuRoomInfo";
 import type { SfuRoomParams } from "./SfuRoomParams";
 import type { SfuSendDataParams } from "./SfuSendDataParams";
+import type { SfuServesAgentsParams } from "./SfuServesAgentsParams";
 import type { SfuSetConfigParams } from "./SfuSetConfigParams";
 import type { SfuStatus } from "./SfuStatus";
 import type { ShapeSummary } from "./ShapeSummary";
@@ -569,6 +570,7 @@ export interface RpcMethods {
   "sfu.listRooms": { params: Record<string, never>; result: Array<SfuRoomInfo> };
   "sfu.qualityPreferences": { params: Record<string, never>; result: Array<SfuParticipantQualityPreference> };
   "sfu.sendData": { params: SfuSendDataParams; result: boolean };
+  "sfu.servesAgents": { params: SfuServesAgentsParams; result: boolean };
   "sfu.servesAllMembers": { params: SfuPerspectiveParams; result: boolean };
   "sfu.setConfig": { params: SfuSetConfigParams; result: boolean };
   "sfu.sfuPeerForNeighbourhood": { params: SfuNeighbourhoodParams; result: string | null };
@@ -698,6 +700,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "sfu.getConfig",
   "sfu.listRooms",
   "sfu.qualityPreferences",
+  "sfu.servesAgents",
   "sfu.servesAllMembers",
   "sfu.sfuPeerForNeighbourhood",
   "sfu.sfuPeersForNeighbourhood",

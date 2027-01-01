@@ -444,6 +444,21 @@ export class NeighbourhoodClient {
         return this.#apiClient.call("sfu.servesAllMembers", { uuid: perspectiveId })
     }
 
+    /**
+     * Whether all of these agents can join this executor's SFU for the
+     * neighbourhood: each is one of its members on this executor. For an app
+     * that asks about the people in one call and can move a running call.
+     * One who is not hosted here makes it false, so the app must ask again
+     * when somebody comes, and take them all to mesh.
+     *
+     * @param perspectiveId  The neighbourhood's perspective handle UUID.
+     * @param dids  The agents in the call. List the caller too: the answer is
+     *              about these alone, and the executor does not add the caller.
+     */
+    async sfuServesAgents(perspectiveId: string, dids: string[]): Promise<boolean> {
+        return this.#apiClient.call("sfu.servesAgents", { uuid: perspectiveId, dids })
+    }
+
     // ── SFU diagnostic / test-harness endpoints ────────────────────────
 
     /**
