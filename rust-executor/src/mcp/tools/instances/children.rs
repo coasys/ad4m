@@ -17,6 +17,7 @@
 use super::{
     error_json, link_target, pretty, Ad4mMcpHandler, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT,
 };
+use crate::mcp::tools::authors::authors_in;
 use crate::perspectives::instances::run_model_query_stopped;
 use crate::perspectives::model_query::builtin_classes::CONTAINER_URI;
 use rmcp::{handler::server::wrapper::Parameters, tool};
@@ -96,7 +97,7 @@ impl Ad4mMcpHandler {
 
     /// List the children of a node, through `Container`.
     #[tool(
-        description = "List the children of a node, regardless of their class: id, timestamp and author of each child's link, oldest first. A node's children are its ad4m://has_child targets, whatever the node is, plus, when it is an instance of a class whose children relation is its own (a block over a predicate of its app), that relation's targets. Works for ad4m://self (the perspective root, whose children are the top-level channels), for plain-string ids, and for instances. limit keeps the most recent N (default 100, max 500); total_count is the full number. To read children of one class with their property values use instance_query(class_name, parent); to read the ones that carry text as a transcript, instance_transcript."
+        description = "List the children of a node, regardless of their class: id, timestamp and author of each child's link, oldest first. A node's children are its ad4m://has_child targets, whatever the node is, plus, when it is an instance of a class whose children relation is its own (a block over a predicate of its app), that relation's targets. Works for ad4m://self (the perspective root, whose children are the top-level channels), for plain-string ids, and for instances. limit keeps the most recent N (default 100, max 500); total_count is the full number. To read children of one class with their property values use instance_query(class_name, parent); to read the ones that carry text as a transcript, instance_transcript. authors gives, by author DID, whose key it is, as resolve_authors does: identity (the root identity, did:scid), bot, and same_identity_as_you (true, false or \"unknown\"); an author whose key has no known identity is not in it."
     )]
     pub async fn get_children(&self, params: Parameters<GetChildrenParams>) -> String {
         let p = &params.0;
@@ -152,11 +153,14 @@ impl Ad4mMcpHandler {
                 })
             })
             .collect();
-        pretty(&json!({
+        drop(gate);
+        let answer = json!({
             "parent": parent,
             "count": children.len(),
             "total_count": total,
-            "children": children,
-        }))
+            "children": &children,
+        });
+        let dids = authors_in(&children);
+        pretty(&self.with_authors(answer, &dids).await)
     }
 }

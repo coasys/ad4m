@@ -97,6 +97,8 @@ pub(crate) const STATIC_TOOL_SIDE_EFFECTS: &[(&str, SideEffect)] = &[
     ("set_agent_profile_picture", SideEffect::Write),
     ("get_agent_public_perspective", SideEffect::Read),
     ("set_agent_public_perspective", SideEffect::Write),
+    // ── authors.rs ──────────────────────────────────────────────────
+    ("resolve_authors", SideEffect::Read),
     // ── flows.rs ────────────────────────────────────────────────────
     ("add_flow", SideEffect::Write),
     ("get_flows", SideEffect::Read),

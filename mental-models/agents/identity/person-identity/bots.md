@@ -14,6 +14,7 @@ A **bot** is a device key with the **bot mark** in a person's key log. It joins 
 4. The executor judges its links as the links of any device key ([Link verdicts](../../../perspectives/links/verdicts.md)).
 5. In a flow, a bot's vote counts under the bot's own `did:key`, not as the person's ([Consensus](../../../perspectives/social-dna/flows/consensus.md)).
 6. A `revoke` of the key removes the bot.
+7. An agent that reads through MCP is told whose key each author's is: `identity`, `bot` and `same_identity_as_you` (**author facts**). They come from the key logs and hold now: a removed key is not the same identity, whatever the age of the message. `same_identity_as_you` is `true` by the rule that admits a link ([Link verdicts](../../../perspectives/links/verdicts.md)): the store confirmed the reader's log less than 60 seconds ago and no fork of it is recorded. When no log of the key could be read, it is `"unknown"`. For a key in the reader's own log, it is also `"unknown"` when the confirmation is older or the log has forked. A key in another identity's log is `false` even then.
 
 </details>
 
@@ -22,6 +23,7 @@ A **bot** is a device key with the **bot mark** in a person's key log. It joins 
 - [ad4m-identity-core/src/state.rs](../../../../ad4m-identity-core/src/state.rs): `KeyState::is_bot`.
 - [ad4m-identity-core/src/holder.rs](../../../../ad4m-identity-core/src/holder.rs): `open_bot_offer`, `check_bot_claim`, `sign_bot_add`, the steps of a page through `@coasys/identity-wasm`.
 - [rust-executor/src/identity/resolver.rs](../../../../rust-executor/src/identity/resolver.rs): `key_speaks_for`, `CheckedLink::by_bot`.
+- [rust-executor/src/identity/authors.rs](../../../../rust-executor/src/identity/authors.rs): `authors_of`, `AuthorFacts`.
 - [rust-executor/src/perspectives/flow_instance/atom/mod.rs](../../../../rust-executor/src/perspectives/flow_instance/atom/mod.rs): `flow_person`.
 
 </details>

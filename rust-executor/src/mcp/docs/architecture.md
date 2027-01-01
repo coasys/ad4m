@@ -222,7 +222,7 @@ alone produces a **plain string property**: `describe_perspective` then reports
 ```json
 {
   "path": "book://author",
-  "name": "author",
+  "name": "writer",
   "relation_kind": "hasOne",
   "target_class_name": "Author",
   "max_count": 1,

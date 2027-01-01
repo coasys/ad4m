@@ -49,7 +49,7 @@ use crate::agent::AgentContext;
 use crate::api::guards::{Guard, Owner};
 use crate::api::ws_handler::shared_handler_map;
 use crate::mcp::tools::test_support::{handler_as, status, RuntimeService};
-use crate::mcp::tools::{auth, flows, instances, languages, neighbourhoods, perspectives};
+use crate::mcp::tools::{auth, authors, flows, instances, languages, neighbourhoods, perspectives};
 use crate::mcp::tools::{profiles, request_context, subscriptions, Ad4mMcpHandler, AUTH_TOOLS};
 
 type Answer = Pin<Box<dyn Future<Output = String>>>;
@@ -359,6 +359,19 @@ fn tools() -> Vec<Tool> {
                 Box::pin(async move {
                     h.get_my_did(Parameters(profiles::GetAgentProfileParams {}))
                         .await
+                })
+            },
+        ),
+        tool(
+            "resolve_authors",
+            AsCaller,
+            vec![m("identity.resolve", |_| json!({ "didUrl": USER_DID }))],
+            |h, _| {
+                Box::pin(async move {
+                    h.resolve_authors(Parameters(authors::ResolveAuthorsParams {
+                        dids: vec![USER_DID.into()],
+                    }))
+                    .await
                 })
             },
         ),

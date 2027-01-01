@@ -20,6 +20,7 @@
 //! - `flows` — flow state machine tools
 //! - `auth` — authentication & JWT tools
 //! - `profiles` — agent profile management
+//! - `authors` — whose key an author's is, alone and beside the authors the other tools return
 //! - `subscriptions` — waker query generation
 //! - `neighbourhoods` / `languages` — P2P sharing and language metadata
 //! - `dynamic` — auto-generated per-class SHACL tools (listed over MCP and in
@@ -27,6 +28,7 @@
 //!   on; `call_tool_by_name` dispatches a per-class name either way)
 
 pub mod auth;
+pub mod authors;
 pub mod docs;
 pub mod dynamic;
 pub mod flows;
@@ -483,6 +485,9 @@ impl Ad4mMcpHandler {
             .with_route((Self::auth_status_tool_attr(), Self::auth_status))
             // profiles.rs
             .with_route((Self::get_my_did_tool_attr(), Self::get_my_did))
+            // authors.rs
+            .with_route((Self::resolve_authors_tool_attr(), Self::resolve_authors))
+            // profiles.rs
             .with_route((Self::get_agent_profile_tool_attr(), Self::get_agent_profile))
             .with_route((Self::set_agent_profile_tool_attr(), Self::set_agent_profile))
             .with_route((

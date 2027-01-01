@@ -30,6 +30,7 @@ import {
   isLoopbackEndpoint,
   loadWakerState,
   saveWakerState,
+  withTimeout,
 } from "./config";
 import {
   ensureExecutorRunning,
@@ -66,6 +67,7 @@ export {
   isLoopbackEndpoint,
   loadWakerState,
   saveWakerState,
+  withTimeout,
 } from "./config";
 export {
   findExecutorBinary,
@@ -159,33 +161,6 @@ const WAKER_RETRY_MS = 30_000;
  * but never answers on must fail loudly and recoverably (#1016).
  */
 const WAKER_SUBSCRIBE_TIMEOUT_MS = 15_000;
-
-/**
- * Reject after `ms` instead of waiting forever.
- * The executor accepts the socket even when it cannot answer (locked wallet,
- * mid-restart), so an unbounded await here blocks plugin service startup —
- * and with it the gateway's control channel.
- */
-export async function withTimeout<T>(
-  promise: Promise<T>,
-  ms: number,
-  label: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`${label} timed out after ${ms}ms`)),
-          ms,
-        );
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
 
 /**
  * Why an endpoint must not receive the plugin's credentials, or `null` when
@@ -1557,7 +1532,7 @@ Notes:
       previousSeenMessages: savedState.seenMessages,
       // Resolves false when the gateway did not take the wake; the manager offers it again.
       onWake: (sub, _result, mentions) =>
-        postWake(config, sub, _pluginAgentDid, logger, mentions),
+        postWake(config, sub, _pluginAgentDid, logger, mentions, callToolWithRetry),
       onPersist: (subs, seenMessages) => {
         if (!_stateDir) return;
         const state = stateToSave(subs, seenMessages);

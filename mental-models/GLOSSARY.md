@@ -42,6 +42,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **App grant** (`generate_capability_token`, `grants::mint`): The grant that an app gets when the owner of an agent approves the app's capability request. The app holds it as a JWT. Example: "The app grant lets the app read `perspective` on `*`." [App grants](agents/access/app-grants.md)
 
+**Author facts** (`AuthorFacts`, `identity::authors`, `resolve_authors`): What the key logs say about an author's key: `identity`, `bot`, `key_removed` and `same_identity_as_you`. They hold for the key now, not for a message. Example: "The author facts say that the key is a bot of your identity." [Bots](agents/identity/person-identity/bots.md)
+
 **Auto-processor** (`AutoProcessorConfig`, `auto_processor_supervisor`): An instance in a perspective that makes the executor run interpretation on new messages in a scope, with no caller. Example: "The auto-processor runs interpretation on each new message in the channel." [Auto-processor](perspectives/social-dna/interpretation/auto-processor.md)
 
 **Base** (`FlowInstance.subject`, `expression_address` in `create_subject_raw`): The URI that an instance, an interpretation overlay or a flow instance is about. Write "base", or "base URI" where a type name needs it. Example: "A flow instance binds one flow to one base." [Flows](perspectives/social-dna/flows/README.md) — not: base expression

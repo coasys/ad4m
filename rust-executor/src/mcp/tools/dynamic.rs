@@ -848,10 +848,12 @@ impl Ad4mMcpHandler {
         let mut data = serde_json::Map::new();
         for prop_link in &prop_links {
             let prop_uri = &prop_link.data.target;
-            let prop_name = prop_uri
+            // The name the shape loader gives it, as every other read and the write tools do.
+            let raw_name = prop_uri
                 .rsplit_once('.')
-                .map(|(_, name)| name.to_string())
-                .unwrap_or_else(|| prop_uri.clone());
+                .map_or(prop_uri.as_str(), |(_, name)| name);
+            let prop_name =
+                crate::perspectives::model_query::shape::loaded_name(raw_name).into_owned();
 
             let path_links = match perspective
                 .get_links(&LinkQuery {

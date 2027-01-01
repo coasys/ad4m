@@ -253,9 +253,22 @@ impl TestSigner {
         Self::with_seed(Some(&seed))
     }
 
+    /// The signer that holds `secret`: a key a test's key log lists.
+    pub fn from_key(secret: &ed25519_dalek::SigningKey) -> Self {
+        let public = secret.verifying_key().to_bytes();
+        Self::of(did_key::from_existing_key::<did_key::Ed25519KeyPair>(
+            &public,
+            Some(&secret.to_bytes()),
+        ))
+    }
+
     fn with_seed(seed: Option<&[u8]>) -> Self {
-        use did_key::{DIDCore, Ed25519KeyPair};
-        let keypair = did_key::generate::<Ed25519KeyPair>(seed);
+        use did_key::Ed25519KeyPair;
+        Self::of(did_key::generate::<Ed25519KeyPair>(seed))
+    }
+
+    fn of(keypair: PatchedKeyPair) -> Self {
+        use did_key::DIDCore;
         // Only the ids are read; the wallet's public config keeps this from
         // being the one place that still builds documents with secrets.
         let document = keypair.get_did_document(crate::wallet::DID_DOCUMENT_CONFIG);

@@ -592,6 +592,9 @@ struct Gate {
     /// When (Unix seconds) that fetch's store read succeeded: the time a reuse of its result
     /// counts as read, not the time the reuser got the chains lock.
     succeeded_at: AtomicU64,
+    /// The number (counted in `begun`) of the last fetch that failed: a caller of
+    /// [`KelCache::refresh_or_give_up`] that finds it changed since it called takes that failure.
+    failed: AtomicU64,
 }
 
 /// A caller's hold on one identity's fetch gate ([`KelCache::fetching`]). Its
@@ -1559,6 +1562,16 @@ impl KelCache {
         }
     }
 
+    /// How many callers hold `scid`'s fetch gate: the one fetching and those queued behind it.
+    #[cfg(test)]
+    pub(crate) fn refreshes_on_gate(&self, scid: &str) -> usize {
+        self.fetching
+            .lock()
+            .unwrap()
+            .get(scid)
+            .map_or(0, |gate| Arc::strong_count(gate) - 1)
+    }
+
     /// Refreshes `did`'s log from the agent language: reads the pages from the cached head on
     /// (the head's own event included, so a different event there shows as a fork) and accepts
     /// them with [`KelCache::accept`]. One fetch per identity at a time; a caller that waited
@@ -1571,10 +1584,33 @@ impl KelCache {
         backend: &dyn IdentityBackend,
         did: &str,
     ) -> Result<KelChain, CacheError> {
+        self.refresh_shared(backend, did, false).await
+    }
+
+    /// [`KelCache::refresh`] for a caller that only needs to know whether the log can be read
+    /// now: it also shares the failure of a fetch that failed after it called, the one in
+    /// flight then included (a failure is news of the store now, whenever the read began), so
+    /// callers queued on a slow, failing store do not each wait their own turn for it. The failure comes as
+    /// [`CacheError::Unavailable`], whatever it was; the caller whose fetch failed handled it.
+    pub async fn refresh_or_give_up(
+        &self,
+        backend: &dyn IdentityBackend,
+        did: &str,
+    ) -> Result<KelChain, CacheError> {
+        self.refresh_shared(backend, did, true).await
+    }
+
+    async fn refresh_shared(
+        &self,
+        backend: &dyn IdentityBackend,
+        did: &str,
+        give_up: bool,
+    ) -> Result<KelChain, CacheError> {
         let scid = scid_from(did).to_string();
         let one_fetch = self.fetch_gate(&scid);
         let gate = one_fetch.gate.as_ref().unwrap();
         let asked = gate.begun.load(Ordering::SeqCst);
+        let failed_before = gate.failed.load(Ordering::SeqCst);
         // The chain and the time the store answered the read that produced it: a fetch and a
         // reuse of it both take that time, never one taken after a wait on the chains lock.
         let result = {
@@ -1591,13 +1627,21 @@ impl KelCache {
             };
             match reused {
                 Some(found) => Ok(found),
+                None if give_up && gate.failed.load(Ordering::SeqCst) > failed_before => {
+                    return Err(CacheError::Unavailable(
+                        "a read of the log failed meanwhile".into(),
+                    ));
+                }
                 None => {
                     let number = gate.begun.fetch_add(1, Ordering::SeqCst) + 1;
-                    self.fetch(backend, &scid).await.map(|(chain, at)| {
-                        gate.succeeded_at.store(at, Ordering::SeqCst);
-                        gate.succeeded.store(number, Ordering::SeqCst);
-                        (chain, at)
-                    })
+                    self.fetch(backend, &scid)
+                        .await
+                        .map(|(chain, at)| {
+                            gate.succeeded_at.store(at, Ordering::SeqCst);
+                            gate.succeeded.store(number, Ordering::SeqCst);
+                            (chain, at)
+                        })
+                        .inspect_err(|_| gate.failed.store(number, Ordering::SeqCst))
                 }
             }
         };

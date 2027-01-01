@@ -1049,6 +1049,26 @@ impl Resolver {
         }
     }
 
+    /// Whether a fork of the log of `scid` is recorded here: a check of the cache, no read of the
+    /// store. `true` too when the record cannot be read, so a failure never passes for no fork.
+    pub(crate) async fn forked(&self, scid: &str) -> bool {
+        self.cache
+            .forks(scid)
+            .await
+            .map_or(true, |forks| !forks.is_empty())
+    }
+
+    /// The key map every lookup fills.
+    pub(crate) fn key_map(&self) -> &Arc<KeyMap> {
+        self.cache.key_map()
+    }
+
+    /// Test-only: the cache behind this resolver.
+    #[cfg(test)]
+    pub(crate) fn cache_for_test(&self) -> Arc<KelCache> {
+        self.cache.clone()
+    }
+
     /// Who the `did:key` `did_key` speaks for: the key map first (every trusted log the cache
     /// holds), then the key index, confirmed against the log at its store-signed head. A found
     /// person stays for good; "no log" holds for [`super::cache::NO_LOG_TTL`]; `Unavailable` is
@@ -1299,14 +1319,16 @@ impl Resolver {
             };
             // Read when no read ran in the window, or when the last one confirmed no head
             // (it failed or ended unconfirmed) and [`REFRESH_RETRY`] has passed: a new link
-            // is `CantCheck` until the store confirms the head.
+            // is `CantCheck` until the store confirms the head. A read queued on one that
+            // failed after it asked takes that failure: a batch that came a moment
+            // later finds the failure noted and reads nothing until `REFRESH_RETRY`.
             let due = !self.cache.refreshed_within(&scid, now, ADMIT_FRESHNESS)
                 || (!map.admits(&scid, now, ADMIT_FRESHNESS)
                     && !self.cache.refreshed_within(&scid, now, REFRESH_RETRY));
             if due {
                 if let Err(e) = self
                     .cache
-                    .refresh(self.backend.as_ref(), &did_of(&scid))
+                    .refresh_or_give_up(self.backend.as_ref(), &did_of(&scid))
                     .await
                 {
                     log::info!("identity: refresh of {} failed ({e})", did_of(&scid));
@@ -3255,7 +3277,7 @@ pub(crate) mod tests {
     }
 
     /// Adds a bot key to `log` at the next seq; its secret.
-    pub(super) fn add_bot(log: &mut TestLog, seed: u8) -> ed25519_dalek::SigningKey {
+    pub(crate) fn add_bot(log: &mut TestLog, seed: u8) -> ed25519_dalek::SigningKey {
         use ad4m_identity_core::build::{add_unsigned, cosign};
         use ad4m_identity_core::{DeviceKey, KeyLife};
         let bot = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
