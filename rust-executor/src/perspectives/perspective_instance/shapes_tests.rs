@@ -710,6 +710,74 @@ async fn a_synced_shape_link_is_rewritten_not_read_as_unchanged() {
     );
 }
 
+/// A synced diff whose store write fails after a shape own-link stores
+/// nothing: the whole remote diff is one transaction, so the warm
+/// registry stays consistent with the store — the earlier behaviour wrote
+/// the shape link, returned before the cache clear, and left a stale
+/// `unchanged` answering over a link the store really held.
+#[tokio::test]
+async fn a_synced_diff_that_fails_stores_no_shape_link() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    // Warm the registry's own-link cache: a repeat registration answers
+    // from it without a store read.
+    let repeat = perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(repeat.unchanged, vec!["ns://Note".to_string()]);
+
+    // The shape link's write is the diff's first; the next link's write
+    // fails — the mid-diff store failure this guards.
+    *crate::perspectives::sparql_store::FAIL_REMOTE_TX_AFTER
+        .lock()
+        .unwrap() = Some(1);
+    let failed = perspective
+        .diff_from_link_language(PerspectiveDiff {
+            additions: vec![
+                peer_copy(&Link {
+                    source: "ns://Note".into(),
+                    predicate: Some(SHAPE_PREDICATE.into()),
+                    target: "ns://ZzzShape".into(),
+                }),
+                peer_copy(&Link {
+                    source: "test://s".into(),
+                    predicate: Some("test://p".into()),
+                    target: "test://t".into(),
+                }),
+            ],
+            removals: vec![],
+        })
+        .await;
+    *crate::perspectives::sparql_store::FAIL_REMOTE_TX_AFTER
+        .lock()
+        .unwrap() = None;
+    assert!(
+        failed.is_err(),
+        "the store failure reaches the link language"
+    );
+    assert_eq!(
+        count(&perspective, "ns://Note", SHAPE_PREDICATE, "ns://ZzzShape"),
+        0,
+        "a failed remote diff writes nothing"
+    );
+
+    // Re-registering agrees with the store: `unchanged` answers only when
+    // the stored own-link set is exactly the shape's.
+    let result = perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(result.unchanged, vec!["ns://Note".to_string()]);
+    assert_eq!(
+        count(&perspective, "ns://Note", SHAPE_PREDICATE, "ns://ZzzShape"),
+        0
+    );
+}
+
 /// The stored expression of `source -[predicate]-> _` (exactly one must
 /// be stored), as a write or a diff's removal needs it: author and
 /// timestamp included.

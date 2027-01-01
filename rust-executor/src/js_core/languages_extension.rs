@@ -57,6 +57,31 @@ fn perspective_diff_received(
     Ok(())
 }
 
+/// Like `perspective_diff_received`, but resolves once the diff is stored, and
+/// rejects if it was not. A link language that moves its own revision past a
+/// diff awaits this first.
+///
+/// `fn -> impl Future`, not `async fn`: the body up to the returned future
+/// runs when the language's call is dispatched, in the order of those calls —
+/// the apply is queued on the language's host queue then
+/// (`apply_perspective_diff_from_link_language` documents why). An `async fn`
+/// body would not run until the first poll, which the op driver may do after a
+/// later call's, so a removal could queue ahead of its add.
+#[op2(async(lazy))]
+fn perspective_diff_applied(
+    #[serde] diff: PerspectiveDiff,
+    #[string] language_address: String,
+) -> impl std::future::Future<Output = Result<(), AnyhowWrapperError>> {
+    let applied = own_language(&language_address)
+        .map(|own| crate::perspectives::apply_perspective_diff_from_link_language(diff, own));
+    async move {
+        match applied {
+            Err(e) => Err(e),
+            Ok(applied) => applied.await.map_err(|e| anyhow::anyhow!("{e}").into()),
+        }
+    }
+}
+
 #[op2]
 fn sync_state_changed(
     #[serde] state: PerspectiveState,
@@ -252,6 +277,7 @@ deno_core::extension!(
     language_service,
     ops = [
         perspective_diff_received,
+        perspective_diff_applied,
         sync_state_changed,
         telepresence_signal_received,
         register_holochain_signal_handler,
@@ -361,6 +387,55 @@ mod tests {
         assert_eq!(routes.get(&format!("cell-{own}")), Some(&own));
         drop_holochain_signal_handlers_for_language(&own);
         drop_holochain_signal_handlers_for_language(&victim);
+        crate::perspectives::unregister_perspective(&handle.uuid);
+    }
+
+    /// `perspectiveDiffApplied` resolves only once the diff is stored, and rejects
+    /// otherwise. p-diff-sync moves its revision past a diff only after it resolved,
+    /// so a diff that was not stored is pulled again (it used to be lost for good).
+    #[tokio::test]
+    async fn perspective_diff_applied_rejects_a_diff_it_did_not_store() {
+        let run = uuid::Uuid::new_v4().to_string();
+        let (own, other) = (format!("own-{run}"), format!("other-{run}"));
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::languages::language_runtime::LanguageRuntime::new(
+            own.clone(),
+            dir.path().to_path_buf(),
+            false,
+        );
+        runtime.init().await.unwrap();
+        let mut state = IsolateState::new();
+        state.language_address = Some(own.clone());
+        init_isolate_state(state);
+
+        let apply = |address: &str| {
+            format!(
+                r#"(async () => LANGUAGE_CONTROLLER.perspectiveDiffApplied(
+                    {{ additions: [], removals: [] }}, {}))().then(
+                    () => "ok", e => "refused: " + (e && e.message))"#,
+                serde_json::to_string(address).unwrap()
+            )
+        };
+
+        // No perspective uses this link language: nothing was stored.
+        let out = runtime.execute(&apply(&own)).await.unwrap();
+        assert!(out.contains("refused: No perspective found"), "{out}");
+        // Another language's address is refused, as for the other ops.
+        let out = runtime.execute(&apply(&other)).await.unwrap();
+        assert!(out.contains("refused: A language may only act"), "{out}");
+
+        // Once a perspective uses it, the diff is stored and the call resolves.
+        let handle = PerspectiveHandle {
+            uuid: format!("own-perspective-{run}"),
+            ..Default::default()
+        };
+        crate::perspectives::register_perspective(
+            handle.uuid.clone(),
+            PerspectiveInstance::new(handle.clone(), None),
+        );
+        crate::perspectives::register_link_language_perspective(own.clone(), handle.clone());
+        let out = runtime.execute(&apply(&own)).await.unwrap();
+        assert!(out.contains("ok"), "{out}");
         crate::perspectives::unregister_perspective(&handle.uuid);
     }
 }

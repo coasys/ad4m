@@ -1047,6 +1047,32 @@ fn make_direct_triple(link: &LinkExpression) -> (NamedNode, NamedNode, Term) {
 #[cfg(test)]
 thread_local! {static FAIL_INDEX_COMMIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 
+/// Test-only: a remote-diff store write fails after this many link
+/// operations, as a transaction that cannot commit would — so none of them
+/// is stored. `Some(0)` fails the first operation; the flag clears when it
+/// fires.
+#[cfg(test)]
+pub(crate) static FAIL_REMOTE_TX_AFTER: std::sync::Mutex<Option<usize>> =
+    std::sync::Mutex::new(None);
+
+/// Count one link operation of a remote-diff store write against
+/// [`FAIL_REMOTE_TX_AFTER`], failing once the budget is spent.
+#[cfg(test)]
+pub(crate) fn remote_tx_op() -> Result<(), Error> {
+    let mut after = FAIL_REMOTE_TX_AFTER.lock().unwrap();
+    match *after {
+        Some(0) => {
+            *after = None;
+            Err(anyhow!("induced remote-diff store failure"))
+        }
+        Some(n) => {
+            *after = Some(n - 1);
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
 // Runs inside `commit_indexed` before its transaction commits, while the caller holds the
 // writer lock: a test observes the store mid-write — `settled_write_generation`, say.
 #[cfg(test)]
@@ -3966,7 +3992,11 @@ impl SparqlStore {
     }
 
     /// A link language's addition: insert `link` unless this store holds it
-    /// as `Local` (#1146). Returns whether it was inserted.
+    /// as `Local` (#1146). A link the store held already is written again: its
+    /// proof may be judged anew. Production diffs go through
+    /// [`Self::apply_remote_diff`] (one transaction per diff); this stays for
+    /// tests that want the single-link form.
+    #[cfg(test)]
     pub(crate) fn add_remote_link(&self, link: &LinkExpression) -> Result<RemoteWrite, Error> {
         refuse_link_metadata(link)?;
         if explicit_status(link)? != &LinkStatus::Shared {
@@ -4011,7 +4041,10 @@ impl SparqlStore {
     }
 
     /// A link language's removal: remove `link` unless this store holds it
-    /// as `Local` (#1146). Returns whether it was applied.
+    /// as `Local` (#1146). Production diffs go through
+    /// [`Self::apply_remote_diff`]; this stays for tests that want the
+    /// single-link form.
+    #[cfg(test)]
     pub(crate) fn remove_remote_link(&self, link: &LinkExpression) -> Result<RemoteWrite, Error> {
         refuse_link_metadata(link)?;
         if !holds_reifier(&self.store, link)? {
@@ -4263,6 +4296,88 @@ impl SparqlStore {
         let deltas = self.commit_indexed(tx, &diff_of(removals.iter().chain(additions)))?;
         self.note_write(delta);
         Ok(DiffResult { counts, deltas })
+    }
+
+    /// A link language's diff in one transaction — the links its tombstones
+    /// end (`retracted`), then its removals, then its additions — so readers
+    /// see the store before or after the whole diff, and a store failure
+    /// mid-diff stores none of it: the link language does not confirm the
+    /// revision, and the redelivery finds the store as the diff left it
+    /// untouched, applies it whole and publishes every link it changed. This
+    /// is the batched form of [`Self::add_remote_link`] /
+    /// [`Self::remove_remote_link`], as [`Self::apply_diff`] is the batched
+    /// `add_link`/`remove_link`. A remote diff touches the shared store
+    /// alone: a synced link is `Shared`, so no private store takes part.
+    ///
+    /// Each link is written as the single-link calls write it: an addition
+    /// whose status is not `Shared`, or whose signed statement the author's
+    /// private store holds as `Local` (#1146), is left alone and reports
+    /// [`RemoteWrite::Local`]; a removal the shared store does not hold
+    /// reports `Local` too; a write that held nothing to change reports
+    /// [`RemoteWrite::Unchanged`]. The outcomes come back in order
+    /// (`retracted`, then `removals`, then `additions`) for the caller to
+    /// derive the applied diff and metrics. Any link in the store's metadata
+    /// vocabulary, or an addition without a status, fails the whole diff, as
+    /// the single-link calls refuse it.
+    pub(crate) fn apply_remote_diff(
+        &self,
+        retracted: &[LinkExpression],
+        removals: &[LinkExpression],
+        additions: &[LinkExpression],
+    ) -> Result<Vec<RemoteWrite>, Error> {
+        for link in retracted.iter().chain(removals).chain(additions) {
+            refuse_link_metadata(link)?;
+        }
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let mut tx = self.store.start_transaction()?;
+        let delta = if retracted.is_empty() && removals.is_empty() {
+            let stored: Vec<LinkExpression> = additions
+                .iter()
+                .filter(|link| link.status.is_some())
+                .cloned()
+                .collect();
+            added_delta(&tx, &stored)?
+        } else {
+            WriteDelta::Other
+        };
+        let mut outcomes = Vec::with_capacity(retracted.len() + removals.len() + additions.len());
+        for link in retracted.iter().chain(removals) {
+            #[cfg(test)]
+            remote_tx_op()?;
+            outcomes.push(if !tx_holds(&tx, link)? {
+                RemoteWrite::Local
+            } else {
+                remove_link_quads(&mut tx, link)?;
+                RemoteWrite::Changed
+            });
+        }
+        for link in additions {
+            #[cfg(test)]
+            remote_tx_op()?;
+            let status = explicit_status(link)?;
+            outcomes.push(
+                if *status != LinkStatus::Shared || self.private_holds(link)? {
+                    RemoteWrite::Local
+                } else {
+                    let held = tx_holds(&tx, link)?;
+                    write_link_quads(&mut tx, link, status, false)?;
+                    if held {
+                        RemoteWrite::Unchanged
+                    } else {
+                        RemoteWrite::Changed
+                    }
+                },
+            );
+        }
+        self.commit_indexed(
+            tx,
+            &diff_of(retracted.iter().chain(removals).chain(additions)),
+        )?;
+        self.note_write(delta);
+        Ok(outcomes)
     }
 
     /// Return all links in the store using a SPARQL 1.2 reifier query.
