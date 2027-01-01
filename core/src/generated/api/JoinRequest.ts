@@ -5,7 +5,7 @@
  */
 export type JoinRequest = { didScid: string, 
 /**
- * The `coasys:offer:1:...` string or link.
+ * The `coasys:offer:2:...` string or link.
  */
 offer: string, 
 /**

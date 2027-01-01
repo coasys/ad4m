@@ -338,12 +338,12 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         Ok(())
     }
 
-    /// The offer link (`https://coasys.id/o#coasys:offer:1:…`): the QR code shows it.
+    /// The offer link (`https://coasys.id/o#coasys:offer:2:…`): the QR code shows it.
     pub fn link(&self) -> String {
         self.offer_string.link()
     }
 
-    /// The offer string alone (`coasys:offer:1:…`), for a server's CLI.
+    /// The offer string alone (`coasys:offer:2:…`), for a server's CLI.
     pub fn offer_string(&self) -> String {
         self.offer_string.encode()
     }

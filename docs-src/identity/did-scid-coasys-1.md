@@ -545,7 +545,10 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   code on this path covers `s` (`match_input` adds `"s"`, vector `link.json` `match`), which the
   holder takes from the offer string it opened and checks against the offer's `commit`. The
   store sees the offer and the claim but not `s`, so it cannot compute the code of a key it
-  would swap in: it passes only by a blind guess, one in 2^30.
+  would swap in: it passes only by a blind guess, one in 2^30. The offer string of this rule is
+  version 2, `coasys:offer:2:…`. A claimant of version 1 would send `s` itself and show a code
+  without it, so every build refuses an offer string of another version at its prefix, before it
+  sends anything: "this link is from another version of Coasys: update both apps".
 - **A browser linked by a phone's page** ("link this browser") shows its device string as a link,
   `https://coasys.id/d#<device string>`. The page that scans it holds the master key, so it asks
   the person to type the code the other screen shows, and never shows a code itself: whoever

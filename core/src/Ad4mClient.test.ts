@@ -1396,14 +1396,14 @@ describe('RuntimeClient', () => {
 // ===================== HOST TESTS =====================
 describe('HostClient', () => {
     test('join() sends the identity, the offer and the invite secret', async () => {
-        const joined = await ad4m.host.join('did:scid:coasys:1:QmTest', 'coasys:offer:1:x', 'c2VjcmV0');
+        const joined = await ad4m.host.join('did:scid:coasys:1:QmTest', 'coasys:offer:2:x', 'c2VjcmV0');
         expect(lastRpcCall!.type).toBe('host.join');
-        expect(lastRpcCall!.params).toEqual({ didScid: 'did:scid:coasys:1:QmTest', offer: 'coasys:offer:1:x', inviteSecret: 'c2VjcmV0', joinHandle: null });
+        expect(lastRpcCall!.params).toEqual({ didScid: 'did:scid:coasys:1:QmTest', offer: 'coasys:offer:2:x', inviteSecret: 'c2VjcmV0', joinHandle: null });
         expect(joined.joinHandle).toBe('h1');
     });
 
     test('join() without an invite sends null', async () => {
-        await ad4m.host.join('did:scid:coasys:1:QmTest', 'coasys:offer:1:x');
+        await ad4m.host.join('did:scid:coasys:1:QmTest', 'coasys:offer:2:x');
         expect(lastRpcCall!.params.inviteSecret).toBeNull();
     });
 
@@ -1462,9 +1462,9 @@ describe('IdentityClient', () => {
     });
 
     test('claimOffer() sends the offer and the hint', async () => {
-        const claimed = await ad4m.identity.claimOffer('coasys:offer:1:abc', 'server');
+        const claimed = await ad4m.identity.claimOffer('coasys:offer:2:abc', 'server');
         expect(lastRpcCall!.type).toBe('identity.claimOffer');
-        expect(lastRpcCall!.params.offer).toBe('coasys:offer:1:abc');
+        expect(lastRpcCall!.params.offer).toBe('coasys:offer:2:abc');
         expect(lastRpcCall!.params.hint).toBe('server');
         expect(claimed.matchCode).toBe('R7K Q2M');
         expect(claimed.needsAccept).toBe(false);

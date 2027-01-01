@@ -458,10 +458,10 @@ fn offer_string() -> OfferString {
 #[test]
 fn the_offer_string_round_trips_bare_and_as_a_link() {
     let string = offer_string();
-    assert!(string.encode().starts_with("coasys:offer:1:"));
+    assert!(string.encode().starts_with("coasys:offer:2:"));
     assert!(string
         .link()
-        .starts_with("https://coasys.id/o#coasys:offer:1:"));
+        .starts_with("https://coasys.id/o#coasys:offer:2:"));
     assert_eq!(OfferString::parse(&string.encode()).unwrap(), string);
     assert_eq!(OfferString::parse_link(&string.link()).unwrap(), string);
     assert_eq!(OfferString::parse_link(&string.encode()).unwrap(), string);
@@ -470,8 +470,7 @@ fn the_offer_string_round_trips_bare_and_as_a_link() {
 #[test]
 fn the_offer_string_parser_refuses_other_prefixes_short_codes_and_extra_fields() {
     let string = offer_string();
-    let body = string.encode()["coasys:offer:1:".len()..].to_string();
-    assert!(OfferString::parse(&format!("coasys:offer:2:{body}")).is_err());
+    let body = string.encode()["coasys:offer:2:".len()..].to_string();
     assert!(OfferString::parse(&format!("coasys:device:1:{body}")).is_err());
     assert!(OfferString::parse("R7KQ2M").is_err());
     assert!(OfferString::parse_link("R7K Q2M").is_err());
@@ -479,12 +478,28 @@ fn the_offer_string_parser_refuses_other_prefixes_short_codes_and_extra_fields()
     let mut value = serde_json::to_value(&string).unwrap();
     value["kind"] = "device".into();
     let text = ad4m_hash_chain::canonical_json(&value).unwrap();
-    let extra = format!("coasys:offer:1:{}", bs58::encode(text).into_string());
+    let extra = format!("coasys:offer:2:{}", bs58::encode(text).into_string());
     assert!(OfferString::parse(&extra).is_err());
 
     let mut short = string.clone();
     short.s = bs58::encode([1u8; 16]).into_string();
     assert!(OfferString::parse(&short.encode()).is_err());
+}
+
+/// A build that reads version 1 sends the raw `s` and shows a code without it, so a version 1
+/// string is refused at the prefix, and a version 2 one is what such a build refuses.
+#[test]
+fn an_offer_string_of_another_version_is_refused_as_such() {
+    let string = offer_string();
+    let body = string.encode()[OFFER_STRING_PREFIX.len()..].to_string();
+    for version in ["1", "3"] {
+        let other = format!("coasys:offer:{version}:{body}");
+        let refused = LinkError::Malformed(OTHER_OFFER_VERSION.into());
+        assert_eq!(OfferString::parse(&other), Err(refused.clone()));
+        assert_eq!(OfferString::parse_link(&other), Err(refused.clone()));
+        let link = format!("https://coasys.id/o#{other}");
+        assert_eq!(OfferString::parse_link(&link), Err(refused));
+    }
 }
 
 #[test]

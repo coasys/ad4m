@@ -1758,7 +1758,7 @@ fn a_device_code_of_another_store_is_refused() {
         refused.err()
     );
     assert!(matches!(
-        phone.identity.scan_device("coasys:offer:1:nope".into()),
+        phone.identity.scan_device("coasys:offer:2:nope".into()),
         Err(PhoneKeyError::Invalid { .. })
     ));
 }

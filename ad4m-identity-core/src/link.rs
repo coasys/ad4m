@@ -45,8 +45,15 @@ pub const OFFER_COMMIT_PREFIX: &str = "coasys:offer";
 pub const CLAIM_SECRET_LABEL: &str = "coasys:offer-claim";
 /// The match code's hash label (one of [`crate::domain::LABELS`]).
 pub const MATCH_LABEL: &str = "coasys:match";
-/// The prefix of an offer string.
-pub const OFFER_STRING_PREFIX: &str = "coasys:offer:1:";
+/// The prefix of an offer string. Version 2: the claim carries the claim secret and the match
+/// code covers `s`. A build that reads version 1 stops at the prefix, before it sends `s`.
+pub const OFFER_STRING_PREFIX: &str = "coasys:offer:2:";
+/// What every version of an offer string starts with: a string of another version is refused
+/// with [`OTHER_OFFER_VERSION`].
+const OFFER_STRING_FAMILY: &str = "coasys:offer:";
+/// The refusal of an offer string of another version.
+pub const OTHER_OFFER_VERSION: &str =
+    "this link is from another version of Coasys: update both apps";
 /// The prefix of a device string.
 pub const DEVICE_STRING_PREFIX: &str = "coasys:device:1:";
 /// The page that opens an offer link; the offer string sits only in the fragment.
@@ -884,7 +891,7 @@ pub struct OfferString {
 }
 
 impl OfferString {
-    /// `coasys:offer:1:<base58btc(JCS({store, scid, offerId, s}))>`.
+    /// `coasys:offer:2:<base58btc(JCS({store, scid, offerId, s}))>`.
     pub fn encode(&self) -> String {
         encode_string(
             OFFER_STRING_PREFIX,
@@ -897,9 +904,13 @@ impl OfferString {
         format!("{OFFER_LINK_PAGE}#{}", self.encode())
     }
 
-    /// Parses an offer string. Refuses any other prefix, any extra field, a short code, a
-    /// secret that is not 32 bytes and an offer id that is not 16 bytes.
+    /// Parses an offer string. Refuses any other prefix (an offer string of another version with
+    /// [`OTHER_OFFER_VERSION`]), any extra field, a short code, a secret that is not 32 bytes and
+    /// an offer id that is not 16 bytes.
     pub fn parse(text: &str) -> Result<OfferString, LinkError> {
+        if !text.starts_with(OFFER_STRING_PREFIX) && text.starts_with(OFFER_STRING_FAMILY) {
+            return Err(malformed(OTHER_OFFER_VERSION));
+        }
         let value = decode_string(OFFER_STRING_PREFIX, text)?;
         let parsed: OfferString =
             serde_json::from_value(value).map_err(|e| malformed(e.to_string()))?;
@@ -922,7 +933,7 @@ impl OfferString {
     /// its fragment. A link with a query, or with the string anywhere but the fragment, is refused.
     pub fn parse_link(text: &str) -> Result<OfferString, LinkError> {
         let text = text.trim();
-        if text.starts_with(OFFER_STRING_PREFIX) {
+        if text.starts_with(OFFER_STRING_FAMILY) {
             return OfferString::parse(text);
         }
         let (page, fragment) = text
@@ -931,7 +942,7 @@ impl OfferString {
         if page.contains('?') {
             return Err(malformed("an offer link has no query"));
         }
-        if page.contains(OFFER_STRING_PREFIX) {
+        if page.contains(OFFER_STRING_FAMILY) {
             return Err(malformed("the offer string sits only in the fragment"));
         }
         OfferString::parse(fragment)

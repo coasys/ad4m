@@ -8911,7 +8911,7 @@ mod tests {
 
     #[test]
     fn an_offer_link_becomes_a_qr_code() {
-        let svg = qr_svg("https://coasys.id/o#coasys:offer:1:abc");
+        let svg = qr_svg("https://coasys.id/o#coasys:offer:2:abc");
         assert!(svg.starts_with("<?xml") || svg.starts_with("<svg"));
     }
 
@@ -12576,7 +12576,7 @@ mod tests {
             .unwrap_err()
             .contains("different identity store"));
         assert!(
-            check_code("coasys:offer:1:zzz", "https://store.example", 999)
+            check_code("coasys:offer:2:zzz", "https://store.example", 999)
                 .unwrap_err()
                 .contains("isn't a device code")
         );
@@ -14088,7 +14088,7 @@ mod tests {
             }
         );
         assert!(
-            matches!(&offer, Screen::Offer { bot: true, link, .. } if link.contains("coasys:offer:1:")),
+            matches!(&offer, Screen::Offer { bot: true, link, .. } if link.contains("coasys:offer:2:")),
             "{offer:?}"
         );
         let opened = executor.rpc().rpc().called("identity.openOffer");
@@ -14330,7 +14330,7 @@ mod tests {
             joins[0]["offer"]
                 .as_str()
                 .unwrap()
-                .starts_with("coasys:offer:1:"),
+                .starts_with("coasys:offer:2:"),
             "{}",
             joins[0]
         );
