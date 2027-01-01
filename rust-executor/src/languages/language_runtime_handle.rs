@@ -740,9 +740,10 @@ mod tests {
     /// (`perspectives::apply_perspective_diff_from_link_language`, behind
     /// `perspectiveDiffApplied`) keeps the same emit order: the language does
     /// not await the promise — the two applies are in flight at once — and the
-    /// add's ingest waits on the fetch of its signer's key log. The removal
-    /// must still apply after it, or the store keeps a link the language
-    /// removed.
+    /// add's ingest parks at the fetch of its signer's key log. The removal's
+    /// apply, queued behind it on the language's host queue, cannot settle
+    /// while the fetch is held; once it is released the add stores and the
+    /// removal applies, or the store keeps a link the language removed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_applied_diff_keeps_emit_order_for_a_language_that_does_not_await() {
         use crate::identity::cache::tests::{store_key, FakeStore, TestLog};
@@ -799,7 +800,7 @@ mod tests {
 
         let host = tokio::runtime::Handle::current();
         let (added, add_has_run) = oneshot::channel::<Result<(), String>>();
-        let (removed, removal_has_run) = oneshot::channel::<()>();
+        let (removed, mut removal_has_run) = oneshot::channel::<Result<(), String>>();
         let (finish, finished) = oneshot::channel::<()>();
         // A language thread: it emits the two diffs without awaiting the
         // applies, as a linkSyncAddCallback that is not awaited does.
@@ -807,13 +808,18 @@ mod tests {
             let rt = Builder::new_current_thread().enable_all().build().unwrap();
             run_host_tasks_on(&host, "apply-order-language");
             rt.block_on(async move {
-                let applying_add = crate::identity::with_test_resolver(
-                    resolver,
+                let link_add = link.clone();
+                // The `apply` call itself queues the ingest: it runs inside the
+                // resolver scope so the queued ingest sees it too
+                // (`propagate_test_resolver`), and before the removal's call so
+                // the queue keeps the emit order.
+                let applying_add = crate::identity::with_test_resolver(resolver, async move {
                     crate::perspectives::apply_perspective_diff_from_link_language(
-                        PerspectiveDiff::from_additions(vec![link.clone()]),
+                        PerspectiveDiff::from_additions(vec![link_add]),
                         "apply-order-language".to_string(),
-                    ),
-                );
+                    )
+                })
+                .await;
                 let applying_removal =
                     crate::perspectives::apply_perspective_diff_from_link_language(
                         PerspectiveDiff::from_removals(vec![link]),
@@ -823,44 +829,37 @@ mod tests {
                     let _ = added.send(applying_add.await.map_err(|e| e.to_string()));
                 });
                 host.spawn(async move {
-                    let _ = applying_removal.await;
-                    let _ = removed.send(());
+                    let _ = removed.send(applying_removal.await.map_err(|e| e.to_string()));
                 });
                 let _ = finished.await;
             });
         });
 
-        // The first milestone: the add parked at its key-log fetch (its apply
-        // ran straight through beside the removal's), or the removal's apply
-        // already settled — which the ordered queue lets happen only after the
-        // add it follows.
-        let mut removal_has_run = std::pin::pin!(removal_has_run);
-        let add_parked = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::select! {
-                _ = fetching.notified() => true,
-                settled = removal_has_run.as_mut() => {
-                    settled.expect("the removal's apply ran");
-                    false
-                }
-            }
+        // The add's apply is parked at the fetch of its signer's key log; the
+        // removal's apply, queued behind it, cannot have settled.
+        tokio::time::timeout(Duration::from_secs(10), fetching.notified())
+            .await
+            .expect("the add's ingest fetches its signer's key log");
+        assert!(
+            matches!(
+                removal_has_run.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "the removal's apply does not overtake the parked add"
+        );
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            add_has_run
+                .await
+                .expect("the add's apply ran")
+                .expect("the add's apply reports stored");
+            removal_has_run
+                .await
+                .expect("the removal's apply ran")
+                .expect("the removal's apply reports stored");
         })
         .await
-        .expect("the add's fetch parks or the removal settles");
-        if add_parked {
-            // The add's apply waits in the key-log fetch while the removal's
-            // runs free: the removal's write must already be through before
-            // the released add resumes.
-            tokio::time::timeout(Duration::from_secs(10), removal_has_run.as_mut())
-                .await
-                .expect("the removal's apply settles")
-                .unwrap();
-        }
-        release.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), add_has_run)
-            .await
-            .expect("the add's apply settles")
-            .unwrap()
-            .expect("the add's apply reports stored");
+        .expect("both applies settle");
         finish.send(()).unwrap();
         tokio::task::spawn_blocking(move || language.join().unwrap())
             .await

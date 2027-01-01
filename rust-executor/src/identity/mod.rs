@@ -657,6 +657,23 @@ pub(crate) async fn with_test_resolver<F: std::future::Future>(
     TEST_RESOLVER.scope(resolver, fut).await
 }
 
+/// Test-only: `fut` runs with the resolver a [`with_test_resolver`] scope set on the
+/// task that built `fut`, wherever `fut` is polled. Task-locals do not cross to the
+/// task that runs a queued piece of work, so an entry point that hands `fut` to
+/// another task (a language's host queue) re-enters the scope inside it.
+#[cfg(test)]
+pub(crate) fn propagate_test_resolver<F: std::future::Future>(
+    fut: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let resolver = TEST_RESOLVER.try_with(Arc::clone).ok();
+    async move {
+        match resolver {
+            Some(resolver) => TEST_RESOLVER.scope(resolver, fut).await,
+            None => fut.await,
+        }
+    }
+}
+
 /// The `(did:key, anchor)` pairs of `links` worth asking the key index about: those whose
 /// signature holds for their own `author`. A link whose signature fails is `invalid` whatever
 /// any log says ([`verdict::judge`]), so a peer sending well-formed DIDs with bad signatures

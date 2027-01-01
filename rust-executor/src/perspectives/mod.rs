@@ -742,9 +742,13 @@ pub fn apply_perspective_diff_from_link_language(
     language_address: String,
 ) -> impl std::future::Future<Output = Result<(), anyhow::Error>> + Send {
     let (stored, settled) = futures_channel::oneshot::channel();
+    let apply = apply_perspective_diff_from_link_language_impl(diff, language_address);
+    // The task the queue runs sees none of this task's locals: a test's
+    // `with_test_resolver` scope is re-entered inside it.
+    #[cfg(test)]
+    let apply = crate::identity::propagate_test_resolver(apply);
     crate::languages::language_runtime_handle::spawn_host_task(async move {
-        let _ = stored
-            .send(apply_perspective_diff_from_link_language_impl(diff, language_address).await);
+        let _ = stored.send(apply.await);
     });
     async move {
         match settled.await {
