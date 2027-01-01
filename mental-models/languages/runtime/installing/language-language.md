@@ -25,7 +25,7 @@ On the default seed, every executor fetches every language from one Cloudflare W
 
 - [bootstrap-languages/language-language/index.ts](../../../../bootstrap-languages/language-language/index.ts): default implementation.
 - [bootstrap-languages/local/language-language.js](../../../../bootstrap-languages/local/language-language.js): local implementation.
-- [rust-executor/src/languages/mod.rs](../../../../rust-executor/src/languages/mod.rs): `load_core_system_languages` (step 1), `get_language_language`, every `languageGetSource` / `expressionGet` call on it.
+- [rust-executor/src/languages/mod.rs](../../../../rust-executor/src/languages/mod.rs): `load_core_system_languages` (step 1), every `languageGetSource` / `expressionGet` call on it.
 - [rust-executor/src/runtime_service/mod.rs](../../../../rust-executor/src/runtime_service/mod.rs): `get_language_language_bundle` (from the seed).
 
 </details>
