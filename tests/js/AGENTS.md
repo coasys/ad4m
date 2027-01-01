@@ -16,6 +16,21 @@ The integration tests are in `tests/js`. Four suites, one CI job each:
 | `pnpm run test-main-membrane` (or `test-membrane`) | none (needs the built `identity-wasm` and `link-server`, and `pnpm --filter bootstrap-store-gateway install` for the wrangler that runs the gateway; CircleCI runs it in `integration-tests-identity`) | the membrane of the infra services (`tests/js/tests/membrane.test.ts`): a real identity store with a vouching service of the suite (`helpers/vouch.ts`), the link server and the gateway Worker from `scripts/local-universe/stack.mjs`, two executors on the `local` universe. A vouched agent stores an expression at the gateway (through a test language that posts to it, as the local universe's own languages use the host's key-value store) and publishes a neighbourhood; an unvouched agent gets `membrane-required` with `not-vouched`; an unvouched member of a room signs in to the link server without a pass, and an unvouched newcomer gets the server's refusal with `not-vouched`; a write with no header gets `missing`. |
 | `pnpm run test-main-multi-node-holochain` | `integration-tests-multi-node-holochain` | Alice + Bob with Holochain: agent language + p-diff-sync (`tests/js/tests/integration.test.ts`) |
 
+## Social harness (`Cast`)
+
+`pnpm run test-main-identity-social` (suite script `test-identity-social`) runs the social test files
+that share `Cast` (`helpers/identity.ts`). It is not in a CI job yet. `Cast.start(names)` starts one
+identity-store and, for every name, a holder (`Holder`) connected to an executor of that name
+(`startIdentityNode`: multi-user mode, no Holochain, the centralized agent language). It starts the
+executors together, so a cast of six takes about as long as one executor. Methods: `holder(name)`,
+`node(name)`, `restartStore()` (same database, port, key and clock), `fastForward(ms)` and `stop()`.
+
+The store is built with the `test-clock` feature (`build-identity-social`, and `Cast.start` asks cargo
+again). `fastForward(store, ms)` and `IdentityStore.clock()` use that build's `/v1/test/clock` route;
+the clock only goes forward, whole seconds. Against a default store they fail with a message that
+names the missing feature. `scripts/social-demo.ts` runs the cast for a human and prints each step
+(`pnpm run social-demo`; same prerequisites as the suite).
+
 Where a two-executor test belongs: if it only needs one executor to see
 languages, neighbourhoods or agent profiles the other published, the local
 suite — `startExecutor` points the local language-language, neighbourhood store
