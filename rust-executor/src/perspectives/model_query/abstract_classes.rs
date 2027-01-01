@@ -25,6 +25,7 @@
 //! `@Model({ implements })` is an SDK check; the executor matches by
 //! structure.
 
+use super::shape::loaded_name;
 use super::types::{ModelShape, ShapeResolver};
 use crate::perspectives::shacl_parser::{class_name_of, ABSTRACT_PREDICATE, ALIAS_PREDICATE};
 use crate::perspectives::sparql_store::EvalStop;
@@ -32,6 +33,7 @@ use crate::perspectives::sparql_store::SparqlStore;
 use crate::perspectives::subject_classes_of::{concrete_subject_classes, local_name};
 use anyhow::Error;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -107,13 +109,15 @@ impl AbstractIndex {
             let Some((_, prop)) = prop_uri.rsplit_once('.') else {
                 continue;
             };
+            // Keyed by the name the shape loader gives the property, which views look up.
+            let prop = loaded_name(prop);
             let json = super::shape::decode_literal_string_target(raw);
             match serde_json::from_str::<BTreeMap<String, String>>(&json) {
                 Ok(map) => {
                     aliases
                         .entry(class_uri.to_string())
                         .or_default()
-                        .entry(prop.to_string())
+                        .entry(prop.into_owned())
                         .or_default()
                         .extend(map);
                 }
@@ -134,14 +138,24 @@ impl AbstractIndex {
     }
 
     /// The name `property` of `class` (a target class IRI) answers to read
-    /// through `abstract_class`: its alias for it, or its own name.
-    fn name_through<'a>(&'a self, class: &str, property: &'a str, abstract_class: &str) -> &'a str {
-        self.aliases
+    /// through `abstract_class`: its alias for it, or its own name. `property` is
+    /// the shape loader's name; an alias renames after the loader did, so it is held
+    /// to the loader's rule for reserved names ([`loaded_name`]).
+    fn name_through<'a>(
+        &'a self,
+        class: &str,
+        property: &'a str,
+        abstract_class: &str,
+    ) -> Cow<'a, str> {
+        match self
+            .aliases
             .get(class)
             .and_then(|props| props.get(property))
             .and_then(|map| map.get(abstract_class))
-            .map(String::as_str)
-            .unwrap_or(property)
+        {
+            Some(alias) => loaded_name(alias),
+            None => Cow::Borrowed(property),
+        }
     }
 
     /// The inverse of [`Self::name_through`]: the property or relation of
@@ -199,12 +213,12 @@ pub fn view_through(
     for p in &mut view.properties {
         p.name = index
             .name_through(concrete_class, &p.name, abstract_class)
-            .to_string();
+            .into_owned();
     }
     for r in &mut view.include_relations {
         r.name = index
             .name_through(concrete_class, &r.name, abstract_class)
-            .to_string();
+            .into_owned();
     }
     // Two properties answering to one name would make every read of it a
     // coin toss. Registration refuses it; a shape that arrived another way

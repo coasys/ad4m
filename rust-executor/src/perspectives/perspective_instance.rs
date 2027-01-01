@@ -1,7 +1,7 @@
 use super::hosted_status;
 use super::model_query::is_safe_iri_target;
 use super::model_query::load_shape_from_store;
-use super::model_query::shape::find_class;
+use super::model_query::shape::{find_class, loaded_name};
 use super::model_query::types::{ModelShape, ShapeResolver};
 use super::monotonic::{committable, drop_monotonic_removals, refuse_monotonic_removal};
 use super::sdna::{generic_link_fact, is_sdna_link};
@@ -6060,7 +6060,8 @@ impl PerspectiveInstance {
     }
 
     /// The shape node of `class_name`'s property `property`: the one its
-    /// shape lists under `http://www.w3.org/ns/shacl#property` with that name.
+    /// shape lists under `http://www.w3.org/ns/shacl#property` with that name,
+    /// as the shape loader names it (`__reserved_id` for a node named `id`).
     fn property_node(&self, class_name: &str, property: &str) -> Result<Option<String>, AnyError> {
         let Some(class) = find_class(&self.sparql_store, class_name)? else {
             return Ok(None);
@@ -6079,7 +6080,7 @@ impl PerspectiveInstance {
             .into_iter()
             .filter(|l| l.counts())
             .map(|l| l.data.target)
-            .filter(|node| property_node_name(&class.target_class, node) == property)
+            .filter(|node| loaded_name(&property_node_name(&class.target_class, node)) == property)
             .min())
     }
 
