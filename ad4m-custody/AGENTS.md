@@ -657,6 +657,11 @@ up (`host-joining`), the match code the holder confirms (`host-match`) and the e
 service keeps the `joinHandle` of a join that did not end, per person and host, and a retry sends it,
 so the host replaces its own pending record.
 The master key stays on the person's own devices: the host gets a device key only.
+The offer is unbound, and the store sees its secret in the host's claim, so the store could list a
+claim by a key of its own. `host.join` answers the device key the host claims with (`deviceDid`):
+a claim by any other key ends the step before anything is signed ("The host didn't claim the link
+itself. Nothing was added."), and the offer ends unspent at its expiry (the executor has no call
+that takes an offer back at the store).
 
 `host.info`, `host.join` and `host.joinStatus` go to the host with no credential, because each
 carries its own proof (`src/hosted.rs`). The service reads an invite from a link or from its code
