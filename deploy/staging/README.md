@@ -257,7 +257,7 @@ service user without root.
    curl -fsS http://127.0.0.1:12400/health
    ```
 
-   Expected: `{"status":"ok"}`.
+   Expected: `{"status":"ok","wsAuth":["query","subprotocol"]}`.
 
 3. The agent:
 

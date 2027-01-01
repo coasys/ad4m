@@ -160,7 +160,7 @@ Before [#1059](https://github.com/coasys/ad4m/issues/1059) the empty token had f
 
 ```bash
 # Is the executor up at all? (this one really is an HTTP route)
-curl -s http://localhost:12000/health          # {"status":"ok"}
+curl -s http://localhost:12000/health          # {"status":"ok","wsAuth":["query","subprotocol"]}
 
 # Agent status — WS-RPC `agent.status`, via the CLI
 ad4m --executor-url http://localhost:12000 agent status

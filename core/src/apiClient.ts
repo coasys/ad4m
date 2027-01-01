@@ -4,6 +4,7 @@ import { agentStatusEntry } from './agent/statusEntry'
 import { LONG_METHODS, OPENS_METHODS, READ_METHODS } from './generated/api/RpcMethods'
 import type { RpcMethod, RpcMethods } from './generated/api/RpcMethods'
 import type { EventMap, EventName } from './generated/api/Events'
+import { planWsDial, type WsAuthMode } from './wsAuth'
 
 /** Shape of event data pushed via WebSocket. Callers can narrow via generics. */
 export interface WsEvent {
@@ -215,12 +216,25 @@ const REFUSED_CLOSE_TIMEOUT_MS = 2000
 export class ApiClient {
     private baseUrl: string
     private token?: string
-    private readonly _webSocketImpl?: new (url: string) => WebSocket
+    private readonly _webSocketImpl?: new (url: string, protocols?: string[]) => WebSocket
     private readonly _fetchImpl?: typeof fetch
+    /**
+     * How the socket carries the token: `query` (`?token=`, every executor) or `subprotocol` (keeps it out
+     * of URLs and logs; only an executor whose `/health` lists `wsAuth: ["subprotocol"]` accepts it, an old
+     * one closes the socket). Off by default: the caller that read `/health` passes `wsAuthMode(body)`.
+     */
+    private readonly _wsAuth: WsAuthMode
 
-    constructor(baseUrl: string, token?: string, webSocketImpl?: new (url: string) => WebSocket, fetchImpl?: typeof fetch) {
+    constructor(
+        baseUrl: string,
+        token?: string,
+        webSocketImpl?: new (url: string, protocols?: string[]) => WebSocket,
+        fetchImpl?: typeof fetch,
+        wsAuth: WsAuthMode = 'query',
+    ) {
         this.baseUrl = baseUrl
         this.token = token
+        this._wsAuth = wsAuth
         this._webSocketImpl = webSocketImpl
         this._fetchImpl = fetchImpl
     }
@@ -362,12 +376,11 @@ export class ApiClient {
     /** The socket dialled for the last network change. */
     private _networkDial: WebSocket | null = null
 
-    private _getWsUrl(): string {
+    private _wsEndpoint(): string {
         const wsBase = this.baseUrl
             .replace(/^http:\/\//, 'ws://')
             .replace(/^https:\/\//, 'wss://')
-        const tokenParam = this.token ? `?token=${encodeURIComponent(this.token)}` : ''
-        return `${wsBase}/api/v1/ws${tokenParam}`
+        return `${wsBase}/api/v1/ws`
     }
 
     private _ensureWs(): void {
@@ -379,7 +392,8 @@ export class ApiClient {
         // leaves no timer behind to swallow the retry after this socket's own drop.
         this._cancelReconnect()
         const WsImpl = this._webSocketImpl ?? globalThis.WebSocket
-        const ws = new WsImpl(this._getWsUrl())
+        const plan = planWsDial(this._wsEndpoint(), this.token, this._wsAuth)
+        const ws = plan.protocols ? new WsImpl(plan.url, plan.protocols) : new WsImpl(plan.url)
         this._ws = ws
         this._wsToken = this.token
         ws.onopen = () => this._onOpen(ws)

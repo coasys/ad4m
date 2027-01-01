@@ -139,7 +139,10 @@ describe("Executor config file", () => {
         await expect(anonymous.agent.status()).to.be.rejectedWith("Capability is not matched");
 
         const health = await httpsGet(`https://localhost:${tlsPort}/health`, cert);
-        expect(JSON.parse(health)).to.deep.equal({ status: "ok" });
+        const body = JSON.parse(health);
+        expect(body.status).to.equal("ok");
+        // The socket's token forms, as `GET /health` names them (`wsAuth`).
+        expect(body.wsAuth).to.have.members(["query", "subprotocol"]);
 
         const mcp = await initializeMcp(`http://127.0.0.1:${mcpPort}/mcp`);
         expect(mcp.serverInfo).to.exist;

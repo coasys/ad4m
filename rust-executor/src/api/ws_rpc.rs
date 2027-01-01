@@ -1,8 +1,11 @@
 //! WebSocket RPC endpoint: GET /api/v1/ws
 //!
-//! Single WebSocket connection per client. Auth happens once on connection
-//! upgrade (token in query param). All SDK operations are dispatched directly
-//! to handler functions — no HTTP proxy layer.
+//! Single WebSocket connection per client. Auth happens once, before the
+//! upgrade. The token is `?token=`, or the suffix of one offered subprotocol
+//! `ad4m.token.<token>`. The reply names only `ad4m.auth`, and only when the
+//! client offered it. A query token and a protocol token together are refused
+//! with the same close as a token that opens no session. All SDK operations
+//! are dispatched directly to handler functions — no HTTP proxy layer.
 //!
 //! **Request:**  `{ "id": "<correlation-id>", "type": "<operation>", "params": {...} }`
 //! **Response:** `{ "id": "<correlation-id>", "result": ... }` or
@@ -51,6 +54,45 @@ pub struct WsAuthQuery {
     token: Option<String>,
 }
 
+/// The only subprotocol the upgrade reply names. The client offers it beside the token protocol.
+const AUTH_PROTOCOL: &str = "ad4m.auth";
+/// `ad4m.token.<token>`. The suffix is the token. The reply never names this protocol.
+const TOKEN_PROTOCOL_PREFIX: &str = "ad4m.token.";
+
+/// Protocols the client offered: one `Sec-WebSocket-Protocol` header or several, comma-separated.
+fn offered_protocols(headers: &axum::http::HeaderMap) -> Vec<String> {
+    headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// One token, from one place.
+///
+/// A non-empty query token together with any `ad4m.token.*` offer is two tokens, and so
+/// are two `ad4m.token.*` offers. An empty query is not a token. The upgrade still
+/// completes and the socket closes with [`CLOSE_TOKEN_ENDED`]: a browser cannot read an
+/// HTTP status on a refused upgrade, which is the same answer a bad token gets. The
+/// reason names neither token.
+fn socket_token(query: &str, protocols: &[String]) -> Result<String, &'static str> {
+    let from_protocol: Vec<&str> = protocols
+        .iter()
+        .filter_map(|protocol| protocol.strip_prefix(TOKEN_PROTOCOL_PREFIX))
+        .collect();
+    if from_protocol.len() > 1 || (!query.is_empty() && !from_protocol.is_empty()) {
+        return Err("the token is given twice");
+    }
+    Ok(from_protocol
+        .first()
+        .map(|token| (*token).to_string())
+        .unwrap_or_else(|| query.to_string()))
+}
+
 // ── Entry point ─────────────────────────────────────────────────────────────
 
 /// Socket peer recorded by `into_make_service_with_connect_info`.
@@ -83,7 +125,21 @@ pub async fn ws_rpc(
         .get("origin")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let token = query.token.unwrap_or_default();
+    // Name `ad4m.auth` only when the client offered it. Never echo `ad4m.token.*`.
+    let offered = offered_protocols(&headers);
+    let ws = if offered.iter().any(|protocol| protocol == AUTH_PROTOCOL) {
+        ws.protocols([AUTH_PROTOCOL])
+    } else {
+        ws
+    };
+    let token = match socket_token(&query.token.unwrap_or_default(), &offered) {
+        Ok(token) => token,
+        Err(reason) => {
+            return ws.on_upgrade(move |socket| {
+                close_refused(socket, CLOSE_TOKEN_ENDED, reason.to_string())
+            });
+        }
+    };
     // The socket's own peer: `user.sessionChallenge` budgets by it.
     let peer = connect.as_ref().map(|info| info.0 .0.ip());
     let remote = match connect {
@@ -1661,6 +1717,55 @@ mod socket_tests {
 
     const ADMIN: &str = "socket-test-admin";
 
+    /// Every `log` line while a [`LogCaptureGuard`] is alive; nothing otherwise, so the other tests
+    /// of the lib suite run at their own level and keep no lines.
+    struct LogCapture;
+    static LOG_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    impl log::Log for LogCapture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            CAPTURING.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if !CAPTURING.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            // The in-process test client traces the request bytes it sends
+            // (`tungstenite::handshake::client`). That line is not the executor's.
+            if record.target() == "tungstenite::handshake::client" {
+                return;
+            }
+            LOG_LINES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("{} {}", record.target(), record.args()));
+        }
+        fn flush(&self) {}
+    }
+    static LOG_CAPTURE: LogCapture = LogCapture;
+
+    /// Collects log lines until it is dropped (also when the test fails): then it stops, empties
+    /// the list and puts the old max level back. `set_logger` works once per process; if another
+    /// test set a logger first, the capture sees nothing, and a test must assert it saw a line.
+    struct LogCaptureGuard(log::LevelFilter);
+    impl LogCaptureGuard {
+        fn install() -> Self {
+            let _ = log::set_logger(&LOG_CAPTURE);
+            let old = log::max_level();
+            log::set_max_level(log::LevelFilter::Trace);
+            LOG_LINES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            CAPTURING.store(true, std::sync::atomic::Ordering::SeqCst);
+            LogCaptureGuard(old)
+        }
+    }
+    impl Drop for LogCaptureGuard {
+        fn drop(&mut self) {
+            CAPTURING.store(false, std::sync::atomic::Ordering::SeqCst);
+            LOG_LINES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            log::set_max_level(self.0);
+        }
+    }
+
     /// Serves the real API router on a free loopback port.
     async fn start_server() -> std::net::SocketAddr {
         setup_wallet();
@@ -2274,6 +2379,167 @@ mod socket_tests {
             !matches!(leaked, Ok(true)),
             "a socket without a token got an event"
         );
+    }
+
+    /// `Sec-WebSocket-Protocol` offers, as one comma-separated header.
+    async fn connect_protocols(
+        addr: std::net::SocketAddr,
+        query_token: Option<&str>,
+        protocols: &[&str],
+    ) -> (Client, axum::http::HeaderMap) {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let query = query_token
+            .map(|token| format!("?token={token}"))
+            .unwrap_or_default();
+        let mut request = format!("ws://{addr}/api/v1/ws{query}")
+            .into_client_request()
+            .unwrap();
+        if !protocols.is_empty() {
+            request.headers_mut().insert(
+                "sec-websocket-protocol",
+                protocols.join(", ").parse().unwrap(),
+            );
+        }
+        let (socket, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+        (socket, response.headers().clone())
+    }
+
+    fn chosen_protocol(headers: &axum::http::HeaderMap) -> Option<&str> {
+        headers
+            .get("sec-websocket-protocol")
+            .and_then(|value| value.to_str().ok())
+    }
+
+    /// The admin credential offered as `ad4m.token.<token>` beside `ad4m.auth`.
+    /// The upgrade's reply names only `ad4m.auth`.
+    #[tokio::test]
+    async fn ws_subprotocol_right_token_opens_and_the_reply_names_only_ad4m_auth() {
+        let addr = start_server().await;
+        let token_protocol = format!("ad4m.token.{ADMIN}");
+        let (mut ws, headers) =
+            connect_protocols(addr, None, &["ad4m.auth", &token_protocol]).await;
+        assert_eq!(chosen_protocol(&headers), Some("ad4m.auth"));
+        let reply = call(&mut ws, "1", "agent.getApps").await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert!(reply["result"].is_array(), "{reply}");
+    }
+
+    /// A token that opens no session, carried as a subprotocol, closes with the
+    /// same code as `?token=` does.
+    #[tokio::test]
+    async fn ws_subprotocol_wrong_token_closes_like_a_bad_query_token() {
+        let addr = start_server().await;
+        let (mut query, query_headers) = connect_protocols(addr, Some("not-a-jwt"), &[]).await;
+        assert_eq!(chosen_protocol(&query_headers), None);
+        assert_eq!(close_code(&mut query).await, Some(CLOSE_TOKEN_ENDED));
+
+        let (mut ws, headers) =
+            connect_protocols(addr, None, &["ad4m.auth", "ad4m.token.not-a-jwt"]).await;
+        assert_eq!(chosen_protocol(&headers), Some("ad4m.auth"));
+        let close = close_within(&mut ws, Duration::from_secs(10)).await;
+        let (code, reason) = close.expect("a close");
+        assert_eq!(code, CLOSE_TOKEN_ENDED);
+        assert!(!reason.contains("not-a-jwt"), "{reason}");
+    }
+
+    /// No query token and no token protocol is the anonymous socket, as `?token=`
+    /// empty is today.
+    #[tokio::test]
+    async fn ws_subprotocol_no_token_stays_the_anonymous_socket() {
+        let addr = start_server().await;
+        let (mut ws, headers) = connect_protocols(addr, None, &[]).await;
+        assert_eq!(chosen_protocol(&headers), None);
+        let reply = call(&mut ws, "1", "agent.getApps").await;
+        assert_eq!(reply["error"]["code"], 403, "{reply}");
+    }
+
+    /// A query token and a protocol token together are refused. The upgrade still
+    /// completes, so the client reads the same close as a bad token.
+    #[tokio::test]
+    async fn ws_subprotocol_both_given_closes_with_1008() {
+        let addr = start_server().await;
+        let token_protocol = format!("ad4m.token.{ADMIN}");
+        let (mut ws, headers) =
+            connect_protocols(addr, Some(ADMIN), &["ad4m.auth", &token_protocol]).await;
+        assert_eq!(chosen_protocol(&headers), Some("ad4m.auth"));
+        assert_eq!(close_code(&mut ws).await, Some(CLOSE_TOKEN_ENDED));
+    }
+
+    /// A client that still puts the token in the query opens, and the reply names
+    /// no protocol.
+    #[tokio::test]
+    async fn ws_subprotocol_query_token_still_opens() {
+        let addr = start_server().await;
+        let (mut ws, headers) = connect_protocols(addr, Some(ADMIN), &[]).await;
+        assert_eq!(chosen_protocol(&headers), None);
+        let reply = call(&mut ws, "1", "agent.getApps").await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+
+    /// Nothing written while the socket opens contains the token. The reply
+    /// header is `ad4m.auth` and not the token protocol.
+    #[tokio::test]
+    async fn ws_subprotocol_log_does_not_contain_the_token() {
+        use crate::call_diag::capture;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let _capture = LogCaptureGuard::install();
+        let addr = start_server().await;
+        let token_protocol = format!("ad4m.token.{ADMIN}");
+        let mut request = format!("ws://{addr}/api/v1/ws")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "sec-websocket-protocol",
+            format!("ad4m.auth, {token_protocol}").parse().unwrap(),
+        );
+        // A documentation address, so this socket's lines are this test's.
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", "203.0.113.77".parse().unwrap());
+        let (mut ws, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let chosen = response
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(chosen, Some("ad4m.auth"));
+        let reply = call(&mut ws, "1", "agent.status").await;
+        assert!(reply.get("result").is_some(), "{reply}");
+
+        let opened = capture::lines("ws.open", &["ip=203.0.113.77"]);
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(
+            !opened[0].line.contains(ADMIN),
+            "call-diag line holds the token: {}",
+            opened[0].line
+        );
+        let lines = LOG_LINES.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !lines.is_empty(),
+            "the capture saw no line: another logger is installed"
+        );
+        for line in lines.iter() {
+            assert!(!line.contains(ADMIN), "log line holds the token: {line}");
+            assert!(
+                !line.contains("sec-websocket-protocol"),
+                "log line holds the protocol header: {line}"
+            );
+        }
+    }
+
+    /// `/health` is unauthenticated and names both ways a client may present a token.
+    #[tokio::test]
+    async fn ws_subprotocol_health_lists_both_forms() {
+        let addr = start_server().await;
+        let body = reqwest::get(format!("http://{addr}/health"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["status"], "ok");
+        assert_eq!(value["wsAuth"], json!(["query", "subprotocol"]));
     }
 }
 

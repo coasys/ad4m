@@ -97,7 +97,15 @@ pub fn api_router(state: AppState) -> Router {
                 }))
             }),
         )
-        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/health",
+            get(|| async {
+                Json(json!({
+                    "status": "ok",
+                    "wsAuth": ["query", "subprotocol"]
+                }))
+            }),
+        )
         // Resource counters in the Prometheus text format, for the operator only
         .route("/metrics", get(metrics::metrics))
         // Internal platform → executor endpoint (INTERNAL_API_TOKEN auth)

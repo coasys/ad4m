@@ -1,4 +1,5 @@
 export * from "./Ad4mClient"
+export * from "./wsAuth"
 export * from "./Address";
 export * from "./agent/Agent";
 export * from "./agent/AgentStatus";
