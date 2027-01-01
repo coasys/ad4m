@@ -210,8 +210,9 @@ tools below say whose it is, from the log and never from a name, in one map
   ago, and no fork of it is recorded. So up to 60 seconds after a revocation a key
   can still read as `true`, the same window in which its links are still admitted.
   It is `"unknown"` when no log could be read yet (the store did not answer in
-  2 seconds), when the store last confirmed your log longer ago, or when the log has
-  forked. `"unknown"` is not `false`: ask again later. An entry can hold only
+  2 seconds), or when the key is in your log and the store last confirmed your log
+  longer ago or the log has forked. A key in another identity's log is `false` even
+  then: a key is in one log only. `"unknown"` is not `false`: ask again later. An entry can hold only
   `"unknown"`, with no `identity`.
 - `key_removed: true`: the key was revoked or unlinked. It is then never the same
   identity as yours.
