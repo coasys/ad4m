@@ -14,6 +14,21 @@ pub use tokio::task::{spawn, spawn_blocking, AbortHandle, JoinError, JoinHandle}
 #[cfg(target_arch = "wasm32")]
 pub use crate::web::rt::{spawn, spawn_blocking, AbortHandle, JoinError, JoinHandle};
 
+/// Runs `f`, which may call `reqwest::blocking` (the shared wallet, the shared database, the
+/// snapshot requests), from async code. On a multi-thread runtime `f` runs in
+/// `tokio::task::block_in_place`, so building or dropping a blocking client does not panic with
+/// "Cannot drop a runtime in a context where blocking is not allowed". On any other runtime, or
+/// none, `f` is called directly.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn allow_blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// Clocks and timers.
 ///
 /// Two clocks, because the executor reads two today and native must keep each:

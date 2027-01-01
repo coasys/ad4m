@@ -545,15 +545,10 @@ pub trait WalletBackend: Send + Sync {
         true
     }
 
-    /// Decrypt the keystore with `passphrase`, making keys available.
-    /// Shared mode: returns an error. In platform-hosted deployments the
-    /// unlock operation belongs to the platform Worker, not the executor.
-    /// Callers should check the backend type before calling unlock.
+    /// Decrypt the keystore with `passphrase`, making keys available. A backend without a
+    /// keystore of its own must say what unlock means for it; the default refuses.
     fn unlock(&self, _passphrase: &str) -> Result<(), AnyError> {
-        Err(anyhow!(
-            "unlock() not supported on shared wallet backend. \
-             Key management belongs to the platform Worker in shared mode."
-        ))
+        Err(anyhow!("unlock() is not supported by this wallet backend"))
     }
 
     /// Encrypt and clear keys from memory.
@@ -954,6 +949,13 @@ impl SharedWallet {
 impl WalletBackend for SharedWallet {
     fn destroy_key(&self, _name: &str) -> Result<(), AnyError> {
         Err(anyhow!("shared wallet: the service cannot destroy a key"))
+    }
+
+    /// Succeeds without using the passphrase. The keys sit in the platform Worker's sealed
+    /// store, so there is no keystore to decrypt: the wallet is unlocked from the start
+    /// (`is_unlocked`), and the instance token authenticates the executor.
+    fn unlock(&self, _passphrase: &str) -> Result<(), AnyError> {
+        Ok(())
     }
 
     fn generate_keypair(&self, name: &str) -> Result<(), AnyError> {
@@ -1482,6 +1484,17 @@ mod tests {
     }
 
     // ── SharedWallet tests ────────────────────────────────────────────────
+
+    /// The shared wallet is unlocked from the start: `unlock` succeeds with any passphrase and
+    /// asks the platform for nothing.
+    #[test]
+    fn a_shared_wallet_is_unlocked_and_unlock_succeeds() {
+        let server = mockito::Server::new();
+        let wallet = SharedWallet::new(server.url(), "tok".to_string());
+        assert!(wallet.is_unlocked());
+        wallet.unlock("any passphrase").expect("unlock succeeds");
+        assert!(wallet.is_unlocked());
+    }
 
     #[test]
     fn test_shared_wallet_generate_keypair() {
