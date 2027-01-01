@@ -1,8 +1,7 @@
 //! #1116: `linkStatus` reads an instance from links of one status only, for
 //! every predicate.
 //!
-//! #1028's `local_status_filter` constrains only predicates a class declares
-//! `local: true`. Here the class declares nothing local. `note` is an ordinary
+//! A `local: true` property reads only the Local links of the private store. Here the class declares nothing local. `note` is an ordinary
 //! property that happens to have been written Local, which is the case a
 //! multi-user read (#1024) must not leak to another user.
 //!
@@ -266,10 +265,15 @@ async fn link_status_applies_to_includes_and_reverse_relations() {
         let shape = shape.clone();
         let resolver = &resolver;
         async move {
-            super::query::execute_model_query(store, shape.as_ref(), &query, resolver)
-                .await
-                .unwrap()
-                .instances[0]
+            super::query::execute_model_query(
+                &store.as_sole_private_owner(),
+                shape.as_ref(),
+                &query,
+                resolver,
+            )
+            .await
+            .unwrap()
+            .instances[0]
                 .clone()
         }
     };
@@ -456,15 +460,14 @@ async fn link_status_shared_does_not_combine_a_local_link_with_a_forged_shared_o
     );
 }
 
-/// How `linkStatus` combines with #1123's `includeUnverified`: both apply to the
-/// same link, independently. A link is read only when it has the requested
-/// status and its signature verified, or the query opted in to unverified
-/// links. So a Local link that does not verify is withheld by default and
-/// under `linkStatus: local`, returned under `includeUnverified` with `local`
-/// or no status, and never under `shared`. Checked on the hydrated `note` and
-/// on its `__links` rows, on both instance-query plans.
+/// How `linkStatus` combines with admission: both apply to the same link,
+/// independently. A Local link that does not verify is not in a query's
+/// dataset, whatever its `linkStatus`. A handle that reads the unadmitted
+/// links keeps the narrowing: it has the link under `local` or no status, and
+/// never under `shared`. Checked on the hydrated `note` and on its `__links`
+/// rows, on both instance-query plans.
 #[tokio::test]
-async fn link_status_and_include_unverified_both_apply_to_a_local_unverified_link() {
+async fn link_status_and_admission_both_apply_to_a_local_unverified_link() {
     let store = SparqlStore::new(None).unwrap();
     let signer = TestSigner::generate();
     let c = "ls://c/1";
@@ -510,21 +513,25 @@ async fn link_status_and_include_unverified_both_apply_to_a_local_unverified_lin
     store.add_link(&forged_local).unwrap();
 
     for limit in [None, Some(10)] {
-        for (link_status, include_unverified, read) in [
-            (None, None, false),
-            (None, Some(true), true),
-            (Some(LinkStatus::Local), None, false),
-            (Some(LinkStatus::Local), Some(true), true),
-            (Some(LinkStatus::Shared), None, false),
-            (Some(LinkStatus::Shared), Some(true), false),
+        for (link_status, unadmitted, read) in [
+            (None, false, false),
+            (None, true, true),
+            (Some(LinkStatus::Local), false, false),
+            (Some(LinkStatus::Local), true, true),
+            (Some(LinkStatus::Shared), false, false),
+            (Some(LinkStatus::Shared), true, false),
         ] {
+            let dataset = if unadmitted {
+                store.with_unadmitted()
+            } else {
+                store.clone()
+            };
             let result = execute_model_query_from_json(
-                &store,
+                &dataset,
                 "Card",
                 &ModelQueryInput {
                     limit,
                     link_status: link_status.clone(),
-                    include_unverified,
                     links: Some(vec!["note".to_string()]),
                     ..Default::default()
                 },
@@ -532,9 +539,8 @@ async fn link_status_and_include_unverified_both_apply_to_a_local_unverified_lin
             )
             .await
             .unwrap();
-            let case = format!(
-                "limit {limit:?}, linkStatus {link_status:?}, includeUnverified {include_unverified:?}"
-            );
+            let case =
+                format!("limit {limit:?}, linkStatus {link_status:?}, unadmitted {unadmitted}");
             let inst = result
                 .instances
                 .first()
@@ -582,5 +588,192 @@ fn link_status_rejects_an_unknown_value() {
         let q: ModelQueryInput =
             serde_json::from_str(&format!(r#"{{"linkStatus":{raw}}}"#)).unwrap();
         assert_eq!(q.link_status, want, "{raw}");
+    }
+}
+
+/// A Card whose `title` is required: its flag and `title` together make an instance.
+const MIXED_SHAPE_JSON: &str = r#"{
+    "className": "Card",
+    "properties": {
+        "type": {"predicate":"ad4m://type","required":true,"flag":true,"initial":"ls://Card"},
+        "title": {"predicate":"ls://title","required":true},
+        "note": {"predicate":"ls://note","required":false}
+    },
+    "relations": {}
+}"#;
+
+/// Membership under `linkStatus: local` counts the Shared links with the Local ones, and the
+/// values still come from Local links alone: an instance whose flag and required `title` differ
+/// in status is returned and counted, as the private type index classified it from both stores.
+/// An instance with no Local flag or required link is not one under `"local"`. Rows and counts,
+/// on both instance-query plans, under every status.
+#[tokio::test]
+async fn local_membership_counts_shared_and_local_links_together() {
+    // (flag, title, note) status; then per read (default, shared, local): the title and note
+    // returned, `None` for no row.
+    type Row = Option<(Option<&'static str>, Option<&'static str>)>;
+    let cases: [(LinkStatus, LinkStatus, LinkStatus, [Row; 3]); 3] = [
+        (
+            LinkStatus::Local,
+            LinkStatus::Shared,
+            LinkStatus::Local,
+            [
+                Some((Some("shared"), Some("local"))),
+                None,
+                Some((None, Some("local"))),
+            ],
+        ),
+        (
+            LinkStatus::Shared,
+            LinkStatus::Local,
+            LinkStatus::Shared,
+            [
+                Some((Some("local"), Some("shared"))),
+                None,
+                Some((Some("local"), None)),
+            ],
+        ),
+        (
+            LinkStatus::Shared,
+            LinkStatus::Shared,
+            LinkStatus::Local,
+            [
+                Some((Some("shared"), Some("local"))),
+                Some((Some("shared"), None)),
+                None,
+            ],
+        ),
+    ];
+    for (flag, title, note, want) in cases {
+        let store = SparqlStore::new(None).unwrap();
+        let signer = TestSigner::generate();
+        let c = "ls://c/1";
+        let text = |s: &LinkStatus| match s {
+            LinkStatus::Shared => "literal:string:shared",
+            LinkStatus::Local => "literal:string:local",
+        };
+        for l in [
+            ls_link(&signer, c, "ad4m://type", "ls://Card", 0, flag.clone()),
+            ls_link(&signer, c, "ls://title", text(&title), 1, title.clone()),
+            ls_link(&signer, c, "ls://note", text(&note), 2, note.clone()),
+        ] {
+            store.add_link(&l).unwrap();
+        }
+        for limit in [None, Some(10)] {
+            for (link_status, want) in [None, Some(LinkStatus::Shared), Some(LinkStatus::Local)]
+                .into_iter()
+                .zip(want)
+            {
+                let case = format!(
+                    "flag {flag:?}, title {title:?}, note {note:?}; linkStatus {link_status:?}, \
+                     limit {limit:?}"
+                );
+                let result = execute_model_query_from_json(
+                    &store,
+                    "Card",
+                    &ModelQueryInput {
+                        limit,
+                        count: Some(true),
+                        link_status: link_status.clone(),
+                        ..Default::default()
+                    },
+                    MIXED_SHAPE_JSON,
+                )
+                .await
+                .unwrap();
+                let rows: Vec<(Option<String>, Option<String>)> = result
+                    .instances
+                    .iter()
+                    .map(|i| {
+                        let value = |k: &str| i.get(k).and_then(Value::as_str).map(str::to_string);
+                        (value("title"), value("note"))
+                    })
+                    .collect();
+                let want_rows: Vec<(Option<String>, Option<String>)> = want
+                    .iter()
+                    .map(|(t, n)| (t.map(str::to_string), n.map(str::to_string)))
+                    .collect();
+                assert_eq!(rows, want_rows, "{case}");
+                assert_eq!(
+                    result.total_count,
+                    Some(want_rows.len()),
+                    "{case}: the count agrees with the rows"
+                );
+
+                let count = execute_model_query_from_json(
+                    &store,
+                    "Card",
+                    &ModelQueryInput {
+                        limit: Some(0),
+                        count: Some(true),
+                        link_status: link_status.clone(),
+                        ..Default::default()
+                    },
+                    MIXED_SHAPE_JSON,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    count.total_count,
+                    Some(want_rows.len()),
+                    "{case}: a `limit: 0` count"
+                );
+            }
+        }
+    }
+}
+
+/// A `local` read needs `Local` evidence of the class read: a `Local` link with a flag's
+/// predicate but another value is no such evidence, even though the `Shared` links prove
+/// the class.
+#[tokio::test]
+async fn a_local_read_needs_the_flag_value_in_the_local_evidence() {
+    let store = SparqlStore::new(None).unwrap();
+    let signer = TestSigner::generate();
+    let c = "ls://c/1";
+    for l in [
+        ls_link(
+            &signer,
+            c,
+            "ad4m://type",
+            "ls://Card",
+            0,
+            LinkStatus::Shared,
+        ),
+        ls_link(
+            &signer,
+            c,
+            "ls://title",
+            "literal:string:shared",
+            1,
+            LinkStatus::Shared,
+        ),
+        ls_link(
+            &signer,
+            c,
+            "ad4m://type",
+            "ls://Other",
+            2,
+            LinkStatus::Local,
+        ),
+    ] {
+        store.add_link(&l).unwrap();
+    }
+    for limit in [None, Some(10), Some(0)] {
+        let result = execute_model_query_from_json(
+            &store,
+            "Card",
+            &ModelQueryInput {
+                limit,
+                count: Some(true),
+                link_status: Some(LinkStatus::Local),
+                ..Default::default()
+            },
+            MIXED_SHAPE_JSON,
+        )
+        .await
+        .unwrap();
+        assert!(result.instances.is_empty(), "limit {limit:?}: no row");
+        assert_eq!(result.total_count, Some(0), "limit {limit:?}: no count");
     }
 }

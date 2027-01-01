@@ -22,13 +22,20 @@
 //!   window (no per-anchor limit, no walk, no filter after hydration).
 //! - `limit` is set and not 0, and `offset` is at most [`MAX_INDEX_OFFSET`].
 //! - No `after` cursor: the index pages by offset only.
-//! - No `where`, no `linkStatus`, and `includeUnverified` is not `true`: the
-//!   index holds members by verified links of any status.
+//! - No `where` and no `linkStatus`: the index holds members by verified links
+//!   of any status. A store handle that reads the unadmitted links
+//!   (`with_unadmitted`) goes to SPARQL.
+//! - The reader's private store holds no member of the class, and none of its links leaves the
+//!   parent node: the index lists the members shared links make, and a private link out of
+//!   the parent (a `Local` containment edge, or a `Local` property that makes the parent a
+//!   holder) can add members to its scopes. Either goes to SPARQL, which reads the reader's
+//!   dataset.
 //! - The class has a flag, its rule in the index is the rule of this shape,
 //!   and the class is ready.
 //! - The SPARQL path orders by the same flag triple (its timestamp probe), and
-//!   the type index's rule for the class is that flag triple alone: then the
-//!   index's members are the type index's members.
+//!   the membership rule of the class ([`membership_triples`]) is that flag
+//!   triple alone: then the index's members are the instances a model query
+//!   reads.
 //! - No member of the class has a time that is not a whole millisecond (or not
 //!   a time at all): the index orders by the millisecond, SPARQL by the
 //!   instant.
@@ -62,7 +69,6 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 use super::containment::{edge_patterns, has_child_only, ContainmentEdge};
-use super::sparql_builder::LinkGuard;
 use super::types::{
     ContainedScope, ModelQueryInput, ModelShape, OrderDirection, Scope as QueryScope,
     ShapeProperty, SortKey, SparqlPagination,
@@ -125,6 +131,14 @@ pub(super) fn index_page(
     let Some(rule) = indexed_rule(store, shape, query, pagination) else {
         return Ok(None);
     };
+    // The index lists the members admitted shared links make: a caller with private members of
+    // the class, and a read that includes the unadmitted, go through the dataset.
+    if store.reads_unadmitted()
+        || store.viewer_holds_flag(&rule.flag_predicate, &rule.flag_value)
+        || parent_id(query).is_some_and(|id| store.viewer_holds_links_of(id))
+    {
+        return Ok(None);
+    }
     let Some(scopes) = scopes_of(stop, store, &rule, query)? else {
         return Ok(None);
     };
@@ -294,7 +308,6 @@ fn indexed_rule(
     }
     if query.where_clause.as_ref().is_some_and(|w| !w.is_empty())
         || query.link_status.is_some()
-        || query.include_unverified == Some(true)
         || query.walked.is_some()
     {
         return None;
@@ -320,8 +333,9 @@ fn indexed_rule(
 
 /// Whether the index can answer queries of `shape` under `rule`: the SPARQL
 /// path orders by the flag triple of `rule` (its timestamp probe), and the
-/// type index's rule for the class ([`membership_triples`]) is that flag
-/// triple alone, so the index's members are the type index's members. A shape
+/// membership rule of the class ([`membership_triples`]) is that flag
+/// triple alone, so the index's members are the instances a model query
+/// reads. A shape
 /// that fails this always goes to SPARQL, so the store does not index it
 /// ([`SparqlStore::scope_index_ensure`]).
 pub(crate) fn index_serves(shape: &ModelShape, rule: &ClassRule) -> bool {
@@ -349,10 +363,21 @@ fn probe_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
         .is_some_and(|p| is_rule_flag(p, rule))
 }
 
-/// Whether the type index's rule for the shape is the flag triple of `rule`
-/// alone: a model query's members are the instances the type index holds.
+/// Whether the membership rule of the shape ([`membership_triples`]) is the
+/// flag triple of `rule` alone: a model query's members are then the
+/// subjects of that triple.
 fn membership_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
     membership_triples(shape) == [(rule.flag_predicate.clone(), Some(rule.flag_value.clone()))]
+}
+
+/// The node the query's parent scope hangs under, when it has a parent.
+fn parent_id(query: &ModelQueryInput) -> Option<&str> {
+    match query.parent.as_ref()? {
+        QueryScope::Raw { id, .. }
+        | QueryScope::Model { id, .. }
+        | QueryScope::Contained(ContainedScope { id }) => Some(id),
+        QueryScope::Traverse { .. } => None,
+    }
 }
 
 /// The scopes whose union is the query's parent scope, or `None` when the
@@ -386,7 +411,7 @@ fn scopes_of(
                 if !emittable_iri(&edge.predicate) {
                     return Ok(None);
                 }
-                if holds_through(stop, store, edge, id, LinkGuard::of(query))? {
+                if holds_through(stop, store, edge, id)? {
                     scopes.push(rule.under(id, &edge.predicate));
                 }
             }
@@ -406,14 +431,18 @@ fn holds_through(
     store: &SparqlStore,
     edge: &ContainmentEdge,
     id: &str,
-    guard: LinkGuard,
 ) -> Result<bool, Error> {
     if edge.holder.is_none() {
         return Ok(true);
     }
     let sparql = format!(
         "SELECT ?_held WHERE {{ {} }} LIMIT 1",
-        edge_patterns(edge, 0, &format!("<{id}>"), "?_held", guard)
+        edge_patterns(
+            edge,
+            &format!("<{id}>"),
+            "?_held",
+            store.reads_private_only()
+        )
     );
     let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &sparql)?)?;
     Ok(!rows.is_empty())

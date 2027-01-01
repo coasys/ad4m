@@ -295,6 +295,27 @@ impl FilterState {
         self.with_startup(|s| s.filter.matches(record))
     }
 
+    /// Whether `message` at `level` under `target` is logged now: [`Self::record_enabled`]
+    /// of that record, the check the logger makes.
+    pub fn message_enabled(&self, level: log::Level, target: &str, message: &str) -> bool {
+        self.record_enabled(
+            &Record::builder()
+                .level(level)
+                .target(target)
+                .args(format_args!("{message}"))
+                .build(),
+        )
+    }
+
+    /// Test-only: a state of the test's own with `startup` as its startup filter (tests run in
+    /// parallel, and the executor's state is shared).
+    #[cfg(test)]
+    pub(crate) fn for_test(startup: &str) -> &'static FilterState {
+        let state = Box::leak(Box::new(FilterState::new(false)));
+        state.set_startup(startup);
+        state
+    }
+
     /// Set `spec` as the override for `ttl` (at most [`MAX_TTL`]). An empty `spec` reverts to
     /// the startup filter at once.
     pub fn set_override(&self, spec: &str, ttl: Duration) -> Result<FilterStatus, String> {

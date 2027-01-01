@@ -192,7 +192,7 @@ describe("thresholds.json", () => {
     assert.deepEqual(limits("agent_scale.restart.first_query_ms.median.growth_10_100"), { factor: 20, min_delta: 1 });
     assert.deepEqual(limits("agent_scale.onboard.concurrent_status_ms.wall.growth_10_100"), { factor: 20, min_delta: 1 });
     // Another job's metrics are not touched.
-    assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
+    assert.deepEqual(limitsFor({ job: "another-job", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
   });
 
   test("the s2 cascade's download per peer depends on where the peers land: 3x for its mean and median, 100x for its minimum", () => {

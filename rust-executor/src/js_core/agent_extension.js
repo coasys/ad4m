@@ -3,7 +3,7 @@ import {
     agent_sign_string_hex, agent, agent_is_initialized, agent_is_unlocked,
     agent_create_signed_expression_stringified, agent_create_signed_expression_for_user,
     agent_did_for_user, agent_list_user_emails, agent_get_all_local_user_dids, agent_agent_for_user,
-    agent_open_sealed, agent_call_token
+    agent_open_sealed, agent_call_token, agent_membrane
 } from 'ext:core/ops';
 
 ((globalThis) => {
@@ -36,6 +36,16 @@ import {
     // make one, and handing it on gives an op no more than this code has.
     Object.defineProperty(globalThis, "__ad4mCallAgent", {
         value: () => caller(),
+        writable: false,
+        enumerable: false,
+        configurable: false,
+    });
+
+    // The membrane of a write the language's fetch sends (language_bootstrap.js):
+    // `{header, authorization, refused}`, all null for a write that goes out as it is
+    // (identity/membrane.rs). It signs for the agent of this call only.
+    Object.defineProperty(globalThis, "__ad4mMembrane", {
+        value: (method, url, body) => agent_membrane(method, url, body, caller()),
         writable: false,
         enumerable: false,
         configurable: false,

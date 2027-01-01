@@ -497,6 +497,7 @@ pub struct ProjectionInput {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelQueryInput {
+    pub include_unverified: Option<bool>,
     #[serde(default)]
     pub parent: Option<Scope>,
     #[serde(default)]
@@ -568,22 +569,12 @@ pub struct ModelQueryInput {
     /// not reach another user. `Some(Local)` is the converse. The restriction
     /// applies to every predicate, not only those a class declares `local`.
     /// `None` (the default) reads both, subject to the class's `local` flags.
-    /// Combines with `include_unverified` on the same link: a link is read
-    /// only when it has the status and verified, or the query opted in.
-    ///
-    /// See [`link_status_filter`](super::sparql_builder::link_status_filter).
+    /// The query reads the dataset of those stores
+    /// ([`SparqlStore::for_query`](crate::perspectives::sparql_store::SparqlStore::for_query)),
+    /// so no pattern of the query tests the status, save the class test of a `Local` read:
+    /// it counts the `Shared` links too ([`Self::reads_local`]).
     #[serde(default)]
     pub link_status: Option<crate::types::LinkStatus>,
-    /// Hydrate from links whose signature did not verify as well.
-    ///
-    /// By default a row whose link does not carry a stored `proofValid` of
-    /// `true` is withheld (see
-    /// [`proof_valid_filter`](super::sparql_builder::proof_valid_filter)). This
-    /// is the opt-out for a caller that wants to *display* an unverified claim —
-    /// a UI marking a value "unverified". Anything that acts on the data (a vote
-    /// counter, a role check) must leave it off.
-    #[serde(default)]
-    pub include_unverified: Option<bool>,
     /// Return the individual links behind these properties, relations or
     /// predicate IRIs under the additive `__links` key — see
     /// [`super::links`]. Reaches predicates the shape does not declare
@@ -592,8 +583,8 @@ pub struct ModelQueryInput {
     #[serde(default, deserialize_with = "prefixes::deserialize_optional_terms")]
     pub links: Option<Vec<String>>,
     /// The `(anchor, node)` pairs a transitive [`Scope::Traverse`] reaches
-    /// over links the query's `linkStatus` / `includeUnverified` admit, one
-    /// guarded step at a time. Filled by the executor before the query is
+    /// over links the query's dataset holds (`linkStatus`), one
+    /// step at a time. Filled by the executor before the query is
     /// built, because a property path cannot be restricted per hop (#1120).
     /// Never on the wire.
     #[serde(skip)]
@@ -605,6 +596,16 @@ pub struct ModelQueryInput {
     /// Unset, a containment scope reads `has_child` alone. Never on the wire.
     #[serde(skip)]
     pub(crate) containment: Option<super::containment::ContainmentEdges>,
+}
+
+impl ModelQueryInput {
+    /// Whether the query reads `Local` links alone. Its values then come from the caller's
+    /// private store, while its class test counts `Shared` and `Local` links together and needs
+    /// a `Local` link of one of the class's flags or required properties
+    /// (`sparql_builder::class_member`).
+    pub(crate) fn reads_local(&self) -> bool {
+        self.link_status == Some(crate::types::LinkStatus::Local)
+    }
 }
 
 /// Result returned by the model query endpoint.
@@ -1078,11 +1079,6 @@ impl ModelShape {
 /// typically supply a static implementation pre-populated with `ModelShape`
 /// instances.
 pub trait ShapeResolver: Send + Sync {
-    /// Store-backed resolvers check that this shape has a usable membership rule.
-    fn has_type_rule(&self, _class: &str) -> bool {
-        true
-    }
-
     fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error>;
 }
 

@@ -454,7 +454,7 @@ impl Language {
             )
             .await
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let online_agents = serde_json::from_str(&result)?;
+        let online_agents = crate::types::domain::parse_online_agents(&result)?;
         Ok(online_agents)
     }
 

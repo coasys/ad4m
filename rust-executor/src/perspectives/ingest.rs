@@ -11,9 +11,10 @@
 //!
 //! ```text
 //! link language ─► dedup ─► retain_ingestible ─► apply_remote_diff ─► prolog / pubsub
-//!                           └ addition: verdict   └ addition or removal: link not
-//!                             not `invalid`         stored as Local (checked and
-//!                                                   written under one store lock)
+//!                           └ addition: verdict   └ addition: author's private
+//!                             not `invalid`         store holds it as Local;
+//!                                                   removal: shared store does
+//!                                                   not hold it
 //! ```
 //!
 //! Removals of Shared links are not checked for authority here.
@@ -71,14 +72,15 @@ impl PerspectiveInstance {
     /// Write a link language's diff under `persist_lock`, in one store
     /// transaction (`SparqlStore::apply_remote_diff`): the links the diff's
     /// tombstones end, then its removals, then its additions, skipping every
-    /// link this store holds as `Local` (#1146). Counts the links it added
-    /// and removed (`metrics::record_link_writes`) and returns what was
-    /// applied plus what the diff's `ad4m://retracted` tombstones did
+    /// link whose statement the author's private store holds as `Local`
+    /// (#1146). Counts the links it added and removed
+    /// (`metrics::record_link_writes`) and returns what was applied plus what
+    /// the diff's `ad4m://retracted` tombstones did
     /// (`monotonic::RetractionEffects`): the links they end are removed, and
-    /// additions they cover are not written. A write that fails, or a stored
-    /// status that cannot be read, fails the whole diff (an `Err`) and keeps
-    /// none of it: the link language does not confirm it and delivers it
-    /// again, to a store the failed call did not change.
+    /// additions they cover are not written. A write that fails, or a store
+    /// read that cannot be answered, fails the whole diff (an `Err`) and
+    /// keeps none of it: the link language does not confirm it and delivers
+    /// it again, to a store the failed call did not change.
     pub(super) fn persist_remote_diff(
         &self,
         diff: PerspectiveDiff,

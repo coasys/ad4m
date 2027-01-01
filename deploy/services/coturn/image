@@ -1,0 +1,4 @@
+# The coturn image every relay runs: the official coturn/coturn 4.19.2 (Debian), by the digest of
+# its multi-platform index. The Relay workflow deploys it; check-relay.sh runs its client. To move
+# it: docker buildx imagetools inspect coturn/coturn:<version>, then put the Digest line here.
+docker.io/coturn/coturn@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f

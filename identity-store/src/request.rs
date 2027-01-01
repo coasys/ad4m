@@ -47,6 +47,9 @@ pub enum Signer {
     AnyKey,
     /// Only the current master key (the offer routes).
     Master,
+    /// A device key valid at the head, bot keys and sign-in keys included (the pass route
+    /// reads the key's marks on the fold it gets back). The master key is refused.
+    Device,
 }
 
 /// A request that passed: the identity, its log folded at the stored head and the signing key's
@@ -172,27 +175,7 @@ pub fn encode_header(req: &SignedRequest) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
 }
 
-/// The path with its `%XX` escapes decoded, so a client that escapes a `:` in a DID and one
-/// that does not name the same path. `None` for a broken escape or bytes that are not UTF-8.
-pub fn percent_decode(path: &str) -> Option<String> {
-    let bytes = path.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = bytes.get(i + 1..i + 3)?;
-            if !hex.iter().all(u8::is_ascii_hexdigit) {
-                return None;
-            }
-            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
+pub use ad4m_identity_core::percent_decode;
 
 impl Store {
     /// Checks that a signed request or a pre-join inbox read names this store (`403 store`
@@ -281,7 +264,7 @@ impl Store {
         // revoked key, a bot key, or on a master route any key but the current master, makes
         // the store read nothing.
         match db::standing(conn, sign)? {
-            Some(standing) if standing.bot => {
+            Some(standing) if standing.bot && signer != Signer::Device => {
                 return Err(refuse("a bot key signs no request for its owner"))
             }
             Some(standing) if standing.revoked => {
@@ -320,7 +303,7 @@ impl Store {
             .record(&req.key_id)
             .filter(|r| r.id == req.key_id && r.sign.as_str() == sign.as_str())
             .ok_or_else(|| refuse("the key is not in the log"))?;
-        if record.bot {
+        if record.bot && signer != Signer::Device {
             return Err(refuse("a bot key signs no request for its owner"));
         }
         if !state.key_valid_at(&req.key_id, head.seq) {
@@ -329,28 +312,14 @@ impl Store {
         if signer == Signer::Master && state.current_master().map(|m| &m.id) != Some(&req.key_id) {
             return Err(refuse("the route needs the current master key"));
         }
+        if signer == Signer::Device && state.device_key_id_of(&record.sign).is_none() {
+            return Err(refuse("the route needs a device key"));
+        }
         take_nonce(conn, &req.nonce, now)?;
         Ok(Verified {
             scid: scid.to_string(),
             key_id: req.key_id.clone(),
             chain,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::percent_decode;
-
-    #[test]
-    fn percent_decode_names_the_same_path_with_and_without_escapes() {
-        assert_eq!(
-            percent_decode("/v1/agents/did%3Ascid%3acoasys%3A1%3AQm").as_deref(),
-            Some("/v1/agents/did:scid:coasys:1:Qm")
-        );
-        assert_eq!(percent_decode("/v1/pow").as_deref(), Some("/v1/pow"));
-        assert_eq!(percent_decode("/v1/%2"), None);
-        assert_eq!(percent_decode("/v1/%+1"), None);
-        assert_eq!(percent_decode("/v1/%FF"), None);
     }
 }

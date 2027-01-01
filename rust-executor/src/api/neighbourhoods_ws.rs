@@ -335,14 +335,14 @@ pub struct NeighbourhoodSignedPerspective {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct NeighbourhoodUuidParams {
     pub uuid: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct NeighbourhoodBroadcastParams {
     pub uuid: String,
@@ -354,7 +354,7 @@ pub struct NeighbourhoodBroadcastParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct NeighbourhoodSignalParams {
     pub uuid: String,
@@ -365,7 +365,7 @@ pub struct NeighbourhoodSignalParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct NeighbourhoodOnlineStatusParams {
     pub uuid: String,

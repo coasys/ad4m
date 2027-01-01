@@ -70,7 +70,7 @@ const steps = [
     if (!r.author?.startsWith('did:key:')) fail(`author ${r.author}`);
     return `signed by ${r.author.slice(0, 20)}…`;
   }],
-  ['perspective.queryLinks', () => ({ uuid, query: { source: SRC } }), (r) => {
+  ['perspective.queryLinks', () => ({ uuid, source: SRC }), (r) => {
     if (!Array.isArray(r) || r.length !== 1) fail(`${r?.length} links: ${JSON.stringify(r)}`);
     if (r[0].data.target !== TGT) fail(JSON.stringify(r[0]));
     return '1 link';

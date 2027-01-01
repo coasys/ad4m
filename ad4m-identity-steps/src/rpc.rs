@@ -26,7 +26,7 @@ pub fn rpc_sentence(e: &RpcError) -> String {
             "Coasys doesn't know which identity service to trust. Nothing was changed."
         }
         (502, _) => {
-            "The identity service sent an answer this computer can't trust, so it could not \
+            "The identity service sent an answer this computer can't trust, so it couldn't \
              confirm the change. Check your identity before you try again."
         }
         (401 | 403, "forbidden") => "This device isn't allowed to do that. Nothing was changed.",
@@ -165,7 +165,7 @@ mod tests {
         let sentence = rpc_sentence(&rpc(502, "bad-head-signature: x"));
         assert!(!sentence.contains("Nothing was changed"), "{sentence}");
         assert!(
-            sentence.contains("can't trust") && sentence.contains("could not confirm"),
+            sentence.contains("can't trust") && sentence.contains("couldn't confirm"),
             "{sentence}"
         );
     }
