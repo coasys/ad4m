@@ -316,6 +316,21 @@ describe("Multi-User Simple integration tests", () => {
 
             console.log("✅ Last seen timestamp is recent:", diffSeconds, "seconds ago");
         });
+
+        it("closes the clients a mint opens, so none redials the stopped person executor", async () => {
+            // `mint` opens a client on the person's executor and an anonymous one for
+            // `host.join`, then stops that executor. A client left open redials the dead port
+            // for the rest of the run. The tenant's own client stays open: the test uses it.
+            await adminAd4mClient!.runtime.setMultiUserEnabled(true);
+            const closes = sinon.spy(Ad4mClient.prototype, "close");
+            try {
+                const tenant = await createTestUser("no-redial@example.com");
+                expect(closes.callCount, "clients closed by mint").to.equal(2);
+                expect(closes.thisValues, "the tenant's client stays open").to.not.include(tenant.client);
+            } finally {
+                closes.restore();
+            }
+        });
     });
 
 
