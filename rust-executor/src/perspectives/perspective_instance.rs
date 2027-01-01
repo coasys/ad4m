@@ -159,6 +159,7 @@ mod expected_links;
 pub use expected_links::{ExpectedLinks, LinksChanged};
 // The ordering entry for members just appended to a collection.
 mod order_appended;
+pub(crate) use order_appended::{counts_or_staged, members_for_append};
 // Tests of ordered relations written one member at a time through the model API.
 #[cfg(test)]
 mod ordering_tests;

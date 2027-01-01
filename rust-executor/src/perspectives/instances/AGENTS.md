@@ -100,7 +100,13 @@ adapters):
   literal-language property, `arrayForScalar` otherwise), on create and on update, and an
   update replaces the value even when the setter only appends a link, so `maxCount: 1` holds.
   `add_to_collection` / `remove_from_collection` (`add` / `remove` of an update) are
-  incremental; an `add` to an ordered relation writes its ordering entry. A `set` of `null`,
+  incremental; an `add` to an ordered relation writes its ordering entry. A Shared add
+  chains only on members with a Shared counting link (`members_for_append`); a link staged
+  in the same batch counts as one, including for the already-member check. A Shared restage
+  of a stored Local link is judged by that staged status, and a later Local copy of the same
+  expression does not clear a Shared one, so the member stays on the chain.
+  A target named
+  by several links keeps the earliest timestamp of its counting Shared links. A `set` of `null`,
   `""` or `[]` on a required collection is `missingRequired`, as for a scalar. A single-valued
   relation takes one id (or `null` to clear); only a collection takes an array.
   Through an abstract class, `add` and `remove` go to each record class's own collection

@@ -23,7 +23,9 @@
 
 use super::{PerspectiveInstance, TimestampedBatch};
 use crate::db::link_identity;
-use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkQuery, PerspectiveDiff};
+use crate::types::{
+    DecoratedLinkExpression, Link, LinkExpression, LinkQuery, LinkStatus, PerspectiveDiff,
+};
 use anyhow::Error as AnyError;
 use std::collections::{HashMap, HashSet};
 
@@ -39,6 +41,12 @@ pub(crate) struct EffectiveLink {
     pub committed: bool,
     /// The batch holds staged copies of it: they drop through `cancel_batch_addition`.
     pub staged: bool,
+    /// Status of a staged copy folded onto a committed link. `link` stays the
+    /// committed spelling, because removal names that expression. A Shared
+    /// copy stays Shared when a later copy of the same expression is Local:
+    /// commit still publishes the Shared one. Absent when the entry is only
+    /// committed, or only staged (`link.status` is that one).
+    pub staged_status: Option<LinkStatus>,
 }
 
 /// An open batch's staged work at one moment: what [`PerspectiveInstance::fork_batch`] copied,
@@ -77,6 +85,7 @@ impl EffectiveLink {
             link,
             committed: true,
             staged: false,
+            staged_status: None,
         }
     }
 }
@@ -147,7 +156,21 @@ impl PerspectiveInstance {
         }
         for expr in batch.diff.additions.iter().filter(|e| relevant(&e.data)) {
             match index.get(&link_identity(expr)) {
-                Some(&i) => out[i].staged = true,
+                Some(&i) => {
+                    out[i].staged = true;
+                    // The committed spelling stays in `link`. The staged status
+                    // is what a later append judges, beside that spelling.
+                    // Commit publishes every Shared addition, so a later Local
+                    // copy must not hide an earlier Shared one.
+                    let incoming = expr.status.clone().unwrap_or_default();
+                    let kept_shared = out[i]
+                        .staged_status
+                        .as_ref()
+                        .is_some_and(|status| status != &LinkStatus::Local);
+                    if !(kept_shared && incoming == LinkStatus::Local) {
+                        out[i].staged_status = Some(incoming);
+                    }
+                }
                 None => {
                     index.insert(link_identity(expr), out.len());
                     out.push(EffectiveLink {
@@ -157,6 +180,7 @@ impl PerspectiveInstance {
                         )),
                         committed: false,
                         staged: true,
+                        staged_status: None,
                     });
                 }
             }

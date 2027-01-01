@@ -355,7 +355,15 @@ async fn an_append_after_a_raw_member_stays_reachable_from_the_head() {
     let at = chrono::DateTime::parse_from_rfc3339("2099-06-01T00:00:00.000Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
-    store_counted_link(&perspective, &signer, parent, "we://children", "we://z", at);
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://z",
+        LinkStatus::Shared,
+        at,
+    );
 
     for child in ["we://b", "we://a"] {
         add_ordered_member(&mut perspective, parent, child).await;
@@ -386,13 +394,1015 @@ async fn an_append_after_a_raw_member_stays_reachable_from_the_head() {
     );
 }
 
+/// A Local member `l` and a Shared member `s` are already stored on the
+/// ordered relation. A Shared `add*` of `n` must not publish an ordering
+/// entry whose `after` is `l`: peers receive that entry and never `l`.
+/// The Shared chain from the head is `s` then `n`, and `l` is not on it.
+#[tokio::test]
+async fn a_shared_add_leaves_a_local_member_out_of_the_chain() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/shared-add-skips-local";
+    create_ordered_parent(&mut perspective, parent).await;
+    for child in ["we://l", "we://s", "we://n"] {
+        create_ordered_child(&mut perspective, child).await;
+    }
+    let signer = TestSigner::generate();
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://s",
+        LinkStatus::Shared,
+        at("2020-01-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://l",
+        LinkStatus::Local,
+        at("2020-01-02T00:00:00.000Z"),
+    );
+    assert_counting(&perspective, parent, "we://s", LinkStatus::Shared).await;
+    assert_counting(&perspective, parent, "we://l", LinkStatus::Local).await;
+
+    add_ordered_member(&mut perspective, parent, "we://n").await;
+
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let (entry, status) = entry_for(&links, "we://n");
+    assert_ne!(
+        entry.after.as_deref(),
+        Some("we://l"),
+        "a Shared add must not name the Local member as after: {links:?}"
+    );
+    assert_eq!(
+        status,
+        &Some(LinkStatus::Shared),
+        "the entry a Shared add publishes is Shared"
+    );
+    let chain = shared_chain(&links);
+    assert_eq!(
+        chain,
+        vec!["we://s".to_string(), "we://n".to_string()],
+        "the Shared chain from the head is s then n, links {links:?}"
+    );
+    assert!(
+        !chain.iter().any(|item| item == "we://l"),
+        "l is not in the Shared chain: {chain:?}"
+    );
+}
+
+/// A member that has a counting Shared link and a later counting Local link
+/// stays on the Shared chain. The append reads links in timestamp order, so
+/// the Local link is last. A flag that keeps only the last link would drop
+/// the member. A Local-only member still does not: `n` follows `m`, and `l`
+/// is not on the chain.
+#[tokio::test]
+async fn a_shared_add_keeps_a_member_that_also_has_a_shared_link() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/shared-add-keeps-mixed";
+    create_ordered_parent(&mut perspective, parent).await;
+    for child in ["we://m", "we://l", "we://n"] {
+        create_ordered_child(&mut perspective, child).await;
+    }
+    let signer = TestSigner::generate();
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://m",
+        LinkStatus::Shared,
+        at("2020-02-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://m",
+        LinkStatus::Local,
+        at("2020-02-02T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://l",
+        LinkStatus::Local,
+        at("2020-02-03T00:00:00.000Z"),
+    );
+    assert_counting(&perspective, parent, "we://m", LinkStatus::Shared).await;
+    assert_counting(&perspective, parent, "we://m", LinkStatus::Local).await;
+    assert_counting(&perspective, parent, "we://l", LinkStatus::Local).await;
+    let seen = perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some("we://children".to_string()),
+            target: Some("we://m".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("both links for m");
+    assert_eq!(
+        seen.len(),
+        2,
+        "m has a Shared link and a later Local one: {seen:?}"
+    );
+    assert!(
+        seen[0].timestamp.as_str() < seen[1].timestamp.as_str()
+            && seen[0].status == Some(LinkStatus::Shared)
+            && seen[1].status == Some(LinkStatus::Local),
+        "the Local link is last in the list the append reads: {seen:?}"
+    );
+
+    add_ordered_member(&mut perspective, parent, "we://n").await;
+
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let chain = shared_chain(&links);
+    assert!(
+        chain.iter().any(|item| item == "we://m"),
+        "a member with a Shared link stays in the chain: {chain:?} links {links:?}"
+    );
+    assert_eq!(
+        chain,
+        vec!["we://m".to_string(), "we://n".to_string()],
+        "the Shared chain is the mixed member then n, links {links:?}"
+    );
+    assert!(
+        !chain.iter().any(|item| item == "we://l"),
+        "the Local-only member is not in the Shared chain: {chain:?}"
+    );
+    let (entry, _) = entry_for(&links, "we://n");
+    assert_ne!(
+        entry.after.as_deref(),
+        Some("we://l"),
+        "a Shared add must not name the Local-only member as after"
+    );
+}
+
+/// Two counting Shared links can name one member, and the earlier one is not
+/// always first in the list an append sees. A batch lists committed links
+/// before staged additions, so a staged copy with an older timestamp arrives
+/// second. The append must leave the members where that earlier timestamp
+/// places them.
+///
+/// A@2019 is the only member with an ordering entry, at the head. C@2021 and
+/// B@2022 are committed and unpositioned. B@2020 is staged, then N is
+/// appended in that batch. The order before the append is [A, B, C]; after
+/// it, [A, B, C, N].
+#[tokio::test]
+async fn a_shared_add_keeps_the_earlier_timestamp_of_a_duplicate_member() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/earlier-duplicate";
+    create_ordered_parent(&mut perspective, parent).await;
+    create_ordered_child(&mut perspective, "we://n").await;
+    let signer = TestSigner::generate();
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://a",
+        LinkStatus::Shared,
+        at("2019-01-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://c",
+        LinkStatus::Shared,
+        at("2021-01-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://b",
+        LinkStatus::Shared,
+        at("2022-01-01T00:00:00.000Z"),
+    );
+    let head = crate::perspectives::ordering::OrderingEntry {
+        predicate: "we://children".to_string(),
+        item: "we://a".to_string(),
+        pid: crate::perspectives::ordering::make_pid(1, 0, &crate::agent::did()),
+        after: Some(crate::perspectives::ordering::LIST_HEAD.to_string()),
+        position: None,
+    };
+    let target =
+        crate::perspectives::ordering::encode_ordering_entry(&head).expect("encode A's entry");
+    perspective
+        .add_link(
+            Link {
+                source: parent.to_string(),
+                predicate: Some(
+                    crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                ),
+                target,
+            },
+            LinkStatus::Shared,
+            None,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .expect("plant A's ordering entry at the head");
+
+    let batch = perspective.create_batch().await;
+    let staged: LinkExpression = signer
+        .sign_at(
+            Link {
+                source: parent.to_string(),
+                predicate: Some("we://children".to_string()),
+                target: "we://b".to_string(),
+            }
+            .normalize(),
+            at("2020-01-01T00:00:00.000Z"),
+        )
+        .into();
+    perspective
+        .add_link_expression(staged, LinkStatus::Shared, Some(batch.clone()))
+        .await
+        .expect("stage B at 2020");
+
+    let effective = perspective
+        .get_links_effective(
+            &LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                ..Default::default()
+            },
+            Some(&batch),
+        )
+        .await
+        .expect("members the append sees");
+    let pairs: Vec<(String, String)> = effective
+        .iter()
+        .map(|link| (link.link.data.target.clone(), link.link.timestamp.clone()))
+        .collect();
+    let b_stamps: Vec<&str> = pairs
+        .iter()
+        .filter(|(target, _)| target == "we://b")
+        .map(|(_, stamp)| stamp.as_str())
+        .collect();
+    assert!(
+        b_stamps.iter().any(|stamp| stamp.starts_with("2020-"))
+            && b_stamps.iter().any(|stamp| stamp.starts_with("2022-")),
+        "both B links reach the append, committed then staged: {b_stamps:?} pairs={pairs:?}"
+    );
+    let entries = ordering_entries(&perspective, parent).await;
+    assert_eq!(entries.len(), 1, "only A is positioned: {entries:?}");
+    let strategy =
+        crate::perspectives::ordering::create_strategy("linkedList").expect("linkedList");
+    let before = strategy.reconstruct(&pairs, &entries);
+    assert_eq!(
+        before,
+        vec![
+            "we://a".to_string(),
+            "we://b".to_string(),
+            "we://c".to_string()
+        ],
+        "B@2020 sorts ahead of C before the append: {pairs:?}"
+    );
+
+    let added = instances::add_to_collection(
+        &mut perspective,
+        &AgentContext::main_agent(),
+        InstanceAddToCollection {
+            class_name: "Parent".to_string(),
+            base_uri: parent.to_string(),
+            collection: "children".to_string(),
+            item_uri: "we://n".to_string(),
+            batch_id: Some(batch.clone()),
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("append n: {e:?}"));
+    assert_eq!(added.links_added, 1, "n is a new member");
+    perspective
+        .commit_batch(batch, &AgentContext::main_agent())
+        .await
+        .expect("commit the append");
+
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let chain = shared_chain(&links);
+    let mut expected = before.clone();
+    expected.push("we://n".to_string());
+    assert_eq!(
+        chain, expected,
+        "append N keeps the existing order; keeping B@2022 instead of B@2020 writes [A, C, B, N]. links={links:?}"
+    );
+    assert_eq!(
+        &chain[..before.len()],
+        before.as_slice(),
+        "the members already there stay in their order"
+    );
+    assert_eq!(
+        read_ordered_children(&perspective, parent).await,
+        expected,
+        "the read follows the entries the append wrote"
+    );
+}
+
+/// A link that does not count can name the same member as a counting Shared
+/// link. It is stored in the unadmitted graph. The append runs on the
+/// widened handle, the one a mutate with `includeUnverified` uses, so the
+/// link is in the list the append reads and `counts()` is what leaves its
+/// timestamp out. B stays at its counting Shared timestamp, 2022.
+///
+/// A@2019 is the only member with an ordering entry, at the head. C@2021 and
+/// B@2022 are counting and Shared. B@2018 is Shared and its signature does
+/// not hold (`proof.valid` is not `Some(true)`). Counting B@2018 would write
+/// [A, B, C, N]. The append of N writes [A, C, B, N].
+#[tokio::test]
+async fn a_shared_add_ignores_an_earlier_non_counting_link_of_the_same_member() {
+    let chain = shared_chain_with_an_earlier_link_for_b(
+        "we://parent/earlier-non-counting",
+        LinkStatus::Shared,
+        "2018-01-01T00:00:00.000Z",
+        false,
+    )
+    .await;
+    assert_eq!(
+        chain,
+        vec![
+            "we://a".to_string(),
+            "we://c".to_string(),
+            "we://b".to_string(),
+            "we://n".to_string()
+        ],
+        "B stays at 2022; a non-counting B@2018 listed first would write [A, B, C, N]. chain={chain:?}"
+    );
+}
+
+/// A counting Local link can name the same member as a counting Shared link,
+/// and the Local one can be the earlier timestamp, listed first. A Shared
+/// append chains on Shared members only, so the Local timestamp must not
+/// move the member.
+///
+/// Same committed members as the non-counting case: A@2019 at the head,
+/// C@2021 and B@2022 counting and Shared. B@2016 is counting and Local, and
+/// it is the first link for B that the append reads. Counting it would write
+/// [A, B, C, N]. The append of N writes [A, C, B, N].
+#[tokio::test]
+async fn a_shared_add_ignores_an_earlier_local_link_of_the_same_member() {
+    let chain = shared_chain_with_an_earlier_link_for_b(
+        "we://parent/earlier-local",
+        LinkStatus::Local,
+        "2016-01-01T00:00:00.000Z",
+        true,
+    )
+    .await;
+    assert_eq!(
+        chain,
+        vec![
+            "we://a".to_string(),
+            "we://c".to_string(),
+            "we://b".to_string(),
+            "we://n".to_string()
+        ],
+        "B stays at 2022; a Local B@2016 listed first would write [A, B, C, N]. chain={chain:?}"
+    );
+}
+
+/// Counting Shared A@2019, C@2021 and B@2022, plus one earlier link for B,
+/// and an ordering entry only for A at the head. Returns the Shared chain
+/// after appending N.
+///
+/// The widened read sorts by timestamp, so the earlier link is before
+/// B@2022. When that link's signature does not hold, the append runs on
+/// the widened handle: a default `get_links` would leave the link out, and
+/// the timestamp gate would never see it. `earlier_counts` is false when
+/// that signature does not hold.
+async fn shared_chain_with_an_earlier_link_for_b(
+    parent: &str,
+    earlier_status: LinkStatus,
+    earlier_stamp: &str,
+    earlier_counts: bool,
+) -> Vec<String> {
+    let mut perspective = ordered_collection_perspective().await;
+    create_ordered_parent(&mut perspective, parent).await;
+    create_ordered_child(&mut perspective, "we://n").await;
+    let signer = TestSigner::generate();
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://a",
+        LinkStatus::Shared,
+        at("2019-01-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://c",
+        LinkStatus::Shared,
+        at("2021-01-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://b",
+        LinkStatus::Shared,
+        at("2022-01-01T00:00:00.000Z"),
+    );
+    store_member_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://b",
+        earlier_status.clone(),
+        at(earlier_stamp),
+        earlier_counts,
+    );
+    let head = crate::perspectives::ordering::OrderingEntry {
+        predicate: "we://children".to_string(),
+        item: "we://a".to_string(),
+        pid: crate::perspectives::ordering::make_pid(1, 0, &crate::agent::did()),
+        after: Some(crate::perspectives::ordering::LIST_HEAD.to_string()),
+        position: None,
+    };
+    let target =
+        crate::perspectives::ordering::encode_ordering_entry(&head).expect("encode A's entry");
+    perspective
+        .add_link(
+            Link {
+                source: parent.to_string(),
+                predicate: Some(
+                    crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                ),
+                target,
+            },
+            LinkStatus::Shared,
+            None,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .expect("plant A's ordering entry at the head");
+
+    // A link that does not count is in the unadmitted graph. This check
+    // uses the widened handle, and so does the append below when the
+    // earlier link does not count.
+    let seen = perspective
+        .with_unadmitted()
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some("we://children".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("both member links, admitted or not");
+    let b_links: Vec<_> = seen
+        .iter()
+        .filter(|link| link.data.target == "we://b")
+        .collect();
+    assert_eq!(
+        b_links.len(),
+        2,
+        "B has the earlier link and the counting Shared one: {seen:?}"
+    );
+    assert!(
+        b_links[0].timestamp.as_str() < b_links[1].timestamp.as_str(),
+        "the earlier link is first on the widened read: {:?}",
+        b_links
+            .iter()
+            .map(|link| &link.timestamp)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(b_links[0].status.as_ref(), Some(&earlier_status));
+    assert_eq!(
+        b_links[0].counts(),
+        earlier_counts,
+        "the earlier link's proof.valid is {:?}",
+        b_links[0].proof.valid
+    );
+    if !earlier_counts {
+        assert_ne!(
+            b_links[0].proof.valid,
+            Some(true),
+            "a non-counting link is stored with proof.valid not Some(true): {:?}",
+            b_links[0].proof
+        );
+    }
+    assert!(
+        b_links[1].counts() && b_links[1].status == Some(LinkStatus::Shared),
+        "the later link is the counting Shared member: {:?}",
+        b_links[1]
+    );
+    assert!(
+        b_links[1].timestamp.starts_with("2022-"),
+        "the counting Shared link is B@2022, not the earlier one: {}",
+        b_links[1].timestamp
+    );
+    let entries = ordering_entries(&perspective, parent).await;
+    assert_eq!(entries.len(), 1, "only A is positioned: {entries:?}");
+
+    if earlier_counts {
+        add_ordered_member(&mut perspective, parent, "we://n").await;
+    } else {
+        let mut wide = perspective.with_unadmitted();
+        add_ordered_member(&mut wide, parent, "we://n").await;
+    }
+
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let chain = shared_chain(&links);
+    assert_eq!(
+        read_ordered_children(&perspective, parent).await,
+        chain,
+        "the read follows the entries the append wrote"
+    );
+    chain
+}
+
+/// A Local add chains on every member, including a Local one. `l` is Local,
+/// `s` is Shared, and the Local add of `n` places `n` after `l` as well.
+#[tokio::test]
+async fn a_local_add_chains_after_a_local_member_too() {
+    let mut perspective = ordered_collection_perspective_with(true).await;
+    let parent = "we://parent/local-add-keeps-all";
+    create_ordered_parent(&mut perspective, parent).await;
+    for child in ["we://l", "we://s", "we://n"] {
+        create_ordered_child(&mut perspective, child).await;
+    }
+    let signer = TestSigner::generate();
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://s",
+        LinkStatus::Shared,
+        at("2020-03-01T00:00:00.000Z"),
+    );
+    store_counted_link(
+        &perspective,
+        &signer,
+        parent,
+        "we://children",
+        "we://l",
+        LinkStatus::Local,
+        at("2020-03-02T00:00:00.000Z"),
+    );
+
+    add_ordered_member(&mut perspective, parent, "we://n").await;
+
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let chain = chain_of(&links, |_| true);
+    let l_at = chain
+        .iter()
+        .position(|item| item == "we://l")
+        .unwrap_or_else(|| panic!("a Local add keeps l: {chain:?} links {links:?}"));
+    let n_at = chain
+        .iter()
+        .position(|item| item == "we://n")
+        .unwrap_or_else(|| panic!("a Local add places n: {chain:?}"));
+    assert!(
+        chain.iter().any(|item| item == "we://s"),
+        "a Local add keeps the Shared member: {chain:?}"
+    );
+    assert!(l_at < n_at, "Local n chains after l: {chain:?}");
+    assert_eq!(chain.last().map(String::as_str), Some("we://n"));
+    let (entry, status) = entry_for(&links, "we://n");
+    assert_eq!(status, &Some(LinkStatus::Local), "{entry:?}");
+    assert_eq!(
+        member_status(&perspective, parent, "we://n").await,
+        Some(LinkStatus::Local),
+        "a local collection writes a Local membership link"
+    );
+}
+
+/// Two Shared adds in one batch, while the local signer's cached head is
+/// older than `ADMIT_FRESHNESS`.
+///
+/// The first add stages `a`. The ordinary check of that staged link is
+/// `cantCheck`, so a later add that keeps only counting links chains `b` as
+/// if `a` were absent. Both ordering entries then follow the head, and the
+/// higher pid (`b`) is read first. Commit signs the staged additions again,
+/// so the committed order has to be `[a, b]`, every member reachable from
+/// the head.
+#[tokio::test]
+async fn two_shared_adds_in_one_batch_keep_order_on_a_stale_local_head() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/stale-two-adds";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let _guard = stale_local_head();
+    let batch = perspective.create_batch().await;
+    let first =
+        add_ordered_member_in(&mut perspective, parent, "we://a", Some(batch.clone())).await;
+    assert_eq!(first.links_added, 1, "a is a new member: {first:?}");
+    let (staged, link) = effective_member(&perspective, &batch, parent, "we://a").await;
+    assert!(
+        staged && !link.counts(),
+        "ordinary check must not count the staged member while the local head is stale: {:?}",
+        link.proof
+    );
+    let second =
+        add_ordered_member_in(&mut perspective, parent, "we://b", Some(batch.clone())).await;
+    assert_eq!(second.links_added, 1, "b is a new member: {second:?}");
+    perspective
+        .commit_batch(batch, &AgentContext::main_agent())
+        .await
+        .expect("commit the batch");
+    assert_valid_order(&perspective, parent, &["we://a", "we://b"]).await;
+}
+
+/// Adding the same Shared member twice in one batch, on that stale head.
+///
+/// The first add stages `a`. The second add reads the batch's effective
+/// graph and must write nothing (`already_member`, `links_added` 0). The
+/// ordinary check of the staged link is `cantCheck`, so a check that keeps
+/// only `proof.valid == Some(true)` does not see it and writes `a` again.
+#[tokio::test]
+async fn a_repeated_shared_add_in_one_batch_writes_nothing_on_a_stale_local_head() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/stale-twice";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let _guard = stale_local_head();
+    let batch = perspective.create_batch().await;
+    let first =
+        add_ordered_member_in(&mut perspective, parent, "we://a", Some(batch.clone())).await;
+    assert_eq!(first.links_added, 1, "the first add stages a: {first:?}");
+    let (staged, link) = effective_member(&perspective, &batch, parent, "we://a").await;
+    assert!(
+        staged && !link.counts(),
+        "ordinary check must not count the staged member while the local head is stale: {:?}",
+        link.proof
+    );
+    let second =
+        add_ordered_member_in(&mut perspective, parent, "we://a", Some(batch.clone())).await;
+    assert_eq!(
+        (second.already_member, second.links_added),
+        (true, 0),
+        "a repeated Shared add in the same batch writes nothing: {second:?}"
+    );
+}
+
+/// One member staged through `addLinkExpression` with another key's
+/// signature, then a Shared add in the same batch.
+///
+/// The staged link is the only expression in the batch when the add runs,
+/// and its signature does not hold, so `counts()` is false. The add treats
+/// it as a member — a staged link counts for that add — so `b` follows `a`.
+/// Commit signs every plain staged addition again as the committing agent,
+/// so the stored membership is no longer the foreign one.
+#[tokio::test]
+async fn a_shared_add_chains_after_one_staged_foreign_member() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/staged-foreign";
+    create_ordered_parent(&mut perspective, parent).await;
+    let signer = TestSigner::generate();
+    let batch = perspective.create_batch().await;
+    let mut staged: LinkExpression = signer
+        .sign_at(
+            Link {
+                source: parent.to_string(),
+                predicate: Some("we://children".to_string()),
+                target: "we://a".to_string(),
+            }
+            .normalize(),
+            at("2020-01-01T00:00:00.000Z"),
+        )
+        .into();
+    staged.proof.signature = "ab".repeat(64);
+    perspective
+        .add_link_expression(staged, LinkStatus::Shared, Some(batch.clone()))
+        .await
+        .expect("stage the foreign member");
+    {
+        let batches = perspective.batch_store.read().await;
+        let additions = &batches
+            .get(&batch)
+            .expect("batch is still open")
+            .diff
+            .additions;
+        assert_eq!(additions.len(), 1, "one staged foreign expression");
+        assert_eq!(additions[0].author, signer.did);
+    }
+    let (is_staged, link) = effective_member(&perspective, &batch, parent, "we://a").await;
+    assert!(is_staged, "the foreign member is staged");
+    assert_eq!(link.author, signer.did);
+    assert!(
+        !link.counts(),
+        "the staged foreign link's signature does not hold: {:?}",
+        link.proof
+    );
+
+    let added =
+        add_ordered_member_in(&mut perspective, parent, "we://b", Some(batch.clone())).await;
+    assert_eq!(added.links_added, 1, "b is a new member: {added:?}");
+    perspective
+        .commit_batch(batch, &AgentContext::main_agent())
+        .await
+        .expect("commit the batch");
+    assert_valid_order(&perspective, parent, &["we://a", "we://b"]).await;
+
+    let stored = perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some("we://children".to_string()),
+            target: Some("we://a".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("stored membership of a");
+    assert_eq!(stored.len(), 1, "one stored membership for a: {stored:?}");
+    assert_eq!(
+        stored[0].author,
+        crate::agent::did(),
+        "commit_batch_if signs the staged addition again; foreign author was {}",
+        signer.did
+    );
+}
+
+/// A counting Local membership for `a` is stored, with no ordering entry.
+/// The same expression is staged as Shared: `addLinkExpression` keeps the
+/// status it is given. A Shared add of `b` in that batch must place `a`
+/// before `b`. Commit signs the staged copy again and keeps Shared, so
+/// peers see `a`, and the ordering entry has to name it.
+#[tokio::test]
+async fn a_shared_add_places_a_restaged_local_member_before_the_new_one() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/restaged-local";
+    create_ordered_parent(&mut perspective, parent).await;
+    let signer = TestSigner::generate();
+    let mut stored: LinkExpression = signer
+        .sign_at(
+            Link {
+                source: parent.to_string(),
+                predicate: Some("we://children".to_string()),
+                target: "we://a".to_string(),
+            }
+            .normalize(),
+            at("2020-04-01T00:00:00.000Z"),
+        )
+        .into();
+    stored.status = Some(LinkStatus::Local);
+    perspective
+        .sparql_store
+        .add_link(&stored)
+        .expect("store the Local membership");
+    assert_counting(&perspective, parent, "we://a", LinkStatus::Local).await;
+    assert!(
+        ordering_entries(&perspective, parent).await.is_empty(),
+        "a has no ordering entry yet"
+    );
+
+    let batch = perspective.create_batch().await;
+    perspective
+        .add_link_expression(stored, LinkStatus::Shared, Some(batch.clone()))
+        .await
+        .expect("stage the same expression as Shared");
+    let (staged, link) = effective_member(&perspective, &batch, parent, "we://a").await;
+    assert!(
+        staged,
+        "the restaged membership is on the batch; status the append sees is {:?}",
+        link.status
+    );
+
+    let added =
+        add_ordered_member_in(&mut perspective, parent, "we://b", Some(batch.clone())).await;
+    assert_eq!(added.links_added, 1, "b is a new member: {added:?}");
+    perspective
+        .commit_batch(batch, &AgentContext::main_agent())
+        .await
+        .expect("commit the append");
+
+    assert_counting(&perspective, parent, "we://a", LinkStatus::Shared).await;
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let chain = shared_chain(&links);
+    assert_eq!(
+        chain,
+        vec!["we://a".to_string(), "we://b".to_string()],
+        "a Shared restage of a Local member is placed before the new one. links={links:?}"
+    );
+    let (entry, status) = entry_for(&links, "we://a");
+    assert_eq!(
+        status,
+        &Some(LinkStatus::Shared),
+        "the entry that places a is Shared: {entry:?}"
+    );
+}
+
+/// A counting Local membership for `a` is stored, with no ordering entry.
+/// The same expression is staged as Shared and then as Local in one batch.
+/// Both copies stay. Commit publishes the Shared one, so a Shared add of
+/// `b` in that batch must place `a` before `b`.
+#[tokio::test]
+async fn a_shared_add_places_a_member_staged_shared_then_local_before_the_new_one() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/staged-shared-then-local";
+    create_ordered_parent(&mut perspective, parent).await;
+    let signer = TestSigner::generate();
+    let mut stored: LinkExpression = signer
+        .sign_at(
+            Link {
+                source: parent.to_string(),
+                predicate: Some("we://children".to_string()),
+                target: "we://a".to_string(),
+            }
+            .normalize(),
+            at("2020-04-02T00:00:00.000Z"),
+        )
+        .into();
+    stored.status = Some(LinkStatus::Local);
+    perspective
+        .sparql_store
+        .add_link(&stored)
+        .expect("store the Local membership");
+    assert_counting(&perspective, parent, "we://a", LinkStatus::Local).await;
+    assert!(
+        ordering_entries(&perspective, parent).await.is_empty(),
+        "a has no ordering entry yet"
+    );
+
+    let batch = perspective.create_batch().await;
+    perspective
+        .add_link_expression(stored.clone(), LinkStatus::Shared, Some(batch.clone()))
+        .await
+        .expect("stage the same expression as Shared");
+    perspective
+        .add_link_expression(stored, LinkStatus::Local, Some(batch.clone()))
+        .await
+        .expect("stage the same expression as Local");
+    {
+        let batches = perspective.batch_store.read().await;
+        let additions = &batches
+            .get(&batch)
+            .expect("batch is still open")
+            .diff
+            .additions;
+        assert_eq!(
+            additions
+                .iter()
+                .map(|link| link.status.clone())
+                .collect::<Vec<_>>(),
+            vec![Some(LinkStatus::Shared), Some(LinkStatus::Local)],
+            "the batch keeps both staged copies: {additions:?}"
+        );
+    }
+
+    let added =
+        add_ordered_member_in(&mut perspective, parent, "we://b", Some(batch.clone())).await;
+    assert_eq!(added.links_added, 1, "b is a new member: {added:?}");
+    perspective
+        .commit_batch(batch, &AgentContext::main_agent())
+        .await
+        .expect("commit the append");
+
+    assert_counting(&perspective, parent, "we://a", LinkStatus::Shared).await;
+    let links = ordering_links_with_status(&perspective, parent).await;
+    let chain = shared_chain(&links);
+    assert_eq!(
+        chain,
+        vec!["we://a".to_string(), "we://b".to_string()],
+        "a Shared copy staged before a Local copy stays on the chain. links={links:?}"
+    );
+}
+
+/// The local signer's key, listed in a log the store confirmed longer ago than
+/// `ADMIT_FRESHNESS`. Drop restores whatever the key map held for that key.
+fn stale_local_head() -> StaleHeadGuard {
+    use crate::identity::cache::tests::TestLog;
+    use crate::identity::cache::{global_key_map, KeyLookup, TrustedLog};
+    use crate::identity::resolver::{multikey_of, ADMIT_FRESHNESS};
+    use ad4m_identity_core::build::Signer;
+
+    let secret = crate::wallet::wallet_backend()
+        .get_secret_key(crate::wallet::KEY_NAME_MAIN)
+        .expect("the test wallet holds the main key");
+    let device = ed25519_dalek::SigningKey::from_bytes(
+        &secret[..32]
+            .try_into()
+            .expect("the wallet holds a 32-byte ed25519 secret"),
+    );
+    let log = TestLog::with_device(211, device);
+    let main = crate::agent::did();
+    assert_eq!(
+        format!("did:key:{}", log.device.key()),
+        main,
+        "the planted log must list this executor's own device key"
+    );
+    let map = global_key_map();
+    let key = multikey_of(&main).expect("the main agent is a did:key");
+    let now = chrono::Utc::now().timestamp() as u64;
+    let previous = match map.lookup(key) {
+        KeyLookup::Listed { scid, log } => Some(ListedHead {
+            scid: scid.clone(),
+            state: log.state.clone(),
+            trusted: log.trusted,
+            admitted: map.admits(&scid, now, ADMIT_FRESHNESS),
+        }),
+        _ => None,
+    };
+    map.publish(
+        &log.scid(),
+        TrustedLog {
+            state: log.chain().state().clone(),
+            trusted: 0,
+        },
+    );
+    map.note_confirmed(&log.scid(), now - ADMIT_FRESHNESS - 10);
+    assert!(
+        !map.admits(&log.scid(), now, ADMIT_FRESHNESS),
+        "the planted confirmation must be outside the freshness window"
+    );
+    StaleHeadGuard {
+        scid: log.scid(),
+        previous,
+    }
+}
+
+struct ListedHead {
+    scid: String,
+    state: ad4m_identity_core::KeyState,
+    trusted: u64,
+    admitted: bool,
+}
+
+struct StaleHeadGuard {
+    scid: String,
+    previous: Option<ListedHead>,
+}
+
+impl Drop for StaleHeadGuard {
+    fn drop(&mut self) {
+        use crate::identity::cache::{global_key_map, TrustedLog};
+        use crate::identity::resolver::ADMIT_FRESHNESS;
+
+        let map = global_key_map();
+        map.forget(&self.scid);
+        let Some(previous) = self.previous.take() else {
+            return;
+        };
+        map.publish(
+            &previous.scid,
+            TrustedLog {
+                state: previous.state,
+                trusted: previous.trusted,
+            },
+        );
+        let now = chrono::Utc::now().timestamp() as u64;
+        let at = if previous.admitted {
+            now
+        } else {
+            now.saturating_sub(ADMIT_FRESHNESS + 10)
+        };
+        map.note_confirmed(&previous.scid, at);
+    }
+}
+
+fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
 fn store_counted_link(
     perspective: &PerspectiveInstance,
     signer: &TestSigner,
     source: &str,
     predicate: &str,
     target: &str,
+    status: LinkStatus,
     at: chrono::DateTime<chrono::Utc>,
+) {
+    store_member_link(
+        perspective,
+        signer,
+        source,
+        predicate,
+        target,
+        status,
+        at,
+        true,
+    );
+}
+
+/// [`store_counted_link`], and with `counts` false a signature that does not
+/// hold. The store judges the link from the signature, so the read comes
+/// back with `proof.valid` not `Some(true)`.
+fn store_member_link(
+    perspective: &PerspectiveInstance,
+    signer: &TestSigner,
+    source: &str,
+    predicate: &str,
+    target: &str,
+    status: LinkStatus,
+    at: chrono::DateTime<chrono::Utc>,
+    counts: bool,
 ) {
     let mut link: LinkExpression = signer
         .sign_at(
@@ -405,11 +1415,142 @@ fn store_counted_link(
             at,
         )
         .into();
-    link.status = Some(LinkStatus::Shared);
+    link.status = Some(status);
+    if !counts {
+        link.proof.signature = "ab".repeat(64);
+    }
     perspective
         .sparql_store
         .add_link(&link)
         .unwrap_or_else(|e| panic!("store {predicate} {target}: {e}"));
+}
+
+async fn assert_counting(
+    perspective: &PerspectiveInstance,
+    parent: &str,
+    target: &str,
+    status: LinkStatus,
+) {
+    let found = perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some("we://children".to_string()),
+            target: Some(target.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("member links")
+        .into_iter()
+        .any(|link| link.counts() && link.status == Some(status.clone()));
+    assert!(
+        found,
+        "expected a counting {status:?} link {parent} -> {target}"
+    );
+}
+
+async fn member_status(
+    perspective: &PerspectiveInstance,
+    parent: &str,
+    target: &str,
+) -> Option<LinkStatus> {
+    perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some("we://children".to_string()),
+            target: Some(target.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("member link")
+        .into_iter()
+        .find_map(|link| link.status)
+}
+
+async fn ordering_links_with_status(
+    perspective: &PerspectiveInstance,
+    parent: &str,
+) -> Vec<(
+    crate::perspectives::ordering::OrderingEntry,
+    Option<LinkStatus>,
+)> {
+    perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some(crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("order links")
+        .into_iter()
+        .filter_map(|link| {
+            let entry = crate::perspectives::ordering::parse_ordering_entries(
+                std::slice::from_ref(&link.data.target),
+                "we://children",
+            )
+            .into_iter()
+            .next()?;
+            Some((entry, link.status))
+        })
+        .collect()
+}
+
+fn entry_for<'a>(
+    links: &'a [(
+        crate::perspectives::ordering::OrderingEntry,
+        Option<LinkStatus>,
+    )],
+    item: &str,
+) -> &'a (
+    crate::perspectives::ordering::OrderingEntry,
+    Option<LinkStatus>,
+) {
+    use crate::perspectives::ordering::LIST_HEAD;
+    links
+        .iter()
+        .filter(|(entry, _)| entry.item == item)
+        .max_by(|left, right| {
+            let left_key = (
+                left.0.pid.as_str(),
+                left.0.after.as_deref().unwrap_or(LIST_HEAD),
+            );
+            let right_key = (
+                right.0.pid.as_str(),
+                right.0.after.as_deref().unwrap_or(LIST_HEAD),
+            );
+            left_key.cmp(&right_key)
+        })
+        .unwrap_or_else(|| panic!("no ordering entry for {item}: {links:?}"))
+}
+
+/// The chain from the head over the entries `include` keeps. Every item those
+/// entries name is a member of the walk, so a Local member that received a
+/// Shared entry shows up here.
+fn chain_of(
+    links: &[(
+        crate::perspectives::ordering::OrderingEntry,
+        Option<LinkStatus>,
+    )],
+    include: impl Fn(Option<&LinkStatus>) -> bool,
+) -> Vec<String> {
+    let entries: Vec<_> = links
+        .iter()
+        .filter(|(_, status)| include(status.as_ref()))
+        .map(|(entry, _)| entry.clone())
+        .collect();
+    let mut members: Vec<String> = entries.iter().map(|entry| entry.item.clone()).collect();
+    members.sort();
+    members.dedup();
+    chain_from_head(&entries, &members)
+        .unwrap_or_else(|why| panic!("ordering entries are not a chain from the head: {why}"))
+}
+
+fn shared_chain(
+    links: &[(
+        crate::perspectives::ordering::OrderingEntry,
+        Option<LinkStatus>,
+    )],
+) -> Vec<String> {
+    chain_of(links, |status| status != Some(&LinkStatus::Local))
 }
 
 async fn member_pairs(perspective: &PerspectiveInstance, parent: &str) -> Vec<(String, String)> {
@@ -428,6 +1569,12 @@ async fn member_pairs(perspective: &PerspectiveInstance, parent: &str) -> Vec<(S
 }
 
 async fn ordered_collection_perspective() -> PerspectiveInstance {
+    ordered_collection_perspective_with(false).await
+}
+
+/// `local_children` declares the `children` relation `local: true`, so an
+/// `add*` through the instance API writes Local links.
+async fn ordered_collection_perspective_with(local_children: bool) -> PerspectiveInstance {
     let mut perspective = super::tests::setup().await;
     let ctx = AgentContext::main_agent();
     let child_shacl = r#"{
@@ -440,28 +1587,35 @@ async fn ordered_collection_perspective() -> PerspectiveInstance {
             {"action": "addLink", "source": "this", "predicate": "we://flag", "target": "we://child"}
         ]
     }"#;
-    let parent_shacl = r#"{
+    let local = if local_children {
+        "\"local\": true, "
+    } else {
+        ""
+    };
+    let parent_shacl = format!(
+        r#"{{
         "target_class": "we://Parent",
         "properties": [
-            { "path": "we://flag", "name": "flag", "has_value": "we://parent",
-              "min_count": 1, "max_count": 1 },
-            { "path": "we://children", "name": "children", "collection": true,
-              "relation_kind": "hasMany", "ordering": "linkedList",
+            {{ "path": "we://flag", "name": "flag", "has_value": "we://parent",
+              "min_count": 1, "max_count": 1 }},
+            {{ "path": "we://children", "name": "children", "collection": true,
+              "relation_kind": "hasMany", "ordering": "linkedList", {local}
               "target_class_name": "Child",
-              "getter": "SELECT ?target WHERE { <Base> <we://children> ?target . ?target <we://flag> <we://child> . }",
-              "setter": [{"action": "collectionSetter", "source": "this", "predicate": "we://children", "target": "value"}] },
-            { "path": "ad4m://collection_order", "name": "_collectionOrder" }
+              "getter": "SELECT ?target WHERE {{ <Base> <we://children> ?target . ?target <we://flag> <we://child> . }}",
+              "setter": [{{"action": "collectionSetter", "source": "this", "predicate": "we://children", "target": "value"}}] }},
+            {{ "path": "ad4m://collection_order", "name": "_collectionOrder" }}
         ],
         "constructor_actions": [
-            {"action": "addLink", "source": "this", "predicate": "we://flag", "target": "we://parent"}
+            {{"action": "addLink", "source": "this", "predicate": "we://flag", "target": "we://parent"}}
         ]
-    }"#;
+    }}"#
+    );
     perspective
         .register_shape_json(child_shacl, &ctx)
         .await
         .expect("register Child");
     perspective
-        .register_shape_json(parent_shacl, &ctx)
+        .register_shape_json(&parent_shacl, &ctx)
         .await
         .expect("register Parent");
     for id in ["we://a", "we://b", "we://c"] {
@@ -515,6 +1669,15 @@ async fn create_ordered_child(perspective: &mut PerspectiveInstance, id: &str) {
 }
 
 async fn add_ordered_member(perspective: &mut PerspectiveInstance, parent: &str, child: &str) {
+    add_ordered_member_in(perspective, parent, child, None).await;
+}
+
+async fn add_ordered_member_in(
+    perspective: &mut PerspectiveInstance,
+    parent: &str,
+    child: &str,
+    batch_id: Option<String>,
+) -> instances::CollectionItemAdded {
     instances::add_to_collection(
         perspective,
         &AgentContext::main_agent(),
@@ -523,11 +1686,35 @@ async fn add_ordered_member(perspective: &mut PerspectiveInstance, parent: &str,
             base_uri: parent.to_string(),
             collection: "children".to_string(),
             item_uri: child.to_string(),
-            batch_id: None,
+            batch_id,
         },
     )
     .await
-    .unwrap_or_else(|e| panic!("add {child} to {parent}: {e:?}"));
+    .unwrap_or_else(|e| panic!("add {child} to {parent}: {e:?}"))
+}
+
+async fn effective_member(
+    perspective: &PerspectiveInstance,
+    batch: &str,
+    parent: &str,
+    child: &str,
+) -> (bool, DecoratedLinkExpression) {
+    let links = perspective
+        .get_links_effective(
+            &LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                ..Default::default()
+            },
+            Some(batch),
+        )
+        .await
+        .expect("effective members");
+    let found = links
+        .into_iter()
+        .find(|effective| effective.link.data.target == child)
+        .unwrap_or_else(|| panic!("{child} is not on the batch's effective graph"));
+    (found.staged, found.link)
 }
 
 async fn remove_ordered_member(perspective: &mut PerspectiveInstance, parent: &str, child: &str) {
