@@ -12,9 +12,12 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { createSocket } from "node:dgram";
 import { connect } from "node:net";
 import { pollUntil } from "../../utils/utils.js";
+import { REPO_ROOT } from "../identity.js";
 import { deregisterPorts, getFreePorts, registerPorts } from "../ports.js";
 
 const IMAGE = "coturn/coturn:4.19.2";
@@ -50,6 +53,40 @@ const accepts = (host: string, port: number) =>
     socket.once("connect", () => { socket.destroy(); resolve(true); });
     socket.once("error", () => resolve(false));
   });
+
+type TurnCredential = (secret: string, member: string, expiry: number) => { username: string; credential: string };
+let identityWasm: Promise<TurnCredential> | undefined;
+let turnCredential: TurnCredential | undefined;
+
+/**
+ * Load `@coasys/identity-wasm` once, for {@link mintLogin}. Builds the package when `pkg/` is
+ * missing, as `stack.mjs` does. Call it before you compute the expiry of a login: a build takes
+ * longer than a short login lives.
+ */
+export function loadIdentityWasm(): Promise<void> {
+  identityWasm ??= (async () => {
+    const pkg = path.join(REPO_ROOT, "identity-wasm", "pkg");
+    const wasm = path.join(pkg, "identity_bg.wasm");
+    if (!existsSync(wasm)) {
+      execFileSync("pnpm", ["--filter", "@coasys/identity-wasm", "build"], { cwd: REPO_ROOT, stdio: "inherit" });
+    }
+    const identity = await import(path.join(pkg, "identity.js"));
+    identity.initSync({ module: readFileSync(wasm) });
+    return identity.turnCredential as TurnCredential;
+  })();
+  return identityWasm.then((mint) => { turnCredential = mint; });
+}
+
+/**
+ * The login of the TURN REST API for `member`, ending at unix second `expiry`, minted by
+ * `turnCredential` of `@coasys/identity-wasm` (`ad4m_identity_core::turn::turn_credential`), the
+ * code the relay-login Worker mints with. A test that needs a login with a short life mints it here,
+ * after {@link loadIdentityWasm}; it fails without it.
+ */
+export function mintLogin(secret: string, member: string, expiry: number): { username: string; credential: string } {
+  if (!turnCredential) throw new Error("mintLogin: call loadIdentityWasm first");
+  return turnCredential(secret, member, expiry);
+}
 
 /** Start coturn with `secret` as its `static-auth-secret`. Fails when Docker cannot run it. */
 export async function startCoturn(secret: string): Promise<Coturn> {

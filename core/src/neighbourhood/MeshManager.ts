@@ -431,6 +431,13 @@ export interface MeshManagerOptions {
     selfId: string
     /** NAT traversal. Defaults to {@link DEFAULT_ICE_SERVERS} — public STUN, no TURN. */
     iceServers?: RTCIceServer[]
+    /**
+     * Reads the executor's current ICE servers. A TURN login expires and the relay
+     * refuses a new allocation with an expired one, so a connection made or restarted
+     * late in a long call reads them first. A read that fails or takes too long keeps
+     * the servers the mesh has. Without it the mesh keeps `iceServers` for the whole call.
+     */
+    fetchIceServers?: () => Promise<RTCIceServer[]>
     /** Injected so tests can supply a fake. Receives the configuration the mesh decided on. */
     createPeerConnection?: (configuration: RTCConfiguration) => RTCPeerConnection
     /** Injectable clock, so the recovery ladder is testable without waiting out real deadlines. */
@@ -528,6 +535,8 @@ interface RtcStatReport {
 
 interface PeerSlot {
     pc: RTCPeerConnection
+    /** Settles once `pc` holds the executor's current ICE servers; negotiation waits for it. Absent without `fetchIceServers`. */
+    ice?: Promise<void>
     /** Aborted when this slot is discarded: nothing it sent is sent again after that. */
     abort: AbortController
     /** This connection's name, sent on everything it says. */
@@ -640,6 +649,11 @@ export class MeshManager {
     private callId: string
     private selfId: string
     private configuration: RTCConfiguration
+    private fetchIceServers?: () => Promise<RTCIceServer[]>
+    /** The read in flight: connections that need the servers together share it. */
+    private iceRead: Promise<void> | null = null
+    private iceReadFailed = false
+    private static readonly ICE_READ_TIMEOUT_MS = 5_000
     private createPeerConnection: (configuration: RTCConfiguration) => RTCPeerConnection
     private now: () => number
     private sweepMs: number
@@ -709,6 +723,7 @@ export class MeshManager {
             // STUN round trip is spent while the user reads the permission prompt.
             iceCandidatePoolSize: 1,
         }
+        this.fetchIceServers = options.fetchIceServers
         this.createPeerConnection = options.createPeerConnection
             ?? ((configuration) => new RTCPeerConnection(configuration))
         this.now = options.now ?? (() => Date.now())
@@ -744,6 +759,68 @@ export class MeshManager {
 
     private fail(context: string, error: unknown): void {
         this.emit("error", new Error(`${context}: ${error}`))
+    }
+
+    /** Read the executor's ICE servers into the configuration. Never rejects; a failed or slow read keeps the last servers. */
+    private readIceServers(): Promise<void> {
+        const fetch = this.fetchIceServers
+        if (!fetch) return Promise.resolve()
+        this.iceRead ??= (async () => {
+            let timer: ReturnType<typeof setTimeout> | undefined
+            try {
+                // The race subscribes to `fetch()`, so a rejection after the timeout won is handled.
+                const servers = await Promise.race([
+                    fetch(),
+                    new Promise<never>((_, reject) => {
+                        timer = setTimeout(() => reject(new Error("timed out")), MeshManager.ICE_READ_TIMEOUT_MS)
+                    }),
+                ])
+                this.configuration = {
+                    ...this.configuration,
+                    iceServers: servers?.length ? servers : DEFAULT_ICE_SERVERS,
+                }
+                this.iceReadFailed = false
+            } catch (error) {
+                if (!this.iceReadFailed) {
+                    this.iceReadFailed = true
+                    console.warn("Mesh: reading the ICE servers failed, keeping the last ones:", error)
+                }
+            } finally {
+                clearTimeout(timer)
+                this.iceRead = null
+            }
+        })()
+        return this.iceRead
+    }
+
+    /** Give `peerId`'s `pc` the executor's current ICE servers, before it gathers or restarts. Never rejects.
+     *  A connection closed or replaced during the read gets nothing: a closed one refuses new servers. */
+    private freshIce(peerId: string, pc: RTCPeerConnection): Promise<void> | undefined {
+        if (!this.fetchIceServers) return undefined
+        return this.readIceServers().then(() => {
+            if (this.closed || typeof pc.setConfiguration !== "function") return
+            if (this.slots.get(peerId)?.pc !== pc || pc.connectionState === "closed") return
+            try {
+                pc.setConfiguration(this.configuration)
+            } catch (error) {
+                this.fail("applying the ICE servers", error)
+            }
+        })
+    }
+
+    /** Restart ICE on `peerId`'s `pc`. With a server read, the restart waits for it, so its new allocation
+     *  uses a live login. A connection closed or replaced during the read gets no restart and no error. */
+    private restartIceOf(peerId: string, pc: RTCPeerConnection, onError: (error: unknown) => void): boolean {
+        const fresh = this.freshIce(peerId, pc)
+        if (!fresh) {
+            try { pc.restartIce() } catch (error) { onError(error); return false }
+            return true
+        }
+        void fresh.then(() => {
+            if (this.closed || this.slots.get(peerId)?.pc !== pc || pc.connectionState === "closed") return
+            try { pc.restartIce() } catch (error) { onError(error) }
+        })
+        return true
     }
 
     private participant(peerId: string, slot: PeerSlot): MeshParticipant {
@@ -1151,6 +1228,7 @@ export class MeshManager {
             attempts: 0,
             disconnectedAt: 0,
         }
+        slot.ice = this.freshIce(peerId, pc)
         this.slots.set(peerId, slot)
         this.arm(peerId, slot)
 
@@ -1204,6 +1282,10 @@ export class MeshManager {
 
         const negotiate = async () => {
             if (slot.pc !== pc) return
+            if (slot.ice) {
+                await slot.ice
+                if (slot.pc !== pc) return
+            }
             /*
              * An answerer's first offer waits until the pair connects. Before
              * that this side cannot know its answer arrived; if it was lost,
@@ -1609,6 +1691,7 @@ export class MeshManager {
             this.fail(`replacing the connection to ${peerId}`, error)
         }
         slot.pc = this.createPeerConnection(this.configuration)
+        slot.ice = this.freshIce(peerId, slot.pc)
         slot.senders.clear()
         slot.makingOffer = false
         slot.ignoreOffer = false
@@ -1788,6 +1871,7 @@ export class MeshManager {
     private enqueue(peerId: string, slot: PeerSlot, message: CallMessage): void {
         slot.work = slot.work.then(async () => {
             if (this.closed) return
+            await slot.ice
             const current = this.slots.get(peerId)
             if (!current) return
             // The pair was rebuilt while this waited. A message that names its
@@ -1896,6 +1980,13 @@ export class MeshManager {
                 // answer anew (a waiting answer was to the peer's earlier offer).
                 this.dropUnsent(slot)
                 if (description.type === "offer" && this.shouldReseatForOffer(slot)) this.reseat(peerId, slot)
+                // The answer gathers with the connection's ICE servers. A connection that a rebuild or
+                // a reseat made just now can still be reading them: the queue did not wait for it.
+                if (description.type === "offer" && slot.ice) {
+                    const pc = slot.pc
+                    await slot.ice
+                    if (!this.slotCurrent(peerId, slot, pc)) return
+                }
                 await slot.pc.setRemoteDescription(
                     description.sdp === undefined
                         ? description
@@ -2016,12 +2107,9 @@ export class MeshManager {
         const canRestart = typeof slot.pc.restartIce === "function"
 
         if ((state === "failed" || state === "disconnected") && canRestart && slot.remoteReady) {
-            try {
-                slot.pc.restartIce()
+            if (this.restartIceOf(peerId, slot.pc, (error) => this.fail(`restarting ice with ${peerId}`, error))) {
                 this.emit("peer-recovery", peerId, { rung: "ice-restart", attempts })
                 return
-            } catch (error) {
-                this.fail(`restarting ice with ${peerId}`, error)
             }
         }
 
@@ -2062,11 +2150,8 @@ export class MeshManager {
             // Spaced from the sweep's next rung, but not charged to the pair's
             // budget: a network change judges no pair lost.
             slot.lastAttempt = at
-            try {
-                slot.pc.restartIce()
+            if (this.restartIceOf(peerId, slot.pc, (error) => this.fail(`restarting ice with ${peerId}`, error))) {
                 this.emit("peer-recovery", peerId, { rung: "ice-restart", attempts: slot.attempts })
-            } catch (error) {
-                this.fail(`restarting ice with ${peerId}`, error)
             }
         }
         this.lastRepairAt = at
