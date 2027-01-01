@@ -66,6 +66,10 @@ pub(crate) struct InterpretationRunMeta {
     pub debug_prompt: Option<String>,
     /// Optional live-debug response string, same rules as `debug_prompt`.
     pub debug_response: Option<String>,
+    /// How the pass ran: `single-shot`, `harness`, or `fallback` (a harness
+    /// pass that ended without a usable answer and ran single-shot on the same
+    /// batch, #1804). `None` writes no value.
+    pub mode: Option<String>,
 }
 
 impl InterpretationRunMeta {
@@ -90,6 +94,7 @@ impl InterpretationRunMeta {
             ran_at,
             debug_prompt: None,
             debug_response: None,
+            mode: None,
         }
     }
 }
@@ -97,7 +102,7 @@ impl InterpretationRunMeta {
 /// Idempotently register the hard-wired [`INTERP_RUN_CLASS`] +
 /// [`INTERP_OVERLAY_CLASS`] subject classes into the perspective. A
 /// perspective that registered an older revision of the run class (before
-/// `debug_response`, its newest property) gets this one, so `write_processor`
+/// `mode`, its newest property) gets this one, so `write_processor`
 /// finds every setter it writes through.
 pub(crate) async fn ensure_interpretation_overlay_classes(
     perspective: &mut PerspectiveInstance,
@@ -114,11 +119,11 @@ pub(crate) async fn ensure_interpretation_overlay_classes(
 /// The hard-wired `InterpretationOverlay` class.
 pub(crate) const INTERPRETATION_OVERLAY: HardwiredClass = HardwiredClass::new(INTERP_OVERLAY_SDNA);
 
-/// The hard-wired `InterpretationRun` class; `debugResponse` is its newest
+/// The hard-wired `InterpretationRun` class; `mode` (#1804) is its newest
 /// property.
 pub(crate) const INTERPRETATION_RUN: HardwiredClass = HardwiredClass {
     sdna: INTERP_RUN_SDNA,
-    newest_path: Some("ad4m://interp/debug_response"),
+    newest_path: Some("ad4m://interp/mode"),
     removed_path: None,
 };
 
@@ -163,6 +168,9 @@ pub(crate) async fn mint_interpretation_run(
     }
     if let Some(response) = &meta.debug_response {
         values["debugResponse"] = response.clone().into();
+    }
+    if let Some(mode) = &meta.mode {
+        values["mode"] = mode.clone().into();
     }
     perspective
         .create_subject_raw(

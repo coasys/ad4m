@@ -1501,6 +1501,10 @@ pub async fn run_one_pass(
                     // only on the flows this processor selected. An empty
                     // selection = flow-blind pass.
                     Some(&cfg.flows),
+                    // The single-shot fallback (#1804) runs with the
+                    // processor's dedup and debug settings.
+                    &dedup,
+                    cfg.emit_debug_events,
                     // The links go into the commit that writes the bases.
                     &cfg.mint_scopes,
                 )
@@ -1722,6 +1726,7 @@ pub(crate) mod test_hooks {
             chrono::Utc::now().timestamp_millis().to_string(),
             context,
             Some(cursor),
+            None,
             None,
             mint_scopes,
         )

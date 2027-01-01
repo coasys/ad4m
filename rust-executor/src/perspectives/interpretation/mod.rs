@@ -52,6 +52,8 @@
 mod dedup;
 mod existing_budget;
 mod graph;
+#[cfg(test)]
+mod harness_pass_tests;
 mod overflow;
 pub(crate) mod overlay;
 mod parse;
