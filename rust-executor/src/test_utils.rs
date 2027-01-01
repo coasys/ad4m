@@ -153,7 +153,7 @@ pub fn create_test_user(email: &str) -> String {
             return user.did;
         }
     }
-    let did = AgentService::create_managed_agent_key(Some(email)).expect("managed agent key");
+    let (_, did) = AgentService::create_managed_agent_key(Some(email)).expect("managed agent key");
     crate::db::Ad4mDb::with_global_instance(|db| {
         // `add_user_prehashed` keeps a row whose email exists: point it at the new agent.
         db.add_user_prehashed(&did, Some(email), Some("test-hash"))?;

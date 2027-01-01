@@ -178,11 +178,11 @@ impl HostEnv for LiveEnv {
 
     async fn make_device(&self, tenant_id: &str) -> Result<(String, String), String> {
         crate::user_management::check_executor_unlocked()?;
-        // A shared wallet names the key by the tenant's id: a tenant has no email.
-        let did = AgentService::create_managed_agent_key(Some(tenant_id))
+        // A shared wallet names the key by the tenant's id: a tenant has no email. The tenant
+        // record that finds the key later is not written yet, so the name comes from here.
+        let (name, did) = AgentService::create_managed_agent_key(Some(tenant_id))
             .map_err(|e| format!("Failed to create the tenant's key: {e}"))?;
         save_wallet()?;
-        let name = AgentService::wallet_key_for_did(&did).map_err(db_error)?;
         Ok((name, did))
     }
 
