@@ -743,6 +743,9 @@ pub enum JoinRequestError {
     Unreachable(String),
     /// The Unyt agent key could not sign the request (lair gave no signature).
     AgentSignature(String),
+    /// The main agent's identity could not be read (a cache or database failure): no answer
+    /// about whether it has a Coasys ID, so nothing is requested.
+    IdentityUnread(String),
 }
 
 impl JoinRequestError {
@@ -754,7 +757,7 @@ impl JoinRequestError {
             JoinRequestError::NoIdentityServices => 400,
             JoinRequestError::NoCoasysId(_) => 403,
             JoinRequestError::StoreUnreachable => 503,
-            JoinRequestError::AgentSignature(_) => 500,
+            JoinRequestError::AgentSignature(_) | JoinRequestError::IdentityUnread(_) => 500,
             JoinRequestError::Refused { status: 401, .. } => 403,
             JoinRequestError::Refused { status, .. } if (400..600).contains(status) => *status,
             JoinRequestError::Refused { .. } | JoinRequestError::Unreachable(_) => 502,
@@ -806,6 +809,9 @@ impl std::fmt::Display for JoinRequestError {
             JoinRequestError::AgentSignature(cause) => {
                 write!(f, "the Unyt agent key could not sign the join request: {cause}")
             }
+            JoinRequestError::IdentityUnread(cause) => {
+                write!(f, "this executor's Coasys ID could not be read, so nothing was sent: {cause}")
+            }
             JoinRequestError::Refused {
                 status,
                 code,
@@ -822,7 +828,7 @@ impl std::fmt::Display for JoinRequestError {
                     "agent-signature-invalid" => "identity services did not accept the Unyt agent key's signature of the join request: check this executor's clock, and that the seed's identityServices is the URL they serve".to_string(),
                     "email-not-vouched" => "that email is not the one this Coasys ID was vouched with: join with the email address you vouched with".to_string(),
                     "agent-limit" => "this Coasys ID has joined the most Unyt agents it may".to_string(),
-                    "agent-already-joined" => "this executor's Unyt agent key has already joined the network".to_string(),
+                    "agent-already-joined" => "another Coasys ID already holds this executor's Unyt agent key".to_string(),
                     "RATE_LIMITED" => "identity services got too many join requests: try again later".to_string(),
                     "joining-failed" => "the Unyt joining service did not issue a membrane proof: try again later".to_string(),
                     "joining-unconfigured" => "the identity services of this universe do not offer Unyt joining".to_string(),
@@ -988,7 +994,9 @@ pub async fn join(email: &str, replace: bool) -> Result<UnytJoinResult, AnyError
     let join_guard = JOIN_LOCK.clone().lock_owned().await;
     let agent_key = crate::unyt_service::get_or_create_agent_key().await?;
     let main = crate::agent::AgentContext::main_agent();
-    let did = crate::identity::membrane::identity_for(&main).await;
+    let did = crate::identity::membrane::identity_for(&main)
+        .await
+        .map_err(JoinRequestError::IdentityUnread)?;
     let signing_key = AgentPubKey::try_from(agent_key.as_str())
         .map_err(|e| anyhow!("the stored Unyt agent key is not one: {e}"))?;
     let response = request_provision(
@@ -2182,7 +2190,11 @@ mod request_tests {
                 "agent-signature-invalid",
                 "did not accept the Unyt agent key's signature of the join request",
             ),
-            (409, "agent-already-joined", "has already joined"),
+            (
+                409,
+                "agent-already-joined",
+                "another Coasys ID already holds this executor's Unyt agent key",
+            ),
             (429, "RATE_LIMITED", "too many join requests"),
             (502, "joining-failed", "joining service did not issue"),
             (503, "joining-unconfigured", "do not offer Unyt joining"),
@@ -2356,6 +2368,11 @@ mod request_tests {
         assert_eq!(err.status(), 500);
         assert!(err.to_string().contains("lair is locked"), "{err}");
         mock.assert_async().await;
+
+        // An identity that could not be read is no answer about a Coasys ID: 500, not 403.
+        let err = JoinRequestError::IdentityUnread("database is locked".into());
+        assert_eq!(err.status(), 500);
+        assert!(err.to_string().contains("could not be read"), "{err}");
     }
 
     /// A seed with no identity services cannot join.

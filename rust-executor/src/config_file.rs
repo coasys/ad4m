@@ -688,8 +688,8 @@ mod tests {
         assert_eq!(config.log_dir.as_deref(), Some("/data/adam/logs"));
     }
 
-    /// The `host` section reaches the executor's config, and the settings file Coasys cloud
-    /// ships (`deploy/coasys-cloud/executor-config.json`) loads with it: by invite, no cap.
+    /// The `host` section reaches the executor's config, and the settings file the host Coasys
+    /// runs ships (`deploy/coasys-cloud/executor-config.json`) loads with it: by invite, no cap.
     #[test]
     fn the_host_section_reaches_the_executor_config() {
         let shipped = parse(include_str!(

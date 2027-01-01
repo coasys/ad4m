@@ -15,6 +15,7 @@ export COASYS_DEPLOY_SCRIPT=$STUB
 fails=0
 IMG=ghcr.io/coasys/identity-store@sha256:$(printf 'a%.0s' {1..64})
 LINK_IMG=ghcr.io/coasys/link-server@sha256:$(printf 'b%.0s' {1..64})
+TURN_IMG=docker.io/coturn/coturn@sha256:$(printf 'c%.0s' {1..64})
 
 # passes <authorized_keys words> <client command> <expected stub output>
 passes() {
@@ -83,6 +84,16 @@ refusal() {
     echo "not ok - $1: '$2' gave '$out', expected '$3'"; fails=$((fails + 1))
   fi
 }
+# The relay key (the Relay workflow) reaches coturn only, and no other key reaches coturn.
+passes "staging coturn" "deploy coturn $TURN_IMG" "args: coturn staging $TURN_IMG"
+passes "production coturn" "rollback coturn" "args: rollback coturn production"
+passes "production coturn" "status coturn" "args: status coturn production"
+refused "production coturn" "deploy identity-store $IMG"
+refused "staging coturn" "status link-server"
+refused "staging coturn" "deploy coturn"
+refused "production $AD4M" "deploy coturn $TURN_IMG"
+refused "production coturn2" "status coturn"
+
 refusal production "status identity-store" "authorized_keys names no service"
 refusal "production link-srv" "status link-server" "names an unknown service 'link-srv'"
 refusal "production hosting-index" "status hosting-index" "names an unknown service 'hosting-index'"
@@ -92,6 +103,16 @@ refusal "production link-server" "status identity-store" "this key may only touc
 # image), never a shell.
 passes "production $AD4M" "deploy identity-store \$(id)" "args: identity-store production \$(id)"
 passes "production $AD4M" "deploy identity-store ;id" "args: identity-store production ;id"
+
+# stdin reaches deploy.sh as sent: a coturn deploy reads the relay's secret from it.
+# shellcheck disable=SC2016 # the stub's own code, expanded when it runs
+printf '#!/usr/bin/env bash\necho "args: $* stdin: $(cat)"\n' >"$STUB"
+if out=$(printf 'the-secret\n' | SSH_ORIGINAL_COMMAND="deploy coturn $TURN_IMG" "$CMD" staging coturn 2>&1) \
+  && [[ $out == "args: coturn staging $TURN_IMG stdin: the-secret" ]]; then
+  echo "ok - stdin reaches deploy.sh"
+else
+  echo "not ok - stdin gave '$out'"; fails=$((fails + 1))
+fi
 
 if ((fails)); then echo "$fails failed"; exit 1; fi
 echo "all checks passed"
