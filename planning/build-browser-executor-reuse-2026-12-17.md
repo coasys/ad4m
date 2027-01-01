@@ -20,8 +20,9 @@ packages and native code must agree. A workflow dispatch uses `github.sha`.
 
 CircleCI does **not** publish macOS, Windows, iOS or Android executors. This reusable
 workflow has no Windows/iOS jobs. CircleCI `rust-crate-tests` also builds desktop custody,
-but does not publish that binary externally; custody is built locally by the Electron
-job on a reuse hit. A source fallback retains the existing bundled custody artifact.
+and CircleCI `publish-executor` publishes the one `build` makes, beside the executor
+(`ad4m-custody.manifest.json`). The GitHub workflow does not fetch it: custody is built locally by
+the Electron job on a reuse hit. A source fallback retains the existing bundled custody artifact.
 `pkg.pr.new` publishes JS core/connect snapshots, not native executors. Executor binaries
 are not uploaded as CircleCI artifacts, S3 objects or GitHub releases by this pipeline;
 the nginx-served public commit directory is the existing WE executor-resolution contract.

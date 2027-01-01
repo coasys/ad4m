@@ -816,11 +816,12 @@ commands:
   build_custody:
     description: >-
       Build target/release/ad4m-custody, the custody service (after build_adam). Only `build` runs
-      it: it stashes the binary, and restore_binaries hands it to the local universe's jobs.
+      it: it stashes the binary, restore_binaries hands it to the local universe's jobs, and
+      publish-executor publishes it.
     steps:
       - run:
           # A cargo call of its own: in the identity holder's, feature unification would give
-          # this binary `ad4m-identity-client/test-vault`. It links
+          # this binary `ad4m-identity-client/test-vault`, and it is published. It links
           # ad4m-client, which takes `ad4m-client/vendored`: OpenSSL is built in.
           # Not under with-release-root.sh: a workdir that holds release-units/ would take the
           # binary into release-units/target, and the stash reads target/.
@@ -890,6 +891,11 @@ jobs:
           # frees only CI-owned leftovers, and fails with a message when that is not enough (#2021).
           name: Test the free_disk step
           command: bash scripts/ci-free-disk.test.sh
+      - run:
+          # Fake binaries and folders, no network; a few seconds. The stash, restore and
+          # publish blocks of this config: which binaries go to the publish dir, and how.
+          name: Test the publish-executor steps
+          command: bash .circleci/scripts/publish-executor.test.sh
       - run:
           # Fake sudo and apt, no root, no network; about a second. The browser libraries'
           # install waits while another job on the runner host holds apt's lock.
@@ -1024,18 +1030,19 @@ jobs:
   # file it names, and checks the sha256. The manifest schema is unchanged: commit, platform,
   # file, sha256, glibc, size. Beside it are identity-store and the identity test holder, each with
   # a manifest of the same form (<name>.manifest.json), for a suite outside this repository that
-  # makes its own tenants. Directories older than 35 days are
-  # removed, which covers the month a pkg.pr.new snapshot of the commit is kept. A missing file is
-  # a reason to compile.
+  # makes its own tenants. ad4m-custody of the same commit is published the same way
+  # (ad4m-custody.manifest.json), for a desktop app that takes this executor. Directories older
+  # than 35 days are removed, which covers the month a pkg.pr.new snapshot of the commit is kept.
+  # A missing file is a reason to compile.
   #
   # zstd -19: about 90 MB from 370, against 130 MB with gzip. Debug symbols are kept.
   # gzip only if zstd is missing, so a missing tool cannot fail the job. The directory is
   # swapped into place, so a reader sees the previous set or the new set, never a mix (a mixed
   # set fails the consumer's checksum instead of falling back).
   #
-  # Linux x64 only. The binary needs the glibc that build's "Report the executor's glibc
-  # floor" step reports. It compiles nothing and needs only system tools, so it runs on the
-  # light pool, on the same host as build's stash and the publish dir.
+  # Linux x64 only. Each binary needs the glibc that its manifest names; all are built by the
+  # runners that build the executor. This job compiles nothing and needs only system tools, so it
+  # runs on the light pool, on the same host as build's stash and the publish dir.
   publish-executor:
     machine: true
     resource_class: coasys/marvin-light
@@ -1084,6 +1091,7 @@ jobs:
             publish target/release/ad4m-executor manifest.json
             publish target/release/identity-store identity-store.manifest.json
             publish target/release/examples/holder holder.manifest.json
+            publish target/release/ad4m-custody ad4m-custody.manifest.json
             dest="$root/$CIRCLE_SHA1"
             if [ -e "$dest" ]; then
               old=$(mktemp -d "$root/.old.XXXXXX")

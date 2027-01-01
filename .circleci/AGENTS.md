@@ -87,7 +87,11 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   shared `~/.cargo` package-cache lock.
 - `publish-executor` (light pool, after `build`) publishes the stashed executor at
   `https://executor.ad4m.dev/<commit>/manifest.json`, and beside it `identity-store` and the
-  test `holder` (`identity-store.manifest.json`, `holder.manifest.json`). No job requires it.
+  test `holder` (`identity-store.manifest.json`, `holder.manifest.json`), and `ad4m-custody`
+  (`ad4m-custody.manifest.json`, for a desktop app that takes this executor). Each is the packed
+  file, its `.sha256` and its manifest, in one directory per commit, kept 35 days, mode 644 in a
+  755 directory. No job requires it. Its shell block and the stash that feeds it are tested by
+  `.circleci/scripts/publish-executor.test.sh`.
 - `clippy` starts with the pipeline, beside `build`, and only lints
   (`cargo clippy --all --exclude ad4m-launcher`). It does not restore `build`'s
   artifacts. The Deno snapshot comes from the host-wide cache; a miss writes
