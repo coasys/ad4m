@@ -3021,7 +3021,7 @@ async fn follow_host<R: ExecutorRpc, H: ExecutorRpc>(
                         return answer(
                             reply,
                             Ok(Screen::Failed {
-                                message: cloud::NOT_THE_HOSTS_CLAIM.into(),
+                                message: crate::hosted::NOT_THE_HOSTS_CLAIM.into(),
                             }),
                         );
                     }
@@ -15210,10 +15210,10 @@ mod tests {
         json!([{ "offer": offer, "state": { "state": "claimed", "claim": view } }])
     }
 
-    /// A cloud add whose host's join answers the device key of `host_seed` and whose store lists
+    /// A host add whose host's join answers the device key of `host_seed` and whose store lists
     /// the offer claimed by the key of `claim_seed`: the screens the window gets, confirming any
     /// match code shown, and the executor that published or not.
-    async fn cloud_add_claimed_by(host_seed: u8, claim_seed: u8) -> (Vec<Screen>, Adapted) {
+    async fn host_add_claimed_by(host_seed: u8, claim_seed: u8) -> (Vec<Screen>, Adapted) {
         let (executor, vault) = holder_with_head();
         executor.rpc().rpc().claimed_by.set(Some(claim_seed));
         let (target, host) = host_with("anyone", false);
@@ -15242,7 +15242,7 @@ mod tests {
             async {
                 let mut shown = vec![first.await.unwrap().unwrap()];
                 shown.push(window.step(StepInput::WaitClaim).await);
-                if matches!(shown.last(), Some(Screen::CloudMatch { .. })) {
+                if matches!(shown.last(), Some(Screen::HostMatch { .. })) {
                     shown.push(
                         window
                             .step(StepInput::Confirm {
@@ -15263,7 +15263,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        crate::cloud::forget_join(&did, "https://garden.example");
+        crate::hosted::forget_join(&did, "https://garden.example");
         (screens, executor)
     }
 
@@ -15272,11 +15272,11 @@ mod tests {
     /// any other key is refused before the master key signs, and nothing is added.
     #[tokio::test]
     async fn a_claim_by_another_key_than_the_hosts_adds_nothing() {
-        let (screens, executor) = cloud_add_claimed_by(7, 8).await;
+        let (screens, executor) = host_add_claimed_by(7, 8).await;
         assert_eq!(
             screens.last(),
             Some(&Screen::Failed {
-                message: crate::cloud::NOT_THE_HOSTS_CLAIM.into()
+                message: crate::hosted::NOT_THE_HOSTS_CLAIM.into()
             }),
             "{screens:?}"
         );
@@ -15320,7 +15320,7 @@ mod tests {
             }
         );
         assert!(
-            matches!(&shown, Screen::CloudMatch { host, .. } if host == "Garden host"),
+            matches!(&shown, Screen::HostMatch { host, .. } if host == "Garden host"),
             "{shown:?}"
         );
         assert_eq!(executor.rpc().rpc().publish_attempts.get(), 0);
@@ -15328,7 +15328,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        crate::cloud::forget_join(&did, "https://garden.example");
+        crate::hosted::forget_join(&did, "https://garden.example");
     }
 
     /// A vault in the keychain (no passphrase) with its custody lists in `dir`, where a file can
