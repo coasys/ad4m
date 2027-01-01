@@ -722,7 +722,15 @@ async fn reset_with(
         remove_alliance_app(&hc).await?;
         *installed = false;
         *ALLIANCE_DNA_HASH.write().await = None;
+        // The outgoing key: a pow solve still running for it belongs to the
+        // wallet being reset.
+        let old_key = crate::db_backend::db_backend()
+            .get_setting("unyt_agent_key")
+            .unwrap_or(None);
         reset_settings_with(write_settings, &key)?;
+        if let Some(old_key) = old_key {
+            let _ = crate::unyt_pow::solvers().cancel(&old_key);
+        }
         clear_install_error();
         Ok(key)
     })
@@ -4110,6 +4118,177 @@ mod tests {
                 "{name} unchanged"
             );
         }
+    }
+
+    /// A wallet reset swaps the Unyt agent key; a proof-of-work solve the
+    /// outgoing key still runs is stopped, not left hashing for a wallet that
+    /// no longer exists.
+    #[tokio::test]
+    async fn reset_cancels_the_old_keys_pow_run() {
+        use holochain::prelude::AgentPubKey;
+
+        let _restore_db = DbRestore(Ad4mDb::global_instance().lock().unwrap().take());
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        crate::db_backend::db_backend()
+            .set_setting("unyt_agent_key", "uhCAkOldPowKey")
+            .unwrap();
+        // A solve for the outgoing key is underway (it never finishes on its own).
+        crate::unyt_pow::solvers()
+            .start(
+                "uhCAkOldPowKey",
+                crate::unyt_pow::UnytPowChallenge {
+                    algorithm: crate::unyt_pow::POW_ALGORITHM.into(),
+                    challenge: "reset-pow-ch".into(),
+                    subject: "index-account:h".into(),
+                    agent_key: "uhCAkOldPowKey".into(),
+                    difficulty: crate::unyt_pow::MAX_POW_DIFFICULTY,
+                    solutions: 1,
+                    memory_kib: 8,
+                    passes: 1,
+                    expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                },
+                |_| true,
+            )
+            .unwrap();
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let actor = tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                match envelope.request {
+                    HolochainServiceRequest::NewSignKeypair(response) => {
+                        let _ = response.send(HolochainServiceResponse::NewSignKeypair(Ok(
+                            AgentPubKey::from_raw_32(vec![7; 32]),
+                        )));
+                    }
+                    HolochainServiceRequest::GetAppInfo(_, response) => {
+                        let _ = response.send(HolochainServiceResponse::GetAppInfo(Ok(None)));
+                    }
+                    request => panic!("unexpected reset request {}", request.name()),
+                }
+            }
+        });
+        reset().await.unwrap();
+        restore_conductor(running, was_installed).await;
+        actor.await.unwrap();
+        assert_eq!(
+            crate::unyt_pow::solvers()
+                .status("uhCAkOldPowKey")
+                .unwrap()
+                .state,
+            crate::unyt_pow::UnytPowState::Cancelled
+        );
+    }
+
+    /// A `runtime.unytPowStart` resolves the key before it admits the run, and
+    /// admitting can wait on the run being replaced to drain its workers. A
+    /// start still waiting when the wallet reset swaps the key must not insert
+    /// work for the outgoing key: the admission re-reads the stored key under
+    /// the registry lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pow_start_pending_over_a_reset_inserts_no_run_for_the_old_key() {
+        use holochain::prelude::AgentPubKey;
+
+        let _restore_db = DbRestore(Ad4mDb::global_instance().lock().unwrap().take());
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        crate::db_backend::db_backend()
+            .set_setting("unyt_agent_key", "uhCAkOldPowKey")
+            .unwrap();
+
+        let pow_challenge = |name: &str| crate::unyt_pow::UnytPowChallenge {
+            algorithm: crate::unyt_pow::POW_ALGORITHM.into(),
+            challenge: name.into(),
+            subject: "index-account:h".into(),
+            agent_key: "uhCAkOldPowKey".into(),
+            difficulty: crate::unyt_pow::MAX_POW_DIFFICULTY, // never finishes
+            solutions: 1,
+            memory_kib: 8,
+            passes: 1,
+            expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        };
+        // The run the pending start would replace: its worker is pinned inside
+        // its loop, so `alive` holds it draining until the gate opens.
+        let (entered_rx, release_tx) = crate::unyt_pow::arm_worker_gate();
+        crate::unyt_pow::solvers()
+            .start_with_threads("uhCAkOldPowKey", pow_challenge("reset-pow-ch"), 1, |_| true)
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the worker never entered its loop");
+        crate::unyt_pow::solvers().cancel("uhCAkOldPowKey").unwrap();
+
+        // The pending start waits out the cancelled run's worker before it
+        // admits its own — the window the reset falls into.
+        let drain_rx = crate::unyt_pow::arm_drain_pulse();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = started_tx.send(crate::unyt_pow::solvers().start_with_threads(
+                "uhCAkOldPowKey",
+                pow_challenge("pending-pow-ch"),
+                1,
+                |current| {
+                    crate::db_backend::db_backend()
+                        .get_setting("unyt_agent_key")
+                        .unwrap_or(None)
+                        .as_deref()
+                        == Some(current)
+                },
+            ));
+        });
+        drain_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the pending start never waited for the old run's worker");
+
+        // The reset lands while the start waits: new key in, the outgoing
+        // key's settings replaced, its (already cancelled) run touched.
+        let (written_tx, mut written_rx) = tokio::sync::mpsc::channel(1);
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let actor = tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                match envelope.request {
+                    HolochainServiceRequest::NewSignKeypair(response) => {
+                        let _ = response.send(HolochainServiceResponse::NewSignKeypair(Ok(
+                            AgentPubKey::from_raw_32(vec![7; 32]),
+                        )));
+                    }
+                    HolochainServiceRequest::GetAppInfo(_, response) => {
+                        let _ = response.send(HolochainServiceResponse::GetAppInfo(Ok(None)));
+                    }
+                    request => panic!("unexpected reset request {}", request.name()),
+                }
+            }
+        });
+        let reset = tokio::spawn(reset_with(move |remove, write| {
+            let result = crate::db_backend::db_backend().replace_settings(remove, write);
+            if result.is_ok() {
+                let _ = written_tx.try_send(());
+            }
+            result
+        }));
+        written_rx
+            .recv()
+            .await
+            .expect("the wallet switch never landed");
+        reset.await.unwrap().unwrap();
+        restore_conductor(running, was_installed).await;
+        actor.await.unwrap();
+
+        // The start's wait ends now; the stored key it was read for is gone.
+        drop(release_tx);
+        let start = started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the pending start never returned");
+        assert!(
+            matches!(start, Err(crate::unyt_pow::UnytPowError::Conflict(_))),
+            "a start pending over a wallet reset must be refused, got {start:?}"
+        );
+        let status = crate::unyt_pow::solvers()
+            .status("uhCAkOldPowKey")
+            .expect("the cancelled run is still listed");
+        assert_ne!(
+            status.state,
+            crate::unyt_pow::UnytPowState::Running,
+            "a pending start outlived the wallet reset: {status:?}"
+        );
+        let _ = crate::unyt_pow::solvers().cancel("uhCAkOldPowKey");
     }
 
     /// Puts the real conductor back after a mock-conductor test.

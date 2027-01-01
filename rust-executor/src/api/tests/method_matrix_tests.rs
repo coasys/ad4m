@@ -504,6 +504,14 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "recipient": "r", "amount": "1" }),
     ),
     ("runtime.unytCommit", || json!({ "proposal": "p" })),
+    // The whole challenge deserializes before the guard runs.
+    ("runtime.unytPowStart", || {
+        json!({ "challenge": {
+            "algorithm": "argon2id-v1", "challenge": "c1", "subject": "s1",
+            "agent_key": "uhCAkT", "difficulty": 4, "solutions": 1,
+            "memory_kib": 8, "passes": 1, "expires_at": "2999-01-01T00:00:00Z",
+        } })
+    }),
     ("user.setMultiUserEnabled", || json!({ "enabled": true })),
     (
         "user.freeAccess",
@@ -1269,6 +1277,8 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "runtime.unytCommit",
             "runtime.unytInitializeNetwork",
             "runtime.unytJoin",
+            "runtime.unytPowCancel",
+            "runtime.unytPowStart",
             "runtime.unytReinstallDna",
             "runtime.unytReset",
             "runtime.unytSendHot",
@@ -1666,6 +1676,9 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "runtime.unytIncomingProposals",
             "runtime.unytInitializeNetwork",
             "runtime.unytJoin",
+            "runtime.unytPowCancel",
+            "runtime.unytPowStart",
+            "runtime.unytPowStatus",
             "runtime.unytReinstallDna",
             "runtime.unytReset",
             "runtime.unytSendHot",

@@ -224,7 +224,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-279 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 57, Owns 68, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 24.
+282 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 60, Owns 68, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 26.
 
 | Method | Guard |
 |---|---|
@@ -464,6 +464,9 @@ the guard checked:
 | `runtime.unytIncomingProposals` | `Operator` |
 | `runtime.unytInitializeNetwork` | `Operator`, local only |
 | `runtime.unytJoin` | `Operator`, local only |
+| `runtime.unytPowCancel` | `Operator`, local only |
+| `runtime.unytPowStart` | `Operator`, local only |
+| `runtime.unytPowStatus` | `Operator` |
 | `runtime.unytReinstallDna` | `Operator`, local only |
 | `runtime.unytReset` | `Operator`, local only |
 | `runtime.unytSendHot` | `Operator`, local only |

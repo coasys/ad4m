@@ -14,7 +14,7 @@ type HostSession = {
 } | null;
 
 type RegStep = "credentials" | "verify" | "logged-in";
-type MembraneProofStatus = "none" | "fetching" | "done" | "error";
+type MembraneProofStatus = "none" | "fetching" | "done" | "error" | "pow_required";
 
 // Uncontrolled price input that only commits value on blur/Enter
 const PriceInput = ({ initialValue, placeholder, style, onCommit }: {
@@ -111,6 +111,10 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
   const [hostSession, setHostSession] = useState<HostSession>(null);
   const [hostData, setHostData] = useState<any>(null);
   const [regStep, setRegStep] = useState<RegStep>("credentials");
+  // Whether a verification mail went out since the verify step opened: a
+  // stale check opens the form without sending, so "sent" is said only after
+  // a send succeeded (register, or Resend).
+  const [codeSent, setCodeSent] = useState(false);
   const [hostReg, setHostReg] = useState({
     indexUrl: "https://hosting.ad4m.dev",
     email: "",
@@ -314,16 +318,35 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
           .json()
           .catch(() => ({ error: `HTTP ${res.status}` }));
 
-        // If the API says we need to re-verify email, switch to verify step
-        if (data.code === "reverify_required") {
-          console.log("Email verification expired, prompting re-verification");
+        // If the API says we need to (re-)verify email, switch to verify step
+        if (
+          data.code === "reverify_required" ||
+          data.code === "email_check_required"
+        ) {
+          console.log("Fresh email check required, prompting verification");
           setRegStep("verify");
+          setCodeSent(false);
           setHostRegStatus({
             type: "info",
-            message: "Email verification has expired. Please re-verify and click Resend to get a new code.",
+            message:
+              data.code === "email_check_required"
+                ? "Each join needs a fresh email check. Click Resend for a new code and enter it."
+                : "Email verification has expired. Please re-verify and click Resend to get a new code.",
           });
           setMembraneProofStatus("none");
           membraneProofAttempted.current = false;
+          return;
+        }
+
+        // The index demands a proof of work the launcher does not solve:
+        // the CLI's `unyt join` does it on the executor machine, a retry here
+        // can only fail the same way.
+        if (data.code === "pow_required") {
+          console.log(
+            "Index requires a proof of work; finishing the join needs the CLI",
+          );
+          setMembraneProofError(null);
+          setMembraneProofStatus("pow_required");
           return;
         }
 
@@ -403,6 +426,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
             "Registration successful! Check your email for a verification code.",
         });
         setRegStep("verify");
+        setCodeSent(true);
       } else {
         setHostRegStatus({
           type: "error",
@@ -434,7 +458,12 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     try {
       const res = await fetch(`${hostReg.indexUrl}/hosts/verify-email`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(hostSession
+            ? { Authorization: `Bearer ${hostSession.authToken}` }
+            : {}),
+        },
         body: JSON.stringify({ token: verificationCode }),
       });
 
@@ -493,6 +522,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
       );
       const data = await res.json();
       if (res.ok) {
+        setCodeSent(true);
         setHostRegStatus({
           type: "success",
           message: "Verification code resent. Check your email.",
@@ -557,6 +587,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
           }
         } else if (result === "unverified") {
           setRegStep("verify");
+          setCodeSent(false);
           setHostRegStatus({
             type: "info",
             message:
@@ -903,6 +934,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
           } else if (result === "unverified") {
             setHostSession(session);
             setRegStep("verify");
+            setCodeSent(false);
           } else if (result === "unavailable") {
             // Network/transient failure — keep session, let user retry
             setHostSession(session);
@@ -1277,10 +1309,47 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                   </j-text>
                   <j-box mt="200">
                     <j-text size="400" color="ui-500">
-                      Check your inbox or spam folder for the verification email and paste the
-                      code in the <strong>Host Index Registration</strong> section below to
-                      activate your wallet.
+                      {codeSent ? (
+                        <>
+                          Check your inbox or spam folder for the verification email and paste the
+                          code in the <strong>Host Index Registration</strong> section below to
+                          activate your wallet.
+                        </>
+                      ) : (
+                        <>
+                          Press <strong>Resend</strong> in the <strong>Host Index Registration</strong>{" "}
+                          section below to send yourself a verification code, then paste it there to
+                          activate your wallet.
+                        </>
+                      )}
                     </j-text>
+                  </j-box>
+                </div>
+              ) : membraneProofStatus === "pow_required" ? (
+                <div
+                  style={{
+                    border: "1px solid var(--j-color-ui-200)",
+                    borderRadius: "12px",
+                    padding: "24px",
+                    background: "var(--j-color-ui-50)",
+                    textAlign: "center",
+                  }}
+                >
+                  <j-text size="500" weight="600" color="ui-600">
+                    Earnings
+                  </j-text>
+                  <j-box mt="200">
+                    <j-flex direction="column" a="center" gap="300">
+                      <j-icon name="info-circle" color="ui-500"></j-icon>
+                      <j-text size="400" color="ui-500">
+                        This hosting index asks for a proof of work, which the
+                        launcher does not solve. Finish the join on the executor
+                        machine instead:{" "}
+                        <strong>
+                          {"ad4m --admin-credential <credential> unyt join"}
+                        </strong>
+                      </j-text>
+                    </j-flex>
                   </j-box>
                 </div>
               ) : membraneProofStatus === "error" ? (
@@ -1946,8 +2015,18 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                       style={{ background: "#e7f3ff", borderRadius: "8px" }}
                     >
                       <j-text size="400">
-                        Verification code sent to{" "}
-                        <strong>{hostReg.email}</strong>
+                        {codeSent ? (
+                          <>
+                            Verification code sent to{" "}
+                            <strong>{hostReg.email}</strong>
+                          </>
+                        ) : (
+                          <>
+                            Enter the code from the mail for{" "}
+                            <strong>{hostReg.email}</strong>, or press{" "}
+                            <strong>Resend</strong> for a new one.
+                          </>
+                        )}
                       </j-text>
                     </j-box>
                     <j-box mb="300">
