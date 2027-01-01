@@ -48,6 +48,10 @@ export class NeighbourhoodClient {
         }
     }
 
+    /**
+     * Joins the neighbourhood at `url`: the executor creates a perspective for it and returns its
+     * handle. Needs the `neighbourhood:CREATE` capability (not only `neighbourhood:READ`).
+     */
     async joinFromUrl(url: string, options?: CallOptions): Promise<PerspectiveHandle> {
         const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('neighbourhood.join', { url }, options))
         keepNewPerspective(this.#apiClient, handle)

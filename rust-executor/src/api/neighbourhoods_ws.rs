@@ -265,13 +265,14 @@ async fn other_agents(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
-    // The caller joins and publishes as itself (`ctx.acts_as()`).
+    // The caller joins and publishes as itself (`ctx.acts_as()`). Joining creates a
+    // perspective, so it needs the create capability, as `perspective.create` does.
     map.method::<JoinNeighbourhoodRequest, PerspectiveHandle>(
         "neighbourhood.join",
         join_neighbourhood,
     )
     .long()
-    .guard(Guard::Cap(NEIGHBOURHOOD_READ_CAPABILITY.clone()));
+    .guard(Guard::Cap(NEIGHBOURHOOD_CREATE_CAPABILITY.clone()));
     // Publishing adds the caller to the perspective's owners, so it needs the perspective.
     map.method::<PublishNeighbourhoodRequest, String>(
         "neighbourhood.publish",
