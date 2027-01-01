@@ -246,11 +246,13 @@ and `link-server` images as `:<commit sha>`, then deploys their digests over SSH
 deploy key (`staging` branch to staging, `main` branch to production, after its reviewers approve;
 `deploy/services/README.md`). A pull request runs the tests and image builds only.
 `gateway.yml` runs on a push to `staging` or `main` that touches the bootstrap store gateway or identity-wasm: it tests the gateway and runs `wrangler deploy` for the branch's universe (`bootstrap-store-gateway/README.md`, "Deploy").
-The `deploy-scripts` job runs `scripts/release-checksum.test.sh`, `deploy/services/test/ssh-command.test.sh` and
-`deploy/services/test/http-ok.test.sh`,
+`relay.yml` runs on a push to `staging` or `main` that touches the relay login, identity-wasm or the relay's config: it deploys the universe's coturn over SSH (with its shared secret on stdin), checks TLS and a login on it, then tests the relay login and runs `wrangler deploy` with the same secret (`relay-login/README.md`, "Deploy").
+The `deploy-scripts` job runs `scripts/release-checksum.test.sh`, `deploy/services/test/ssh-command.test.sh`,
+`deploy/services/test/http-ok.test.sh` and `deploy/services/test/coturn-config.test.sh`,
 and shellchecks `deploy/services/`; it does not run
-`deploy/services/test/deploy.test.sh`, which builds both images and needs Docker (run it by hand
-when `deploy/services/` changes).
+`deploy/services/test/deploy.test.sh`, which builds both images and needs Docker, nor
+`deploy/services/test/coturn.test.sh`, which runs coturn on the host's ports 3478/udp and 28580-28599
+(run them by hand when `deploy/services/` changes).
 
 ## Nightly (`nightly-llm-e2e` workflow)
 

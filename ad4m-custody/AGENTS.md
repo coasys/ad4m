@@ -126,7 +126,7 @@ and every claim of it is cancelled, including one whose event has not reached cu
 that cannot finish answers `{screen, outcome}` instead, and the host shows that screen and keeps the
 window open. That happens when the executor did not answer in 10 seconds, when it refused the call
 or gave an unknown answer before custody saw a claim, when this computer had already joined, or
-when the add of a host was already published (`cloud-added`, with its `note`). The retry of
+when the add of a host was already published (`hosted-added`, with its `note`). The retry of
 pending pushes after an add runs beside that wait: neither the add's reply nor a cancel waits for it.
 The reply goes first, and the retry then runs to its end, so the mark of a push that failed is never
 lost half way. A cancel that comes meanwhile is answered at once (`null`), a state read too, and any other request is refused as busy. A keychain unlock that blocks inside the retry still holds the custody thread.
@@ -353,7 +353,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 | ------------------ | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `add-device`       | a computer with the master key | gives a server an offer link (QR and text), then the match code, then signs the `add`                                                                                                                                                                                             |
 | `add-bot`          | a computer with the master key | `add-device` with a bot offer, which the bot claims itself; its key joins the log marked as a bot                                                                                                                                                                                 |
-| `add-cloud-device` | a computer with the master key | adds a host (Coasys cloud, or one by address) as a device: asks for an invite where the host wants one, then the host's managed agent claims the offer, the match code, and the `add` (see Cloud devices and hosts)                                                               |
+| `add-hosted-device` | a computer with the master key | adds a host (the host Coasys runs, or any other by address, with an optional `invite`, the secret of a pasted invite link) as a device: asks for an invite where the host wants one and none was sent, then the host's managed agent claims the offer, the match code, and the `add` (see Hosted devices and hosts)                                                               |
 | `scan-device`      | a computer with the master key | "Enter code": takes the `coasys:device:1:…` code a new device shows and sends it the offer Also takes a browser's link (`https://<auth domain>/link#<code>`). The code says what shows it (`DeviceString::kind`): for a browser's the match screen carries `browser: true`, and the device is listed as a Browser that never gets the master key |
 | `show-code`        | a computer of no identity yet  | "Show code": its device code as a QR code and a copyable link, until a holder links it                                                                                                                                                                                            |
 | `take-master`      | a linked device                | "Accept master key": keeps the master key another device sent here                                                                                                                                                                                                                |
@@ -361,7 +361,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 | `ask-master`       | a linked device                | "Ask for master key": posts a `send-master` request for a holder to answer                                                                                                                                                                                                        |
 | `answer-request`   | a computer with the master key | answers another device's `send-master` or `confirm-revoke` request, on the person's yes                                                                                                                                                                                           |
 | `rename`           | a computer with the master key | names a device in the identity's private record                                                                                                                                                                                                                                   |
-| `rotate-master`    | a device of the identity       | "Rotate master key": takes the 12 words and publishes a `rotate`; this computer keeps the new key                                                                                                                                                                                 |
+| `rotate-master`    | a device of the identity       | "Replace master key": takes the 12 words and publishes a `rotate`; this computer keeps the new key                                                                                                                                                                                 |
 | `restore`          | a computer of no identity yet  | "Restore with recovery phrase": finds the identity, ticks its devices to lock out (with the "Missing since" time), rotates, revokes them and adds this computer                                                                                                                   |
 | `remove-master`    | a computer with the master key | on sign out: forgets this computer's copy of the master key; refused when it is the only copy                                                                                                                                                                                     |
 
@@ -369,7 +369,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 and again once the devices to lock out are chosen, right before the rotation. A computer that joined
 one while the choice was open gets "This computer already speaks for …", and nothing is signed.
 
-`revoke` carries `rotate`: "Also rotate master key", ticked by default when the key log says the
+`revoke` carries `rotate`: "Also replace master key", ticked by default when the key log says the
 device revoked may still hold the master key (`mayHoldMaster`, below). A revoke alone leaves that copy valid; with the choice the window takes the 12
 words, publishes a `rotate` to master _n_+1 that names no key (the device to revoke is never sent
 the new master key), then a separate `revoke` signed by _n_+1, so the revoked copy signs nothing
@@ -378,8 +378,8 @@ with that second event, as it does for a plain revoke.
 
 **`rotated-not-revoked`.** The rotation is public once published; when the revoke after it fails
 (the store refuses a `since` before the device's add or after now, or the executor does not answer),
-the step does not say nothing changed. It shows "Device not revoked yet" (or "Devices not revoked
-yet"): the master key was rotated, the devices are not revoked, and why (the store's refusal of the
+the step does not say nothing changed. It shows "Device not locked out yet" (or "Devices not locked
+out yet"): the master key was rotated, the devices are not revoked, and why (the store's refusal of the
 time in words; any other refusal as a plain sentence, never the executor's raw error, which only the
 log keeps). It names each device by the record's name (`names`, parallel to `keyIds`), by key id where
 the record names none. The names are read before the rotation, which rewrites the record without the
@@ -396,7 +396,7 @@ this computer; until it succeeds `enrol` and `finish` refuse). "Close" leaves th
 The pending revoke (`PendingRevoke`) lives only in the running step. Closing the window, or a
 restart of the app, ends the retry and its `since`; nothing resumes it. The devices stay unlinked by
 the rotation, which blocks new links but does not flag the links they already made. The manual way
-is the Devices list: Revoke on the unlinked key, with "Also rotate master key" unticked.
+is the Devices list: Revoke on the unlinked key, with "Also replace master key" unticked.
 
 The retry signs from the words and never stores a key, and when the first call fails after the
 rotation, the client does not say whether this computer kept the new master key. So after a retry
@@ -442,7 +442,7 @@ index was stored with the key answers `null`; it still unlocks, and the log deci
 `publicState` reports `holdsMaster: { index }`.
 
 That index is not worked out afterwards: a key saved without one (by an earlier development build)
-is not rotated ("Also rotate master key" on a revoke included), restored over or removed here. Each
+is not rotated ("Also replace master key" on a revoke included), restored over or removed here. Each
 of those steps says so and changes nothing, and
 "Remove from this computer" reports the key removed only when the vault no longer holds it. To go on,
 delete the item by hand: `coasys.identity/<scid>` in the macOS keychain (service `org.coasys.app`) or
@@ -519,9 +519,9 @@ adds up over many recoveries of one identity. The same holds when the epochs fil
 lost together: the folder then looks as if it never counted, and the next entry is a fresh
 incarnation. Neither is rollback protection against a whole custody folder restored or deleted.
 
-The person reaches that recovery with their 12 words: through **"Rotate master key"** on a
+The person reaches that recovery with their 12 words: through **"Replace master key"** on a
 computer linked to the identity, and through **"Restore with recovery phrase"** on one not linked
-yet (where "Rotate master key" is refused) — before the restore's rotation stages, and again before each
+yet (where "Replace master key" is refused) — before the restore's rotation stages, and again before each
 "Try again" at linking after it. When the identity's epoch is lost, the step first checks that the
 typed words make the log's current master (the check the client's `rotate` makes before it
 publishes), then recovers the epoch, then goes on. Words that are not the identity's recover
@@ -613,7 +613,7 @@ fails is logged, and the next take only acknowledges.
 `holdsMaster`: `true`, `false` or `"offered"`), `requests` (what other devices asked, never their
 signed parts), `masterWaiting`, `recordOwed` (the mark or the device list is still owed, apart from `masterWaiting`; both are defined in `mental-models/agents/identity/person-identity/README.md`), `pending`, `unsent`, `masterLeft`, `blocked` (the store is untrusted or out of date: `identity.status.store.outdated`, said as "The identity service is out of date": while it is set, no step that publishes to or writes the store starts, and the state read skips its automatic refresh of keys and record; its reads and the forgetting of a key kept for an identity this computer no longer speaks for (`forget_unlinked`) still run. `remove-master` does not: its safe removal acknowledges a master key waiting in the inbox and may write the record, so it is refused whole with the same sentence, the kept key staying. One check, `store_block` (which also says `NO_STORE`), is applied by `trusted_store` (create, link, scan, show-code, answer, revoke, unlink, rotate, restore), by `holder_of` (so also retry-send and rename), and by the take-master, ask-master and remove-master steps) and `encMismatch` (the log lists another enc key for this computer
 than the one kept here: a master key sent to it cannot be opened, and `take-master` and `ask-master`
-say to revoke this computer and link it again). Saying no to a request is closing the window: the
+say to lock out this computer and link it again). Saying no to a request is closing the window: the
 request waits until it expires.
 
 What a card or a confirmation says about a device comes from the key log, never from the private
@@ -635,14 +635,24 @@ request that also asks to rotate the master key goes on, after the yes, to the 1
 answer is the same: a `rotate` that unlinks the targets, then a `revoke` of them signed by the new
 master key.
 
-## Cloud devices and hosts
+## Hosted devices and hosts
 
-A host is an executor that takes tenants. The `add-cloud-device` step adds one as a device of the
+A host is any executor that takes tenants: a friend's computer, a community server, or the host
+Coasys runs, which is one host among many. The `add-hosted-device` step adds one as a device of the
 identity, and the same identity then signs in to it as a tenant. The step is
-`{ kind: 'add-cloud-device', host: { kind: 'coasys' } }` for Coasys cloud, or
-`{ kind: 'add-cloud-device', host: { kind: 'address', url } }` for a host the person types. The
-identity window shows four screens for it: the invite (`cloud-invite`), the wait while the host sets
-up (`cloud-joining`), the match code the holder confirms (`cloud-match`) and the end (`cloud-added`). The first three carry
+`{ kind: 'add-hosted-device', host: { kind: 'coasys' } }` for the host Coasys runs, or
+`{ kind: 'add-hosted-device', host: { kind: 'address', url } }` for a host the person types. Either
+takes `invite`, a pasted invite link or its secret. The link is
+`https://<identity site>/invite#host=<origin>&secret=<secret>`; `hosted::invite_secret` reads the secret
+from it, from the older `https://…#<secret>` or from the secret alone, and `hosted::invite_secret_for`
+also refuses a link in which any `host=` is another origin than the host being joined (compared as
+`host_url` reads them), sending no secret. The client may send the host in `host` and the secret or
+the link in `invite`. The secret goes with the first `host.join`, and the invite screen (where the
+person pastes the link or the secret) shows only when the host refuses it (a host that takes anyone
+gets none) and answers "This invite link is for another host." to such a link; an `invite` that holds
+no secret, or a link for another host, ends the step with a `failed` screen. The
+identity window shows four screens for it: the invite (`host-invite`), the wait while the host sets
+up (`host-joining`), the match code the holder confirms (`host-match`) and the end (`hosted-added`). The first three carry
 `address`, the URL the person opened, and the window shows it next to the host's own name. The
 service keeps the `joinHandle` of a join that did not end, per person and host, and a retry sends it,
 so the host replaces its own pending record.
@@ -654,21 +664,21 @@ itself. Nothing was added."), and the offer ends unspent at its expiry (the exec
 that takes an offer back at the store).
 
 `host.info`, `host.join` and `host.joinStatus` go to the host with no credential, because each
-carries its own proof (`src/cloud.rs`). The service reads an invite from a link or from its code
+carries its own proof (`src/hosted.rs`). The service reads an invite from a link or from its code
 alone, words every refusal of `host.join` for the person, and follows the join until the host serves
 them (`ACTIVATION_WAIT`, one deadline for the calls and the pauses; the connection has its own,
 `CONNECT_WAIT`, and a cancel ends either wait, as it ends the first `host.joinStatus` look). A host that kept the person's data serves them as
 `host.join` returns, so the step ends there with no code to confirm. The invite's secret goes over
 the socket, so `host_url` refuses a plain `http` or `ws` address unless it is this computer's. If
-the confirm's record write fails, `cloud-added` carries a `note`; the add stands, and a cancel while the host sets up after the confirm ends on `cloud-added` too, with the `note` and `active: false`: the pending step and the `cancel` request both get that screen, so a host that closes the window on `cancel`'s reply still shows the note. **The host's sign-up policy alone decides who joins**: the service asks for
+the confirm's record write fails, `hosted-added` carries a `note`; the add stands, and a cancel while the host sets up after the confirm ends on `hosted-added` too, with the `note` and `active: false`: the pending step and the `cancel` request both get that screen, so a host that closes the window on `cancel`'s reply still shows the note. **The host's sign-up policy alone decides who joins**: the service asks for
 an invite only where `host.info` says `by_invite`, and checks no email. A host that is closed or not
 a host is refused before the person unlocks anything. `host.info` takes no identity; a full host
 refuses at `host.join`.
 
-**Coasys cloud's address is one value.** `DEFAULT_CLOUD_URL` in `src/cloud.rs` is
-`https://cloud.coasys.app`, and `coasys_url()` is the only place it is read. `WE_COASYS_CLOUD_URL`
+**The address of the host Coasys runs is one value.** `DEFAULT_COASYS_HOST_URL` in `src/hosted.rs` is
+`https://cloud.coasys.app`, and `coasys_url()` is the only place it is read. `COASYS_HOST_URL`
 replaces it (a staging host, or one on this computer); a value that is not an address is an error,
-not a fall back to the default. The service passes the address to the app as `cloudUrl` in its public
+not a fall back to the default. The service passes the address to the app as `coasysHostUrl` in its public
 state, so the app holds no copy.
 
 **The tenant session is the app's, not the service's.** The app signs in to a host with its own
@@ -687,7 +697,7 @@ session. A host that holds a tenant answers every call except reading, exporting
 - **Restore's default lock-out ticks are a hint.** Which devices `restore` ticks to lock out by
   default comes from the private record's `kind` for each device (`locked_out_by_default` in the
   identity client: an app, or a device the record does not name, is ticked; a server, a community
-  host, Coasys cloud or a bot is not), and any linked device can write the private record, so a
+  host, the host Coasys runs (`coasys-cloud`) or a bot is not), and any linked device can write the private record, so a
   device that calls itself a server starts unticked. The person sees every device and decides; the
   default is not proof of what a device is.
 - **Removing the master key is logical removal, not secure erasure.** `remove-master` deletes the

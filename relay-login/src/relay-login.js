@@ -11,7 +11,7 @@
 // The login is for the pass's DID and lasts LOGIN_LIFETIME_S from the request, not as long as the pass.
 // The pass is the proof at the door; a banned identity (the store's DENY_DIDS) keeps its relay for 12 hours at most.
 // TURN_URLS (comma-separated `turn:` and `turns:` URLs) and TURN_SECRET (coturn's `static-auth-secret`,
-// a Worker secret set by a human) make the relay. The secret goes into the HMAC and nowhere else.
+// a Worker secret the Relay workflow uploads, the value it gives coturn) make the relay. The secret goes into the HMAC and nowhere else.
 
 const CORS = {
   'access-control-allow-origin': '*',

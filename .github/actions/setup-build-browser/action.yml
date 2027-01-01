@@ -28,7 +28,9 @@ runs:
         # pnpm/action-setup joins package_json_file to the workspace, so it gets a relative path.
         # A `version` input instead fails: the action also reads ad4m's package.json, whose
         # packageManager names another pnpm.
-        echo "package_json=$(realpath --relative-to="$GITHUB_WORKSPACE" "$dir/web/package.json")" >> "$GITHUB_OUTPUT"
+        # Python, because the realpath of macOS has no --relative-to. In a line of its own, so that a failure ends the step.
+        package_json=$(python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])))' "$dir/web/package.json" "$GITHUB_WORKSPACE")
+        echo "package_json=$package_json" >> "$GITHUB_OUTPUT"
 
     - uses: pnpm/action-setup@v4
       with:
