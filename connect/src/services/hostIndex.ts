@@ -37,6 +37,8 @@ export function toUserInfo(info: HostingUserInfo): UserInfo {
     email: info.email,
     remainingCredits: info.remainingCredits === "unlimited" ? Infinity : (parseFloat(info.remainingCredits) || 0),
     hotWalletAddress: info.hotWalletAddress || null,
+    // The pinned `@coasys/ad4m` release predates this field; an executor of the current release sends it.
+    pendingHotWallet: (info as HostingUserInfo & { pendingHotWallet?: { address: string; code: string } }).pendingHotWallet ?? null,
     freeAccess: info.freeAccess,
   };
 }

@@ -10,12 +10,13 @@ export class LoggedInDashboard extends LitElement {
   @property({ type: Object }) userInfo: UserInfo | null = null;
   @property({ type: Boolean }) requestingPayment: boolean = false;
   @property({ type: String }) paymentError: string | null = null;
+  @property({ type: String }) walletError: string | null = null;
   /** When true (credit-depletion session), the X close button is hidden — the only exits are "Use App" or "Disconnect" */
   @property({ type: Boolean }) forceOpen: boolean = false;
 
   @state() private walletInput = "";
   @state() private editingWallet = false;
-  @state() private walletSaveSuccess = false;
+  @state() private codeCopied = false;
   @state() private topUpAmount = "";
   @state() private awaitingApproval = false;
   @state() private creditsUpdated = false;
@@ -229,6 +230,24 @@ export class LoggedInDashboard extends LitElement {
         flex-shrink: 0;
       }
 
+      .pending-wallet {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .pending-wallet p {
+        margin: 0;
+        font-size: 14px;
+        color: rgba(255,255,255,0.6);
+        text-align: center;
+      }
+
+      .pending-code {
+        font-family: monospace;
+        letter-spacing: 1px;
+      }
+
       .error-message {
         text-align: center;
         padding: 10px;
@@ -377,9 +396,30 @@ export class LoggedInDashboard extends LitElement {
     const address = this.walletInput.trim();
     if (!address) return;
     this.editingWallet = false;
-    this.walletSaveSuccess = true;
-    setTimeout(() => { this.walletSaveSuccess = false; }, 3000);
     this.dispatchEvent(new CustomEvent("set-wallet-address", { detail: { address }, bubbles: true, composed: true }));
+  }
+
+  /** A blank address clears the claim and the wallet. */
+  private cancelWallet() {
+    this.editingWallet = false;
+    this.walletInput = "";
+    this.dispatchEvent(new CustomEvent("set-wallet-address", { detail: { address: "" }, bubbles: true, composed: true }));
+  }
+
+  private async copyCode(code: string) {
+    try {
+      await navigator.clipboard.writeText(code);
+      this.codeCopied = true;
+      setTimeout(() => { this.codeCopied = false; }, 2000);
+    } catch (error) {
+      console.error('[Ad4m Connect] Could not copy the code:', error);
+    }
+  }
+
+  /** The claim that still waits for its payment: set, and not the proven wallet. */
+  private get pendingWallet() {
+    const pending = this.userInfo?.pendingHotWallet;
+    return pending && pending.address !== this.userInfo?.hotWalletAddress ? pending : null;
   }
 
   private requestTopUp(amount: number) {
@@ -527,7 +567,7 @@ export class LoggedInDashboard extends LitElement {
             <div class="depleted-banner">Credits depleted — top up to continue using this host</div>
           ` : ''}
 
-          ${!this.hasWallet ? html`
+          ${!this.hasWallet && !this.pendingWallet ? html`
             <p style="font-size:15px;color:rgba(255,255,255,0.5);text-align:center;">
               Set your wallet address to enable top-ups
             </p>
@@ -543,11 +583,20 @@ export class LoggedInDashboard extends LitElement {
                   Change
                 </button>
               </div>
-              ${this.walletSaveSuccess ? html`
-                <div class="success-message" style="display:flex;align-items:center;justify-content:center;gap:6px;">
-                  ${CheckIcon()} Wallet saved
+            ` : this.pendingWallet && !this.editingWallet ? html`
+              <div class="pending-wallet">
+                <strong>Confirm your wallet</strong>
+                <div class="wallet-row">
+                  <div class="wallet-display" title=${this.pendingWallet.address}>${this.truncateMiddle(this.pendingWallet.address)}</div>
+                  <button class="secondary" @click=${() => { this.editingWallet = true; this.walletInput = this.pendingWallet!.address; }}>Change</button>
                 </div>
-              ` : ''}
+                <p>Send any amount from this wallet to the host, with this code in the note. Your wallet is linked when the payment arrives.</p>
+                <div class="wallet-row">
+                  <div class="wallet-display pending-code">${this.pendingWallet.code}</div>
+                  <button class="secondary" @click=${() => this.copyCode(this.pendingWallet!.code)}>${this.codeCopied ? 'Copied' : 'Copy code'}</button>
+                </div>
+                <button class="secondary" @click=${this.cancelWallet}>Cancel</button>
+              </div>
             ` : html`
               <div class="wallet-row">
                 <input
@@ -567,6 +616,7 @@ export class LoggedInDashboard extends LitElement {
                 </button>
               </div>
             `}
+            ${this.walletError ? html`<div class="error-message">${this.walletError}</div>` : ''}
           </div>
 
           <!-- Top-up -->

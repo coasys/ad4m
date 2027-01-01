@@ -487,7 +487,7 @@ export class AgentClient {
       method: 'hosting.info',
       load: async () => {
         const info = (await this.#apiClient.call('hosting.info', {})).userInfo ?? {
-          did: '', email: null, credits: null, hotWalletAddress: null, freeAccess: false,
+          did: '', email: null, credits: null, hotWalletAddress: null, pendingHotWallet: null, freeAccess: false,
         };
         return new HostingUserInfo(
           info.did,
@@ -495,6 +495,7 @@ export class AgentClient {
           info.freeAccess ? 'unlimited' : String(info.credits ?? 0),
           info.hotWalletAddress || undefined,
           !!info.freeAccess,
+          info.pendingHotWallet ?? undefined,
         );
       },
       // An operator's client hears the events of every user, so only an event for the user
@@ -516,6 +517,11 @@ export class AgentClient {
     return this.#apiClient.call('runtime.computeLog', { since, limit, userDid });
   }
 
+  /**
+   * Asks to bind `address` as this user's wallet. It is bound once a payment from the address
+   * carries the code of `hostingUserInfo().pendingHotWallet` in its note; until then payments
+   * from it credit no one. Resolves `true` when the request is recorded, not when it is proved.
+   */
   async setHotWalletAddress(address: string): Promise<boolean> {
     const set = await this.#apiClient.call('hosting.setHotWallet', { address });
     // The executor publishes no event for this write: the held info is old.
