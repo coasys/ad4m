@@ -5,8 +5,8 @@
 //! `roles.alliance.{membrane_proof, dna_modifiers}` and `network_config`. The executor never
 //! talks to the joining service itself, so it does not trust the index blindly:
 //!
-//! 1. The proof's signer must be a joining-service signer this executor trusts (the MainNet
-//!    signer, plus `AD4M_UNYT_TRUSTED_SIGNERS` for test networks), and the same key the DNA
+//! 1. The proof's signer must be a joining-service signer this executor trusts (the seed's
+//!    `unytTrustedSigners`, plus `AD4M_UNYT_TRUSTED_SIGNERS` in development), and the same key the DNA
 //!    properties name. A provision cannot move us onto a network of the index's choice.
 //! 2. The ed25519 signature over the proof data must verify.
 //! 3. The proof must be for our Unyt agent key and for the DNA hash the provision's modifiers
@@ -14,6 +14,13 @@
 //!
 //! Only then is the provision stored, in one setting ([`PROVISION_SETTING`]), so config and
 //! proof can never disagree.
+//!
+//! The signer is checked again at every read ([`joining`]): a seed may stop trusting a
+//! signer after the join (staging moved from MainNet to Unyt's dev network). A stored
+//! provision, or a legacy `unyt_membrane_proof` (MainNet's config), whose signer is no longer
+//! trusted is not this executor's wallet: nothing installs, authenticates or settles on it,
+//! `runtime.unytStatus` names the signer (`untrustedSigner`), and a join (with `replace` over
+//! the installed cell) moves to a trusted network. The stored settings and the cell stay.
 //!
 //! Process boundaries (the index is not the executor):
 //! ```text
@@ -240,6 +247,30 @@ pub fn trusted_signers() -> Vec<String> {
     )
 }
 
+/// Sets `AD4M_UNYT_TRUSTED_SIGNERS` (read by a development executor at every
+/// [`trusted_signers`] call) for the guard's lifetime. Tests run in the development universe,
+/// whose seed does not trust MainNet; the unit tests run serially.
+#[cfg(test)]
+pub(crate) struct TrustedSignerEnv;
+#[cfg(test)]
+impl TrustedSignerEnv {
+    pub(crate) fn set(signer: &str) -> Self {
+        std::env::set_var(TRUSTED_SIGNERS_ENV, signer);
+        TrustedSignerEnv
+    }
+
+    /// Trusts the MainNet signer, as the production seed does.
+    pub(crate) fn mainnet() -> Self {
+        Self::set(&JoiningConfig::mainnet().joining_server_signer)
+    }
+}
+#[cfg(test)]
+impl Drop for TrustedSignerEnv {
+    fn drop(&mut self) {
+        std::env::remove_var(TRUSTED_SIGNERS_ENV);
+    }
+}
+
 /// The decoded parts of a joining-service membrane proof
 /// (`MembraneProofEnvelope { signature, data: MembraneProofData, signer }`, msgpack, named).
 #[derive(Debug)]
@@ -403,7 +434,7 @@ where
     U: FnOnce(&str) -> NetworkUrls,
 {
     let mut config = JoiningConfig::from_response(response)?;
-    if !trusted.iter().any(|t| t == &config.joining_server_signer) {
+    if !is_trusted(trusted, &config.joining_server_signer) {
         return Err(anyhow!(
             "the provision names joining_server_signer {}, which this executor does not trust (trusted: {})",
             config.joining_server_signer,
@@ -502,6 +533,81 @@ pub fn stored_provision() -> Option<StoredProvision> {
         .ok()
         .flatten()
         .and_then(|json| serde_json::from_str(&json).ok())
+}
+
+fn is_trusted(trusted: &[String], signer: &str) -> bool {
+    trusted.iter().any(|t| t == signer)
+}
+
+/// A stored joining state whose signer this executor does not trust ([`trusted_signers`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntrustedSigner {
+    pub signer: String,
+}
+
+impl std::fmt::Display for UntrustedSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the stored Unyt wallet was joined through signer {}, which this universe does not \
+             trust: it is not joined, and nothing installs, sends or settles on it. A balance on \
+             that wallet stays there. Join again only after you have moved it with the executor \
+             version that joined it: a join with replace removes the old cell and its source chain",
+            self.signer
+        )
+    }
+}
+
+impl std::error::Error for UntrustedSigner {}
+
+/// What the stored joining state lets this executor act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Joining {
+    /// A stored provision whose signer is trusted.
+    Provision(StoredProvision),
+    /// No provision, and MainNet's signer is trusted: MainNet's config applies, with the
+    /// legacy `unyt_membrane_proof` when one is stored.
+    MainNet,
+    /// Nothing stored, and MainNet's signer is not trusted: nothing installs until a join.
+    NotJoined,
+    /// A stored provision, or a legacy proof (MainNet's config), whose signer is not trusted.
+    Untrusted(UntrustedSigner),
+}
+
+/// [`joining`] with the stored provision, whether a legacy proof is stored, and the trusted
+/// signers given.
+pub fn joining_for(
+    stored: Option<StoredProvision>,
+    legacy_proof: bool,
+    trusted: &[String],
+) -> Joining {
+    let untrusted = |signer: String| Joining::Untrusted(UntrustedSigner { signer });
+    match stored {
+        Some(p) if is_trusted(trusted, &p.config.joining_server_signer) => Joining::Provision(p),
+        Some(p) => untrusted(p.config.joining_server_signer),
+        None => {
+            let mainnet = JoiningConfig::mainnet().joining_server_signer;
+            if is_trusted(trusted, &mainnet) {
+                Joining::MainNet
+            } else if legacy_proof {
+                untrusted(mainnet)
+            } else {
+                Joining::NotJoined
+            }
+        }
+    }
+}
+
+/// The stored joining state, its signer checked against [`trusted_signers`]. Everything that
+/// installs, authenticates or settles reads it (through
+/// [`crate::unyt_service::get_membrane_proof`] and [`crate::unyt_service::current_dna_hash`]).
+pub fn joining() -> Joining {
+    let legacy_proof = crate::db_backend::db_backend()
+        .get_setting(crate::unyt_service::LEGACY_PROOF_SETTING)
+        .ok()
+        .flatten()
+        .is_some_and(|p| !p.is_empty());
+    joining_for(stored_provision(), legacy_proof, &trusted_signers())
 }
 
 /// What `runtime.unytJoin` answers.
@@ -1469,9 +1575,13 @@ mod tests {
         .unwrap();
         store_provision(&p).unwrap();
         assert_eq!(stored_provision(), Some(p.clone()));
-        // The install reads both halves from the same stored value.
+        // The install reads both halves from the same stored value, once the signer is trusted
+        // (a test network's signer, as a development executor trusts one).
+        assert_eq!(crate::unyt_service::get_membrane_proof(), None);
+        let trusted = TrustedSignerEnv::set(&f.signer);
         assert_eq!(crate::unyt_service::joining_config(), p.config);
         assert_eq!(crate::unyt_service::get_membrane_proof(), Some(proof));
+        drop(trusted);
     }
 
     /// The bundled v1.0.1 alliance DNA with MainNet's modifiers has the DNA hash the live
@@ -1735,5 +1845,84 @@ mod tests {
             vec!["uhCAkExtra".to_string()]
         );
         assert!(trusted_signers_for(Universe::Staging, &placeholder, env).is_empty());
+    }
+
+    /// The signers the embedded seed of `universe` trusts, with no environment.
+    fn seed_trusted_signers(universe: Universe) -> Vec<String> {
+        let seed: crate::runtime_service::BootstrapSeed =
+            serde_json::from_str(crate::runtime_service::embedded_seed(universe)).unwrap();
+        trusted_signers_for(universe, &seed.unyt_trusted_signers, |_| None)
+    }
+
+    fn provision_signed_by(signer: &str) -> StoredProvision {
+        StoredProvision {
+            config: JoiningConfig {
+                joining_server_signer: signer.to_string(),
+                ..JoiningConfig::mainnet()
+            },
+            membrane_proof: "cHJvb2Y=".into(),
+            dna_hash: "uhC0kProvisioned".into(),
+            agent_key: "uhCAkAgent".into(),
+        }
+    }
+
+    /// A staging host joined MainNet before the staging seed moved to Unyt's dev network: its
+    /// stored MainNet provision is not its wallet any more.
+    #[test]
+    fn a_stored_mainnet_provision_is_untrusted_under_the_staging_seed() {
+        let mainnet = JoiningConfig::mainnet().joining_server_signer;
+        let trusted = seed_trusted_signers(Universe::Staging);
+        assert!(
+            !trusted.contains(&mainnet),
+            "staging trusts MainNet: {trusted:?}"
+        );
+        let stored = provision_signed_by(&mainnet);
+        assert_eq!(
+            joining_for(Some(stored), false, &trusted),
+            Joining::Untrusted(UntrustedSigner { signer: mainnet })
+        );
+    }
+
+    /// A legacy `unyt_membrane_proof` has MainNet's config: untrusted where MainNet is not
+    /// trusted, used where it is. With nothing stored there is nothing to join again from.
+    #[test]
+    fn a_legacy_proof_is_trusted_only_where_mainnet_is() {
+        let mainnet = JoiningConfig::mainnet().joining_server_signer;
+        let staging = seed_trusted_signers(Universe::Staging);
+        assert_eq!(
+            joining_for(None, true, &staging),
+            Joining::Untrusted(UntrustedSigner {
+                signer: mainnet.clone()
+            })
+        );
+        assert_eq!(joining_for(None, false, &staging), Joining::NotJoined);
+        let production = seed_trusted_signers(Universe::Production);
+        assert_eq!(joining_for(None, true, &production), Joining::MainNet);
+        assert_eq!(joining_for(None, false, &production), Joining::MainNet);
+        // A provision always wins over a legacy proof, trusted or not.
+        assert!(matches!(
+            joining_for(Some(provision_signed_by(&mainnet)), true, &staging),
+            Joining::Untrusted(_)
+        ));
+    }
+
+    /// A provision whose signer the seed trusts is used as stored.
+    #[test]
+    fn a_stored_provision_of_a_trusted_signer_is_used() {
+        let staging = seed_trusted_signers(Universe::Staging);
+        let stored = provision_signed_by(&staging[0]);
+        assert_eq!(
+            joining_for(Some(stored.clone()), true, &staging),
+            Joining::Provision(stored)
+        );
+        let mainnet = provision_signed_by(&JoiningConfig::mainnet().joining_server_signer);
+        assert_eq!(
+            joining_for(
+                Some(mainnet.clone()),
+                false,
+                &seed_trusted_signers(Universe::Production)
+            ),
+            Joining::Provision(mainnet)
+        );
     }
 }

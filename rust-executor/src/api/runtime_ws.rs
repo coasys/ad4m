@@ -834,7 +834,7 @@ async fn unyt_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
 async fn unyt_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let settings = crate::db_backend::db_backend();
     let setting = |k: &str| settings.get_setting(k).ok().flatten();
-    let provision = crate::unyt_join::stored_provision();
+    let joining = crate::unyt_join::joining();
     let config = crate::unyt_service::joining_config();
     let cell = crate::unyt_service::live_alliance_cell().await;
     let dna_hash = cell
@@ -885,9 +885,16 @@ async fn unyt_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value,
         install_error: crate::unyt_service::install_error(),
         agent_key: setting("unyt_agent_key"),
         network_seed: config.network_seed,
-        expected_dna_hash: provision.as_ref().map(|p| p.dna_hash.clone()),
+        expected_dna_hash: match &joining {
+            crate::unyt_join::Joining::Provision(p) => Some(p.dna_hash.clone()),
+            _ => None,
+        },
         dna_hash,
-        joined: provision.is_some(),
+        joined: matches!(joining, crate::unyt_join::Joining::Provision(_)),
+        untrusted_signer: match joining {
+            crate::unyt_join::Joining::Untrusted(u) => Some(u.signer),
+            _ => None,
+        },
         bootstrap_url: config.bootstrap_url,
         peers,
         ledger,
@@ -1275,8 +1282,13 @@ pub struct UnytStatus {
     pub dna_hash: Option<String>,
     /// DNA hash the stored provision's proof is for; equals `dna_hash` once installed.
     pub expected_dna_hash: Option<String>,
-    /// A provision from the hosting index is stored.
+    /// A provision from the hosting index is stored and its signer is trusted.
     pub joined: bool,
+    /// The signer of the stored provision (MainNet's for a legacy proof) when the universe
+    /// no longer trusts it: that wallet is not used, nothing installs, sends or settles on it. A
+    /// balance on it stays there: move it with the executor version that joined it before a join
+    /// with `replace`, which removes the old cell.
+    pub untrusted_signer: Option<String>,
     pub bootstrap_url: String,
     /// Other agents of the alliance DNA this node knows of.
     pub peers: Option<u32>,

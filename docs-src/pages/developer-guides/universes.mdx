@@ -28,7 +28,7 @@ Agents in different universes do not share an identity store, a hosting index, U
 | `relayLogin` | optional: the base URL (no path) of the relay-login service (`relay-login/`), which gives a vouched identity a login for the TURN relay when the executor has no `sfu_ice_servers`. https; `local` has none |
 | `linkServer` | the link server |
 | `bootstrapStoreGateway` | the gateway that serves the bootstrap store (language bundles); source and deploy steps: `bootstrap-store-gateway/` |
-| `unytTrustedSigners` | the Unyt signers the executor trusts |
+| `unytTrustedSigners` | the Unyt signers the executor trusts. `staging` trusts the signer of Unyt's dev network (`https://joining.unyt.dev/v1/info`), so staging pays no real HoloFuel. `production` trusts the MainNet signer. `development` trusts the test signer of its own private network |
 | `unytBootstrapUrl`, `unytRelayUrl`, `unytAuthUrl` | optional: the Unyt transport URLs for a trusted signer that is not the MainNet signer. Only `development` sets them (bootstrap and relay `http://bootstrap.ad4m.dev:4433`, no auth URL) |
 | `webApp` | the web app of the universe |
 | `trustedAgents` | the agents (DIDs) whose signature an executor accepts on this universe's languages; the agent that publishes the universe's languages must be one of them |
