@@ -1,6 +1,7 @@
 //! Whose key an author's is, for an agent that reads what others wrote: the root identity
 //! (`did:scid`) whose log lists the key, whether the key is a bot's, and whether it is the
-//! reading agent's own identity. The MCP tools give these facts beside each author.
+//! reading agent's own identity. The MCP tools give them in one `authors` map by DID beside the
+//! records they list, and `resolve_authors` for any DID.
 //!
 //! They come from the key map, so from logs up to their store-signed head, never from a profile
 //! or from the key index's word alone. They say what holds now, not when a message was signed:
@@ -16,7 +17,7 @@ use ad4m_identity_core::did_of;
 use serde::{Serialize, Serializer};
 
 use super::cache::{KeyLookup, KeyMap, TrustedLog};
-use super::resolver::{device_key_id, multikey_of, Resolver};
+use super::resolver::{device_key_id, multikey_of, Resolver, ADMIT_FRESHNESS};
 
 /// How long one answer waits for the store's reads (not the whole call). Past it the answer says
 /// `"unknown"` where it has to; the reads go on and fill the key map for the next answer.
@@ -27,8 +28,9 @@ pub const AUTHORS_WAIT: Duration = Duration::from_secs(2);
 pub enum SameIdentity {
     Yes,
     No,
-    /// The store did not confirm the log for this answer: it did not answer in time, answered
-    /// less or another branch, or a fork of the log is recorded.
+    /// No log was read yet for a key the answer needs, the store did not confirm the reader's log
+    /// in the last [`ADMIT_FRESHNESS`] (the rule a link is admitted by), or a fork of that log is
+    /// recorded.
     Unknown,
 }
 
@@ -70,13 +72,13 @@ pub async fn authors_of(me: &str, dids: &[&str]) -> BTreeMap<String, AuthorFacts
 
 /// [`authors_of`] through `resolver` at the unix time `now`, waiting at most `wait` for it.
 ///
-/// Asks the store only for what an answer needs: the keys the key map does not know (`me` among
-/// them, each once, at most [`super::resolver::DISCOVERY_PER_BATCH`] in one answer), another
-/// identity's log once it is older than [`super::resolver::ADMIT_FRESHNESS`], and one read
-/// of `me`'s own log when an author is listed in it, the only thing a `true` rests on. A
-/// confirmation from an earlier read does not serve: the store may be gone or forked since. A key
-/// never leaves its log, so another identity's cached log is enough for `false`; it is re-read
-/// for `key_removed`.
+/// Reads what a link verdict reads ([`Resolver::prepare_at`]): the keys the key map does not know
+/// (`me` among them, each once, at most [`super::resolver::DISCOVERY_PER_BATCH`] in one answer),
+/// and a listed author's log again once its head is older than [`ADMIT_FRESHNESS`]. A `true`
+/// holds by the rule that admits a link: the store confirmed `me`'s log less than
+/// [`ADMIT_FRESHNESS`] ago, and no fork of it is recorded. So for up to that long after a
+/// revocation the revoked key can still read as the same identity, as its links are still
+/// admitted.
 pub(crate) async fn authors_at(
     resolver: &Arc<Resolver>,
     me: &str,
@@ -89,66 +91,38 @@ pub(crate) async fn authors_at(
     if dids.iter().all(|did| multikey_of(did).is_none()) {
         return facts;
     }
-    let mut asked: Vec<&str> = Vec::new();
-    for did in std::iter::once(&me).chain(dids) {
-        if !asked.contains(did) {
-            asked.push(did);
+    let me_unknown =
+        multikey_of(me).is_some_and(|key| matches!(map.lookup(key), KeyLookup::Unknown));
+    let mut asked: Vec<(String, Option<u64>)> = Vec::new();
+    for did in dids.iter().copied().chain(me_unknown.then_some(me)) {
+        if multikey_of(did).is_some() && !asked.iter().any(|(known, _)| known == did) {
+            asked.push((did.to_string(), None));
         }
     }
-    let unknown: Vec<(String, Option<u64>)> = asked
-        .iter()
-        .filter(|did| {
-            multikey_of(did).is_some_and(|key| matches!(map.lookup(key), KeyLookup::Unknown))
-        })
-        .map(|did| (did.to_string(), None))
-        .collect();
-    let me_key = multikey_of(me).map(str::to_string);
-    let author_keys: Vec<String> = dids
-        .iter()
-        .filter_map(|did| multikey_of(did))
-        .map(str::to_string)
-        .collect();
     // In a task of its own: a read that outlasts `wait` still ends in the key map.
     let reads = crate::rt::spawn({
-        let (resolver, map) = (resolver.clone(), map.clone());
-        async move {
-            let hold = resolver.prepare_at(&unknown, now).await;
-            let listed = |key: &str| match map.lookup(key) {
-                KeyLookup::Listed { scid, .. } => Some(scid),
-                _ => None,
-            };
-            let mine = me_key.as_deref().and_then(listed);
-            // The other identities' logs: a removed key shows once its log is read again.
-            let mut others: Vec<String> = author_keys
-                .iter()
-                .filter_map(|key| listed(key))
-                .filter(|scid| Some(scid) != mine.as_ref())
-                .collect();
-            others.sort_unstable();
-            others.dedup();
-            let confirm = async {
-                let mine = mine.clone()?;
-                if !author_keys
-                    .iter()
-                    .any(|k| listed(k).as_ref() == Some(&mine))
-                {
-                    return None;
-                }
-                let log = resolver.confirmed_log(&mine).await;
-                log.map(|log| (mine, log))
-            };
-            let ((), confirmed) = tokio::join!(resolver.reread_stale(&others, now), confirm);
-            // The hold keeps what was read in the map until the answer is made.
-            (hold, confirmed)
-        }
+        let resolver = resolver.clone();
+        async move { resolver.prepare_at(&asked, now).await }
     });
-    let read = crate::rt::time::timeout(wait, reads).await;
-    let confirmed = match &read {
-        Ok(Ok((_, confirmed))) => confirmed.as_ref(),
+    // The hold keeps what was read in the map until the answer is made.
+    let _hold = crate::rt::time::timeout(wait, reads).await;
+    let listed = |key: &str| match map.lookup(key) {
+        KeyLookup::Listed { scid, .. } => Some(scid),
         _ => None,
     };
+    let mut mine = multikey_of(me)
+        .and_then(listed)
+        .filter(|scid| map.admits(scid, now, ADMIT_FRESHNESS));
+    if let Some(scid) = &mine {
+        let an_author_is_mine = dids
+            .iter()
+            .any(|did| multikey_of(did).and_then(listed).as_ref() == Some(scid));
+        if an_author_is_mine && resolver.forked(scid).await {
+            mine = None;
+        }
+    }
     for did in dids {
-        if let Some(found) = facts_of(&map, me, did, confirmed) {
+        if let Some(found) = facts_of(&map, me, did, mine.as_deref()) {
             facts.insert(did.to_string(), found);
         }
     }
@@ -167,14 +141,9 @@ fn device_in(log: &TrustedLog, key: &str) -> Option<(bool, bool)> {
     })
 }
 
-/// The facts about `did` by what `map` holds, with no I/O. `confirmed`: `me`'s log as the store
-/// answered it for this answer. Both keys of a `true` are read from that one log.
-fn facts_of(
-    map: &KeyMap,
-    me: &str,
-    did: &str,
-    confirmed: Option<&(String, TrustedLog)>,
-) -> Option<AuthorFacts> {
+/// The facts about `did` by what `map` holds, with no I/O. `confirmed`: `me`'s log when its head
+/// is fresh enough for a `true` and no fork of it is recorded.
+fn facts_of(map: &KeyMap, me: &str, did: &str, confirmed: Option<&str>) -> Option<AuthorFacts> {
     let (scid, log) = match map.lookup(multikey_of(did)?) {
         KeyLookup::Listed { scid, log } => (scid, log),
         KeyLookup::NoLog => return None,
@@ -187,17 +156,13 @@ fn facts_of(
             })
         }
     };
-    let confirmed = confirmed.filter(|(mine, _)| *mine == scid);
-    let log: &TrustedLog = confirmed.map_or(&*log, |(_, log)| log);
-    let (bot, valid) = device_in(log, multikey_of(did)?)?;
-    #[cfg(test)]
-    tests::after_author_lookup();
+    let (bot, valid) = device_in(&log, multikey_of(did)?)?;
     // A key is in one log only, so `me` is judged in the author's.
     let same_identity_as_you = match multikey_of(me).filter(|_| valid) {
         None => SameIdentity::No,
-        Some(key) => match device_in(log, key) {
-            Some((_, true)) if confirmed.is_some() => SameIdentity::Yes,
-            // An unconfirmed head may miss a revocation of either key.
+        Some(key) => match device_in(&log, key) {
+            Some((_, true)) if confirmed == Some(scid.as_str()) => SameIdentity::Yes,
+            // A head the store did not confirm lately may miss a revocation of either key.
             Some((_, true)) => SameIdentity::Unknown,
             Some(_) => SameIdentity::No,
             None if matches!(map.lookup(key), KeyLookup::Unknown) => SameIdentity::Unknown,
@@ -219,23 +184,10 @@ pub(crate) mod tests {
     use crate::identity::backend::IdentityBackend;
     use crate::identity::cache::tests::{accept_signed, trusting, FakeStore, TestLog};
     use crate::identity::resolver::tests::add_bot;
-    use crate::identity::resolver::ADMIT_FRESHNESS;
     use crate::identity::service::now;
     use ad4m_identity_core::build::{revoke, unlink_self};
     use serde_json::{json, Value};
     use std::sync::atomic::Ordering;
-    use tokio::sync::Notify;
-
-    thread_local! {
-        /// Runs once, after [`facts_of`] read the author's log.
-        static AFTER_AUTHOR_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
-    }
-
-    pub(super) fn after_author_lookup() {
-        if let Some(run) = AFTER_AUTHOR_LOOKUP.take() {
-            run();
-        }
-    }
 
     fn did(key: &ed25519_dalek::SigningKey) -> String {
         use ad4m_identity_core::build::Signer;
@@ -288,6 +240,14 @@ pub(crate) mod tests {
 
         async fn told(&self, author: &str) -> Value {
             self.told_at(author, now()).await
+        }
+
+        /// Makes the family's log as old as a log last read more than [`ADMIT_FRESHNESS`] ago:
+        /// its head no longer admits, and the next answer reads it again.
+        fn age(&self) {
+            let (scid, then) = (self.log.scid(), now() - ADMIT_FRESHNESS - 5);
+            self.resolver.key_map().note_confirmed(&scid, then);
+            self.resolver_cache().note_refreshed(&scid, then);
         }
 
         /// Appends the `revoke` of the key `id` to the log the store serves.
@@ -447,35 +407,65 @@ pub(crate) mod tests {
         );
         family.store.key_index_down.store(true, Ordering::SeqCst);
         family.store.store_down.store(true, Ordering::SeqCst);
-        let later = now() + ADMIT_FRESHNESS + 5;
+        family.age();
         assert_eq!(
-            family.told_at(&family.person, later).await,
+            family.told(&family.person).await,
             json!({
                 "identity": family.identity(),
                 "bot": false,
                 "same_identity_as_you": "unknown",
             })
         );
-        let told = family.told_at(&did(&other.device), later).await;
+        let told = family.told(&did(&other.device)).await;
         assert_eq!(told["same_identity_as_you"], false, "{told}");
     }
 
-    /// The confirmation is seconds old, and the store is gone: the key may be removed there.
+    /// A `true` holds as long as a link verdict's admission: the confirmation is seconds old, so
+    /// the next answer reads no log, and a store gone meanwhile changes nothing.
     #[tokio::test]
-    async fn an_outage_inside_the_freshness_window_is_never_true() {
+    async fn a_true_inside_the_freshness_window_reads_no_log() {
         let family = Family::new(63);
         assert_eq!(
             family.told(&family.person).await["same_identity_as_you"],
             true
         );
+        let reads = family.store.log_calls.load(Ordering::SeqCst);
         family.store.store_down.store(true, Ordering::SeqCst);
+        for author in [&family.person, &family.other_bot] {
+            let told = family.told(author).await;
+            assert_eq!(told["same_identity_as_you"], true, "{told}");
+        }
+        assert_eq!(family.store.log_calls.load(Ordering::SeqCst), reads);
+    }
+
+    /// A revocation the store holds ends a `true` once the window of the last read has passed:
+    /// the next answer reads the log again. Until then the key reads as before, as its links are
+    /// still admitted.
+    #[tokio::test]
+    async fn a_revocation_ends_a_true_when_the_window_has_passed() {
+        let mut family = Family::new(69);
+        assert_eq!(
+            family.told(&family.person).await["same_identity_as_you"],
+            true
+        );
+        family.revoke("d1");
         let told = family.told(&family.person).await;
-        assert_eq!(told["same_identity_as_you"], "unknown", "{told}");
-        assert_eq!(told["identity"], family.identity(), "{told}");
+        assert_eq!(told["same_identity_as_you"], true, "{told}");
+        family.age();
+        assert_eq!(
+            family.told(&family.person).await,
+            json!({
+                "identity": family.identity(),
+                "bot": false,
+                "key_removed": true,
+                "same_identity_as_you": false,
+            })
+        );
     }
 
     /// The store serves another event at a seq the cache holds: the cached branch still lists the
-    /// person's key, and nothing says which branch is theirs. It stays so once the fork is recorded.
+    /// person's key, and nothing says which branch is theirs. It stays so once the store serves
+    /// the cached branch again: the recorded fork says so, with no read.
     #[tokio::test]
     async fn a_forked_log_is_never_true() {
         let mut family = Family::new(66);
@@ -488,50 +478,19 @@ pub(crate) mod tests {
         );
         family.log.events = before;
         family.revoke("d1");
+        family.age();
         let told = family.told(&family.person).await;
         assert_eq!(told["same_identity_as_you"], "unknown", "{told}");
         *family.store.events.lock().unwrap() = ours;
+        family.age();
         let told = family.told(&family.person).await;
         assert_eq!(told["same_identity_as_you"], "unknown", "{told}");
-    }
-
-    /// The read times out, and a newer head revoking the author lands while the answer is made:
-    /// the author's validity from before and the confirmation from after make no `true`.
-    #[tokio::test]
-    async fn a_revocation_published_while_the_answer_is_made_is_not_true() {
-        let mut family = Family::new(69);
-        assert_eq!(
-            family.told(&family.person).await["same_identity_as_you"],
-            true
-        );
-        let later = now() + ADMIT_FRESHNESS + 5;
-        family.revoke("d1");
-        let chain = family.log.chain();
-        let revoked = TrustedLog {
-            state: chain.state().clone(),
-            trusted: chain.head().seq,
-        };
-        let (map, scid) = (family.resolver.key_map().clone(), family.log.scid());
-        AFTER_AUTHOR_LOOKUP.set(Some(Box::new(move || {
-            assert!(map.publish_newer(&scid, revoked, Some(later)).is_some());
-        })));
-        family
-            .store
-            .stall_for
-            .lock()
-            .unwrap()
-            .insert(family.identity(), Default::default());
-        let facts = authors_at(
-            &family.resolver,
-            &family.me,
-            &[&family.person],
-            later,
-            Duration::from_millis(50),
-        )
-        .await;
-        assert_ne!(
-            facts[&family.person].same_identity_as_you,
-            SameIdentity::Yes
+        assert!(
+            family
+                .resolver
+                .key_map()
+                .admits(&family.log.scid(), now(), ADMIT_FRESHNESS),
+            "the store confirmed the cached branch again"
         );
     }
 
@@ -547,32 +506,6 @@ pub(crate) mod tests {
             .told_at(&family.person, now() + ADMIT_FRESHNESS + 5)
             .await;
         assert_eq!(told["key_removed"], true, "{told}");
-    }
-
-    /// Answers that wait on a failing read share the failure of the next one: the queue ends
-    /// after two reads, however many wait.
-    #[tokio::test]
-    async fn answers_waiting_on_a_failing_store_do_not_read_it_one_by_one() {
-        let family = Family::new(84);
-        accept_signed(&family.resolver_cache(), &family.log.events).await;
-        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        *family.store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
-        let scid = family.log.scid();
-        let ask = || {
-            let (resolver, scid) = (family.resolver.clone(), scid.clone());
-            tokio::spawn(async move { resolver.confirmed_log(&scid).await.is_some() })
-        };
-        let first = ask();
-        entered.notified().await;
-        let waiting = [ask(), ask(), ask()];
-        // One thread: each runs up to the gate before this task goes on.
-        tokio::task::yield_now().await;
-        family.store.store_down.store(true, Ordering::SeqCst);
-        release.notify_one();
-        for answer in std::iter::once(first).chain(waiting) {
-            assert!(!answer.await.unwrap());
-        }
-        assert_eq!(family.store.log_calls.load(Ordering::SeqCst), 2);
     }
 
     /// A store that takes the call and never answers holds the answer for `wait` at most.
@@ -620,7 +553,7 @@ pub(crate) mod tests {
         }
         let asked = family.store.key_owner_calls.load(Ordering::SeqCst);
         assert!(asked <= 4, "{asked} key index calls for 4 keys");
-        // The first read of the log, and one confirmation for each answer.
-        assert_eq!(family.store.log_calls.load(Ordering::SeqCst), 4);
+        // The first read of the log only: the answers after it rest on it for the window.
+        assert_eq!(family.store.log_calls.load(Ordering::SeqCst), 1);
     }
 }

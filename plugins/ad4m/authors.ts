@@ -25,9 +25,13 @@ export type CallTool = (name: string, args: Record<string, any>) => Promise<any>
 /** How long a wake waits for the facts. The executor itself bounds its own answer below this. */
 export const AUTHOR_FACTS_TIMEOUT_MS = 5000;
 
+/** How many DIDs `resolve_authors` takes in one call; it refuses more. */
+export const MAX_AUTHORS_PER_CALL = 64;
+
 /**
- * The facts about `dids`, by DID, in one call. Never throws and never holds a wake back: with an
- * executor that has no such tool, or none that answers in time, no DID has facts.
+ * The facts about `dids`, by DID, in calls of at most `MAX_AUTHORS_PER_CALL` DIDs, sent together.
+ * Never throws and never holds a wake back: with an executor that has no such tool, or none that
+ * answers in time, the DIDs of that call have no facts.
  */
 export async function resolveAuthors(
   callTool: CallTool,
@@ -36,13 +40,21 @@ export async function resolveAuthors(
   timeoutMs: number = AUTHOR_FACTS_TIMEOUT_MS,
 ): Promise<Record<string, AuthorFacts>> {
   const asked = [...new Set(dids.filter((did): did is string => !!did))];
-  if (asked.length === 0) return {};
+  const calls = [];
+  for (let i = 0; i < asked.length; i += MAX_AUTHORS_PER_CALL) {
+    calls.push(resolveBatch(callTool, asked.slice(i, i + MAX_AUTHORS_PER_CALL), logger, timeoutMs));
+  }
+  return Object.assign({}, ...(await Promise.all(calls)));
+}
+
+async function resolveBatch(
+  callTool: CallTool,
+  dids: string[],
+  logger: { debug(msg: string): void },
+  timeoutMs: number,
+): Promise<Record<string, AuthorFacts>> {
   try {
-    const result = await withTimeout(
-      callTool("resolve_authors", { dids: asked }),
-      timeoutMs,
-      "resolve_authors",
-    );
+    const result = await withTimeout(callTool("resolve_authors", { dids }), timeoutMs, "resolve_authors");
     const authors = extractMcpResultData(result)?.authors;
     return authors && typeof authors === "object" ? authors : {};
   } catch (e: any) {

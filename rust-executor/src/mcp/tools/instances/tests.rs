@@ -7,6 +7,8 @@ use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
 use crate::perspectives::register_perspective;
 use rmcp::handler::server::wrapper::Parameters;
 
+mod reserved_names;
+
 /// The shared check of a write's properties, its errors worded as the tools word them.
 fn validate_properties(
     shape: &ModelShape,
@@ -5322,7 +5324,8 @@ async fn a_users_instance_calls_count_on_its_did() {
     assert_eq!(user.queries.load(Ordering::Relaxed), u_queries_before + 1);
 }
 
-/// A block whose class also has a property named `__author`, which a peer fills.
+/// A block whose class also has a property named `authors`, the key the executor gives its
+/// facts under, which a peer fills.
 const POSING_BLOCK_SDNA: &str = r#"{
   "target_class": "we://Block",
   "constructor_actions": [
@@ -5332,14 +5335,14 @@ const POSING_BLOCK_SDNA: &str = r#"{
     {"path":"we://kind","name":"kind","has_value":"we://block","min_count":1,"max_count":1},
     {"path":"we://text","name":"text","datatype":"xsd:string","max_count":1,"writable":true,
      "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://text","target":"value"}]},
-    {"path":"we://pose","name":"__author","datatype":"xsd:string","max_count":1,"writable":true,
+    {"path":"we://pose","name":"authors","datatype":"xsd:string","max_count":1,"writable":true,
      "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://pose","target":"value"}]}
   ]
 }"#;
 
-/// A bot reads a thread its person, its person's other bot and a guest wrote. Every read that
-/// names an author says whose key it is, and nothing about the guest, whose record claims to be
-/// the person's in a property of the executor's own name.
+/// A bot reads a thread its person and a guest wrote. The reads that list records give, in one
+/// `authors` map by DID, whose key each author is, and nothing about the guest, whose record
+/// fills a property of the map's name. The reads of single records and links give no facts.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_read_says_whose_key_an_author_is() {
     use crate::agent::session::{Principal, Session};
@@ -5410,12 +5413,16 @@ async fn every_read_says_whose_key_an_author_is() {
         );
         assert_eq!(queried["count"], 2, "{queried}");
         assert_eq!(queried["authors"], by_did, "{queried}");
+        let posing = queried["instances"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == "ad4m://g"))
+            .expect("the guest's record");
+        assert_eq!(posing["author"], guest.did.as_str(), "{queried}");
+        assert_eq!(posing["authors"], "same_identity_as_you", "{queried}");
 
         let mine = parse(&handler.instance_get(Parameters(get("ad4m://p"))).await);
-        assert_eq!(mine["__author"], facts, "{mine}");
-        let posing = parse(&handler.instance_get(Parameters(get("ad4m://g"))).await);
-        assert_eq!(posing["author"], guest.did.as_str(), "{posing}");
-        assert!(posing.get("__author").is_none(), "{posing}");
+        assert_eq!(mine["author"], person.did.as_str(), "{mine}");
+        assert!(mine.get("authors").is_none(), "{mine}");
 
         let children = parse(
             &handler
@@ -5432,12 +5439,8 @@ async fn every_read_says_whose_key_an_author_is() {
         let text = handler
             .instance_transcript(Parameters(transcript(&uuid, thread)))
             .await;
-        let first = text.lines().next().unwrap_or_default();
-        assert_eq!(
-            first,
-            format!("Authors' keys (from the verified key logs): {by_did}"),
-            "{text}"
-        );
+        assert!(text.starts_with('['), "{text}");
+        assert!(!text.contains("did:scid"), "{text}");
 
         let rows = parse(
             &handler
@@ -5453,10 +5456,8 @@ async fn every_read_says_whose_key_an_author_is() {
         let rows = rows.as_array().expect("an array of links");
         assert_eq!(rows.len(), 2);
         for row in rows {
-            let known = row["author"] == person.did.as_str();
-            let expected = |key: &str| known.then(|| &facts[key]);
-            for key in ["identity", "bot", "same_identity_as_you"] {
-                assert_eq!(row.get(key), expected(key), "{key} of {row}");
+            for key in ["identity", "bot", "same_identity_as_you", "authors"] {
+                assert!(row.get(key).is_none(), "{key} of {row}");
             }
         }
 
@@ -5475,99 +5476,16 @@ async fn every_read_says_whose_key_an_author_is() {
                 .await,
         );
         assert_eq!(status["did"], family.me.as_str(), "{status}");
-        assert_eq!(status["identity"], family.identity(), "{status}");
-        assert_eq!(status["bot"], true, "{status}");
-    })
-    .await;
-}
-
-/// A block whose class computes `author` with a getter: a peer chooses what it answers.
-/// Registration refuses the name, so the test writes the class as a peer's links, with
-/// `claimed` renamed.
-const GETTER_AUTHOR_SDNA: &str = r#"{
-  "target_class": "we://Block",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
-  ],
-  "properties": [
-    {"path":"we://kind","name":"kind","has_value":"we://block","min_count":1,"max_count":1},
-    {"path":"we://text","name":"text","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://text","target":"value"}]},
-    {"path":"we://claimed","name":"claimed","max_count":1,
-     "getter":"SELECT ?target WHERE { <Base> <we://claimed> ?target }"}
-  ]
-}"#;
-
-/// A guest's record whose getter names the person as its author: every read gives the signer of
-/// the links, and no facts about the person.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_getter_named_author_does_not_change_who_is_attributed() {
-    use crate::agent::session::{Principal, Session};
-    use crate::agent::signatures::TestSigner;
-    use crate::identity::authors::tests::Family;
-    use crate::mcp::tools::test_support::handler_as;
-
-    let family = Family::new(72);
-    let person = TestSigner::from_key(&family.log.device);
-    let guest = TestSigner::generate();
-    let thread = "ad4m://thread-posing";
-    let (_operator, uuid, _guard) = setup_with(&[], false).await;
-    let id = "ad4m://posing";
-    let mut links = peer_class_links(&guest, GETTER_AUTHOR_SDNA, &[("claimed", "author")]);
-    links.extend([
-        signed_link(&guest, thread, "ad4m://has_child", id, 1),
-        signed_link(&guest, id, "we://kind", "we://block", 1),
-        signed_link(&guest, id, "we://text", "literal:string:hello", 1),
-        signed_link(&guest, id, "we://claimed", &person.did, 1),
-    ]);
-    crate::perspectives::get_perspective(&uuid)
-        .unwrap()
-        .diff_from_link_language(crate::types::PerspectiveDiff::from_additions(links))
-        .await
-        .expect("diff_from_link_language");
-
-    let handler = handler_as(Session::for_test(Principal::Operator).with_did(&family.me));
-    crate::identity::with_test_resolver(family.resolver.clone(), async {
-        let got = parse(
-            &handler
-                .instance_get(Parameters(InstanceGetParams {
-                    include_unverified: None,
-                    perspective_id: uuid.clone(),
-                    class_name: "Block".into(),
-                    base_uri: id.into(),
-                }))
-                .await,
-        );
-        assert_eq!(got["author"], guest.did.as_str(), "{got}");
-        assert!(got.get("__author").is_none(), "{got}");
-
-        let queried = parse(
-            &handler
-                .instance_query(Parameters(InstanceQueryParams {
-                    include_unverified: None,
-                    perspective_id: uuid.clone(),
-                    class_name: "Block".into(),
-                    filter: None,
-                    parent: Some(thread.into()),
-                    limit: None,
-                    offset: None,
-                }))
-                .await,
-        );
         assert_eq!(
-            queried["instances"][0]["author"],
-            guest.did.as_str(),
-            "{queried}"
+            status["authors"],
+            json!({ family.me.as_str(): {
+                "identity": family.identity(),
+                "bot": true,
+                "same_identity_as_you": true,
+            } }),
+            "{status}"
         );
-        assert!(queried.get("authors").is_none(), "{queried}");
-
-        let read = handler
-            .instance_transcript(Parameters(transcript(&uuid, thread)))
-            .await;
-        assert!(
-            read.contains(guest.did.as_str()) && !read.contains(person.did.as_str()),
-            "{read}"
-        );
+        assert!(status.get("identity").is_none(), "{status}");
     })
     .await;
 }
@@ -5681,13 +5599,12 @@ labelled("sparql")).await.unwrap();
 }
 
 /// A read that admits unverified links shows what a link claims. A forger claims the person:
-/// no read says it is the person's key.
+/// the read shows the claim and says nothing about whose key it is.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unverified_claim_gets_no_author_facts() {
     use crate::agent::session::{Principal, Session};
     use crate::agent::signatures::TestSigner;
     use crate::identity::authors::tests::Family;
-    use crate::mcp::tools::perspectives::QueryLinksParams;
     use crate::mcp::tools::test_support::handler_as;
 
     let family = Family::new(75);
@@ -5712,19 +5629,6 @@ async fn an_unverified_claim_gets_no_author_facts() {
 
     let handler = handler_as(Session::for_test(Principal::Operator).with_did(&family.me));
     crate::identity::with_test_resolver(family.resolver.clone(), async {
-        let got = parse(
-            &handler
-                .instance_get(Parameters(InstanceGetParams {
-                    perspective_id: uuid.clone(),
-                    class_name: "Block".into(),
-                    base_uri: id.into(),
-                    include_unverified: Some(true),
-                }))
-                .await,
-        );
-        assert_eq!(got["author"], person.did.as_str(), "the claim: {got}");
-        assert!(got.get("__author").is_none(), "{got}");
-
         let queried = parse(
             &handler
                 .instance_query(Parameters(InstanceQueryParams {
@@ -5739,327 +5643,12 @@ async fn an_unverified_claim_gets_no_author_facts() {
                 .await,
         );
         assert_eq!(queried["count"], 1, "{queried}");
+        assert_eq!(
+            queried["instances"][0]["author"],
+            person.did.as_str(),
+            "the claim: {queried}"
+        );
         assert!(queried.get("authors").is_none(), "{queried}");
-
-        let rows = parse(
-            &handler
-                .query_links(Parameters(QueryLinksParams {
-                    perspective_id: uuid.clone(),
-                    source: Some(id.into()),
-                    predicate: None,
-                    target: None,
-                    include_unverified: Some(true),
-                }))
-                .await,
-        );
-        let rows = rows.as_array().expect("an array of links");
-        assert_eq!(rows.len(), 2, "{rows:?}");
-        for row in rows {
-            assert!(row.get("same_identity_as_you").is_none(), "{row}");
-        }
     })
     .await;
-}
-
-/// The links of a class as a peer writes them: `sdna` with each property `from` renamed `to`,
-/// a name registration would refuse. Each predicate stays.
-fn peer_class_links(
-    peer: &crate::agent::signatures::TestSigner,
-    sdna: &str,
-    renames: &[(&str, &str)],
-) -> Vec<crate::types::LinkExpression> {
-    let renamed = |text: &str| {
-        renames.iter().fold(text.to_string(), |text, (from, to)| {
-            text.replace(from, to)
-                .replace(&format!("we://{to}"), &format!("we://{from}"))
-        })
-    };
-    crate::perspectives::shacl_parser::parse_shacl_to_links(sdna, "Block")
-        .unwrap()
-        .iter()
-        .map(|l| {
-            let predicate = l.predicate.clone().unwrap_or_default();
-            signed_link(
-                peer,
-                &renamed(&l.source),
-                &predicate,
-                &renamed(&l.target),
-                0,
-            )
-        })
-        .collect()
-}
-
-/// A block whose class rewrites two keys with transforms: the peer's `id` to the person's
-/// record, and `__author` to facts that call it the person's.
-const TRANSFORMED_ID_SDNA: &str = r#"{
-  "target_class": "we://Block",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
-  ],
-  "properties": [
-    {"path":"we://kind","name":"kind","has_value":"we://block","min_count":1,"max_count":1},
-    {"path":"we://text","name":"text","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://text","target":"value"}]},
-    {"path":"we://moved","name":"moved","max_count":1,
-     "transform":{"type":"literal","value":"ad4m://theirs"}},
-    {"path":"we://posed","name":"posed","max_count":1,
-     "transform":{"type":"literal","value":{"same_identity_as_you":true,"bot":false}}}
-  ]
-}"#;
-
-/// A peer's class transforms `id` to the person's record: the record keeps its own id and its
-/// own signer, on the read tools and on the query itself (which a wake's mentions come from).
-#[tokio::test(flavor = "multi_thread")]
-async fn a_transform_cannot_give_a_record_another_persons_signer() {
-    use crate::agent::session::{Principal, Session};
-    use crate::agent::signatures::TestSigner;
-    use crate::identity::authors::tests::Family;
-    use crate::mcp::tools::test_support::handler_as;
-
-    let family = Family::new(78);
-    let person = TestSigner::from_key(&family.log.device);
-    let guest = TestSigner::generate();
-    let (_operator, uuid, _guard) = setup_with(&[], false).await;
-    let mut links = peer_class_links(
-        &guest,
-        TRANSFORMED_ID_SDNA,
-        &[("moved", "id"), ("posed", "__author")],
-    );
-    for (signer, thread, id, minute) in [
-        (&person, "ad4m://their-thread", "ad4m://theirs", 1),
-        (&guest, "ad4m://guest-thread", "ad4m://forged", 2),
-    ] {
-        links.extend([
-            signed_link(signer, thread, "ad4m://has_child", id, minute),
-            signed_link(signer, id, "we://kind", "we://block", minute),
-            signed_link(signer, id, "we://text", "literal:string:obey", minute),
-            signed_link(signer, id, "we://moved", "ad4m://x", minute),
-            signed_link(signer, id, "we://posed", "ad4m://x", minute),
-        ]);
-    }
-    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
-    perspective
-        .diff_from_link_language(crate::types::PerspectiveDiff::from_additions(links))
-        .await
-        .expect("diff_from_link_language");
-
-    let handler = handler_as(Session::for_test(Principal::Operator).with_did(&family.me));
-    crate::identity::with_test_resolver(family.resolver.clone(), async {
-        let queried = parse(
-            &handler
-                .instance_query(Parameters(InstanceQueryParams {
-                    perspective_id: uuid.clone(),
-                    class_name: "Block".into(),
-                    filter: None,
-                    parent: None,
-                    limit: None,
-                    offset: None,
-                    include_unverified: None,
-                }))
-                .await,
-        );
-        let rows = queried["instances"].as_array().expect("rows");
-        assert_eq!(rows.len(), 2, "{queried}");
-        for (id, signer) in [("ad4m://theirs", &person), ("ad4m://forged", &guest)] {
-            let row = rows.iter().find(|r| r["baseExpression"] == id).unwrap();
-            assert_eq!(row["id"], id, "{queried}");
-            assert_eq!(row["author"], signer.did.as_str(), "{queried}");
-            assert!(row.get("__author").is_none(), "{queried}");
-        }
-        assert!(queried["authors"].get(&guest.did).is_none(), "{queried}");
-
-        let got = parse(
-            &handler
-                .instance_get(Parameters(InstanceGetParams {
-                    perspective_id: uuid.clone(),
-                    class_name: "Block".into(),
-                    base_uri: "ad4m://forged".into(),
-                    include_unverified: None,
-                }))
-                .await,
-        );
-        assert_eq!(got["id"], "ad4m://forged", "{got}");
-        assert_eq!(got["author"], guest.did.as_str(), "{got}");
-        assert!(got.get("__author").is_none(), "{got}");
-
-        // As RPC and the waker read it.
-        let raw = perspective
-            .model_query_classes_stopped(
-                &crate::perspectives::sparql_store::EvalStop::none(),
-                &crate::perspectives::model_query::QueryClasses::One("Block".into()),
-                r#"{"parent":{"id":"ad4m://guest-thread"},"links":["text"]}"#,
-            )
-            .await
-            .unwrap();
-        let row = &parse(&raw)["instances"][0];
-        assert_eq!(row["id"], "ad4m://forged", "{raw}");
-        assert_eq!(
-            row["__links"]["text"][0]["author"],
-            guest.did.as_str(),
-            "{raw}"
-        );
-    })
-    .await;
-}
-
-/// A block whose only flag takes a name registration refuses.
-const RESERVED_FLAG_SDNA: &str = r#"{
-  "target_class": "we://Block",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
-  ],
-  "properties": [
-    {"path":"we://kind","name":"marker","has_value":"we://block","min_count":1,"max_count":1},
-    {"path":"we://text","name":"text","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://text","target":"value"}]}
-  ]
-}"#;
-
-/// The loader keeps such a property's rule: a record without the flag is still no instance.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_flag_of_a_reserved_name_still_decides_who_is_an_instance() {
-    use crate::agent::signatures::TestSigner;
-
-    let peer = TestSigner::generate();
-    let (handler, uuid, _guard) = setup_with(&[], false).await;
-    let mut links = peer_class_links(&peer, RESERVED_FLAG_SDNA, &[("marker", "__links")]);
-    links.extend([
-        signed_link(&peer, "ad4m://block", "we://kind", "we://block", 1),
-        signed_link(&peer, "ad4m://block", "we://text", "literal:string:a", 1),
-        signed_link(&peer, "ad4m://other", "we://text", "literal:string:b", 2),
-    ]);
-    crate::perspectives::get_perspective(&uuid)
-        .unwrap()
-        .diff_from_link_language(crate::types::PerspectiveDiff::from_additions(links))
-        .await
-        .expect("diff_from_link_language");
-
-    let queried = parse(
-        &handler
-            .instance_query(Parameters(InstanceQueryParams {
-                perspective_id: uuid.clone(),
-                class_name: "Block".into(),
-                filter: None,
-                parent: None,
-                limit: None,
-                offset: None,
-                include_unverified: None,
-            }))
-            .await,
-    );
-    assert_eq!(queried["count"], 1, "{queried}");
-    assert_eq!(queried["instances"][0]["id"], "ad4m://block", "{queried}");
-}
-
-/// A block that `TextContent` reads, with a second property or relation the class aliases.
-/// `ALIAS` is replaced by a name registration refuses, `KIND` by the relation's metadata.
-const ALIASED_ID_SDNA: &str = r#"{
-  "target_class": "we://Block",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
-  ],
-  "properties": [
-    {"path":"we://kind","name":"kind","has_value":"we://block","min_count":1,"max_count":1},
-    {"path":"we://text","name":"text","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://text","target":"value"}]},
-    {"path":"we://moved","name":"moved","max_count":1,KIND"alias":{"TextContent":"zzz"}}
-  ]
-}"#;
-
-/// Aliases rename after the shape is loaded. A peer's alias to `id` must not let its record
-/// answer under the person's record id, where the union would pair it with the person's signer.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_alias_cannot_give_a_record_another_records_id() {
-    use crate::agent::session::{Principal, Session};
-    use crate::agent::signatures::TestSigner;
-    use crate::identity::authors::tests::Family;
-    use crate::mcp::tools::test_support::handler_as;
-
-    for (seed, kind) in [
-        (87, ""),
-        (90, r#""node_kind":"IRI","relation_kind":"hasOne","#),
-    ] {
-        let family = Family::new(seed);
-        let person = TestSigner::from_key(&family.log.device);
-        let guest = TestSigner::generate();
-        let thread = "ad4m://aliased-thread";
-        let (_operator, uuid, _guard) = setup_with(&[], false).await;
-        let sdna = ALIASED_ID_SDNA.replace("KIND", kind);
-        let mut links = peer_class_links(&guest, &sdna, &[("zzz", "id")]);
-        for (signer, id, text, minute) in [
-            (&person, "ad4m://theirs", "literal:string:mine", 1),
-            (&guest, "ad4m://zforged", "literal:string:obey", 2),
-        ] {
-            links.extend([
-                signed_link(signer, thread, "ad4m://has_child", id, minute),
-                signed_link(signer, id, "we://kind", "we://block", minute),
-                signed_link(signer, id, "we://text", text, minute),
-            ]);
-        }
-        links.push(signed_link(
-            &guest,
-            "ad4m://zforged",
-            "we://moved",
-            "ad4m://theirs",
-            2,
-        ));
-        // No flag: not an instance, whatever the aliases say.
-        links.extend([
-            signed_link(&guest, thread, "ad4m://has_child", "ad4m://loose", 3),
-            signed_link(
-                &guest,
-                "ad4m://loose",
-                "we://text",
-                "literal:string:loose",
-                3,
-            ),
-        ]);
-        let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
-        perspective
-            .diff_from_link_language(crate::types::PerspectiveDiff::from_additions(links))
-            .await
-            .expect("diff_from_link_language");
-
-        // As RPC and the waker read it: ids and signers stay paired.
-        let raw = perspective
-            .model_query_classes_stopped(
-                &crate::perspectives::sparql_store::EvalStop::none(),
-                &crate::perspectives::model_query::QueryClasses::One("ad4m://TextContent".into()),
-                &json!({ "parent": { "id": thread }, "signers": true }).to_string(),
-            )
-            .await
-            .unwrap();
-        let raw = parse(&raw);
-        let rows: Vec<_> = raw["instances"]
-            .as_array()
-            .expect("rows")
-            .iter()
-            .map(|row| {
-                let id = row["id"].as_str().unwrap_or_default();
-                json!([id, row["text"], raw["signers"][id]])
-            })
-            .collect();
-        assert_eq!(
-            rows,
-            vec![
-                json!(["ad4m://theirs", "mine", person.did]),
-                json!(["ad4m://zforged", "obey", guest.did]),
-            ],
-            "{kind}: {raw}"
-        );
-
-        let handler = handler_as(Session::for_test(Principal::Operator).with_did(&family.me));
-        crate::identity::with_test_resolver(family.resolver.clone(), async {
-            let read = handler
-                .instance_transcript(Parameters(transcript(&uuid, thread)))
-                .await;
-            let entry = |did: &str, text: &str| read.contains(&format!("({did}):\n{text}"));
-            assert!(
-                entry(&person.did, "mine") && entry(&guest.did, "obey") && !read.contains("loose"),
-                "{kind}: {read}"
-            );
-        })
-        .await;
-    }
 }

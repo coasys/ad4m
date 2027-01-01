@@ -20,6 +20,17 @@ describe("resolveAuthors", () => {
     expect(call.mock.calls).toEqual([["resolve_authors", { dids: [PERSON, BOT] }]]);
   });
 
+  it("asks for at most 64 authors in one call, as the executor takes, and keeps every answer", async () => {
+    const many = Array.from({ length: 130 }, (_, i) => `did:key:z${i}`);
+    const call = vi.fn(async (_name: string, args: Record<string, any>) => {
+      if (args.dids.length > 64) return answer({ error: "at most 64", status: 400 });
+      return answer({ authors: Object.fromEntries(args.dids.map((did: string) => [did, { bot: true }])) });
+    });
+    const facts = await resolveAuthors(call, many, logger);
+    expect(call.mock.calls.map(([, args]) => args.dids.length)).toEqual([64, 64, 2]);
+    expect(Object.keys(facts)).toEqual(many);
+  });
+
   it("asks nothing for a wake without an author", async () => {
     const call = vi.fn();
     expect(await resolveAuthors(call, [undefined], logger)).toEqual({});

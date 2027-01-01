@@ -94,8 +94,8 @@ cardinality, so fix what the error says rather than guessing.
 | `add_perspective(name)` | Create a local perspective |
 | `list_link_language_templates()` → `neighbourhood_publish_from_perspective(...)` | Share a perspective as a neighbourhood |
 | `neighbourhood_join_from_url(url)` | Join a neighbourhood; creates a local perspective that syncs with it |
-| `get_my_did()` / `set_agent_profile` | Your DID and public profile; `auth_status` also names your root identity |
-| `resolve_authors(dids)` | Whose keys some author DIDs are: root identity, bot or not, the same identity as yours or not (`topic="usage"`, "Whose key an author is") |
+| `get_my_did()` / `set_agent_profile` | Your DID and public profile; `auth_status` also says whose key yours is (`authors`) |
+| `resolve_authors(dids)` | Whose keys up to 64 author DIDs are: root identity, bot or not, the same identity as yours or not (`topic="usage"`, "Whose key an author is") |
 | `get_agent_profile` / `set_agent_profile_picture` | Read the profile back / set a picture *(direct MCP only)* |
 | `add_flow` / `get_flows` / `flow_state` / `flow_actions` | Flows (state machines) declared on classes *(direct MCP only)* |
 | `generate_waker_query` / `get_mention_waker_config` | Build wake subscriptions by hand *(direct MCP only — hosts wrap these, see "Reacting to changes")* |

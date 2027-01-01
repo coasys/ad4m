@@ -33,7 +33,7 @@ An explicit `MCP_HOST` environment variable sets the plain listener's address in
 
 The mention waker: `get_mention_waker_config` returns one subscription with two model queries over built-in abstract classes. `mentionQuery` reads `ad4m://Mentioning` (`{ mentions }`): records whose `mentions` relation links the agent's DID. `query` reads `ad4m://TextContent` (`{ text }`): records whose text contains one of the agent's profile names or its DID. Both match only `valid` links that another agent wrote. The SDK's `WakerSubscriptionManager` opens each as a `LiveQuery` over `perspective.subscribe`, both under one waker subscription, so a record both find wakes the agent once.
 
-The tools that return authors (`instance_*` reads, `get_children`, `query_links`, `auth_status`, the profile reads) add the author facts, one lookup for each answer; `resolve_authors` gives them for any DID ([Bots](../identity/person-identity/bots.md)).
+`instance_query`, `get_children`, `auth_status` and the profile reads add the author facts in one map `authors` by DID, one lookup for each answer; `resolve_authors` gives them for up to 64 DIDs, such as the authors of a wake, of `query_links` or of `instance_get` ([Bots](../identity/person-identity/bots.md)).
 
 The interpretation harness calls the same tools in the process (`mcp/tools/harness_bridge.rs`), with the dynamic tools included.
 

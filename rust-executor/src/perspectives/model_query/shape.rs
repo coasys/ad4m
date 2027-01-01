@@ -128,13 +128,16 @@ fn class_of_shape(index: &[(String, String)], uri: &str) -> Option<String> {
 
 /// The name a property or relation of a reserved name reads as; `None` for every other name.
 ///
-/// Registration refuses `id`, `baseExpression` and `__links`, but a shape can also arrive by
-/// sync. A value of one of them would replace the instance's own key, and readers tell whose
-/// record it is by its `id`. It is renamed, not dropped: its flag and `min_count` still say who
-/// is an instance. Every place that names a shape's property asks here: the loader, and an
-/// abstract class's view, whose aliases rename after it.
+/// Registration refuses `id`, `baseExpression`, `__links` and `author`, but a shape can also
+/// arrive by sync. A value of one of them would replace the instance's own key: readers tell
+/// whose record it is by its `id`, and who wrote it by its `author` (a getter runs after
+/// hydration, so a getter named `author` would replace the link's author). It is renamed, not
+/// dropped: its flag and `min_count` still say who is an instance. Every place that names a
+/// shape's property asks here: the loader, and an abstract class's view, whose aliases rename
+/// after it.
 pub(super) fn unreserved(name: &str) -> Option<String> {
-    (ALWAYS_KEPT.contains(&name) || name == "__links").then(|| format!("__reserved_{name}"))
+    (ALWAYS_KEPT.contains(&name) || matches!(name, "__links" | "author"))
+        .then(|| format!("__reserved_{name}"))
 }
 
 /// Load a model shape from the SHACL links stored in the Oxigraph store.

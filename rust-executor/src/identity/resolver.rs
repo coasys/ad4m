@@ -1049,43 +1049,13 @@ impl Resolver {
         }
     }
 
-    /// The log of `scid` as the store answers it now, up to its trusted head: one read, so what
-    /// it says about two keys holds at one time. `None` when the store does not answer, answers
-    /// less or another branch, or a fork of the log is recorded.
-    pub(crate) async fn confirmed_log(&self, scid: &str) -> Option<TrustedLog> {
-        let did = did_of(scid);
+    /// Whether a fork of the log of `scid` is recorded here: a check of the cache, no read of the
+    /// store. `true` too when the record cannot be read, so a failure never passes for no fork.
+    pub(crate) async fn forked(&self, scid: &str) -> bool {
         self.cache
-            .refresh_or_give_up(self.backend.as_ref(), &did)
+            .forks(scid)
             .await
-            .ok()?;
-        if !self.cache.forks(scid).await.ok()?.is_empty() {
-            return None;
-        }
-        let (chain, trusted) = self.cache.trusted(scid).await.ok()??;
-        Some(TrustedLog {
-            state: chain.state().clone(),
-            trusted,
-        })
-    }
-
-    /// Reads the log of each of `scids` again when it was last read more than
-    /// [`ADMIT_FRESHNESS`] before `now`: what it says about a key may have changed since. A
-    /// read that fails leaves the cached log to answer.
-    pub(crate) async fn reread_stale(&self, scids: &[String], now: u64) {
-        for scid in scids {
-            if self.cache.refreshed_within(scid, now, ADMIT_FRESHNESS) {
-                continue;
-            }
-            let did = did_of(scid);
-            if let Err(e) = self
-                .cache
-                .refresh_or_give_up(self.backend.as_ref(), &did)
-                .await
-            {
-                log::info!("identity: refresh of {did} failed ({e})");
-                self.cache.note_refreshed(scid, now);
-            }
-        }
+            .map_or(true, |forks| !forks.is_empty())
     }
 
     /// The key map every lookup fills.

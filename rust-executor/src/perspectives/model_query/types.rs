@@ -497,9 +497,6 @@ pub struct ProjectionInput {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelQueryInput {
-    /// Also answer [`ModelQueryResult::signers`].
-    #[serde(default)]
-    pub signers: bool,
     pub include_unverified: Option<bool>,
     #[serde(default)]
     pub parent: Option<Scope>,
@@ -624,10 +621,6 @@ pub struct ModelQueryResult {
     /// back: pass it as the next query's `after`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
-    /// Instance id → the `author` of its earliest link, only when asked for (`signers`).
-    /// Beside the instances, not in them: a class's getter may set any key of an instance.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub signers: std::collections::BTreeMap<String, String>,
 }
 
 /// The `where: { producedByFlow: { flow, state? } }` filter, extracted from

@@ -416,8 +416,6 @@ pub(crate) async fn run_model_query_stopped(
     class_name: &str,
     query: &Value,
 ) -> Result<(Vec<Value>, usize), String> {
-    let mut query = query.clone();
-    query["signers"] = Value::Bool(true);
     let raw = perspective
         .model_query_classes_stopped(
             stop,
@@ -432,25 +430,6 @@ pub(crate) async fn run_model_query_stopped(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    // `author` is the earliest link's (its signer, when the read is verified), whatever a getter named
-    // `author` answers: a peer writes the classes, and readers attribute by this field.
-    let signers = parsed.get("signers");
-    let instances = instances
-        .into_iter()
-        .map(|mut instance| {
-            let signer = instance["id"]
-                .as_str()
-                .and_then(|id| signers?.get(id))
-                .cloned();
-            if let Some(object) = instance.as_object_mut() {
-                match signer {
-                    Some(signer) => object.insert("author".into(), signer),
-                    None => object.remove("author"),
-                };
-            }
-            instance
-        })
-        .collect::<Vec<_>>();
     let total = parsed
         .get("totalCount")
         .and_then(Value::as_u64)

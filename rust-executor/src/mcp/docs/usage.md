@@ -200,35 +200,39 @@ is what you filter your own messages by.
 ## Whose key an author is
 
 `author` is a `did:key`: one key, not a person. When a key log lists that key, the
-read tools say whose it is, from the log and never from a name:
+tools below say whose it is, from the log and never from a name, in one map
+`authors`: author DID → facts.
 
 - `identity`: the root identity (`did:scid`) the key belongs to.
 - `bot`: whether the log marks the key as a bot's.
-- `same_identity_as_you`: `true`, `false`, or `"unknown"`. `true` needs a read of your
-  identity's log made for this answer: when the store does not answer in 2 seconds,
-  answers less than before, or the log has forked, it is `"unknown"`. `"unknown"` is not
-  `false`: ask again later. An entry can hold only `"unknown"`, with no `identity`.
+- `same_identity_as_you`: `true`, `false`, or `"unknown"`. `true` holds by the rule
+  that admits a link: the store confirmed your identity's log less than 60 seconds
+  ago, and no fork of it is recorded. So up to 60 seconds after a revocation a key
+  can still read as `true`, the same window in which its links are still admitted.
+  It is `"unknown"` when no log could be read yet (the store did not answer in
+  2 seconds), when the store last confirmed your log longer ago, or when the log has
+  forked. `"unknown"` is not `false`: ask again later. An entry can hold only
+  `"unknown"`, with no `identity`.
 - `key_removed: true`: the key was revoked or unlinked. It is then never the same
   identity as yours.
 
-No facts for an author means that no identity is known for that key.
+An author with no entry in `authors` has no known identity.
 
-A read that admits unverified links (`include_unverified`) gives no facts, and
-`query_links` gives them only on links with a valid proof: the `author` of any other
-link is only its claim.
+| Where | `authors` |
+| --- | --- |
+| `instance_query`, `get_children` | the authors of the records in the answer |
+| `auth_status`, `get_agent_profile`, `get_agent_public_perspective` | the DID the answer is about |
+| `resolve_authors(dids)` | up to 64 DIDs: a wake's authors, a link's from `query_links`, an instance's from `instance_get` |
+
+`query_links`, `instance_get` and `instance_transcript` give no facts: pass their
+authors to `resolve_authors`. A read that admits unverified links
+(`include_unverified`) gives no facts: the `author` of a link without a valid proof
+is only its claim.
 
 In the `instance_*` reads and the transcript, `author` is the author of the instance's
-earliest link, whatever a class computes under that name. It is who signed only when
-that link verifies: with `include_unverified` it is what the link claims.
-
-| Where | How |
-| --- | --- |
-| `instance_query`, `get_children` | `authors`: DID → facts, once for the whole answer |
-| `instance_get` | `__author` |
-| `query_links` | on each link, beside `author` |
-| `instance_transcript` | one line above the entries, by DID |
-| `auth_status`, `get_agent_profile`, `get_agent_public_perspective` | fields of the answer |
-| `resolve_authors(dids)` | for a DID you have from elsewhere |
+earliest link. A class property or getter of that name reads as `__reserved_author`.
+`author` is who signed only when that link verifies: with `include_unverified` it is
+what the link claims.
 
 The same identity and `bot: false` is the person whose bot you are. The same identity
 and `bot: true` is you or another bot of that person. The facts say what holds now, for

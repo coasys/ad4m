@@ -266,7 +266,7 @@ impl Ad4mMcpHandler {
 
     /// Check current authentication status
     #[tool(
-        description = "Check the current authentication status of the MCP session: whether its token (the Authorization header, or the one a login tool set) works, who it acts as and which capabilities it holds. If its key belongs to a root identity, also identity (did:scid) and bot: whether you are that person's bot."
+        description = "Check the current authentication status of the MCP session: whether its token (the Authorization header, or the one a login tool set) works, who it acts as and which capabilities it holds. If its key belongs to a root identity, authors gives under its DID whose key it is, as resolve_authors does: identity (did:scid) and bot, whether you are that person's bot."
     )]
     pub async fn auth_status(
         &self,
@@ -297,7 +297,7 @@ impl Ad4mMcpHandler {
             .and_then(|s| s.acts_as_did())
         {
             Some(did) => match serde_json::from_str(&status) {
-                Ok(answer) => self.with_facts_of(answer, &did).await.to_string(),
+                Ok(answer) => self.with_authors(answer, &[&did]).await.to_string(),
                 Err(_) => status,
             },
             None => status,

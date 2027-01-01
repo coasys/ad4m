@@ -4401,7 +4401,6 @@ impl PerspectiveInstance {
                 instances: vec![],
                 total_count: query_input.count.unwrap_or(false).then_some(0),
                 next_cursor: None,
-                signers: Default::default(),
             })
             .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e));
         }
@@ -4432,7 +4431,6 @@ impl PerspectiveInstance {
                 instances: vec![],
                 total_count: query_input.count.unwrap_or(false).then_some(0),
                 next_cursor: None,
-                signers: Default::default(),
             })
             .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e));
         }
@@ -4491,7 +4489,6 @@ impl PerspectiveInstance {
                     instances: vec![],
                     total_count: query_input.count.unwrap_or(false).then_some(0),
                     next_cursor: None,
-                    signers: Default::default(),
                 })
                 .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e));
             }

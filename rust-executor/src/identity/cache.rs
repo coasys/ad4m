@@ -592,9 +592,6 @@ struct Gate {
     /// When (Unix seconds) that fetch's store read succeeded: the time a reuse of its result
     /// counts as read, not the time the reuser got the chains lock.
     succeeded_at: AtomicU64,
-    /// The number (counted in `begun`) of the last fetch that failed: what
-    /// [`KelCache::refresh_or_give_up`] shares with the callers it was begun after.
-    failed: AtomicU64,
 }
 
 /// A caller's hold on one identity's fetch gate ([`KelCache::fetching`]). Its
@@ -1574,27 +1571,6 @@ impl KelCache {
         backend: &dyn IdentityBackend,
         did: &str,
     ) -> Result<KelChain, CacheError> {
-        self.refresh_shared(backend, did, false).await
-    }
-
-    /// [`KelCache::refresh`] for a caller that only needs to know whether the log can be read
-    /// now: it also shares a failure of a fetch that began after it called, so callers queued
-    /// on a slow, failing store do not each wait their own turn for it. The failure comes as
-    /// [`CacheError::Unavailable`], whatever it was.
-    pub async fn refresh_or_give_up(
-        &self,
-        backend: &dyn IdentityBackend,
-        did: &str,
-    ) -> Result<KelChain, CacheError> {
-        self.refresh_shared(backend, did, true).await
-    }
-
-    async fn refresh_shared(
-        &self,
-        backend: &dyn IdentityBackend,
-        did: &str,
-        give_up: bool,
-    ) -> Result<KelChain, CacheError> {
         let scid = scid_from(did).to_string();
         let one_fetch = self.fetch_gate(&scid);
         let gate = one_fetch.gate.as_ref().unwrap();
@@ -1613,23 +1589,15 @@ impl KelCache {
             } else {
                 None
             };
-            if give_up && gate.failed.load(Ordering::SeqCst) > asked {
-                return Err(CacheError::Unavailable(
-                    "a read of the log begun meanwhile failed".into(),
-                ));
-            }
             match reused {
                 Some(found) => Ok(found),
                 None => {
                     let number = gate.begun.fetch_add(1, Ordering::SeqCst) + 1;
-                    self.fetch(backend, &scid)
-                        .await
-                        .map(|(chain, at)| {
-                            gate.succeeded_at.store(at, Ordering::SeqCst);
-                            gate.succeeded.store(number, Ordering::SeqCst);
-                            (chain, at)
-                        })
-                        .inspect_err(|_| gate.failed.store(number, Ordering::SeqCst))
+                    self.fetch(backend, &scid).await.map(|(chain, at)| {
+                        gate.succeeded_at.store(at, Ordering::SeqCst);
+                        gate.succeeded.store(number, Ordering::SeqCst);
+                        (chain, at)
+                    })
                 }
             }
         };

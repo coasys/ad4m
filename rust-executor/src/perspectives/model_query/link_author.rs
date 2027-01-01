@@ -115,8 +115,8 @@ impl LinkAuthorState {
 /// The clause's top-level `author` condition, if it is link metadata.
 ///
 /// A class that declares a property named `author` gets an ordinary property
-/// condition instead. `author` is reserved at SHACL registration, so only
-/// hand-built shapes can do that.
+/// condition instead. `author` is reserved at SHACL registration, and the shape
+/// loader renames one that arrived by sync, so only hand-built shapes can do that.
 pub(super) fn link_author_condition<'a>(
     wc: &'a BTreeMap<String, WhereCondition>,
     shape: &ModelShape,
