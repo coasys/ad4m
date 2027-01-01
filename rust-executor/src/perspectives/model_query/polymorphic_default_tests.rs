@@ -15,16 +15,14 @@ fn make_link(source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpre
     crate::perspectives::model_query::test_helpers::signed_link(source, predicate, target, ts)
 }
 
-/// Fixture links carry no verifiable proof, so reads opt in to unverified rows.
+/// A query by the agent that owns every private link of the fixture.
 async fn fixture_query(
     store: &SparqlStore,
     shape: &ModelShape,
     query: &ModelQueryInput,
     resolver: &dyn super::types::ShapeResolver,
 ) -> Result<ModelQueryResult, deno_core::anyhow::Error> {
-    let mut query = query.clone();
-    query.include_unverified = Some(true);
-    super::query::execute_model_query(store, shape, &query, resolver).await
+    super::query::execute_model_query(&store.as_sole_private_owner(), shape, query, resolver).await
 }
 
 /// `Placement.node` and `TaskBlock.extractedFrom` are untyped; `node_poly` and
@@ -165,8 +163,7 @@ async fn declared_polymorphic_applies_through_a_union() {
     ] {
         let (resolver, _) = shapes(true, true);
         let store = world(true);
-        let mut query = q(json!({ "include": { "node": node_wire } }));
-        query.include_unverified = Some(true);
+        let query = q(json!({ "include": { "node": node_wire } }));
         let classes = vec!["Placement".to_string(), "EdgeRoute".to_string()];
         let result = super::union::execute_union_query(&store, &classes, &query, &resolver)
             .await
@@ -372,8 +369,8 @@ fn shared_reading() -> Vec<(String, String)> {
 }
 
 /// A target classified as a more specific class through a link the read does
-/// not admit (Local under `linkStatus: SHARED`, unverified without
-/// `includeUnverified`) is not dropped: its group query does not return it, so
+/// not admit (Local under `linkStatus: SHARED`, or unverified) is not
+/// dropped: its group query does not return it, so
 /// it is read as the next class it conforms to, the one the admitted links
 /// support.
 #[tokio::test]
@@ -381,9 +378,14 @@ async fn polymorphic_target_typed_only_by_an_unadmitted_link_falls_back() {
     let (resolver, holder, _) = status_shapes();
     let store = status_world();
     let query = q(json!({ "linkStatus": "SHARED", "include": { "items": true } }));
-    let result = super::query::execute_model_query(&store, holder.as_ref(), &query, &resolver)
-        .await
-        .unwrap();
+    let result = super::query::execute_model_query(
+        &store.as_sole_private_owner(),
+        holder.as_ref(),
+        &query,
+        &resolver,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         item_classes(&result.instances[0]["items"]),
         shared_reading(),
@@ -399,9 +401,14 @@ async fn nested_polymorphic_target_typed_only_by_an_unadmitted_link_falls_back()
     let store = status_world();
     let query = q(json!({ "linkStatus": "SHARED",
         "include": { "holder": { "include": { "items": true } } } }));
-    let result = super::query::execute_model_query(&store, shelf.as_ref(), &query, &resolver)
-        .await
-        .unwrap();
+    let result = super::query::execute_model_query(
+        &store.as_sole_private_owner(),
+        shelf.as_ref(),
+        &query,
+        &resolver,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         item_classes(&result.instances[0]["holder"]["items"]),
         shared_reading(),
@@ -419,25 +426,218 @@ async fn polymorphic_target_admitted_by_the_read_keeps_its_specific_class() {
     let expected = pairs(&[
         ("we://t/1", "Special"),
         ("we://t/2", "Special"),
-        // t/3's `Special` link does not verify. The type index counts only
-        // verified links whatever `includeUnverified` says (it decides what a
-        // node *is*), so t/3 stays `Base` here. The links are really signed,
-        // so the read needs no `includeUnverified`.
+        // t/3's `Special` link does not verify, so it is not admitted and t/3
+        // stays `Base`.
         ("we://t/3", "Base"),
     ]);
 
     let top = q(json!({ "include": { "items": true } }));
-    let result = super::query::execute_model_query(&store, holder.as_ref(), &top, &resolver)
-        .await
-        .unwrap();
+    let result = super::query::execute_model_query(
+        &store.as_sole_private_owner(),
+        holder.as_ref(),
+        &top,
+        &resolver,
+    )
+    .await
+    .unwrap();
     assert_eq!(item_classes(&result.instances[0]["items"]), expected);
 
     let nested = q(json!({ "include": { "holder": { "include": { "items": true } } } }));
-    let result = super::query::execute_model_query(&store, shelf.as_ref(), &nested, &resolver)
-        .await
-        .unwrap();
+    let result = super::query::execute_model_query(
+        &store.as_sole_private_owner(),
+        shelf.as_ref(),
+        &nested,
+        &resolver,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         item_classes(&result.instances[0]["holder"]["items"]),
         expected
+    );
+}
+
+/// A `linkStatus: local` read with a polymorphic include. The classes are registered in
+/// Shared links, which a `local` read's own dataset leaves out; a `Local` abstract marker on
+/// `NoteBlock` does not make the schema's class abstract; and `n/1` is a `NoteBlock` by a
+/// Shared flag and a Local required `body`, so its membership counts both statuses while its
+/// value is the Local one.
+#[tokio::test]
+async fn a_local_polymorphic_include_classifies_by_the_shared_schema() {
+    let (resolver, placement) = shapes(true, true);
+    resolver.register(
+        "NoteBlock",
+        parse_shape_from_json(
+            r#"{"className":"NoteBlock","properties":{
+                 "flag":{"predicate":"we://flag","required":true,"flag":true,"initial":"we://note_block"},
+                 "body":{"predicate":"we://body","required":true}
+               },"relations":{}}"#,
+            "NoteBlock",
+        )
+        .unwrap(),
+    );
+    let store = world(false);
+    for (s, p, t) in [
+        (
+            "we://models/NoteBlock",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://SubjectClass",
+        ),
+        ("we://n/1", "we://flag", "we://note_block"),
+    ] {
+        store.add_link(&make_link(s, p, t, "3")).unwrap();
+    }
+    let signer = crate::agent::signatures::TestSigner::generate();
+    for (s, p, t) in [
+        ("we://p/1", "we://flag", "we://placement"),
+        ("we://p/1", "we://placed_node", "we://task/1"),
+        ("we://task/1", "we://flag", "we://task_block"),
+        ("we://p/2", "we://flag", "we://placement"),
+        ("we://p/2", "we://placed_node", "we://n/1"),
+        ("we://n/1", "we://body", "literal:string:local"),
+        ("we://models/NoteBlock", "ad4m://shape", "we://shape/note"),
+        (
+            "we://shape/note",
+            crate::perspectives::shacl_parser::ABSTRACT_PREDICATE,
+            "literal:boolean:true",
+        ),
+    ] {
+        let mut link =
+            crate::perspectives::model_query::test_helpers::signed_link_by(&signer, s, p, t, "4");
+        link.status = Some(LinkStatus::Local);
+        store.add_link(&link).unwrap();
+    }
+    let query = q(json!({ "linkStatus": "LOCAL", "include": { "node": { "polymorphic": true } } }));
+    let result = fixture_query(&store, placement.as_ref(), &query, &resolver)
+        .await
+        .unwrap();
+    let node_of = |id: &str| {
+        result
+            .instances
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("{id} returned: {:?}", result.instances))["node"]
+            .clone()
+    };
+    let task = node_of("we://p/1");
+    assert_eq!(task["id"], "we://task/1", "{task}");
+    assert_eq!(task["__subjectClass"], "we://models/TaskBlock");
+    let note = node_of("we://p/2");
+    assert_eq!(note["id"], "we://n/1", "{note}");
+    assert_eq!(note["__subjectClass"], "we://models/NoteBlock");
+    assert_eq!(note["body"], "local", "{note}");
+}
+
+/// A `local` polymorphic include needs `Local` evidence of the class: a `Local` link with the
+/// class's flag predicate but another value is no such evidence, even though the `Shared`
+/// links prove the class.
+#[tokio::test]
+async fn a_local_polymorphic_include_needs_the_flag_value_in_the_local_evidence() {
+    let (resolver, placement) = shapes(true, true);
+    resolver.register(
+        "NoteBlock",
+        parse_shape_from_json(
+            r#"{"className":"NoteBlock","properties":{
+                 "flag":{"predicate":"we://flag","required":true,"flag":true,"initial":"we://note_block"}
+               },"relations":{}}"#,
+            "NoteBlock",
+        )
+        .unwrap(),
+    );
+    let store = world(false);
+    for (s, p, t) in [
+        (
+            "we://models/NoteBlock",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://SubjectClass",
+        ),
+        ("we://n/1", "we://flag", "we://note_block"),
+    ] {
+        store.add_link(&make_link(s, p, t, "3")).unwrap();
+    }
+    let signer = crate::agent::signatures::TestSigner::generate();
+    for (s, p, t) in [
+        ("we://p/2", "we://flag", "we://placement"),
+        ("we://p/2", "we://placed_node", "we://n/1"),
+        ("we://n/1", "we://flag", "we://other_block"),
+    ] {
+        let mut link =
+            crate::perspectives::model_query::test_helpers::signed_link_by(&signer, s, p, t, "4");
+        link.status = Some(LinkStatus::Local);
+        store.add_link(&link).unwrap();
+    }
+    let query = q(json!({ "linkStatus": "LOCAL", "include": { "node": { "polymorphic": true } } }));
+    let result = fixture_query(&store, placement.as_ref(), &query, &resolver)
+        .await
+        .unwrap();
+    let placed = result
+        .instances
+        .iter()
+        .find(|r| r["id"] == "we://p/2")
+        .unwrap_or_else(|| panic!("we://p/2 returned: {:?}", result.instances));
+    assert_ne!(
+        placed["node"]["__subjectClass"], "we://models/NoteBlock",
+        "{placed}"
+    );
+}
+
+/// A default polymorphic include classifies by the admitted shared schema, as shapes load: a
+/// reader's `Local` abstract marker on a shared class's shape does not drop the class.
+#[tokio::test]
+async fn a_readers_local_abstract_marker_does_not_drop_a_shared_class() {
+    let (resolver, placement) = shapes(true, true);
+    let store = world(false);
+    let signer = crate::agent::signatures::TestSigner::generate();
+    for (s, p, t) in [
+        ("we://models/TaskBlock", "ad4m://shape", "we://shape/task"),
+        (
+            "we://shape/task",
+            crate::perspectives::shacl_parser::ABSTRACT_PREDICATE,
+            "literal:boolean:true",
+        ),
+    ] {
+        let mut link =
+            crate::perspectives::model_query::test_helpers::signed_link_by(&signer, s, p, t, "4");
+        link.status = Some(LinkStatus::Local);
+        store.add_link(&link).unwrap();
+    }
+    let query = q(json!({ "include": { "node": { "polymorphic": true } } }));
+    let result = fixture_query(&store, placement.as_ref(), &query, &resolver)
+        .await
+        .unwrap();
+    let placed = result
+        .instances
+        .iter()
+        .find(|r| r["id"] == "we://p/1")
+        .unwrap_or_else(|| panic!("we://p/1 returned: {:?}", result.instances));
+    assert_eq!(
+        placed["node"]["__subjectClass"], "we://models/TaskBlock",
+        "{placed}"
+    );
+}
+
+/// A polymorphic include classifies its targets under the run's stop: a run that has stopped
+/// ends there, even when no target has a class and no group query would run.
+#[tokio::test]
+async fn polymorphic_classification_runs_under_the_runs_stop() {
+    let (resolver, _) = shapes(true, true);
+    let store = world(false);
+    let (mut hydrated, mut ordered) = (std::collections::HashMap::new(), Vec::new());
+    let err = super::relations::hydrate_polymorphic(
+        &crate::perspectives::sparql_store::EvalStop::cancelled(),
+        &store,
+        "node",
+        &["we://unclassed/1".to_string()],
+        &ModelQueryInput::default(),
+        &resolver,
+        0,
+        &mut hydrated,
+        &mut ordered,
+    )
+    .await
+    .expect_err("a stopped run classifies nothing");
+    assert!(
+        crate::perspectives::sparql_store::is_stop_error(&err),
+        "{err:#}"
     );
 }

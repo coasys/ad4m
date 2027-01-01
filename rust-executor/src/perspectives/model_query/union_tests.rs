@@ -23,7 +23,7 @@ fn add(store: &SparqlStore, source: &str, predicate: &str, target: &str, ts: &st
 }
 
 /// Registers a fixture shape under `class`, with the target class IRI that the store
-/// registers, as a loaded shape has. The type index holds a class under that IRI only.
+/// registers, as a loaded shape has. The classifier reports a class by that IRI only.
 fn register(resolver: &StaticShapeResolver, class: &str, json: &str) {
     let mut shape = parse_shape_from_json(json, class).unwrap();
     shape.target_class = format!("app://models/{class}");
@@ -87,10 +87,8 @@ fn note(store: &SparqlStore, id: &str, rank: Option<i64>, ts: &str) {
     add(store, id, "app://body", "literal:string:text", ts);
 }
 
-/// Fixture links carry no verifiable proof, so reads opt in to unverified rows.
 fn query(json: serde_json::Value) -> ModelQueryInput {
     let mut q: ModelQueryInput = serde_json::from_value(json).unwrap();
-    q.include_unverified = Some(true);
     q.count.get_or_insert(true);
     q
 }

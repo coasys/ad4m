@@ -464,10 +464,6 @@ pub struct LinkQuery {
     pub source: Option<String>,
     pub target: Option<String>,
     pub until_date: Option<DateTime>,
-    /// A display read leaves out links whose verdict is `invalid`; `Some(true)` returns
-    /// them too, each with its verdict (so the owner can see and remove them).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include_unverified: Option<bool>,
 }
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
@@ -535,6 +531,25 @@ pub struct OnlineAgent {
     /// such an agent with a `null` status.
     #[serde(default, deserialize_with = "null_as_default")]
     pub status: PerspectiveExpression,
+}
+
+/// Read the list a link language's `telepresenceGetOnlineAgents` answers with.
+///
+/// p-diff-sync answers `null` for an active agent it cannot reach (`get_agents_status` answers
+/// `None` on a network error), and the language puts that `null` into the list. One unreachable
+/// peer must not hide every other agent: a `null` entry is dropped.
+pub fn parse_online_agents(json: &str) -> Result<Vec<OnlineAgent>, serde_json::Error> {
+    let entries: Vec<Option<OnlineAgent>> = serde_json::from_str(json)?;
+    let total = entries.len();
+    let agents: Vec<OnlineAgent> = entries.into_iter().flatten().collect();
+    if agents.len() != total {
+        log::debug!(
+            "online agents: dropped {} null entries of {}",
+            total - agents.len(),
+            total
+        );
+    }
+    Ok(agents)
 }
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -898,7 +913,7 @@ pub struct RuntimeInfo {
     pub features: Vec<String>,
     /// The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
     /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
-    /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `unytBootstrapUrl`,
+    /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `relayLogin`, `unytBootstrapUrl`,
     /// `unytRelayUrl`, `unytAuthUrl`.
     pub universe: UniverseDescriptor,
 }
@@ -927,9 +942,13 @@ pub struct UniverseDescriptor {
     /// The gateway URL the bootstrap store (language bundles) is fetched through.
     pub bootstrap_store_gateway: String,
     /// The base URL (no path) of the universe's identity services, when it has them: the email
-    /// check a new identity needs (`{identityServices}/api/vouch`). The local universe has none.
+    /// check a new identity needs (the page `{identityServices}/email`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_services: Option<String>,
+    /// The base URL (no path) of the universe's relay-login service, when it has one: the TURN
+    /// logins of vouched identities (`{relayLogin}/v1/login`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_login: Option<String>,
     /// The Unyt signers this universe's `unytJoin` accepts.
     pub unyt_trusted_signers: Vec<String>,
     /// The seed's Unyt bootstrap URL for a non-MainNet signer, when the universe sets one.
@@ -1102,7 +1121,7 @@ pub struct PerspectiveStateFilter {
 
 /// An endpoint to add, or the new settings of one (`ai.addEndpoint`, `ai.updateEndpoint`).
 #[derive(Debug, Deserialize, Clone, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(rename = "AiEndpointInput", optional_fields)]
 pub struct EndpointInput {
     pub name: String,
@@ -1452,5 +1471,30 @@ mod signal_tests {
         signal.verify_signatures();
         assert_eq!(signal.proof.valid, Some(false));
         assert!(!signal.awaits_signer_logs());
+    }
+}
+
+#[cfg(test)]
+mod online_agent_list_tests {
+    use super::parse_online_agents;
+
+    #[test]
+    fn a_null_entry_in_the_list_does_not_hide_the_other_agents() {
+        let json = r#"[null, {"did": "did:key:zA", "status": null}, null]"#;
+        let agents = parse_online_agents(json).expect("a null entry is skipped, not an error");
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].did, "did:key:zA");
+    }
+
+    #[test]
+    fn a_list_of_only_nulls_is_an_empty_list_not_an_error() {
+        assert!(parse_online_agents("[null]").unwrap().is_empty());
+        assert!(parse_online_agents("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_agent_with_a_null_status_is_kept() {
+        let agents = parse_online_agents(r#"[{"did": "did:key:zA", "status": null}]"#).unwrap();
+        assert_eq!(agents.len(), 1);
     }
 }

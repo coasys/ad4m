@@ -75,6 +75,7 @@ async fn subscribe(p: &PerspectiveInstance, query: &str, count: usize) -> Vec<St
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .expect("subscribe");
@@ -246,6 +247,7 @@ async fn a_recheck_queued_over_an_id_since_reused_commits_nothing_to_the_replace
         "s".into(),
         "c".into(),
         None,
+        None,
     )
     .await
     .expect("subscribe");
@@ -266,7 +268,7 @@ async fn a_recheck_queued_over_an_id_since_reused_commits_nothing_to_the_replace
     let replacement_first = p.sparql_query(NEW.into()).expect("query");
     p.open_subscription(
         "s".into(),
-        SubscribedQuery::new(NEW.into(), "c".into(), None),
+        SubscribedQuery::new(NEW.into(), "c".into(), None, None),
         {
             let first = replacement_first.clone();
             async move { Ok(first) }
@@ -307,6 +309,7 @@ async fn a_recheck_update_of_a_since_replaced_registration_is_not_delivered() {
         "s".into(),
         "c".into(),
         None,
+        None,
     )
     .await
     .expect("subscribe");
@@ -328,7 +331,7 @@ async fn a_recheck_update_of_a_since_replaced_registration_is_not_delivered() {
     let replacement_first = p.sparql_query(NEW.into()).expect("query");
     p.open_subscription(
         "s".into(),
-        SubscribedQuery::new(NEW.into(), "c".into(), None),
+        SubscribedQuery::new(NEW.into(), "c".into(), None, None),
         {
             let first = replacement_first.clone();
             async move { Ok(first) }

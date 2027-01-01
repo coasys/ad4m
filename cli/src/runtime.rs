@@ -156,7 +156,7 @@ pub async fn run(ad4m_client: Ad4mClient, command: RuntimeFunctions) -> Result<(
         } => {
             let result = ad4m_client
                 .runtime
-                .verify_string_signed_by_did(did, String::new(), data, signed_data)
+                .verify_string_signed_by_did(did, data, signed_data)
                 .await?;
             println!("{:?}", result);
         }

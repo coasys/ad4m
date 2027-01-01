@@ -785,7 +785,8 @@ mod tests {
                 predicate: Some(predicate.into()),
                 target: target.into(),
             },
-            LinkStatus::Local,
+            // These subscriptions have no viewer: they read the shared links.
+            LinkStatus::Shared,
             None,
             &AgentContext::main_agent(),
         )
@@ -817,7 +818,7 @@ mod tests {
     #[tokio::test]
     async fn model_subscription_sends_keyed_changes_with_revisions() {
         let (mut p, _, _) = setup_perspective_no_llm(&[("Todo", TODO_SDNA)]).await;
-        let query = r#"{"includeUnverified": true}"#.to_string();
+        let query = "{}".to_string();
         let (id, _, initial) = p
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
@@ -825,6 +826,7 @@ mod tests {
                 query.clone(),
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
+                None,
                 None,
             )
             .await
@@ -890,6 +892,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -921,6 +924,7 @@ mod tests {
                 "client-minted".into(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -934,6 +938,7 @@ mod tests {
                 "{}".into(),
                 "client-minted-model".into(),
                 "c".into(),
+                None,
                 None,
             )
             .await
@@ -955,6 +960,7 @@ mod tests {
             "taken".into(),
             "c".into(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -966,6 +972,7 @@ mod tests {
                     "SELECT ?s WHERE { ?s <test://q> ?o }".into(),
                     "taken".into(),
                     connection.into(),
+                    None,
                     None,
                 )
                 .await
@@ -981,6 +988,7 @@ mod tests {
                     "{}".into(),
                     "taken".into(),
                     connection.into(),
+                    None,
                     None,
                 )
                 .await
@@ -1013,6 +1021,7 @@ mod tests {
             "mine".into(),
             "c".into(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1027,6 +1036,7 @@ mod tests {
             "mine".into(),
             "c".into(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1036,7 +1046,7 @@ mod tests {
     async fn a_write_while_the_first_result_is_computed_is_reported() {
         let (p, _, _) = setup_perspective_no_llm(&[]).await;
         let q = "SELECT ?s ?o WHERE { ?s <test://p> ?o }".to_string();
-        let query = super::SubscribedQuery::new(q.clone(), "c".into(), None);
+        let query = super::SubscribedQuery::new(q.clone(), "c".into(), None, None);
         // The first result is read, then a write and its check land before
         // the subscribe completes.
         let stale = p.sparql_query(q).unwrap();
@@ -1068,6 +1078,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -1083,6 +1094,7 @@ mod tests {
                 q,
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
+                None,
                 None,
             )
             .await
@@ -1101,6 +1113,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .expect_err("a Prolog live query is refused");
@@ -1114,6 +1127,7 @@ mod tests {
         let query = super::SubscribedQuery::new(
             "SELECT ?s ?o WHERE { ?s <test://p> ?o }".into(),
             "c".into(),
+            None,
             None,
         );
         // The client cancels (or its connection closes) while the first
@@ -1136,6 +1150,7 @@ mod tests {
         let query = super::SubscribedQuery::new(
             "SELECT ?s ?o WHERE { ?s <test://p> ?o }".into(),
             "c".into(),
+            None,
             None,
         );
         let (computed, first_result) = tokio::sync::oneshot::channel();
@@ -1177,6 +1192,7 @@ mod tests {
                 "SELECT ?s ?o WHERE { ?s <test://old> ?o }".into(),
                 "c".into(),
                 None,
+                None,
             ),
             async move { first_result.await.unwrap() },
         ));
@@ -1191,6 +1207,7 @@ mod tests {
             super::SubscribedQuery::new(
                 "SELECT ?s ?o WHERE { ?s <test://new> ?o }".into(),
                 "c".into(),
+                None,
                 None,
             ),
             async { Ok("[]".to_string()) },
@@ -1225,6 +1242,7 @@ mod tests {
                 "SELECT ?s ?o WHERE { ?s <test://old> ?o }".into(),
                 "c".into(),
                 None,
+                None,
             ),
             async move { first_result.await.unwrap() },
         ));
@@ -1237,6 +1255,7 @@ mod tests {
             super::SubscribedQuery::new(
                 "SELECT ?s ?o WHERE { ?s <test://new> ?o }".into(),
                 "c".into(),
+                None,
                 None,
             ),
             async { Ok("[]".to_string()) },
@@ -1277,12 +1296,14 @@ mod tests {
                 "SELECT ?s ?o WHERE { ?s <test://old> ?o }".into(),
                 "c".into(),
                 None,
+                None,
             )
         };
         let replacement = || {
             super::SubscribedQuery::new(
                 "SELECT ?s ?o WHERE { ?s <test://new> ?o }".into(),
                 "c".into(),
+                None,
                 None,
             )
         };
@@ -1448,9 +1469,10 @@ mod tests {
                 p.model_subscribe_and_query(
                     &stop,
                     "Todo".into(),
-                    r#"{"includeUnverified": true}"#.to_string(),
+                    "{}".to_string(),
                     "s".into(),
                     "c".into(),
+                    None,
                     None,
                 )
                 .await
@@ -1547,6 +1569,7 @@ mod tests {
                     "s1".into(),
                     "c".into(),
                     None,
+                    None,
                 )
                 .await
             }
@@ -1588,6 +1611,7 @@ mod tests {
                 "SELECT ?s WHERE { ?s ?p ?o }".to_string(),
                 "s2".into(),
                 "c".into(),
+                None,
                 None,
             )
             .await

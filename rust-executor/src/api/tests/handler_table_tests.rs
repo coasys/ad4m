@@ -435,6 +435,64 @@ async fn dispatch_rejects_params_outside_the_contract() {
     );
 }
 
+/// A field the contract does not name fails the call, naming the field:
+/// `perspective.queryLinks` with its filters nested under `query` would
+/// otherwise drop them and answer every link. The flat form filters.
+#[tokio::test]
+async fn dispatch_refuses_unknown_params_fields() {
+    use serde_json::json;
+    let p = crate::api::tests::support::registered_perspective(&[]).await;
+    let call = |method: &'static str, params: serde_json::Value| {
+        let handlers = build_handler_map();
+        async move {
+            handlers
+                .dispatch(method, params, crate::api::tests::support::admin_ctx())
+                .await
+        }
+    };
+    for predicate in ["ad4m://kept", "ad4m://other"] {
+        call(
+            "perspective.addLink",
+            json!({ "uuid": p.0, "link": { "source": "soa://s", "predicate": predicate, "target": "soa://t" } }),
+        )
+        .await
+        .expect("addLink");
+    }
+
+    let err = call(
+        "perspective.queryLinks",
+        json!({ "uuid": p.0, "query": { "predicate": "ad4m://kept" } }),
+    )
+    .await
+    .expect_err("`query` is no field of perspective.queryLinks");
+    assert_eq!(err.code, 400);
+    assert!(
+        err.message
+            .starts_with("Invalid params for perspective.queryLinks"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("unknown field `query`"),
+        "{}",
+        err.message
+    );
+
+    let links = call(
+        "perspective.queryLinks",
+        json!({ "uuid": p.0, "predicate": "ad4m://kept" }),
+    )
+    .await
+    .expect("the flat form parses");
+    let predicates: Vec<&str> = links
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["data"]["predicate"].as_str().unwrap())
+        .collect();
+    assert_eq!(predicates, vec!["ad4m://kept"]);
+}
+
 /// `perspective.interpretationOverlays` takes only a raw `{ id, predicate }`
 /// scope: another shape, or a predicate that is not an IRI, is a 400 and
 /// nothing is listed. A raw scope lists only the overlays on its targets.

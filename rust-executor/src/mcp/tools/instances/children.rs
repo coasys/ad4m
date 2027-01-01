@@ -4,7 +4,8 @@
 //! A node holds X when it links X with `ad4m://has_child`, whatever the node
 //! is (`ad4m://self`, a plain-string id, an instance of any class), or when it
 //! is an instance of a class whose `children` relation (by name, or aliased to
-//! `children`) links X, such as a We block over `we://child`. Both tools take
+//! `children`) links X, such as a block over a predicate
+//! of its app. Both tools take
 //! that answer from the executor and look up no predicate themselves.
 //! `instance_create(parent=…)` and `instance_query(parent=…)` read and write
 //! the same containment for one class.
@@ -53,7 +54,7 @@ pub struct GetChildrenParams {
 impl Ad4mMcpHandler {
     /// Put a child node under a parent, through `Container`.
     #[tool(
-        description = "Put a child node under a parent — the containment tree apps build their structure on: items in a container, containers under ad4m://self, e.g. messages in a channel, blocks in a document, tasks in a board. The parent decides how it holds the child: if it is an instance of a class whose children relation is its own (a block over we://child), that relation's adder runs; otherwise one ad4m://has_child link is written, which holds on any node. Class-agnostic: neither node needs to be a subject-class instance. Bare strings are wrapped as literal URIs. Prefer instance_create(parent=…) when creating a new instance; use this for an existing node (e.g. to file a channel under parent='ad4m://self') or to re-parent one."
+        description = "Put a child node under a parent — the containment tree apps build their structure on: items in a container, containers under ad4m://self, e.g. messages in a channel, blocks in a document, tasks in a board. The parent decides how it holds the child: if it is an instance of a class whose children relation is its own (a block over a predicate of its app), that relation's adder runs; otherwise one ad4m://has_child link is written, which holds on any node. Class-agnostic: neither node needs to be a subject-class instance. Bare strings are wrapped as literal URIs. Prefer instance_create(parent=…) when creating a new instance; use this for an existing node (e.g. to file a channel under parent='ad4m://self') or to re-parent one."
     )]
     pub async fn add_child(&self, params: Parameters<AddChildParams>) -> String {
         let p = &params.0;
@@ -95,7 +96,7 @@ impl Ad4mMcpHandler {
 
     /// List the children of a node, through `Container`.
     #[tool(
-        description = "List the children of a node, regardless of their class: id, timestamp and author of each child's link, oldest first. A node's children are its ad4m://has_child targets, whatever the node is, plus, when it is an instance of a class whose children relation is its own (a block over we://child), that relation's targets. Works for ad4m://self (the perspective root, whose children are the top-level channels), for plain-string ids, and for instances. limit keeps the most recent N (default 100, max 500); total_count is the full number. To read children of one class with their property values use instance_query(class_name, parent); to read the ones that carry text as a transcript, instance_transcript."
+        description = "List the children of a node, regardless of their class: id, timestamp and author of each child's link, oldest first. A node's children are its ad4m://has_child targets, whatever the node is, plus, when it is an instance of a class whose children relation is its own (a block over a predicate of its app), that relation's targets. Works for ad4m://self (the perspective root, whose children are the top-level channels), for plain-string ids, and for instances. limit keeps the most recent N (default 100, max 500); total_count is the full number. To read children of one class with their property values use instance_query(class_name, parent); to read the ones that carry text as a transcript, instance_transcript."
     )]
     pub async fn get_children(&self, params: Parameters<GetChildrenParams>) -> String {
         let p = &params.0;

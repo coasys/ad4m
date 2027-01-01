@@ -19,7 +19,7 @@ const { core, client } = getAd4mConnect({
 
 The popup talks by `postMessage`, to and from the exact origin of `authDomain` and that window only
 (`event.origin` and `event.source` are checked). Messages (`src/messages.ts`): the site posts
-`{type:'ready'}`; the app answers `{type:'connect', app, origin, capabilities, state, codeChallenge}`,
+`{type:'ready'}`; the app answers `{type:'connect', app, origin, capabilities, state, codeChallenge, host?}`,
 and posts it again on each later `ready` of that window until the answer comes (a reload of the window);
 the site replies `{type:'connected', state, executor, code, did}` or `{type:'denied', state, reason}`.
 A renewal is `{type:'renew', state, executor, challenge, grantId}` and
@@ -31,6 +31,12 @@ kept the PKCE verifier and `state` in `sessionStorage`. The site sends the perso
 `#coasys-connect=<JSON of the connected or denied message>`. The next `connect()` takes the answer
 out of the URL (`history.replaceState`), redeems it once with the stored verifier and drops the
 verifier. An answer for another `state` is ignored.
+
+**The last executor.** After a sign-in the library keeps the executor address (`grant.executor`) in
+`localStorage` under `coasys-connect/executor`. It is an address, not a token: the token stays in
+memory. The next sign-in sends it as `host` (in the `connect` message and as the `host` query
+parameter of the redirect), so the site can sign in there without asking the person. `disconnect()`
+removes it; a session that ends or fails to renew keeps it.
 
 **Renewals** need the master key, so they open the popup again. A timer is no click: when the
 browser blocks the window the core fires `renewblocked`, and the app shows a button that calls

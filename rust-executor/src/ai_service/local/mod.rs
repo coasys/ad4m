@@ -122,7 +122,7 @@ impl LocalPaths {
 
 /// What `ai.localInstall` asks for.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, rename = "LocalAiInstallParams")]
 pub struct InstallParams {
     /// The services to set up, of those the plan offers. Left out: all of them.
@@ -135,7 +135,7 @@ pub struct InstallParams {
 
 /// What `ai.localRemove` asks for.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, rename = "LocalAiRemoveParams")]
 pub struct RemoveParams {
     /// Also delete the runtimes and models from the per-user store. Other agents of this

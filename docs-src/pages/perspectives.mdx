@@ -315,9 +315,11 @@ What you get back will be an array of [LinkExpressions](/jsdoc/classes/LinkExpre
 ]
 ```
 
-This read leaves out links whose signature check fails (verdict `invalid`, e.g. forged).
-Pass `includeUnverified: true` in the `LinkQuery` to get them too, each with its verdict,
-for example to remove them.
+A read returns only links whose verdict is `valid`. A link whose signature check fails
+(`invalid`, e.g. forged), or whose signer cannot be checked yet (`cantCheck`, `flagged`),
+is stored but not returned. An export of the Perspective
+(`ad4m.runtime.exportPerspective(uuid, filePath)`) carries those links too, each with its
+verdict. It holds the Shared links and your own Local links, not those of other agents.
 
 Each link comes back with the exact `target` it was signed over. The store
 indexes `literal:string:`, `literal:number:`, `literal:boolean:` and

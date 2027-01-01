@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use ad4m_identity_client::flows::create::{resume, Created};
-use ad4m_identity_client::{ClientError, ExecutorRpc, Vault, ViaExecutor};
+use ad4m_identity_client::{ClientError, ExecutorRpc, RpcError, Vault, ViaExecutor};
 use ad4m_identity_core::{did_of, Event, Op};
 use futures_util::lock::Mutex as AsyncMutex;
 
@@ -89,8 +89,8 @@ pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
         ClientError::Rpc(e) if e.code == 409 && e.message.starts_with("key-taken") => {
             Some(Refused {
                 message: format!(
-                    "The identity store refused {did}: this device's key is already in a key log, \
-                     so publishing it again cannot work."
+                    "The identity service refused {did}: this device's key already belongs to another \
+                     identity, so publishing it again won't work."
                 ),
                 key_taken: true,
             })
@@ -98,25 +98,25 @@ pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
         ClientError::Rpc(e) if e.code == 409 && e.message.starts_with("conflict") => {
             Some(Refused {
                 message: format!(
-                    "The identity store holds a different log for {did}, so publishing this one \
-                     cannot work."
+                    "The identity service holds a different version of {did}, so publishing this one \
+                     won't work."
                 ),
                 key_taken: false,
             })
         }
         ClientError::Rpc(e) if e.code == 400 || e.code == 403 => Some(Refused {
             message: format!(
-                "The identity store refused {did}. {}",
+                "The identity service refused {did}. {}",
                 crate::rpc::refusal_sentence(e)
             ),
             key_taken: false,
         }),
         ClientError::Fold(why) => Some(Refused {
-            message: format!("The identity kept here for {did} does not check out ({why})."),
+            message: format!("The identity kept here for {did} doesn't check out ({why})."),
             key_taken: false,
         }),
         ClientError::Protocol(why) => Some(Refused {
-            message: format!("{did} cannot be published: {why}"),
+            message: format!("{did} can't be published: {why}"),
             key_taken: false,
         }),
         _ => None,
@@ -159,6 +159,9 @@ pub struct PublishGate {
     one_at_a_time: AsyncMutex<()>,
     /// The refusal for good the store gave each incept (by its identifier).
     refused: Mutex<HashMap<String, Refused>>,
+    /// The last [`needs_vouch`] answer the store gave each incept: a publish with no token is
+    /// answered with it, until a token is offered.
+    vouching: Mutex<HashMap<String, RpcError>>,
 }
 
 impl PublishGate {
@@ -174,7 +177,8 @@ impl PublishGate {
     /// once, with no publish, until [`forget`](Self::forget).
     ///
     /// `vouch_token` goes with the incept ([`resume`]); a store that answers [`needs_vouch`] is
-    /// not remembered as refusing.
+    /// not remembered as refusing, but a call with no token is then answered with that answer,
+    /// with no publish, until a call offers a token (which always publishes).
     pub async fn finish<R: ExecutorRpc>(
         &self,
         executor: &ViaExecutor<R>,
@@ -200,6 +204,31 @@ impl PublishGate {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(scid);
+        self.vouching
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(scid);
+    }
+
+    /// What the store last answered `scid` with when it wanted a vouching token ([`needs_vouch`]).
+    fn vouch_asked(&self, scid: &str) -> Option<RpcError> {
+        self.vouching
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(scid)
+            .cloned()
+    }
+
+    /// Remembers (`Some`) or clears (`None`) the store's want of a token for `scid`.
+    fn set_vouch_asked(&self, scid: &str, asked: Option<RpcError>) {
+        let mut vouching = self
+            .vouching
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match asked {
+            Some(asked) => vouching.insert(scid.to_string(), asked),
+            None => vouching.remove(scid),
+        };
     }
 
     /// The refusal for good remembered for `scid`.
@@ -243,6 +272,12 @@ impl PublishGate {
             if let Some(refused) = self.refusal_of(&incept.scid).filter(|_| !elsewhere) {
                 return Err(PublishError::Refused(refused));
             }
+            // A store that wants a token is not asked again with none.
+            if vouch_token.is_none() && !elsewhere {
+                if let Some(asked) = self.vouch_asked(&incept.scid) {
+                    return Err(PublishError::Failed(ClientError::Rpc(asked)));
+                }
+            }
         }
         log::info!("publishing an identity whose publish was not confirmed");
         match resume(executor, vault, vouch_token).await {
@@ -262,6 +297,13 @@ impl PublishGate {
             }
             Err(e) => {
                 if let Some(incept) = &own {
+                    self.set_vouch_asked(
+                        &incept.scid,
+                        match &e {
+                            ClientError::Rpc(asked) if needs_vouch(&e) => Some(asked.clone()),
+                            _ => None,
+                        },
+                    );
                     if let Some(refused) = refused_for_good(&e, &did_of(&incept.scid)) {
                         self.remember(&incept.scid, &refused);
                         return Err(PublishError::Refused(refused));
@@ -269,7 +311,12 @@ impl PublishGate {
                 }
                 Err(PublishError::Failed(e))
             }
-            Ok(created) => Ok(created),
+            Ok(created) => {
+                if let Some(incept) = &own {
+                    self.set_vouch_asked(&incept.scid, None);
+                }
+                Ok(created)
+            }
         }
     }
 }
