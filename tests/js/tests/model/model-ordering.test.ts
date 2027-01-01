@@ -398,4 +398,108 @@ describe("Ad4mModel — CRDT-ordered collections", function () {
       [a.id, b.id, c.id].slice().sort(),
     );
   });
+
+  // ── 7. A ring planted in the store ──────────────────────────────────────────
+
+  /** An ordering entry encoded the way the strategy stores it. */
+  const orderEntryLink = (
+    source: string,
+    item: string,
+    after: string,
+    pid: string,
+  ): Link =>
+    new Link({
+      source,
+      predicate: COLLECTION_ORDER,
+      target: `literal:json:${encodeURIComponent(
+        JSON.stringify({ predicate: "test://ord/tasks", item, pid, after }),
+      )}`,
+    });
+
+  /**
+   * The members a walk of the stored winner entries reaches from
+   * `ad4m://list_head`. A member in a ring is unreachable, so a walk that
+   * emits every member proves the stored winners hold no cycle.
+   */
+  const membersReachableFromHead = async (
+    source: string,
+  ): Promise<string[]> => {
+    const links = await perspective.get(
+      new LinkQuery({ source, predicate: COLLECTION_ORDER }),
+    );
+    const winners = new Map<string, any>();
+    for (const link of links) {
+      const entry = JSON.parse(
+        decodeURIComponent(link.data.target.slice("literal:json:".length)),
+      );
+      const current = winners.get(entry.item);
+      if (!current || entry.pid > current.pid) winners.set(entry.item, entry);
+    }
+    const followers = new Map<string, string[]>();
+    for (const entry of winners.values()) {
+      const previous = entry.after ?? "ad4m://list_head";
+      followers.set(previous, [...(followers.get(previous) ?? []), entry.item]);
+    }
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const stack = ["ad4m://list_head"];
+    while (stack.length) {
+      const item = stack.pop()!;
+      if (item !== "ad4m://list_head") out.push(item);
+      for (const next of followers.get(item) ?? []) {
+        if (!seen.has(next)) {
+          seen.add(next);
+          stack.push(next);
+        }
+      }
+    }
+    return out;
+  };
+
+  it("reads a stored ring in one broken order and writes a chain on the next save", async () => {
+    const { a, b, c } = await seedTasks();
+    const column = "literal:string:ring-column";
+
+    // The store as a merge of two concurrent saves leaves it: the members are
+    // plain links and the winning entries point at each other — b→a, a→c, c→b
+    // is a ring the walk from the head can never enter. Low stamps so the next
+    // save's entries beat them.
+    const pid = (seq: number) =>
+      `${"1".padStart(16, "0")}_${String(seq).padStart(16, "0")}_did:test:ring`;
+    await perspective.addLinks([
+      new Link({
+        source: column,
+        predicate: "test://ord/type",
+        target: "test://ord/column",
+      }),
+      new Link({ source: column, predicate: "test://ord/tasks", target: a.id }),
+      new Link({ source: column, predicate: "test://ord/tasks", target: b.id }),
+      new Link({ source: column, predicate: "test://ord/tasks", target: c.id }),
+      orderEntryLink(column, b.id, a.id, pid(0)),
+      orderEntryLink(column, a.id, c.id, pid(1)),
+      orderEntryLink(column, c.id, b.id, pid(2)),
+    ]);
+
+    // The reader cuts the ring at its lowest (pid, item) entry — b's — and b
+    // opens the run while c and a keep their recorded predecessors. A reader
+    // that cannot enter the ring drops every member into the timestamp tail.
+    expect(await readTasks(column)).to.deep.equal([b.id, c.id, a.id]);
+
+    const found = await OrderColumn.findOne(perspective, {
+      where: { id: column },
+    });
+    found!.tasks = [a.id, b.id, c.id];
+    await found!.save();
+
+    // The save keeps only edges that descend the desired order — a's winning
+    // entry pointed at c, which is behind it now, so it is rewritten to the
+    // head and the stored winners are a plain chain again: the walk reaches
+    // every member, and the collection still reads as saved.
+    expect(await membersReachableFromHead(column)).to.have.members([
+      a.id,
+      b.id,
+      c.id,
+    ]);
+    expect(await readTasks(column)).to.deep.equal([a.id, b.id, c.id]);
+  });
 });

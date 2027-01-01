@@ -8,6 +8,7 @@
 use super::linked_list::LinkedListStrategy;
 use super::types::{make_pid, OrderingEntry, LIST_HEAD};
 use super::*;
+use itertools::Itertools;
 
 const PRED: &str = "we://children";
 
@@ -80,16 +81,137 @@ fn members_without_entries_are_appended_oldest_first() {
     );
 }
 
+// ---- cycles ---------------------------------------------------------------
+
 #[test]
-fn a_cycle_truncates_rather_than_hangs() {
+fn a_cycle_is_broken_at_its_lowest_entry() {
+    // `a` and `b` point at each other. `a` carries the lower (pid, item), so
+    // it forfeits its `after` claim and opens the broken run while `b` keeps
+    // its claim on `a` — the read terminates, loses nothing, and every peer
+    // agrees on the same break.
     let ordering = vec![
         entry("a", "b", "0000000000000001_did:x"),
         entry("b", "a", "0000000000000002_did:x"),
     ];
-    let out = s().reconstruct(&members(&["a", "b"]), &ordering);
-    // Neither is reachable from the head, so both fall to the tail. The point
-    // is that this returns at all.
-    assert_eq!(out.len(), 2);
+    assert_eq!(
+        s().reconstruct(&members(&["a", "b"]), &ordering),
+        vec!["a", "b"],
+    );
+}
+
+#[test]
+fn every_arrival_order_of_the_same_entries_reads_one_order() {
+    // A peer learns of links in the order they reach it, and no two peers
+    // share it — so the same merged set has to reconstruct to one order on
+    // all of them. Here: an anchored member, a three-entry loop, and a
+    // member hanging off it.
+    let ordering = vec![
+        entry("a", LIST_HEAD, "0000000000000001_did:x"),
+        entry("z", "x", "0000000000000001_did:y"),
+        entry("y", "z", "0000000000000002_did:y"),
+        entry("x", "y", "0000000000000003_did:y"),
+        entry("f", "x", "0000000000000004_did:y"),
+    ];
+    let m = members(&["a", "x", "y", "z", "f"]);
+    // The loop's lowest (pid, item) entry is `z`'s: `z` opens the run, and
+    // `y`, `x` and `f` keep their recorded predecessors.
+    let want = vec!["a", "z", "y", "x", "f"];
+    for perm in ordering.iter().permutations(ordering.len()) {
+        let ordering: Vec<OrderingEntry> = perm.into_iter().cloned().collect();
+        assert_eq!(s().reconstruct(&m, &ordering), want);
+    }
+}
+
+#[test]
+fn a_self_reference_is_broken_like_any_other_loop() {
+    let ordering = vec![
+        entry("a", LIST_HEAD, "0000000000000001_did:x"),
+        entry("z", "z", "0000000000000002_did:x"),
+    ];
+    assert_eq!(
+        s().reconstruct(&members(&["a", "z"]), &ordering),
+        vec!["a", "z"],
+        "a one-member loop is still broken and still emits its member",
+    );
+}
+
+#[test]
+fn two_loops_break_independently() {
+    // {x,y} and {p,q} share no entry; each is broken at its own lowest
+    // (pid, item), and the runs emit in that order.
+    let ordering = vec![
+        entry("a", LIST_HEAD, "0000000000000001_did:x"),
+        entry("y", "x", "0000000000000002_did:x"),
+        entry("x", "y", "0000000000000003_did:x"),
+        entry("q", "p", "0000000000000004_did:x"),
+        entry("p", "q", "0000000000000005_did:x"),
+    ];
+    assert_eq!(
+        s().reconstruct(&members(&["a", "x", "y", "p", "q"]), &ordering),
+        vec!["a", "y", "x", "q", "p"],
+    );
+}
+
+#[test]
+fn a_loop_through_removed_members_still_delivers_its_followers() {
+    // x and y are gone as members, but their entries still loop — and `f`,
+    // which recorded `after: x`, must not be lost with them.
+    let ordering = vec![
+        entry("x", "y", "0000000000000001_did:x"),
+        entry("y", "x", "0000000000000002_did:x"),
+        entry("f", "x", "0000000000000003_did:x"),
+    ];
+    assert_eq!(s().reconstruct(&members(&["f"]), &ordering), vec!["f"],);
+}
+
+#[test]
+fn members_behind_a_loop_keep_their_recorded_positions() {
+    // `f` recorded `after: y`, which later got caught in a merge's loop. The
+    // break forfeits only the cut's claim: `f` still lands behind `y`.
+    let ordering = vec![
+        entry("a", LIST_HEAD, "0000000000000001_did:x"),
+        entry("x", "y", "0000000000000002_did:x"),
+        entry("y", "x", "0000000000000003_did:x"),
+        entry("f", "y", "0000000000000004_did:x"),
+    ];
+    assert_eq!(
+        s().reconstruct(&members(&["a", "x", "y", "f"]), &ordering),
+        vec!["a", "x", "y", "f"],
+    );
+}
+
+#[test]
+fn the_next_save_after_a_cycle_writes_a_plain_chain() {
+    // The stored winners loop a→c→b→a, which the read breaks as [a,b,c]. A
+    // save restating exactly that order still writes: `a`, the member that
+    // opened the run, is the one whose `after` leapt forward, so it is
+    // restated onto the head — and what remains is a chain a walk completes.
+    let ordering = vec![
+        entry("a", "c", "0000000000000001_did:x"),
+        entry("c", "b", "0000000000000002_did:x"),
+        entry("b", "a", "0000000000000003_did:x"),
+    ];
+    let m = members(&["a", "b", "c"]);
+    let read = s().reconstruct(&m, &ordering);
+    assert_eq!(read, vec!["a", "b", "c"]);
+
+    let diff = s().diff(&ordering, &m, &read, PRED, "did:y", 2_000);
+    let moved: Vec<&str> = diff.add.iter().map(|e| e.item.as_str()).collect();
+    assert_eq!(
+        moved,
+        vec!["a"],
+        "only the member that forfeited its claim is restated",
+    );
+
+    let mut repaired = ordering.clone();
+    repaired.extend(diff.add);
+    assert_eq!(s().reconstruct(&m, &repaired), read);
+    assert!(
+        s().diff(&repaired, &m, &read, PRED, "did:y", 3_000)
+            .add
+            .is_empty(),
+        "the chain is now plain: restating it writes nothing",
+    );
 }
 
 // ---- concurrency ---------------------------------------------------------
@@ -165,6 +287,47 @@ fn two_moves_sharing_a_pid_still_converge() {
         "equal pids must resolve the same way on every peer — which entry wins \
          is arbitrary, agreement is not",
     );
+}
+
+#[test]
+fn concurrent_moves_of_placed_members_close_a_loop_the_reader_breaks() {
+    // Made with the real `diff`, not a hand-rolled loop: on [a,b,c,d] one
+    // agent moves `a` to the end while another swaps `b` and `c`, neither
+    // having seen the other's entries. The merged winners are
+    // a→d, b→c, c→a, d→b — a ring the walk from the head cannot enter, so
+    // until the break rule existed every member fell to the timestamp tail
+    // and the recorded positions were lost.
+    let m = members(&["a", "b", "c", "d"]);
+    let base = s().generate_full(
+        &["a".into(), "b".into(), "c".into(), "d".into()],
+        PRED,
+        "did:x",
+        1_000,
+    );
+    let one = s().diff(
+        &base,
+        &m,
+        &["b".into(), "c".into(), "d".into(), "a".into()],
+        PRED,
+        "did:one",
+        2_000,
+    );
+    let two = s().diff(
+        &base,
+        &m,
+        &["a".into(), "c".into(), "b".into(), "d".into()],
+        PRED,
+        "did:two",
+        3_000,
+    );
+    let mut merged = base;
+    merged.extend(one.add);
+    merged.extend(two.add);
+
+    // The loop's lowest (pid, item) entry is `a`'s — the only one the
+    // earlier save wrote — so `a` forfeits its `after` claim and opens the
+    // broken run; the newer save's order is what every peer reads.
+    assert_eq!(s().reconstruct(&m, &merged), vec!["a", "c", "b", "d"]);
 }
 
 #[test]
@@ -321,6 +484,104 @@ fn a_pid_keeps_its_sequence_out_of_its_timestamp() {
         make_pid(1_000, 2, "did:x") < make_pid(1_000, 10, "did:x"),
         "seq is padded too, so its string order is numeric order",
     );
+}
+
+/// An item named twice counts at its last position, on a first save and on a later one, also
+/// when the stored entries hold a loop.
+#[test]
+fn an_item_named_twice_counts_at_its_last_position() {
+    let names = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let members: Vec<(String, String)> = [("a", 1), ("b", 2), ("c", 3)]
+        .iter()
+        .map(|(t, n)| (t.to_string(), format!("2026-09-01T00:00:00.00{n}Z")))
+        .collect();
+
+    let first = s().generate_full(&names(&["a", "b", "c", "a"]), PRED, "did:x", 1_000);
+    assert_eq!(s().reconstruct(&members, &first), names(&["b", "c", "a"]));
+
+    let looped = vec![
+        entry("a", LIST_HEAD, &make_pid(1_000, 0, "did:x")),
+        entry("c", "b", &make_pid(1_000, 1, "did:x")),
+        entry("b", "c", &make_pid(1_000, 2, "did:x")),
+    ];
+    let desired = names(&["b", "c", "a", "c"]);
+    let mut all = looped.clone();
+    all.extend(
+        s().diff(&looped, &members, &desired, PRED, "did:x", 2_000)
+            .add,
+    );
+    assert_eq!(s().reconstruct(&members, &all), names(&["b", "a", "c"]));
+}
+
+/// A kept entry can read at another place once the save's new entries are there: `d` keeps
+/// `after: c`, and `b`, now also after `c`, does not take `a` with it.
+#[test]
+fn a_save_that_would_read_back_in_another_order_writes_the_whole_chain() {
+    let names = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let members: Vec<(String, String)> = names(&["a", "b", "c", "d"])
+        .into_iter()
+        .map(|t| (t, "2026-09-01T00:00:00.000Z".to_string()))
+        .collect();
+    let stored = vec![
+        entry("a", LIST_HEAD, &make_pid(1_000, 0, "did:x")),
+        entry("b", LIST_HEAD, &make_pid(1_000, 1, "did:x")),
+        entry("d", "c", &make_pid(1_000, 2, "did:x")),
+        entry("c", "d", &make_pid(1_000, 3, "did:x")),
+    ];
+    let desired = names(&["c", "b", "a", "d"]);
+    let mut all = stored.clone();
+    all.extend(
+        s().diff(&stored, &members, &desired, PRED, "did:x", 2_000)
+            .add,
+    );
+    assert_eq!(s().reconstruct(&members, &all), desired);
+}
+
+/// Whatever is stored (forks, loops, entries of removed members, members without an entry),
+/// a save reads back in the order asked for. The seed is fixed, so a failure repeats.
+#[test]
+fn any_save_over_any_entries_reads_back_in_the_order_asked_for() {
+    let mut state: u64 = 0x2348_0001_2348_0001;
+    let mut next = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    for round in 0..5_000 {
+        let names: Vec<String> = (0..7).map(|n| format!("m{n}")).collect();
+        let stored: Vec<OrderingEntry> = (0..next(12))
+            .map(|n| {
+                let after = match next(8) {
+                    7 => LIST_HEAD.to_string(),
+                    k => names[k % 7].clone(),
+                };
+                let pid = make_pid(1_000 + next(4) as u64, n as u64, "did:x");
+                entry(&names[next(7)], &after, &pid)
+            })
+            .collect();
+        // Some of the seven are members, in a random order.
+        let mut desired = names.clone();
+        for i in (1..desired.len()).rev() {
+            desired.swap(i, next(i + 1));
+        }
+        desired.truncate(1 + next(7));
+        let members: Vec<(String, String)> = desired
+            .iter()
+            .map(|t| (t.clone(), format!("2026-09-01T00:00:00.00{}Z", next(3))))
+            .collect();
+
+        let mut all = stored.clone();
+        all.extend(
+            s().diff(&stored, &members, &desired, PRED, "did:x", 2_000)
+                .add,
+        );
+        assert_eq!(
+            s().reconstruct(&members, &all),
+            desired,
+            "round {round}, stored {stored:?}"
+        );
+    }
 }
 
 #[test]

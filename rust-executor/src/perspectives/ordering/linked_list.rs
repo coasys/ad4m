@@ -76,6 +76,21 @@ fn latest_per_item(ordering: &[OrderingEntry]) -> Vec<&OrderingEntry> {
     out
 }
 
+/// `items` with each item once, at its last position. A caller may name an item twice, and
+/// the last position is the one that counts. Written as given, the two entries of one item
+/// can close a loop with the items between them.
+fn last_occurrences(items: &[String]) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out: Vec<String> = items
+        .iter()
+        .rev()
+        .filter(|item| seen.insert(item.as_str()))
+        .cloned()
+        .collect();
+    out.reverse();
+    out
+}
+
 impl OrderingStrategy for LinkedListStrategy {
     fn reconstruct(
         &self,
@@ -104,36 +119,34 @@ impl OrderingStrategy for LinkedListStrategy {
 
         let mut out: Vec<String> = Vec::new();
         let mut visited: HashSet<&str> = HashSet::new();
-        // Depth-first from the head, emitting on visit. The explicit stack keeps
-        // a long collection off the call stack, and `visited` makes corrupted
-        // data (a cycle) a truncated read rather than a hang.
-        //
-        // Emitting when an item is *popped* rather than when it is pushed is
-        // what makes a fork come out in pid order: the whole of the higher-pid
-        // branch has to be walked before the lower-pid sibling is reached.
-        let mut stack: Vec<&str> = vec![LIST_HEAD];
-        while let Some(current) = stack.pop() {
-            // An entry whose item is not in the collection is traversed — later
-            // items may hang off it — but not emitted. This is what makes
-            // tombstones unnecessary: the data links already say who is a
-            // member.
-            if current != LIST_HEAD && members.contains(current) {
-                out.push(current.to_string());
-            }
-            if let Some(followers) = after_map.get(current) {
-                // Pushed in reverse so the highest pid is popped first.
-                for entry in followers.iter().rev() {
-                    let item = entry.item.as_str();
-                    if visited.insert(item) {
-                        stack.push(item);
-                    }
-                }
+        walk_followers(LIST_HEAD, &members, &after_map, &mut visited, &mut out);
+
+        // Whatever the head could not reach: two agents that move
+        // already-placed members at the same time can write entries that
+        // point at each other, and the merged winners close into a loop no
+        // walk enters — reaching it would mean following an `after` edge into
+        // it, which is the loop itself. Break each loop at its lowest
+        // (pid, item) entry — the oldest claim — so that member forfeits its
+        // `after` and opens the run while every other member keeps its
+        // recorded predecessor. Peers holding the same entries read the same
+        // order whatever the links' arrival order, and no member repeats,
+        // because `visited` carries over from the head walk.
+        for start in broken_cycle_starts(&winners, &visited) {
+            if visited.insert(start.item.as_str()) {
+                walk_followers(
+                    start.item.as_str(),
+                    &members,
+                    &after_map,
+                    &mut visited,
+                    &mut out,
+                );
             }
         }
 
         // Members with no surviving entry go last, oldest first. Covers the
         // unordered→ordered migration, a peer that wrote data links without
-        // ordering ones, and a crash between the two writes.
+        // ordering ones, a crash between the two writes — and a chain that
+        // dead-ends at an item with no entry, whose followers land here.
         let mut unpositioned: Vec<&(String, String)> = data_links
             .iter()
             .filter(|(t, _)| !visited.contains(t.as_str()))
@@ -156,6 +169,7 @@ impl OrderingStrategy for LinkedListStrategy {
         agent_did: &str,
         now_ms: u64,
     ) -> Vec<OrderingEntry> {
+        let items = last_occurrences(items);
         let mut entries = Vec::with_capacity(items.len());
         let mut previous = LIST_HEAD.to_string();
         for (i, item) in items.iter().enumerate() {
@@ -180,6 +194,7 @@ impl OrderingStrategy for LinkedListStrategy {
         agent_did: &str,
         now_ms: u64,
     ) -> OrderingDiff {
+        let desired_items = last_occurrences(desired_items);
         // What the order *would* be after this save if no new entry were
         // written: the existing entries, read against the membership the save
         // is establishing. Items being added have no link timestamp yet, so
@@ -234,14 +249,13 @@ impl OrderingStrategy for LinkedListStrategy {
         // first ordered writes in a perspective come back swapped.
         // Record a position for every desired member that does not have one.
         let winners = latest_per_item(current_ordering);
-        let recorded: HashSet<&str> = winners.iter().map(|e| e.item.as_str()).collect();
-        if projected == desired_items
-            && desired_items
-                .iter()
-                .all(|item| recorded.contains(item.as_str()))
-        {
-            return OrderingDiff::default();
-        }
+        let recorded: HashMap<&str, &OrderingEntry> =
+            winners.iter().map(|e| (e.item.as_str(), *e)).collect();
+        let desired_pos: HashMap<&str, usize> = desired_items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item.as_str(), i))
+            .collect();
 
         // Write an entry for every item whose predecessor is not already what
         // the desired order asks for.
@@ -263,16 +277,40 @@ impl OrderingStrategy for LinkedListStrategy {
         let mut add = Vec::new();
         let mut previous = LIST_HEAD.to_string();
         let mut seq = 0u64;
-        for item in desired_items {
+        for (i, item) in desired_items.iter().enumerate() {
             // Only a recorded entry can be "already there". An unrecorded
             // member that the timestamp projection happens to place correctly
             // still needs an entry: the getter-backed read will not repeat
             // that projection.
-            let already_there = recorded.contains(item.as_str())
-                && projected_predecessors
-                    .get(item.as_str())
-                    .map(|p| p == &previous)
-                    .unwrap_or(false);
+            //
+            // A recorded one is not kept blindly: its `after` has to descend
+            // the desired order — the head, a member placed before it, or a
+            // name outside this collection (a removed item's entry is inert
+            // and keeps traversing). A pointer at a member the desired order
+            // puts *later* is the edge a merged loop is made of: keeping it
+            // seals the loop in, and the head walk can never reach the items
+            // it strands. Restating it is what lets the next save after a
+            // cycle write a chain without one — every member edge the save
+            // keeps or writes then points backwards in the desired order, and
+            // a graph of such edges cannot close. A pointer off the
+            // collection is the narrow exception: its chain can re-enter this
+            // order through an entry nobody rewrote, so a loop can still be
+            // stored by conspiring edges — as one always could; that shape is
+            // how a removed item's entry stays useful, so it stays.
+            let already_there = recorded
+                .get(item.as_str())
+                .map(|entry| {
+                    let descends = match entry.after.as_deref() {
+                        None | Some(LIST_HEAD) => true,
+                        Some(target) => desired_pos.get(target).map(|&j| j < i).unwrap_or(true),
+                    };
+                    descends
+                        && projected_predecessors
+                            .get(item.as_str())
+                            .map(|p| p == &previous)
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
             if !already_there {
                 add.push(OrderingEntry {
                     predicate: predicate.to_string(),
@@ -284,6 +322,16 @@ impl OrderingStrategy for LinkedListStrategy {
                 seq += 1;
             }
             previous = item.clone();
+        }
+
+        // The comparison above reads the order as it was before this save. The new entries
+        // can move a member whose own entry was kept: one that shares its `after` with
+        // another member goes behind the newer of the two. So read back what the save
+        // produces, and write the whole chain when it is not the order asked for.
+        let mut after_save = current_ordering.to_vec();
+        after_save.extend(add.iter().cloned());
+        if self.reconstruct(&projected_members, &after_save) != desired_items {
+            add = self.generate_full(&desired_items, predicate, agent_did, now_ms);
         }
 
         OrderingDiff { add }
@@ -353,4 +401,122 @@ fn predecessors(order: &[String]) -> HashMap<&str, String> {
         previous = item.clone();
     }
     out
+}
+
+/// Depth-first from `start`, emitting members on visit. The explicit stack
+/// keeps a long collection off the call stack, and `visited` — marked when an
+/// item is pushed, shared by every caller — makes a loop one lap rather than
+/// a hang or a double emit.
+///
+/// Emitting when an item is *popped* rather than when it is pushed is what
+/// makes a fork come out in pid order: the whole of the higher-pid branch has
+/// to be walked before the lower-pid sibling is reached.
+fn walk_followers<'a>(
+    start: &'a str,
+    members: &HashSet<&'a str>,
+    after_map: &HashMap<&'a str, Vec<&'a OrderingEntry>>,
+    visited: &mut HashSet<&'a str>,
+    out: &mut Vec<String>,
+) {
+    let mut stack: Vec<&'a str> = vec![start];
+    while let Some(current) = stack.pop() {
+        // An entry whose item is not in the collection is traversed — later
+        // items may hang off it — but not emitted. This is what makes
+        // tombstones unnecessary: the data links already say who is a member.
+        if current != LIST_HEAD && members.contains(current) {
+            out.push(current.to_string());
+        }
+        if let Some(followers) = after_map.get(current) {
+            // Pushed in reverse so the highest pid is popped first.
+            for entry in followers.iter().rev() {
+                let item = entry.item.as_str();
+                if visited.insert(item) {
+                    stack.push(item);
+                }
+            }
+        }
+    }
+}
+
+/// The entry at which each broken run begins, in the order the runs emit —
+/// one per loop the walk from the head could not reach.
+///
+/// Every entry holds one `after`, so the unreachable part of the graph is a
+/// set of components and each component holds at most one loop. A component
+/// whose `after` chains end — at the head, or at an item with no entry — is
+/// acyclic and keeps its tail behaviour; a component whose chains close is
+/// cyclic, and its loop's lowest `(pid, item)` entry is its break point: the
+/// oldest claim in the ring is the one to forfeit. Pid first because
+/// concurrent saves disagree most often on which single save's entries won —
+/// letting the newest entries keep their neighbours — and `item` after it
+/// because an agent writing twice in one millisecond can mint equal pids.
+fn broken_cycle_starts<'a>(
+    winners: &[&'a OrderingEntry],
+    visited: &HashSet<&str>,
+) -> Vec<&'a OrderingEntry> {
+    let by_item: HashMap<&str, &'a OrderingEntry> =
+        winners.iter().map(|e| (e.item.as_str(), *e)).collect();
+
+    /// Where an `after` chain ends once walked to its end: the head or a
+    /// memberless name makes the whole chain's component acyclic; arriving
+    /// back on the chain itself makes it cyclic.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Chain {
+        Walking,
+        Acyclic,
+        Cyclic,
+    }
+    use Chain::{Acyclic, Cyclic, Walking};
+
+    let mut state: HashMap<&str, Chain> = HashMap::new();
+    let mut starts: Vec<&'a OrderingEntry> = Vec::new();
+    for entry in winners {
+        if visited.contains(entry.item.as_str()) || state.contains_key(entry.item.as_str()) {
+            continue;
+        }
+        // Follow `after` pointers until the chain ends or meets a labelled
+        // node, labelling every node on the way.
+        let mut path: Vec<&str> = Vec::new();
+        let mut at: HashMap<&str, usize> = HashMap::new();
+        let mut item = entry.item.as_str();
+        let mut cyclic = false;
+        loop {
+            if visited.contains(item) {
+                break;
+            }
+            let Some(next) = by_item.get(item).copied() else {
+                break;
+            };
+            match state.get(item).copied() {
+                None => {
+                    state.insert(item, Walking);
+                    at.insert(item, path.len());
+                    path.push(item);
+                    item = next.after.as_deref().unwrap_or(LIST_HEAD);
+                }
+                Some(Walking) => {
+                    // The chain arrived back on itself: the suffix from `item`
+                    // on is the loop, and its lowest entry opens the run.
+                    let cut = path[at[item]..]
+                        .iter()
+                        .map(|n| by_item[n])
+                        .min_by(|a, b| a.pid.cmp(&b.pid).then_with(|| a.item.cmp(&b.item)))
+                        .expect("a loop's path is never empty");
+                    starts.push(cut);
+                    cyclic = true;
+                    break;
+                }
+                Some(Cyclic) => {
+                    cyclic = true;
+                    break;
+                }
+                Some(Acyclic) => break,
+            }
+        }
+        for node in path {
+            state.insert(node, if cyclic { Cyclic } else { Acyclic });
+        }
+    }
+    starts.sort_by(|a, b| a.pid.cmp(&b.pid).then_with(|| a.item.cmp(&b.item)));
+    starts
 }
