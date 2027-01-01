@@ -579,7 +579,7 @@ and sends no video. WebKit moves to VP9 when its VP8 encoder fails mid-call
 (`Failed to encode frame`, seen under CPU load).
 
 Mesh presence (`core/src/neighbourhood/Session.ts`): each device in a mesh
-call puts two links into its agent's one online status, once, at join: a
+call puts two links into its agent's one online status at join: a
 presence link (source `did#device`, `ad4m://session/in-call`, target the
 room) and a marker (same source, `ad4m://session/in-call-beat`, target the
 room) that says the device beats. The beat itself is never persisted: every
@@ -608,8 +608,12 @@ and a reader that joins late keeps a device it has never heard for up to
 kind without a word) never goes stale. Status writes are join, leave, and
 one repair when a poll finds a stale device of this agent (its links go) or
 this device's presence link or marker missing (a sibling took them out while it missed
-beats; they go back), at most once per 90 s; nothing is written over a
-status that reads as none. The beat stops on leave, destroy and `ended`.
+beats; they go back), at most once per 90 s, and the refresh, which writes
+the status as it stands every 180 s while the presence stays announced —
+each `setOnlineStatus` is the host's counted activity on its executor — and
+tries a failed or skipped one again after 30 s; nothing is written over a
+status that reads as none. The beat stops on leave, destroy and `ended`,
+and the refresh's timer with it.
 A tab reopened in the same browser profile keeps its device id
 (`localStorage`) and simply takes its links over. `sfu-browsers.test.ts` pins
 both: the same-profile rejoin lists the user once, and a dead second device
