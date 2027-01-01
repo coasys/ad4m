@@ -13,15 +13,36 @@
  *    `caughtUp: true`, `from: null`, `firedProposals: []`, `to` in
  *    `Ready`/`Mid`. `from: null` says Bob had no row before it; no normal
  *    event comes first, so the history was not replayed to him as a settle.
+ *    The executor does not fold that catch-up into a later settle: the
+ *    first pass publishes `caughtUp: true` and returns, and every later
+ *    event has `caughtUp: false`.
  *  - The catch-up may land on any prefix of Alice's history. The
  *    server-link-language delivers her commits as separate diffs, often
  *    more than 160 ms apart, and the debounced pass can run between them:
  *    the instance has arrived, the Begin vote has not. Bob is then caught
  *    up at `Ready`, and his next event is an ordinary Ready → Mid with
- *    Begin fired. p-diff-sync may deliver it in one diff or in several.
+ *    Begin fired. A pass can also derive `Mid` as the genesis of a
+ *    definition that has not yet shown `Ready`, mark nothing, and publish
+ *    the catch-up at `Mid`. Begin is then still unmarked. p-diff-sync may
+ *    deliver the history in one diff or in several.
+ *  - `to: "Mid"` is therefore not "Begin is in the bookkeeping". The test
+ *    waits until `flowFired` lists Begin for this instance and Bob's
+ *    definition names Ready, Mid and Done and the Mid → Done transition,
+ *    and only then lets Alice settle Finish. `flowFired` takes the instance
+ *    URIs and returns one `{ instance, fired }` entry each; `fired` is the
+ *    marked proposal URIs. A pass writes those marks before it publishes, so
+ *    the list can name Begin while the ordinary event is still in flight.
+ *    The history is read only once Finish has arrived on the same listener.
+ *    Passes on one perspective take one lock and publish before releasing
+ *    it, and the socket delivers those events in that order, so Finish
+ *    arriving means every earlier event has arrived too. A catch-up that
+ *    marked Begin itself publishes no ordinary event: the listener then
+ *    holds the catch-up and Finish with nothing between them. Otherwise the
+ *    events between them are the ordinary Begin settle, or one step back to
+ *    Ready and then Begin. No other proposal appears there.
  *  - `flowStates()` and `FlowInstance.findAll` then read `Mid` on Bob's side.
- *  - When Alice settles Mid → Done, Bob gets an ordinary event
- *    (`caughtUp: false`, `from: "Mid"`, the settling proposal fired).
+ *  - When Alice settles Mid → Done, Bob gets one ordinary event
+ *    (`caughtUp: false`, `from: "Mid"`, only the Finish proposal fired).
  *
  * The moment between the links arriving and the catch-up is a debounce
  * inside the join's own sync, so "not derived yet" is not observable here
@@ -135,21 +156,33 @@ export default function flowReplicaJoinTests(
           firedProposals: [],
           caughtUp: true,
         });
-        // Caught up before Alice's Begin vote arrived: the vote then settles
-        // Ready → Mid for Bob as an ordinary event.
-        const settledIn = first.to === "Ready" ? 1 : 0;
-        if (settledIn) {
-          await waitUntil(() => forInstance().length > 1, 60_000, "Bob's event for Ready → Mid");
-          expect(forInstance()[1], "the rest of the history settles in").to.deep.equal({
-            perspectiveUuid: bobP.uuid,
-            agentDid: bobDid,
-            instance: inst.uri,
-            from: "Ready",
-            to: "Mid",
-            firedProposals: [begin.proposalUri],
-            caughtUp: false,
-          });
-        }
+        // `to === "Mid"` does not mean Begin was marked. Wait until it is,
+        // and until Bob can see every state, before Alice settles Finish.
+        await pollUntil(
+          async () => {
+            const fired =
+              (await bobP.flowFired([inst.uri])).find((e) => e.instance === inst.uri)?.fired ??
+              [];
+            const def = await bobP.getFlow("JoinCatchUpFlow");
+            const names = new Set((def?.states ?? []).map((s) => s.name));
+            const state = (await bobP.flowStates([inst.uri]))[0]?.currentState;
+            return (
+              fired.includes(begin.proposalUri) &&
+              names.has("Ready") &&
+              names.has("Mid") &&
+              names.has("Done") &&
+              (def?.transitions ?? []).some(
+                (t) => t.fromState === "Mid" && t.toState === "Done",
+              ) &&
+              state === "Mid"
+            );
+          },
+          {
+            timeoutMs: 180_000,
+            intervalMs: 100,
+            label: "Bob has marked Begin and holds the whole definition at Mid",
+          },
+        );
 
         const states = await bobP.flowStates([inst.uri]);
         expect(states.map((s) => [s.instance, s.currentState])).to.deep.equal([[inst.uri, "Mid"]]);
@@ -166,19 +199,36 @@ export default function flowReplicaJoinTests(
           { timeoutMs: 90_000, intervalMs: 2_000, label: "Bob's findAll sees Alice's run" },
         );
         expect(bobView[0].currentStateName, "findAll reads the caught-up state").to.equal("Mid");
-        expect(forInstance(), "and nothing was replayed as a settle").to.have.lengthOf(
-          1 + settledIn,
-        );
 
         // ── A new settle is an ordinary event for Bob ───────────────────────
+        // `flowFired` can list Begin before its event is published: the pass
+        // writes the mark, then awaits the publish. A second of silence is
+        // not that event failing to exist. Finish is the barrier. Passes on
+        // one perspective hold one lock across the write and the publish, and
+        // the socket delivers those events in that order, so once Finish is
+        // in the listener every earlier event is too. The events between the
+        // catch-up and Finish are then the whole replay: nothing (the
+        // catch-up marked Begin), the ordinary Begin settle, or a step back
+        // to Ready and then Begin.
         const finish = await inst.proposeTransition("Done");
         expect(finish.outcomes.map((o) => o.toState)).to.deep.equal(["Done"]);
-        await waitUntil(
-          () => forInstance().length > 1 + settledIn,
-          180_000,
-          "Bob's event for Mid → Done",
+        await pollUntil(
+          () =>
+            forInstance().some((e) =>
+              (e.firedProposals ?? []).includes(finish.proposalUri),
+            ),
+          { timeoutMs: 180_000, intervalMs: 100, label: "Bob's event for Mid → Done" },
         );
-        expect(forInstance()[1 + settledIn]).to.deep.equal({
+
+        const history = forInstance();
+        expect(history[0], "the catch-up stays the first event").to.deep.equal(first);
+        const finishAt = history.findIndex((e) =>
+          (e.firedProposals ?? []).includes(finish.proposalUri),
+        );
+        expect(finishAt, "Finish is the last event, so nothing after it is unchecked").to.equal(
+          history.length - 1,
+        );
+        expect(history[finishAt]).to.deep.equal({
           perspectiveUuid: bobP.uuid,
           agentDid: bobDid,
           instance: inst.uri,
@@ -187,6 +237,38 @@ export default function flowReplicaJoinTests(
           firedProposals: [finish.proposalUri],
           caughtUp: false,
         });
+        const between = history.slice(1, finishAt);
+        expect(
+          between.every((e) => e.caughtUp === false),
+          "events after the catch-up are ordinary",
+        ).to.equal(true);
+        if (between.length === 0) {
+          expect(
+            first.to,
+            "an empty replay is valid only when the catch-up itself marked Begin",
+          ).to.equal("Mid");
+          expect(history, "Begin was marked during the catch-up, so nothing was replayed").to.have.lengthOf(
+            2,
+          );
+        } else if (between.length === 1) {
+          expect(between[0], "the historical Begin settles as an ordinary event").to.deep.equal({
+            perspectiveUuid: bobP.uuid,
+            agentDid: bobDid,
+            instance: inst.uri,
+            from: first.to,
+            to: "Mid",
+            firedProposals: [begin.proposalUri],
+            caughtUp: false,
+          });
+        } else {
+          expect(
+            between.map((e) => [e.from, e.to, e.firedProposals, e.caughtUp]),
+            "a partial definition may step back to Ready, then Begin settles",
+          ).to.deep.equal([
+            [first.to, "Ready", [], false],
+            ["Ready", "Mid", [begin.proposalUri], false],
+          ]);
+        }
         expect((await bobP.flowStates([inst.uri]))[0].currentState).to.equal("Done");
 
         release();
