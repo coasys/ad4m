@@ -625,6 +625,19 @@ struct SubscribedQuery {
     /// main agent. Its updates go to that agent's sessions only, and only while
     /// it owns the perspective (`send_delta_update`).
     subscriber: Option<String>,
+    /// Which registration this entry is. The id is the client's, and a
+    /// dispose frees it for immediate re-use while a previous open or a
+    /// re-check that collected the entry is still in flight — so a path that
+    /// resolves the entry again after a wait (`open_subscription`, a
+    /// re-check's commit) compares this token, never the id alone.
+    registration: subscriptions::Registration,
+    /// The stop the open's first eval runs under, kept (detached: the
+    /// cancel channel alone — `EvalStop::stored`) for the registration's
+    /// life. A dispose fires it, so an eval still queued for a run slot
+    /// ends with the registration instead of taking a permit for a query
+    /// nobody holds; `dispose_opened_subscription` also matches on it, to
+    /// end only the call's own registration.
+    open_stop: Option<EvalStop>,
     /// The subscriber's `includeUnverified` ([`PerspectiveInstance::admitting`]). `None`
     /// follows `includeUnverifiedByDefault` on every run.
     include_unverified: Option<bool>,
@@ -651,6 +664,8 @@ impl SubscribedQuery {
             revision: 0,
             connection,
             subscriber,
+            registration: subscriptions::Registration::new(),
+            open_stop: None,
             include_unverified: None,
             viewer,
         }
@@ -6942,6 +6957,10 @@ impl PerspectiveInstance {
             self.viewer().map(str::to_string),
         );
         subscribed_query.include_unverified = include_unverified;
+        // The registration keeps the open's stop: a dispose fires it, so a
+        // first eval still running ends with the registration rather than
+        // answering for a subscription that is gone.
+        subscribed_query.open_stop = Some(stop.stored());
         // The first eval runs like a re-check: a synchronous store read on a
         // blocking thread holding a slot of the subscription share and one
         // of the run pool — the two permits a subscription model run holds —
@@ -7025,6 +7044,8 @@ impl PerspectiveInstance {
             revision: 0,
             connection: connection_id,
             subscriber,
+            registration: subscriptions::Registration::new(),
+            open_stop: Some(stop.stored()),
             include_unverified,
             viewer: self.viewer().map(str::to_string),
         };
@@ -7060,12 +7081,19 @@ impl PerspectiveInstance {
         // SPARQL subscriptions' re-checks, run on the subscription share of
         // the re-check slots here, and the model subscriptions', whose runs
         // take that share through the runner too (see `RunLane`).
-        type RecheckOutcome = Option<(Vec<String>, String)>;
+        // A subscription as a queued re-check knows it: its id and the
+        // registration that supplied its query — an id re-registered while
+        // the re-check waited is another subscription, not this result's.
+        type QueuedSub = (String, subscriptions::Registration);
+        type RecheckOutcome = Option<(Vec<QueuedSub>, String)>;
         let mut query_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
         let mut model_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
 
-        // Collect only the minimal data needed: ID, query string, predicates,
-        // and model_query_params (if this is a model subscription).
+        // Collect only the minimal data needed: ID, registration (the entry
+        // can be disposed and the id re-registered while its re-check is
+        // queued — the result belongs to this registration, not the id),
+        // query string, predicates, and model_query_params (if this is a
+        // model subscription).
         // DON'T clone the potentially huge last_result string
         let queries = {
             let default = self.sparql_store.include_unverified_by_default();
@@ -7075,6 +7103,7 @@ impl PerspectiveInstance {
                 .map(|(id, query)| {
                     (
                         id.clone(),
+                        query.registration.clone(),
                         query.query.clone(),
                         query.predicates.clone(),
                         query.model_query_params.clone(),
@@ -7089,7 +7118,7 @@ impl PerspectiveInstance {
         let views: HashMap<Option<String>, crate::perspectives::sparql_store::SparqlStore> =
             queries
                 .iter()
-                .map(|q| q.4.clone())
+                .map(|q| q.5.clone())
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .map(|viewer| {
@@ -7110,10 +7139,11 @@ impl PerspectiveInstance {
                     )
                 })
                 .collect();
-        // The subscriptions to re-run, grouped by what they evaluate: their ids,
-        // the query, the model parameters and the viewer whose dataset it reads.
+        // The subscriptions to re-run, grouped by what they evaluate: the
+        // (id, registration) pairs that share it, the query, the model
+        // parameters and the viewer whose dataset it reads.
         type Group = (
-            Vec<String>,
+            Vec<QueuedSub>,
             String,
             Option<ModelSubscriptionParams>,
             Option<String>,
@@ -7123,7 +7153,9 @@ impl PerspectiveInstance {
         let mut evaluations: HashMap<String, usize> = HashMap::new();
 
         // Create futures for each query check
-        for (id, query_string, sub_predicates, model_params, viewer, widened) in queries {
+        for (id, registration, query_string, sub_predicates, model_params, viewer, widened) in
+            queries
+        {
             // The writes this subscription's agent sees: the shared ones and its own private ones.
             let changed_predicates =
                 shared_changes.seen_by(viewer.as_ref().and_then(|v| private_changes.get(v)));
@@ -7183,10 +7215,16 @@ impl PerspectiveInstance {
                 subscriptions::evaluation_key(&query_string, model_params.as_ref())
             );
             match evaluations.get(&key) {
-                Some(&i) => groups[i].0.push(id),
+                Some(&i) => groups[i].0.push((id, registration)),
                 None => {
                     evaluations.insert(key, groups.len());
-                    groups.push((vec![id], query_string, model_params, viewer, widened));
+                    groups.push((
+                        vec![(id, registration)],
+                        query_string,
+                        model_params,
+                        viewer,
+                        widened,
+                    ));
                 }
             }
         }
@@ -7307,8 +7345,20 @@ impl PerspectiveInstance {
                 .into_iter()
                 .flatten()
                 .flat_map(|(ids, result)| ids.into_iter().map(move |id| (id, result.clone())));
-            for (id, result_string) in results {
+            for ((id, registration), result_string) in results {
                 if let Some(stored_query) = queries.get_mut(&id) {
+                    // The result belongs to the registration that supplied
+                    // the query: an entry disposed and re-registered under
+                    // this id while the re-check was queued is another
+                    // subscription — publishing to it would deliver the dead
+                    // query's result as a revision of its own.
+                    if !stored_query.registration.is(&registration) {
+                        log::debug!(
+                            "⏭️ 🔗 subscription {} was re-registered while its re-check ran — dropping the stale result",
+                            id
+                        );
+                        continue;
+                    }
                     if result_string != stored_query.last_result {
                         log::debug!(
                             "📤 🔗 subscription {} result changed (old_len={}, new_len={})",
@@ -7334,6 +7384,7 @@ impl PerspectiveInstance {
                             stored_query.subscriber.clone(),
                             stored_query.revision,
                             delta,
+                            registration,
                         ));
                     } else {
                         log::trace!(
@@ -7346,10 +7397,32 @@ impl PerspectiveInstance {
             }
         }
 
-        // Send updates outside the lock
-        for (id, connection, subscriber, revision, delta) in delta_updates {
-            self.send_delta_update(id, connection, subscriber, revision, delta)
-                .await;
+        // Deliver the updates. A dispose can have freed an id and a
+        // same-connection re-open can have registered it again since the
+        // commit above: the update then belongs to a dead registration, and
+        // publishing it would deliver the dead query's revision to the
+        // replacement. Check the registration at delivery, and publish under
+        // the same lock so nothing slips between check and publish
+        // (`send` on the broadcast needs no runtime).
+        #[cfg(test)]
+        subscriptions::evaluations::note_at(&self.uuid, "delivery");
+        {
+            let queries = self.subscribed_queries.lock().await;
+            for (id, connection, subscriber, revision, delta, registration) in delta_updates {
+                if !queries
+                    .get(&id)
+                    .is_some_and(|q| q.registration.is(&registration))
+                {
+                    log::debug!(
+                        "⏭️ 🔗 subscription {} was disposed and re-registered before its update was delivered — dropping it",
+                        id
+                    );
+                    continue;
+                }
+                crate::pubsub::get_global_pubsub_sync().publish_event(
+                    self.delta_update_event(id, connection, subscriber, revision, delta),
+                );
+            }
         }
     }
 
