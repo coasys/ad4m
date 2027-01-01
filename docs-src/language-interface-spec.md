@@ -384,13 +384,9 @@ through telepresence for instant delivery. **Offline delivery** falls
 through to `perspective-commit`, and the sender's executor / friend relay
 / DHT holds it until the recipient's executor runs sync.
 
-> **Runtime divergence:** The AD4M runtime retains a flat
-> `direct-message` capability (`dmSendMessage`, `dmInbox`, etc.) and
-> its `DirectMessageAdapter` dispatch path for backward compatibility
-> with `direct-message-language`. This is a pragmatic runtime-level
-> feature not reflected in the v1.0 spec or WIT. It will be removed
-> once the social-layer conventions (`ad4m-social-conventions.md`) are
-> implemented and deployed.
+`bootstrap-languages/direct-message-language` is this pattern: a
+template on `recipient_did` whose messages are links sealed to the
+recipient's DID.
 
 See `docs-src/ad4m-social-conventions.md` for the full pattern: the
 well-known `ad4m://inbox` predicate for inbox discovery via the

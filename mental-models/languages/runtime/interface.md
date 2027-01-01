@@ -23,7 +23,7 @@ A language bundle is an ES module. It exports `init`, `teardown`, `name` and a f
 | `Identity*` (20), agent language only | `identityLog`, `identityHead`, `identityAppend`, `identityKeyOwner`, `identityPowParams`, `identityAttachNote`, `identityPutAgent`, `identityOpenOffer`, `identityListOffers`, `identityCancelOffer`, `identityClaimOffer`, `identityOfferState`, `identityInboxPut`, `identityInboxList`, `identityInboxAck`, `identityGetRecord`, `identityPutRecord`, `identityPostRequest`, `identityListRequests`, `identityDeleteRequest` |
 | `Token*` (4), agent language only | `tokenAssets`, `tokenBalance`, `tokenSend`, `tokenReceived` |
 
-There is no direct-message language capability: direct messages are not implemented.
+There is no direct-message language capability: an inbox is a language built from commit, sync and telepresence, the [direct message language](../other-kinds/direct-message-language.md).
 
 1. `initLanguage` copies the known export names from the module namespace onto `globalThis.__ad4m_language_instance__` (also `globalThis.language`). Controller scripts use both names.
 2. `register_callbacks` passes sinks into the callback setters `linkSyncAddCallback`, `linkSyncAddSyncStateChangeCallback` and `telepresenceRegisterSignalCallback` if they exist, then returns the language capability list. A language pushes diffs either through the `linkSyncAddCallback` setter (p-diff-sync) or with the `emitPerspectiveDiff` host import (the server link language).

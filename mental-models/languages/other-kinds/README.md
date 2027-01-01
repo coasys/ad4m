@@ -10,6 +10,7 @@ Besides link languages, ADAM uses **expression languages**. An expression langua
 - [Agent languages](agent-languages.md): the `did` alias: resolve a DID to the agent profile.
 - [Neighbourhood and perspective languages](neighbourhood-and-perspective-languages.md): store neighbourhood expressions, which name a link language; the perspective language stores nothing.
 - [File storage languages](file-storage-languages.md): store files as expressions.
+- [Direct message language](direct-message-language.md): a template for one agent's sealed inbox.
 
 The language language has its own page under [Installing languages](../runtime/installing/README.md).
 
@@ -24,6 +25,7 @@ The language language has its own page under [Installing languages](../runtime/i
 | `perspective-language` | perspective | none: stores nothing | yes, alias `perspective` |
 | `file-storage` | files | Holochain | also published |
 | `centralized-file-storage` | files | Cloudflare KV | system language (`file-storage` alias) |
+| `direct-message-language` | an agent's inbox (template on `recipient_did`) | Holochain | yes, as the direct message template |
 | `embedding-vector-language` | embedding vectors | none: the address is the deflated, base64 content | also published |
 | `eas` | Ethereum attestations (read-only) | easscan.org HTTP | also published |
 

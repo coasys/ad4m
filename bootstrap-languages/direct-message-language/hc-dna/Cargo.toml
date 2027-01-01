@@ -1,0 +1,13 @@
+[workspace]
+members = [
+  "zomes/direct-message",
+  "zomes/direct-message-integrity",
+  "tests/sweettest"
+]
+resolver="2"
+
+[profile.dev]
+opt-level = "z"
+
+[profile.release]
+opt-level = "z"

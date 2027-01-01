@@ -29,6 +29,15 @@
         },
         "resource": "../bootstrap-languages/centralized-agent-language/build/bundle.js"
     },
+    "directMessageLanguage": {
+        "meta": {
+            "name": "directMessageLanguage",
+            "description": "Holochain based template for an agent's direct message inbox",
+            "sourceCodeLink": "https://github.com/coasys/ad4m/tree/dev/bootstrap-languages/direct-message-language",
+            "possibleTemplateParams": ["recipient_did"]
+        },
+        "resource": "../bootstrap-languages/direct-message-language/build/bundle.js"
+    },
     "neighbourhoodLanguage": {
         "meta": {
             "name": "neighbourhoodLanguage", 

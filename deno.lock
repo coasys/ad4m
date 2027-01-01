@@ -512,6 +512,30 @@
           ]
         }
       },
+      "bootstrap-languages/direct-message-language": {
+        "packageJson": {
+          "dependencies": [
+            "npm:@coasys/rollup-plugin-holochain@^0.0.3",
+            "npm:@noble/ciphers@1",
+            "npm:@noble/curves@^1.6.0",
+            "npm:@noble/hashes@^1.5.0",
+            "npm:@rollup/plugin-commonjs@14",
+            "npm:@rollup/plugin-json@^4.1.0",
+            "npm:@rollup/plugin-node-resolve@8",
+            "npm:@tsconfig/svelte@1",
+            "npm:@types/node@18",
+            "npm:rollup-plugin-postcss@^3.1.8",
+            "npm:rollup-plugin-string@3",
+            "npm:rollup-plugin-svelte@6",
+            "npm:rollup@^2.3.4",
+            "npm:run-script-os@^1.1.6",
+            "npm:svelte-preprocess@4",
+            "npm:svelte@3",
+            "npm:tsx@4",
+            "npm:typescript@^5.6.0"
+          ]
+        }
+      },
       "bootstrap-languages/eas": {
         "packageJson": {
           "dependencies": [

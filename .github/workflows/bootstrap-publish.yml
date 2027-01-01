@@ -64,6 +64,7 @@ on:
       - bootstrap-languages/p-diff-sync/**
       - bootstrap-languages/server-link-language/**
       - bootstrap-languages/centralized-agent-language/**
+      - bootstrap-languages/direct-message-language/**
       - bootstrap-languages/neighbourhood-language/**
       - bootstrap-languages/perspective-language/**
       - bootstrap-languages/file-storage/**
@@ -139,7 +140,7 @@ jobs:
               echo "::error::cli/seed_proto.json references $dir; add '$dir/**' to this workflow's paths"
               missing=1
             fi
-          done < <(jq -r '[.languageLanguageRef, (.linkLanguages[], .alsoPublish[], .agentLanguage, .neighbourhoodLanguage, .perspectiveLanguage, .fileStorageLanguage | .resource)][]
+          done < <(jq -r '[.languageLanguageRef, (.linkLanguages[], .alsoPublish[], .agentLanguage, .directMessageLanguage, .neighbourhoodLanguage, .perspectiveLanguage, .fileStorageLanguage | .resource)][]
             | capture("^\\.\\./(?<d>bootstrap-languages/[^/]+)/").d' cli/seed_proto.json | sort -u)
           exit $missing
 
@@ -192,7 +193,7 @@ jobs:
         env:
           AD4M_UNIVERSE: ${{ steps.universe.outputs.universe }}
         run: |
-          mapfile -t filters < <(jq -r '[.languageLanguageRef, (.linkLanguages[], .alsoPublish[], .agentLanguage, .neighbourhoodLanguage, .perspectiveLanguage, .fileStorageLanguage | .resource)][]
+          mapfile -t filters < <(jq -r '[.languageLanguageRef, (.linkLanguages[], .alsoPublish[], .agentLanguage, .directMessageLanguage, .neighbourhoodLanguage, .perspectiveLanguage, .fileStorageLanguage | .resource)][]
             | capture("^\\.\\./(?<d>bootstrap-languages/[^/]+)/").d | "--filter=./" + .' cli/seed_proto.json | sort -u)
           [ "${#filters[@]}" -gt 0 ] || { echo "::error::No language found in cli/seed_proto.json"; exit 1; }
           # turbo.json hashes AD4M_UNIVERSE and universes.json, so no bundle of another universe comes from a cache.

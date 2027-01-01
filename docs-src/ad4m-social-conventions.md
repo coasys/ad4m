@@ -190,7 +190,18 @@ availability flags) via telepresence." Clients wanting to know "is
 Alice online right now?" call `telepresence.get-online-agents` on
 the referenced Language.
 
-### 3.5 Extensibility
+### 3.5 `ad4m://message`
+
+```
+(recipient-did) -[ad4m://message]-> (literal:json:<PerspectiveExpression>)
+```
+
+Meaning: "The target is a message for the recipient, as its sender
+signed it." The link itself is signed by the same sender. An inbox
+(§4) carries these links, sealed to the recipient, and opens them
+only for the recipient.
+
+### 3.6 Extensibility
 
 New `ad4m://` predicates are added to this document through normal
 spec revisions. Implementations that need application-specific
