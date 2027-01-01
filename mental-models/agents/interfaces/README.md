@@ -17,7 +17,7 @@ Callers reach the executor through two servers. The **RPC API** is one WebSocket
 
 | Caller | Library | Endpoint | Token |
 |---|---|---|---|
-| Web app | `@coasys/connect` → `@coasys/ad4m` | `ws(s)://<executor>/api/v1/ws?token=` (or the subprotocols when the caller sets `wsAuth: 'subprotocol'` after `/health` listed it; [TypeScript SDK](typescript-sdk/README.md)) | session from `user.redeemCode` |
+| Web app | `@coasys/connect` → `@coasys/ad4m` | `ws(s)://<executor>/api/v1/ws?token=` (or the subprotocol form, an alternative: [TypeScript SDK](typescript-sdk/README.md)) | session from `user.redeemCode` |
 | Launcher UI | `@coasys/ad4m` | same | admin credential |
 | Operator script / CLI | `ad4m` → `ad4m-client` | same | admin credential or app grant |
 | AI agent (Claude Code, OpenClaw, …) | any MCP client | `http(s)://host:3001` (TLS on 3002) | admin credential, app grant or user token, via tools or `Authorization` |
