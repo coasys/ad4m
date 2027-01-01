@@ -118,11 +118,12 @@ interface SessionImplConfig {
      *  membership so other agents' roster polls can discover it. */
     setOnlineStatus?: (status: { links: StatusLink[] }) => Promise<boolean>
     /** This agent's current online status. The session adds its presence
-     *  link and marker to it at join and takes them out again at leave,
-     *  leaving the app's own links and the presence of this agent's other
-     *  live devices — which the mesh roster reads from here too. A device of
-     *  this agent that stopped beating is taken out once, by the poll that
-     *  finds it stale. */
+     *  link and marker to it at join, writes it again while the call runs
+     *  ({@link STATUS_REFRESH_INTERVAL_MS}) and takes them out again at
+     *  leave, leaving the app's own links and the presence of this agent's
+     *  other live devices — which the mesh roster reads from here too. A
+     *  device of this agent that stopped beating is taken out once, by the
+     *  poll that finds it stale. */
     ownOnlineStatus?: () => Promise<{ data?: { links?: { data?: Partial<StatusLink> }[] } } | null>
     /** Poll for agents currently online in the neighbourhood.  The
      *  session reconciles the result against its mesh connections. */
@@ -151,8 +152,9 @@ type StatusLink = { source: string; predicate?: string; target: string }
 /**
  * Marker predicate: the device beats. Beside its presence link, each device
  * in a mesh call writes one link with this predicate, its peer id as source
- * and the room id as target, once, at join. The marker never changes; the
- * beat itself travels as a `beat` message over the call's signalling
+ * and the room id as target — first at join, then again on every status
+ * refresh ({@link STATUS_REFRESH_INTERVAL_MS}). The marker never changes;
+ * the beat itself travels as a `beat` message over the call's signalling
  * ({@link MeshManager.beat}), every {@link BEAT_INTERVAL_MS}, and is never
  * persisted. A reader leaves out a device with the marker that it has not
  * heard beat for {@link PRESENCE_STALE_MS} by its own clock, counted from
@@ -172,6 +174,31 @@ const PRESENCE_STALE_MS = 90_000
 
 /** How often (ms) the mesh session polls `onlineAgents` for roster changes. */
 const ROSTER_POLL_INTERVAL_MS = 3_000
+
+/**
+ * How often (ms) the session writes its call presence into the agent's status
+ * again while it is announced.
+ *
+ * The write is the host's presence beat on the executor: an operator session
+ * (the desktop app, the admin credential) counts `neighbourhood.setOnlineStatus`
+ * as its main agent's activity — its one counted request — and `online_agents`
+ * reads that activity through the 600 s window a managed user's `last_seen`
+ * gets (`MANAGED_USER_ONLINE_WINDOW_S`). The session otherwise writes the
+ * status at join and when a poll must repair it, so without this timer a
+ * healthy call drops the host out of its hosted users' rosters once the window
+ * passes. 180 s lands a second and a third write inside every window — two
+ * writes in a row may fail or be skipped and the host still stays online — and
+ * leaves the last in-window tick a whole minute for a retry
+ * ({@link STATUS_REFRESH_RETRY_MS}) before the end.
+ */
+const STATUS_REFRESH_INTERVAL_MS = 180_000
+
+/**
+ * How soon (ms) a failed or skipped status refresh is tried again. The last
+ * regular tick inside the window lands 60 s before it ends, so the retry must
+ * sit well inside that gap; 30 s leaves room for a second try.
+ */
+const STATUS_REFRESH_RETRY_MS = 30_000
 
 /** `source` when it names a device of `did`, else `null`: no agent can speak for another's devices. */
 function peerOf(did: string, source: unknown): string | null {
@@ -302,10 +329,15 @@ export function createSession(config: SessionImplConfig): Session {
      * clock). Pruned to the devices the last poll saw.
      */
     const heardAt = new Map<string, number>()
-    /** A repair of this agent's status in flight: a withdraw waits for it, so it cannot land after the withdraw. */
+    /** A repair or refresh of this agent's status in flight: a withdraw waits for it, so it cannot land after the withdraw. */
     let repairing: Promise<unknown> | null = null
     /** When the last repair started: a failed one is tried again only after {@link PRESENCE_STALE_MS}. */
     let repairedAt = -Infinity
+    /** A refresh's read or write is in flight, so the next tick and a repair write skip. */
+    let refreshing = false
+    /** The refresh timers of the announced status: the regular tick and a retry after a failed one. */
+    let refreshInterval: ReturnType<typeof setInterval> | null = null
+    let refreshRetry: ReturnType<typeof setTimeout> | null = null
 
     /**
      * Whether `peer`, carrying the marker, has not beaten for {@link PRESENCE_STALE_MS}.
@@ -351,7 +383,9 @@ export function createSession(config: SessionImplConfig): Session {
 
     /**
      * Add this call's presence link and marker to the agent's online status.
-     * Other agents' roster polls pick it up.
+     * Other agents' roster polls pick it up. The write is also the host's
+     * presence beat on the executor, so it repeats while it stays announced
+     * ({@link startPresenceRefresh}).
      */
     async function announceCallPresence(): Promise<void> {
         if (!setOnlineStatus) return
@@ -362,6 +396,7 @@ export function createSession(config: SessionImplConfig): Session {
             })
             await setOnlineStatus({ links: [...statusBeforeCall, ...callLinks()] })
             announced = true
+            startPresenceRefresh()
         } catch (err) {
             console.warn("session: call-presence announcement failed:", err)
         }
@@ -377,7 +412,7 @@ export function createSession(config: SessionImplConfig): Session {
      */
     function repairOwnStatus(own: OwnStatus, stale: Set<string>): void {
         const links = own?.data?.links
-        if (!setOnlineStatus || !announced || repairing || !links) return
+        if (!setOnlineStatus || !announced || repairing || refreshing || !links) return
         // Listed means the presence link and the marker: without the marker,
         // readers would never find this device stale.
         const listed = roomPeers(agentDid, links.map((l) => l.data), roomId).get(selfPeer) === true
@@ -395,6 +430,7 @@ export function createSession(config: SessionImplConfig): Session {
     async function withdrawCallPresence(): Promise<void> {
         if (!setOnlineStatus || !announced) return
         announced = false
+        stopPresenceRefresh()
         if (repairing) await repairing
         try {
             const links = await ownLinksWithoutCall().catch((err) => {
@@ -404,6 +440,77 @@ export function createSession(config: SessionImplConfig): Session {
             await setOnlineStatus({ links })
         } catch (err) {
             console.warn("session: withdrawing call presence failed:", err)
+        }
+    }
+
+    /**
+     * Write the announced status again, built from the agent's status as it is
+     * now — the app's links and the other devices' — so the refresh overwrites
+     * nothing but this device's own call links. One write at a time with
+     * {@link repairOwnStatus} and {@link withdrawCallPresence}: a refresh that
+     * finds another write running skips it (that write beats too), and a
+     * session that left while the read was in flight (`announced` is false by
+     * then) never writes. A status the read could not return is never written
+     * over, as in `repairOwnStatus`: it is tried again on the retry instead.
+     */
+    async function refreshCallPresence(): Promise<void> {
+        if (!setOnlineStatus || !announced || repairing || refreshing) return
+        refreshing = true
+        try {
+            const own = ownOnlineStatus
+                ? await ownOnlineStatus().catch((err) => {
+                    console.warn("session: reading own status failed:", err)
+                    return null
+                })
+                : null
+            // Left while the read ran: the withdraw is or will be the last write.
+            if (!announced || repairing) return
+            const links = own?.data?.links
+            if (!links) {
+                retryPresenceRefresh()
+                return
+            }
+            const write = setOnlineStatus({ links: [...linksWithout(own, new Set([selfPeer])), ...callLinks()] })
+                .catch((err) => {
+                    console.warn("session: refreshing call presence failed:", err)
+                    retryPresenceRefresh()
+                })
+                .finally(() => { if (repairing === write) repairing = null })
+            repairing = write
+            await write
+        } finally {
+            refreshing = false
+        }
+    }
+
+    /**
+     * A failed or skipped refresh is tried again soon — the window forgives a
+     * missed write but not a stopped beat. Runs only while the call stays
+     * announced; {@link stopPresenceRefresh} cancels a pending retry.
+     */
+    function retryPresenceRefresh(): void {
+        if (!announced || refreshInterval === null || refreshRetry !== null) return
+        refreshRetry = setTimeout(() => {
+            refreshRetry = null
+            void refreshCallPresence()
+        }, STATUS_REFRESH_RETRY_MS)
+    }
+
+    /** The status refresh runs while the call's presence stays announced. */
+    function startPresenceRefresh(): void {
+        stopPresenceRefresh()
+        refreshInterval = setInterval(() => void refreshCallPresence(), STATUS_REFRESH_INTERVAL_MS)
+    }
+
+    /** Stop the regular refresh tick and a pending retry. */
+    function stopPresenceRefresh(): void {
+        if (refreshInterval !== null) {
+            clearInterval(refreshInterval)
+            refreshInterval = null
+        }
+        if (refreshRetry !== null) {
+            clearTimeout(refreshRetry)
+            refreshRetry = null
         }
     }
 
@@ -541,6 +648,7 @@ export function createSession(config: SessionImplConfig): Session {
             if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
             meshManager = null
             announced = false
+            stopPresenceRefresh()
             void mesh.leave()
             // Idle before listeners hear it: one may join again at once.
             setState("idle")
@@ -640,6 +748,7 @@ export function createSession(config: SessionImplConfig): Session {
                 // for the tab that took over.
                 if (replacedMesh === mesh) {
                     announced = false
+                    stopPresenceRefresh()
                     return
                 }
                 if (destroyed()) {

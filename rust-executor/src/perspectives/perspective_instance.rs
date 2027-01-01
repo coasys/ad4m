@@ -5438,6 +5438,35 @@ impl PerspectiveInstance {
                     }
                 }
             }
+
+            // This executor's main agent is a member by the same rule
+            // `send_signal`, `send_broadcast` and `register_local_agents`
+            // use (`event_recipients`): an owner, or the one member of an
+            // unowned perspective. It has no `last_seen` (it is not a
+            // managed user): its online signal is the last-active
+            // `note_main_agent_activity` records for a grant on it — an
+            // app's session — and `note_operator_status_beat` for the
+            // operator's `setOnlineStatus` call, read through the same
+            // `is_online` window; its status is the one it announced on
+            // this executor (`hosted_status`). A member active within the
+            // window with a status here is online, with that status — the
+            // same entry remote nodes unpack from the bundle.
+            if let Ok(main_did) = did_for_context(&AgentContext::main_agent()) {
+                if super::event_recipients(&handle).contains(&main_did)
+                    && crate::presence::is_online(
+                        crate::presence::main_agent_last_active(),
+                        chrono::Utc::now().timestamp(),
+                    )
+                    && !agents.iter().any(|a| a.did == main_did)
+                {
+                    if let Some(status) = hosted_status::status_of(neighbourhood, &main_did) {
+                        agents.push(OnlineAgent {
+                            did: main_did,
+                            status,
+                        });
+                    }
+                }
+            }
         }
 
         // Stay strictly additive: preserve the historical "no telepresence
@@ -8146,6 +8175,400 @@ mod tests {
             ],
             "online_agents must use the supervisor's {MANAGED_USER_ONLINE_WINDOW_S}s window"
         );
+    }
+
+    /// The main agent is a member of its co-located users' neighbourhoods:
+    /// a hosted user of the same executor sees it in `online_agents` with
+    /// the status it announced, as every remote member does.
+    #[tokio::test]
+    async fn online_agents_lists_the_main_agent_with_its_status() {
+        use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+
+        let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&[]).await;
+        let main_did = did_for_context(&AgentContext::main_agent()).unwrap();
+        let user_did = crate::test_utils::create_test_user("hosted@online-main");
+        Ad4mDb::with_global_instance(|db| db.update_user_last_seen("hosted@online-main"))
+            .expect("the hosted user is online");
+
+        let url = format!("neighbourhood://{}", Uuid::new_v4());
+        perspective
+            .persisted
+            .update(|h| {
+                h.shared_url = Some(url.clone());
+                h.owners = Some(vec![main_did.clone(), user_did.clone()]);
+            })
+            .await;
+
+        let in_call = create_signed_expression(
+            Link {
+                source: main_did.clone(),
+                predicate: Some("ad4m://session/in-call".to_string()),
+                target: "room-1".to_string(),
+            },
+            &AgentContext::main_agent(),
+        )
+        .unwrap();
+        let status = PerspectiveExpression::signed(
+            crate::types::domain::Perspective {
+                links: vec![DecoratedLinkExpression::from((
+                    LinkExpression::from(in_call),
+                    LinkStatus::Shared,
+                ))],
+            },
+            &AgentContext::main_agent(),
+        )
+        .expect("the main agent signs its status");
+        hosted_status::record(&url, &status);
+        crate::presence::note_main_agent_activity_at(chrono::Utc::now().timestamp());
+
+        let agents = perspective.online_agents().await.expect("a roster");
+        let listed = agents
+            .iter()
+            .find(|a| a.did == main_did)
+            .expect("the main agent is missing from its co-located users' roster");
+        assert_eq!(listed.status.proof.signature, status.proof.signature);
+        assert!(
+            agents.iter().any(|a| a.did == user_did),
+            "the online hosted user is listed"
+        );
+    }
+
+    /// The status the main agent announced does not keep it online forever:
+    /// its roster entry lives by the same activity window a managed user's
+    /// does, and a request — not a new announcement — restores it.
+    #[tokio::test]
+    async fn online_agents_drops_a_stale_main_agent_until_it_is_active_again() {
+        use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+        use crate::presence::{note_main_agent_activity_at, MANAGED_USER_ONLINE_WINDOW_S};
+
+        let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&[]).await;
+        let main_did = did_for_context(&AgentContext::main_agent()).unwrap();
+        let user_did = crate::test_utils::create_test_user("hosted@main-stale");
+        Ad4mDb::with_global_instance(|db| db.update_user_last_seen("hosted@main-stale"))
+            .expect("the hosted user is online");
+
+        let url = format!("neighbourhood://{}", Uuid::new_v4());
+        perspective
+            .persisted
+            .update(|h| {
+                h.shared_url = Some(url.clone());
+                h.owners = Some(vec![main_did.clone(), user_did.clone()]);
+            })
+            .await;
+
+        let status = PerspectiveExpression::signed(
+            crate::types::domain::Perspective {
+                links: vec![DecoratedLinkExpression::from((
+                    LinkExpression::from(
+                        create_signed_expression(
+                            Link {
+                                source: main_did.clone(),
+                                predicate: Some("ad4m://session/in-call".to_string()),
+                                target: "room-1".to_string(),
+                            },
+                            &AgentContext::main_agent(),
+                        )
+                        .unwrap(),
+                    ),
+                    LinkStatus::Shared,
+                ))],
+            },
+            &AgentContext::main_agent(),
+        )
+        .expect("the main agent signs its status");
+        hosted_status::record(&url, &status);
+
+        // Its last request is older than the online window — the client is
+        // gone, the status it announced is not.
+        let now = chrono::Utc::now().timestamp();
+        note_main_agent_activity_at(now - MANAGED_USER_ONLINE_WINDOW_S - 5);
+
+        let agents = perspective.online_agents().await.expect("a roster");
+        assert!(
+            !agents.iter().any(|a| a.did == main_did),
+            "a main agent last active more than {MANAGED_USER_ONLINE_WINDOW_S}s ago must not be listed: {agents:?}"
+        );
+        assert!(
+            agents.iter().any(|a| a.did == user_did),
+            "the online hosted user is listed"
+        );
+
+        // A request revives the entry without a new announcement: the status
+        // it announced is still the one shown.
+        note_main_agent_activity_at(now);
+        let agents = perspective.online_agents().await.expect("a roster");
+        let listed = agents
+            .iter()
+            .find(|a| a.did == main_did)
+            .expect("the main agent is missing after new activity");
+        assert_eq!(listed.status.proof.signature, status.proof.signature);
+    }
+
+    /// Membership gates the main agent's roster entry: a status it announced
+    /// does not list it in a neighbourhood it is not a member of.
+    #[tokio::test]
+    async fn online_agents_skips_a_main_agent_that_is_not_a_member() {
+        use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+
+        let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&[]).await;
+        let main_did = did_for_context(&AgentContext::main_agent()).unwrap();
+        let user_did = crate::test_utils::create_test_user("hosted@main-not-member");
+        Ad4mDb::with_global_instance(|db| db.update_user_last_seen("hosted@main-not-member"))
+            .expect("the hosted user is online");
+
+        // Active, so only the missing membership keeps it off the roster.
+        crate::presence::note_main_agent_activity_at(chrono::Utc::now().timestamp());
+
+        let url = format!("neighbourhood://{}", Uuid::new_v4());
+        perspective
+            .persisted
+            .update(|h| {
+                h.shared_url = Some(url.clone());
+                h.owners = Some(vec![user_did.clone()]);
+            })
+            .await;
+
+        let status = PerspectiveExpression::signed(
+            crate::types::domain::Perspective {
+                links: vec![DecoratedLinkExpression::from((
+                    LinkExpression::from(
+                        create_signed_expression(
+                            Link {
+                                source: main_did.clone(),
+                                predicate: Some("ad4m://session/in-call".to_string()),
+                                target: "room-1".to_string(),
+                            },
+                            &AgentContext::main_agent(),
+                        )
+                        .unwrap(),
+                    ),
+                    LinkStatus::Shared,
+                ))],
+            },
+            &AgentContext::main_agent(),
+        )
+        .unwrap();
+        hosted_status::record(&url, &status);
+
+        let agents = perspective.online_agents().await.expect("a roster");
+        assert!(
+            !agents.iter().any(|a| a.did == main_did),
+            "a non-member main agent must not be listed"
+        );
+        assert!(agents.iter().any(|a| a.did == user_did));
+    }
+
+    /// The main agent's activity signal is the status it announced: a member
+    /// that never set one on this executor is not listed. (Its DID still
+    /// receives signals locally — presence is not membership.)
+    #[tokio::test]
+    async fn online_agents_skips_a_main_agent_without_a_status() {
+        use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+
+        let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&[]).await;
+        let main_did = did_for_context(&AgentContext::main_agent()).unwrap();
+        let user_did = crate::test_utils::create_test_user("hosted@main-no-status");
+        Ad4mDb::with_global_instance(|db| db.update_user_last_seen("hosted@main-no-status"))
+            .expect("the hosted user is online");
+
+        let url = format!("neighbourhood://{}", Uuid::new_v4());
+        perspective
+            .persisted
+            .update(|h| {
+                h.shared_url = Some(url.clone());
+                h.owners = Some(vec![main_did.clone(), user_did.clone()]);
+            })
+            .await;
+
+        // Active, so only the missing status keeps it off the roster.
+        crate::presence::note_main_agent_activity_at(chrono::Utc::now().timestamp());
+        let agents = perspective.online_agents().await.expect("a roster");
+        assert!(
+            !agents.iter().any(|a| a.did == main_did),
+            "a main agent that never announced a status must not be listed"
+        );
+        assert!(agents.iter().any(|a| a.did == user_did));
+    }
+
+    /// The new roster entry feeds `elect_author` like every other DID: the
+    /// election rule is unchanged — first reachable author wins — so the
+    /// main agent is electable only for a batch it authored, and the winner
+    /// always runs an auto-processor loop (its loop always runs).
+    #[tokio::test]
+    async fn online_agents_leaves_author_election_unchanged() {
+        use crate::perspectives::auto_processor::watcher::{elect_author, AuthorElection};
+        use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+
+        let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&[]).await;
+        let main_did = did_for_context(&AgentContext::main_agent()).unwrap();
+        let user_did = crate::test_utils::create_test_user("hosted@main-election");
+        Ad4mDb::with_global_instance(|db| db.update_user_last_seen("hosted@main-election"))
+            .expect("the hosted user is online");
+
+        let url = format!("neighbourhood://{}", Uuid::new_v4());
+        perspective
+            .persisted
+            .update(|h| {
+                h.shared_url = Some(url.clone());
+                h.owners = Some(vec![main_did.clone(), user_did.clone()]);
+            })
+            .await;
+        hosted_status::record(
+            &url,
+            &PerspectiveExpression::signed(
+                crate::types::domain::Perspective {
+                    links: vec![DecoratedLinkExpression::from((
+                        LinkExpression::from(
+                            create_signed_expression(
+                                Link {
+                                    source: main_did.clone(),
+                                    predicate: Some("ad4m://session/in-call".to_string()),
+                                    target: "room-1".to_string(),
+                                },
+                                &AgentContext::main_agent(),
+                            )
+                            .unwrap(),
+                        ),
+                        LinkStatus::Shared,
+                    ))],
+                },
+                &AgentContext::main_agent(),
+            )
+            .unwrap(),
+        );
+        crate::presence::note_main_agent_activity_at(chrono::Utc::now().timestamp());
+
+        let agents = perspective.online_agents().await.expect("a roster");
+        let online: Vec<String> = agents.into_iter().map(|a| a.did).collect();
+
+        // The user's own batch still elects the user: the main agent's
+        // presence in the roster cannot steal a batch it did not author.
+        assert_eq!(
+            elect_author(&[user_did.clone()], &online, &user_did),
+            AuthorElection::Me
+        );
+        // A batch the main agent authored elects the main agent — an agent
+        // whose auto-processor loop always runs, never a phantom.
+        assert_eq!(
+            elect_author(&[main_did.clone()], &online, &user_did),
+            AuthorElection::Other(main_did.clone())
+        );
+        // Nobody outside the batch's authors is ever elected: an author
+        // absent from the roster is still unreachable.
+        assert_eq!(
+            elect_author(&["did:key:outsider".to_string()], &online, &user_did),
+            AuthorElection::NoneOnline
+        );
+    }
+
+    /// `setOnlineStatus` is the operator's presence beat (#2443): the host's
+    /// own client reaches its node with the admin credential — an operator
+    /// session, which holds no grant — and that one request counts as the
+    /// main agent's activity, so the host shows online for the agents it
+    /// hosts. Its other requests must not count, or a monitor holding the
+    /// credential would keep the host online for ever; nor may a refused
+    /// call, nor an in-process session's beat.
+    #[tokio::test]
+    async fn online_agents_counts_the_operators_status_beat_only() {
+        use crate::api::ws_handler::build_handler_map;
+        use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+        use crate::perspectives::{register_perspective, unregister_perspective};
+        use crate::presence::{
+            main_agent_last_active, note_main_agent_activity_at, MANAGED_USER_ONLINE_WINDOW_S,
+        };
+        use crate::types::domain::RequestContext;
+
+        let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&[]).await;
+        let main_did = did_for_context(&AgentContext::main_agent()).unwrap();
+        let url = format!("neighbourhood://{}", Uuid::new_v4());
+        perspective
+            .persisted
+            .update(|h| {
+                h.shared_url = Some(url.clone());
+                h.owners = Some(vec![main_did.clone()]);
+            })
+            .await;
+        // A link-language address nothing loaded: its capability set is
+        // empty, so `set_online_status` and `online_agents` answer `Ok`
+        // without a runtime.
+        *perspective.link_language.write().await =
+            Some(Language::new(format!("QmStub{}", Uuid::new_v4().simple())));
+        register_perspective(perspective.uuid.clone(), perspective.clone());
+
+        let map = build_handler_map();
+        let operator = std::sync::Arc::new(RequestContext::operator_for_test());
+        let status_beat = |uuid: &str| {
+            serde_json::json!({
+                "uuid": uuid,
+                "signed": false,
+                "status": { "links": [{
+                    "source": "ad4m://session",
+                    "predicate": "ad4m://session/in-call",
+                    "target": "room-1",
+                }] },
+            })
+        };
+
+        // The host has been quiet too long to be online.
+        let then = chrono::Utc::now().timestamp() - MANAGED_USER_ONLINE_WINDOW_S - 5;
+        note_main_agent_activity_at(then);
+
+        // Another request of the operator's is not counted ...
+        map.dispatch(
+            "neighbourhood.onlineAgents",
+            serde_json::json!({ "uuid": perspective.uuid }),
+            operator.clone(),
+        )
+        .await
+        .expect("onlineAgents");
+        assert_eq!(main_agent_last_active(), Some(then));
+
+        // ... nor a refused status beat ...
+        map.dispatch(
+            "neighbourhood.setOnlineStatus",
+            status_beat("no-such-perspective"),
+            operator.clone(),
+        )
+        .await
+        .expect_err("a missing perspective refuses the call");
+        assert_eq!(main_agent_last_active(), Some(then));
+
+        // ... nor the executor's own in-process beat.
+        let in_process = std::sync::Arc::new(RequestContext::for_session(
+            crate::agent::session::Session::in_process(
+                AgentContext::main_agent(),
+                vec![crate::agent::capabilities::ALL_CAPABILITY.clone()],
+            ),
+        ));
+        map.dispatch(
+            "neighbourhood.setOnlineStatus",
+            status_beat(&perspective.uuid),
+            in_process,
+        )
+        .await
+        .expect("setOnlineStatus");
+        assert_eq!(main_agent_last_active(), Some(then));
+
+        // The operator's status beat is the one request that counts.
+        map.dispatch(
+            "neighbourhood.setOnlineStatus",
+            status_beat(&perspective.uuid),
+            operator,
+        )
+        .await
+        .expect("setOnlineStatus");
+        assert!(
+            main_agent_last_active().unwrap() > then,
+            "the operator's setOnlineStatus counts as the main agent's activity"
+        );
+        let agents = perspective.online_agents().await.expect("a roster");
+        assert!(
+            agents.iter().any(|a| a.did == main_did),
+            "the host is online for the agents it hosts: {agents:?}"
+        );
+
+        unregister_perspective(&perspective.uuid);
+        note_main_agent_activity_at(i64::MIN);
     }
 
     pub(super) async fn setup() -> PerspectiveInstance {

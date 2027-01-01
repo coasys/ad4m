@@ -1253,7 +1253,7 @@ describe("a mesh device that dies without leaving", () => {
             gate = new Promise((resolve) => { open = resolve })
             return () => { gate = null; open() }
         }
-        return { session, statuses, setOnlineStatus, write, beatFrom, live, roster, own, beats, writes, hold }
+        return { session, statuses, setOnlineStatus, ownOnlineStatus, onlineAgents, write, beatFrom, live, roster, own, beats, writes, hold }
     }
 
     beforeEach(() => { jest.useFakeTimers() })
@@ -1263,7 +1263,7 @@ describe("a mesh device that dies without leaving", () => {
         mockMeshManagerInstance.peerStates.mockImplementation(() => new Map<string, string>())
     })
 
-    it("announces the presence link and the marker once, then beats at once and every beat interval without writing the status", async () => {
+    it("announces the presence link and the marker once, then beats at once and every beat interval without the beat writing the status", async () => {
         const w = world()
         w.live("did:bob", "did:bob#desk")
         await w.session.join(fakeMediaStream())
@@ -1272,11 +1272,12 @@ describe("a mesh device that dies without leaving", () => {
 
         await jest.advanceTimersByTimeAsync(10 * BEAT_MS)
         expect(w.beats()).toBe(11)
-        expect(w.writes()).toBe(1)
+        // No beat writes the status; the second write is the refresh tick at 180 s.
+        expect(w.writes()).toBe(2)
         expect(w.roster()).toEqual(["did:bob#desk"])
 
         await w.session.leave()
-        expect(w.writes()).toBe(2)
+        expect(w.writes()).toBe(3)
         expect(w.own()).toEqual([])
     })
 
@@ -1340,8 +1341,9 @@ describe("a mesh device that dies without leaving", () => {
         w.beatFrom("did:bob#laptop")
         await jest.advanceTimersByTimeAsync(POLL_MS)
         expect(w.roster()).toEqual(["did:bob#desk", "did:bob#laptop", "did:carol#old"])
-        // No status of another agent is ever written.
-        expect(w.writes()).toBe(1)
+        // No status of another agent is ever written: the announce and the
+        // refresh ticks (three in ~690 s) are the only writes.
+        expect(w.writes()).toBe(4)
         await w.session.leave()
     })
 
@@ -1410,13 +1412,15 @@ describe("a mesh device that dies without leaving", () => {
             appLink, presence("did:me#tablet"), marker("did:me#tablet"), presence(ME), marker(ME),
         ]))
 
-        // Nothing changes after: no more writes.
+        // Nothing changes after: the only later writes are the refresh ticks
+        // (three in 600 s), each writing the status as it stands.
         await jest.advanceTimersByTimeAsync(10 * 60_000)
-        expect(w.writes()).toBe(2)
+        expect(w.writes()).toBe(5)
+        expect(w.own()).toHaveLength(5)
         expect(w.roster()).toEqual(["did:me#tablet"])
 
         await w.session.leave()
-        expect(w.writes()).toBe(3)
+        expect(w.writes()).toBe(6)
         expect(w.own()).toEqual(expect.arrayContaining([appLink, presence("did:me#tablet"), marker("did:me#tablet")]))
         expect(w.own()).toHaveLength(3)
     })
@@ -1433,7 +1437,8 @@ describe("a mesh device that dies without leaving", () => {
         states.set("did:me#phone", "connected")
         await jest.advanceTimersByTimeAsync(2 * STALE_MS)
         expect(w.roster()).toEqual(["did:bob#desk", "did:me#phone"])
-        expect(w.writes()).toBe(1)
+        // The announce and one refresh tick at 180 s.
+        expect(w.writes()).toBe(2)
 
         states.set("did:bob#desk", "disconnected")
         states.set("did:me#phone", "failed")
@@ -1441,7 +1446,7 @@ describe("a mesh device that dies without leaving", () => {
         expect(w.roster()).toEqual(["did:bob#desk", "did:me#phone"])
         await jest.advanceTimersByTimeAsync(2 * POLL_MS)
         expect(w.roster()).toEqual([])
-        expect(w.writes()).toBe(2)
+        expect(w.writes()).toBe(3)
         expect(w.own()).toEqual([presence(ME), marker(ME)])
         await w.session.leave()
     })
@@ -1454,8 +1459,10 @@ describe("a mesh device that dies without leaving", () => {
         await jest.advanceTimersByTimeAsync(POLL_MS)
         expect(w.writes()).toBe(2)
         expect(w.own()).toEqual([appLink, presence(ME), marker(ME)])
+        // The marker is back for good; the only later writes are the refresh
+        // ticks (three in 600 s).
         await jest.advanceTimersByTimeAsync(10 * 60_000)
-        expect(w.writes()).toBe(2)
+        expect(w.writes()).toBe(5)
         await w.session.leave()
     })
 
@@ -1469,8 +1476,10 @@ describe("a mesh device that dies without leaving", () => {
         expect(w.writes()).toBe(2)
         await jest.advanceTimersByTimeAsync(STALE_MS - POLL_MS)
         expect(w.writes()).toBe(2)
+        // The retried repair and the refresh's first tick both land at 180 s;
+        // both writes fail and are tried again.
         await jest.advanceTimersByTimeAsync(POLL_MS)
-        expect(w.writes()).toBe(3)
+        expect(w.writes()).toBe(4)
         await w.session.leave()
         consoleWarn.mockRestore()
     })
@@ -1484,8 +1493,10 @@ describe("a mesh device that dies without leaving", () => {
         await jest.advanceTimersByTimeAsync(POLL_MS)
         expect(w.writes()).toBe(2)
         expect(w.own()).toEqual([appLink, presence(ME), marker(ME)])
+        // The links stay put; the only later writes are the refresh ticks
+        // (three in 600 s).
         await jest.advanceTimersByTimeAsync(10 * 60_000)
-        expect(w.writes()).toBe(2)
+        expect(w.writes()).toBe(5)
         await w.session.leave()
     })
 
@@ -1557,5 +1568,123 @@ describe("a mesh device that dies without leaving", () => {
         expect(laterMesh.beat.mock.calls.length).toBeGreaterThan(1)
         await later!.destroy()
         await w.session.destroy()
+    })
+
+    // The executor counts a session's `setOnlineStatus` as its agent's activity —
+    // the operator's one counted request — and reads it through a 600 s window.
+    // A healthy call rewrites nothing after the announce, so the status write has
+    // to be repeated while it is announced or the host leaves the roster it is in.
+    describe("the refresh of the announced status", () => {
+        const REFRESH_MS = 180_000
+
+        it("keeps writing the status while a healthy call outlasts the online window", async () => {
+            const w = world()
+            await w.session.join(fakeMediaStream())
+            expect(w.writes()).toBe(1)
+
+            // The announce alone would expire at the window's end (600 s); the
+            // refresh must write again well inside it.
+            await jest.advanceTimersByTimeAsync(600_000)
+            expect(w.writes()).toBeGreaterThan(1)
+            await w.session.leave()
+        })
+
+        it("rewrites the status as it stands: the app's links and another device's stay", async () => {
+            const appLink = { source: "did:me", predicate: "app://mood", target: "literal:string:busy" }
+            const w = world()
+            w.statuses.set("did:me", [appLink])
+            // A live second device of this agent: the poll keeps it (it beats),
+            // and the refresh must keep it too.
+            w.live("did:me", "did:me#phone")
+            await w.session.join(fakeMediaStream())
+            expect(w.writes()).toBe(1)
+
+            await jest.advanceTimersByTimeAsync(REFRESH_MS)
+            expect(w.writes()).toBe(2)
+            expect(w.setOnlineStatus).toHaveBeenLastCalledWith({
+                links: [appLink, presence("did:me#phone"), marker("did:me#phone"), presence(ME), marker(ME)],
+            })
+            await w.session.leave()
+        })
+
+        it("tries a failed refresh again well before the window ends", async () => {
+            const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
+            const w = world()
+            await w.session.join(fakeMediaStream())
+            w.setOnlineStatus.mockRejectedValueOnce(new Error("store down"))
+            await jest.advanceTimersByTimeAsync(REFRESH_MS)
+            expect(w.writes()).toBe(2)
+
+            // The next regular tick would land past the window's end from the
+            // last good write; the retry must come much sooner.
+            await jest.advanceTimersByTimeAsync(60_000)
+            expect(w.writes()).toBe(3)
+            await w.session.leave()
+            consoleWarn.mockRestore()
+        })
+
+        it("does not put the presence back when the session leaves during the refresh's write", async () => {
+            const w = world()
+            await w.session.join(fakeMediaStream())
+            const open = w.hold()
+            await jest.advanceTimersByTimeAsync(REFRESH_MS)
+            expect(w.writes()).toBe(2)
+
+            const leaving = w.session.leave()
+            await jest.advanceTimersByTimeAsync(0)
+            open()
+            await leaving
+
+            expect(w.own()).toEqual([])
+            await jest.advanceTimersByTimeAsync(2 * REFRESH_MS)
+            expect(w.own()).toEqual([])
+        })
+
+        it("does not put the presence back when the session leaves while the refresh reads", async () => {
+            // The roster poll hangs on `onlineAgents`, so the refresh is the
+            // only `ownOnlineStatus` caller once it is armed.
+            const w = world({ onlineAgents: jest.fn(() => new Promise(() => {})) })
+            await w.session.join(fakeMediaStream())
+
+            let releaseRead!: () => void
+            const gate = new Promise<void>((r) => { releaseRead = r })
+            let held = false
+            const statuses = w.statuses
+            w.ownOnlineStatus.mockImplementation(async () => {
+                if (!held) {
+                    held = true
+                    await gate
+                }
+                return statuses.has("did:me") ? statusOf(statuses.get("did:me")!) : null
+            })
+
+            await jest.advanceTimersByTimeAsync(REFRESH_MS)
+            await jest.advanceTimersByTimeAsync(0)
+            await w.session.leave()
+            const writes = w.writes()
+            releaseRead()
+            await jest.advanceTimersByTimeAsync(0)
+
+            // The refresh, resumed after the withdraw, wrote nothing.
+            expect(w.writes()).toBe(writes)
+            expect(w.own()).toEqual([])
+        })
+
+        it("writes nothing while the status cannot be read, and writes once it can again", async () => {
+            const w = world()
+            await w.session.join(fakeMediaStream())
+            w.statuses.delete("did:me")
+            const calls = w.writes()
+
+            await jest.advanceTimersByTimeAsync(REFRESH_MS + 60_000)
+            expect(w.writes()).toBe(calls)
+
+            // The status is back (executor restarted, announced again); the
+            // retry writes it rather than waiting for the next regular tick.
+            w.statuses.set("did:me", [presence(ME), marker(ME)])
+            await jest.advanceTimersByTimeAsync(60_000)
+            expect(w.writes()).toBeGreaterThan(calls)
+            await w.session.leave()
+        })
     })
 })
