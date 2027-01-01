@@ -339,6 +339,332 @@ async fn collection_setter_beats_an_ordering_entry_stamped_ahead_of_the_clock() 
     assert_valid_order(&perspective, parent, &["we://b", "we://a"]).await;
 }
 
+/// An ordering entry whose proof does not count cannot move the stamp of
+/// the next save. The entry is stored in the unadmitted graph, so the
+/// check that it does not count reads through `with_unadmitted`. A default
+/// `get_links` leaves it out. The stamp of an `add*` and of a setter
+/// follows that read: a pid on a link that does not count is not one
+/// millisecond before the entries this save writes.
+#[tokio::test]
+async fn stamp_source_a_non_counting_entry_does_not_move_the_next_save() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/forged-stamp";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let future_ms =
+        (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_add(86_400_000);
+    let ahead = ahead_entry(future_ms);
+    let planted_pid = ahead.pid.clone();
+    plant_ordering_entry(&perspective, parent, &ahead, false);
+    assert!(
+        !planted_counts(&perspective, parent, &planted_pid).await,
+        "the planted ordering entry must not count"
+    );
+
+    let steps = add_then_set(&mut perspective, parent, &planted_pid).await;
+    let slack = 5_000;
+    for (which, millis) in [("add*", &steps.add), ("setter", &steps.set)] {
+        assert!(
+            !millis.is_empty(),
+            "{which} wrote no ordering entry, so the stamp was not observed"
+        );
+        for ms in millis {
+            assert!(
+                ms.saturating_add(slack) >= steps.before && *ms <= steps.after.saturating_add(slack),
+                "{which} stamp {ms} is not near the wall clock [{}, {}]; a non-counting pid {future_ms} must not move it",
+                steps.before,
+                steps.after
+            );
+            assert_ne!(
+                *ms,
+                future_ms.saturating_add(1),
+                "{which} stamp is one millisecond past the non-counting pid {future_ms}"
+            );
+        }
+    }
+    assert_eq!(
+        read_ordered_children(&perspective, parent).await,
+        vec!["we://a", "we://b"]
+    );
+}
+
+/// An ordering entry whose proof does not count cannot move the stamp of a
+/// save on the widened handle. #2237 mounts run `perspective.mutate` with
+/// `includeUnverified`, so the write handle is the widened one. That
+/// `get_links` returns the entry, and `counts()` is what leaves its pid out
+/// of the stamp. The order check stays on the admitted read.
+#[tokio::test]
+async fn stamp_source_a_widened_save_ignores_a_non_counting_pid() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/forged-stamp-wide";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let future_ms =
+        (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_add(86_400_000);
+    let ahead = ahead_entry(future_ms);
+    let planted_pid = ahead.pid.clone();
+    plant_ordering_entry(&perspective, parent, &ahead, false);
+    assert!(
+        !planted_counts(&perspective, parent, &planted_pid).await,
+        "the planted ordering entry must not count"
+    );
+
+    let mut wide = perspective.with_unadmitted();
+    let steps = add_then_set(&mut wide, parent, &planted_pid).await;
+    let slack = 5_000;
+    for (which, millis) in [("add*", &steps.add), ("setter", &steps.set)] {
+        assert!(
+            !millis.is_empty(),
+            "{which} wrote no ordering entry, so the stamp was not observed"
+        );
+        for ms in millis {
+            assert!(
+                ms.saturating_add(slack) >= steps.before && *ms <= steps.after.saturating_add(slack),
+                "{which} stamp {ms} is not near the wall clock [{}, {}]; a non-counting pid {future_ms} must not move it",
+                steps.before,
+                steps.after
+            );
+            assert_ne!(
+                *ms,
+                future_ms.saturating_add(1),
+                "{which} stamp is one millisecond past the non-counting pid {future_ms}"
+            );
+        }
+    }
+    assert_eq!(
+        read_ordered_children(&perspective, parent).await,
+        vec!["we://a", "we://b"]
+    );
+}
+
+/// A counting entry whose pid is ahead of the wall clock is what the next
+/// stamp follows. The save is not clamped back to the clock: a clamped
+/// stamp would lose the tie against this entry, and a reader would ignore
+/// the move. `add*` lands one millisecond past the planted pid; the setter
+/// after it lands one millisecond past that.
+#[tokio::test]
+async fn stamp_source_a_counting_entry_ahead_of_the_clock_sets_the_next_save() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/counted-stamp";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let future_ms =
+        (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_add(86_400_000);
+    let ahead = ahead_entry(future_ms);
+    let planted_pid = ahead.pid.clone();
+    plant_ordering_entry(&perspective, parent, &ahead, true);
+    assert!(
+        planted_counts(&perspective, parent, &planted_pid).await,
+        "the planted ordering entry must count"
+    );
+
+    let steps = add_then_set(&mut perspective, parent, &planted_pid).await;
+    assert!(
+        !steps.add.is_empty() && !steps.set.is_empty(),
+        "add* wrote {:?}, setter wrote {:?}",
+        steps.add,
+        steps.set
+    );
+    assert!(
+        steps.add.iter().all(|ms| *ms == future_ms + 1),
+        "add* stamps {:?}, planted pid {future_ms}",
+        steps.add
+    );
+    assert!(
+        steps.set.iter().all(|ms| *ms == future_ms + 2),
+        "setter stamps {:?}, planted pid {future_ms}",
+        steps.set
+    );
+    assert_eq!(
+        read_ordered_children(&perspective, parent).await,
+        vec!["we://a", "we://b"]
+    );
+}
+
+/// Two setters in one batch, while the local signer's cached head is older
+/// than `ADMIT_FRESHNESS`.
+///
+/// Committed order is `[a, b]`. The batch sets `[b, a]`, then `[a, b]`, and
+/// membership does not change. Decorating the first setter's staged entries
+/// with the ordinary check makes them `cantCheck` on that head, so a filter
+/// that keeps counting entries only drops them. The second setter then sees
+/// the committed `[a, b]` and writes nothing
+/// (`LinkedListStrategy::diff` skips a save whose projection already matches).
+/// Commit judges those same entries as this executor's own write, which still
+/// counts, so the reverse is what would land.
+///
+/// The second setter has to write the entries that put the order back, and
+/// the committed read has to be `[a, b]`.
+#[tokio::test]
+async fn a_second_setter_in_one_batch_restores_order_on_a_stale_local_head() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/stale-batch";
+    create_ordered_parent(&mut perspective, parent).await;
+    set_ordered_children(&mut perspective, parent, &["we://a", "we://b"], None).await;
+    assert_valid_order(&perspective, parent, &["we://a", "we://b"]).await;
+
+    let _head = stale_local_head();
+
+    let batch_id = perspective.create_batch().await;
+    set_ordered_children(
+        &mut perspective,
+        parent,
+        &["we://b", "we://a"],
+        Some(batch_id.clone()),
+    )
+    .await;
+    let reversed = staged_order_links(&perspective, &batch_id, parent).await;
+    assert!(
+        !reversed.is_empty(),
+        "the first setter stages the reverse of the committed order"
+    );
+    for link in &reversed {
+        let status = link.status.clone().unwrap_or_default();
+        let ordinary = DecoratedLinkExpression::from((link.clone(), status.clone()));
+        let own = DecoratedLinkExpression::own(link.clone(), status);
+        assert!(
+            !ordinary.counts(),
+            "ordinary check must not count a staged entry while the local head is stale: {ordinary:?}"
+        );
+        assert!(
+            own.counts(),
+            "the own-write judgement commit uses must count that entry: {own:?}"
+        );
+    }
+
+    set_ordered_children(
+        &mut perspective,
+        parent,
+        &["we://a", "we://b"],
+        Some(batch_id.clone()),
+    )
+    .await;
+    let after = staged_order_links(&perspective, &batch_id, parent).await;
+    perspective
+        .commit_batch(batch_id, &AgentContext::main_agent())
+        .await
+        .expect("commit the batch");
+    let order = read_ordered_children(&perspective, parent).await;
+    assert!(
+        after.len() > reversed.len(),
+        "the second setter wrote no restore entries (staged {} then {}); committed order is {order:?}",
+        reversed.len(),
+        after.len()
+    );
+    assert_valid_order(&perspective, parent, &["we://a", "we://b"]).await;
+}
+
+/// An ordering entry staged through `addLinkExpression` carries the caller's
+/// signature. A signature that does not count is dropped when staged additions
+/// are judged with `DecoratedLinkExpression::own` and the list is then filtered
+/// with `counts()`. Commit signs every plain staged addition again as the
+/// committing agent, so that entry counts after the commit and the next save
+/// in the batch has to read it now. The setter's new stamp is one millisecond
+/// past the foreign pid, and the setter does not restate the item that entry
+/// already places.
+#[tokio::test]
+async fn a_foreign_staged_entry_in_the_batch_sets_the_next_save() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/foreign-staged";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let future_ms =
+        (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_add(86_400_000);
+    let ahead = crate::perspectives::ordering::OrderingEntry {
+        predicate: "we://children".to_string(),
+        item: "we://a".to_string(),
+        pid: crate::perspectives::ordering::make_pid(future_ms, 0, "did:key:zForeign"),
+        after: Some(crate::perspectives::ordering::LIST_HEAD.to_string()),
+        position: None,
+    };
+    let planted_pid = ahead.pid.clone();
+    let target =
+        crate::perspectives::ordering::encode_ordering_entry(&ahead).expect("encode foreign entry");
+    let signer = TestSigner::generate();
+    let mut link: LinkExpression = signer
+        .sign_at(
+            Link {
+                source: parent.to_string(),
+                predicate: Some(
+                    crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                ),
+                target: "we://signed-other-target".to_string(),
+            }
+            .normalize(),
+            chrono::Utc::now(),
+        )
+        .into();
+    link.data.target = target;
+    link.status = Some(LinkStatus::Shared);
+    let ordinary = DecoratedLinkExpression::from((link.clone(), LinkStatus::Shared));
+    let own = DecoratedLinkExpression::own(link.clone(), LinkStatus::Shared);
+    assert!(
+        !ordinary.counts() && !own.counts(),
+        "the foreign signature must not count, including under the own-write check: ordinary {ordinary:?}, own {own:?}"
+    );
+
+    let batch_id = perspective.create_batch().await;
+    perspective
+        .add_link_expression(link, LinkStatus::Shared, Some(batch_id.clone()))
+        .await
+        .expect("stage the foreign ordering entry");
+    set_ordered_children(
+        &mut perspective,
+        parent,
+        &["we://a", "we://b"],
+        Some(batch_id.clone()),
+    )
+    .await;
+
+    let staged = staged_order_links(&perspective, &batch_id, parent).await;
+    let entries = crate::perspectives::ordering::parse_ordering_entries(
+        &staged
+            .iter()
+            .map(|link| link.data.target.clone())
+            .collect::<Vec<_>>(),
+        "we://children",
+    );
+    assert!(
+        entries.iter().any(|entry| entry.pid == planted_pid),
+        "the foreign entry must still be staged"
+    );
+    let written: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.pid != planted_pid)
+        .collect();
+    assert!(
+        !written.is_empty(),
+        "the setter wrote no ordering entry of its own"
+    );
+    let stamps: Vec<u64> = written
+        .iter()
+        .map(|entry| {
+            entry
+                .pid
+                .split('_')
+                .next()
+                .and_then(|ms| ms.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("pid {}", entry.pid))
+        })
+        .collect();
+    assert!(
+        stamps.iter().all(|ms| *ms == future_ms + 1),
+        "setter stamps {stamps:?} for items {:?}; the foreign pid {future_ms} must move them",
+        written
+            .iter()
+            .map(|entry| entry.item.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        written.iter().all(|entry| entry.item != "we://a"),
+        "the setter restated we://a, which the foreign entry already places: {:?}",
+        written
+            .iter()
+            .map(|entry| entry.item.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
 /// A raw member has no ordering entry. `add*` after it must put that
 /// member on the chain from the head, then the new members, or the new
 /// entries hang off an address the head cannot reach and a read falls
@@ -384,6 +710,165 @@ async fn an_append_after_a_raw_member_stays_reachable_from_the_head() {
         read_ordered_children(&perspective, parent).await,
         vec!["we://z", "we://b", "we://a"]
     );
+}
+
+fn ahead_entry(future_ms: u64) -> crate::perspectives::ordering::OrderingEntry {
+    crate::perspectives::ordering::OrderingEntry {
+        predicate: "we://children".to_string(),
+        item: "we://a".to_string(),
+        pid: crate::perspectives::ordering::make_pid(future_ms, 0, "did:key:zPlanted"),
+        after: Some(crate::perspectives::ordering::LIST_HEAD.to_string()),
+        position: None,
+    }
+}
+
+/// `counts` stores a link whose proof covers the entry. Otherwise the
+/// signature covers a different target, so the stored verdict does not count.
+fn plant_ordering_entry(
+    perspective: &PerspectiveInstance,
+    parent: &str,
+    entry: &crate::perspectives::ordering::OrderingEntry,
+    counts: bool,
+) {
+    let target =
+        crate::perspectives::ordering::encode_ordering_entry(entry).expect("encode planted entry");
+    let signer = TestSigner::generate();
+    let at = chrono::Utc::now();
+    if counts {
+        store_counted_link(
+            perspective,
+            &signer,
+            parent,
+            crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE,
+            &target,
+            at,
+        );
+    } else {
+        store_uncounted_link(
+            perspective,
+            &signer,
+            parent,
+            crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE,
+            &target,
+            at,
+        );
+    }
+}
+
+fn store_uncounted_link(
+    perspective: &PerspectiveInstance,
+    signer: &TestSigner,
+    source: &str,
+    predicate: &str,
+    target: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) {
+    let mut link: LinkExpression = signer
+        .sign_at(
+            Link {
+                source: source.to_string(),
+                predicate: Some(predicate.to_string()),
+                target: "we://signed-other-target".to_string(),
+            }
+            .normalize(),
+            at,
+        )
+        .into();
+    link.data.target = target.to_string();
+    link.status = Some(LinkStatus::Shared);
+    assert!(!link.compute_proof_valid(), "the fixture must not verify");
+    perspective
+        .sparql_store
+        .add_link(&link)
+        .unwrap_or_else(|e| panic!("store uncounted {predicate}: {e}"));
+}
+
+async fn planted_counts(perspective: &PerspectiveInstance, parent: &str, pid: &str) -> bool {
+    // A link that does not count lives in the unadmitted graph. The default
+    // read omits it, so this check cannot tell a missing entry from one
+    // that is stored and does not count.
+    let links = perspective
+        .with_unadmitted()
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some(crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("order links");
+    for link in &links {
+        let parsed = crate::perspectives::ordering::parse_ordering_entries(
+            &[link.data.target.clone()],
+            "we://children",
+        );
+        if parsed.iter().any(|entry| entry.pid == pid) {
+            return link.counts();
+        }
+    }
+    panic!("planted ordering entry {pid} is not stored");
+}
+
+struct StampSteps {
+    add: Vec<u64>,
+    set: Vec<u64>,
+    before: u64,
+    after: u64,
+}
+
+/// `add*` of `we://b`, then a setter to `[we://a, we://b]`. The planted
+/// entry positions `we://a`, which is not a member yet, so both writes
+/// have to emit a new entry.
+async fn add_then_set(
+    perspective: &mut PerspectiveInstance,
+    parent: &str,
+    planted_pid: &str,
+) -> StampSteps {
+    let before = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    add_ordered_member(perspective, parent, "we://b").await;
+    let after_add = ordering_pids(perspective, parent).await;
+    let add = new_millis(&after_add, planted_pid, &[]);
+    perspective
+        .update_subject_raw(
+            SubjectClassOption {
+                class_name: Some("Parent".to_string()),
+                query: None,
+            },
+            parent.to_string(),
+            serde_json::json!({ "children": ["we://a", "we://b"] }),
+            None,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .expect("collectionSetter");
+    let after = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let after_set = ordering_pids(perspective, parent).await;
+    let set = new_millis(&after_set, planted_pid, &after_add);
+    StampSteps {
+        add,
+        set,
+        before,
+        after,
+    }
+}
+
+async fn ordering_pids(perspective: &PerspectiveInstance, parent: &str) -> Vec<String> {
+    ordering_entries(perspective, parent)
+        .await
+        .into_iter()
+        .map(|entry| entry.pid)
+        .collect()
+}
+
+fn new_millis(pids: &[String], planted_pid: &str, already: &[String]) -> Vec<u64> {
+    pids.iter()
+        .filter(|pid| pid.as_str() != planted_pid && !already.iter().any(|old| old == *pid))
+        .map(|pid| {
+            pid.split('_')
+                .next()
+                .and_then(|ms| ms.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("pid {pid}"))
+        })
+        .collect()
 }
 
 fn store_counted_link(
@@ -512,6 +997,139 @@ async fn create_ordered_child(perspective: &mut PerspectiveInstance, id: &str) {
         )
         .await
         .expect("create child");
+}
+
+async fn set_ordered_children(
+    perspective: &mut PerspectiveInstance,
+    parent: &str,
+    children: &[&str],
+    batch_id: Option<String>,
+) {
+    perspective
+        .update_subject_raw(
+            SubjectClassOption {
+                class_name: Some("Parent".to_string()),
+                query: None,
+            },
+            parent.to_string(),
+            serde_json::json!({ "children": children }),
+            batch_id,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("set {children:?} on {parent}: {e:?}"));
+}
+
+/// The local signer's key, listed in a log the store confirmed longer ago than
+/// `ADMIT_FRESHNESS`. Drop restores whatever the key map held for that key.
+fn stale_local_head() -> StaleHeadGuard {
+    use crate::identity::cache::tests::TestLog;
+    use crate::identity::cache::{global_key_map, KeyLookup, TrustedLog};
+    use crate::identity::resolver::{multikey_of, ADMIT_FRESHNESS};
+    use ad4m_identity_core::build::Signer;
+
+    let secret = crate::wallet::wallet_backend()
+        .get_secret_key(crate::wallet::KEY_NAME_MAIN)
+        .expect("the test wallet holds the main key");
+    let device = ed25519_dalek::SigningKey::from_bytes(
+        &secret[..32]
+            .try_into()
+            .expect("the wallet holds a 32-byte ed25519 secret"),
+    );
+    let log = TestLog::with_device(211, device);
+    let main = crate::agent::did();
+    assert_eq!(
+        format!("did:key:{}", log.device.key()),
+        main,
+        "the planted log must list this executor's own device key"
+    );
+    let map = global_key_map();
+    let key = multikey_of(&main).expect("the main agent is a did:key");
+    let now = chrono::Utc::now().timestamp() as u64;
+    let previous = match map.lookup(key) {
+        KeyLookup::Listed { scid, log } => Some(ListedHead {
+            scid: scid.clone(),
+            state: log.state.clone(),
+            trusted: log.trusted,
+            admitted: map.admits(&scid, now, ADMIT_FRESHNESS),
+        }),
+        _ => None,
+    };
+    map.publish(
+        &log.scid(),
+        TrustedLog {
+            state: log.chain().state().clone(),
+            trusted: 0,
+        },
+    );
+    map.note_confirmed(&log.scid(), now - ADMIT_FRESHNESS - 10);
+    assert!(
+        !map.admits(&log.scid(), now, ADMIT_FRESHNESS),
+        "the planted confirmation must be outside the freshness window"
+    );
+    StaleHeadGuard {
+        scid: log.scid(),
+        previous,
+    }
+}
+
+struct ListedHead {
+    scid: String,
+    state: ad4m_identity_core::KeyState,
+    trusted: u64,
+    admitted: bool,
+}
+
+struct StaleHeadGuard {
+    scid: String,
+    previous: Option<ListedHead>,
+}
+
+impl Drop for StaleHeadGuard {
+    fn drop(&mut self) {
+        use crate::identity::cache::{global_key_map, TrustedLog};
+        use crate::identity::resolver::ADMIT_FRESHNESS;
+
+        let map = global_key_map();
+        map.forget(&self.scid);
+        let Some(previous) = self.previous.take() else {
+            return;
+        };
+        map.publish(
+            &previous.scid,
+            TrustedLog {
+                state: previous.state,
+                trusted: previous.trusted,
+            },
+        );
+        let now = chrono::Utc::now().timestamp() as u64;
+        let at = if previous.admitted {
+            now
+        } else {
+            now.saturating_sub(ADMIT_FRESHNESS + 10)
+        };
+        map.note_confirmed(&previous.scid, at);
+    }
+}
+
+async fn staged_order_links(
+    perspective: &PerspectiveInstance,
+    batch_id: &str,
+    parent: &str,
+) -> Vec<LinkExpression> {
+    let batches = perspective.batch_store.read().await;
+    let batch = batches.get(batch_id).expect("batch is still open");
+    batch
+        .diff
+        .additions
+        .iter()
+        .filter(|link| {
+            link.data.source == parent
+                && link.data.predicate.as_deref()
+                    == Some(crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE)
+        })
+        .cloned()
+        .collect()
 }
 
 async fn add_ordered_member(perspective: &mut PerspectiveInstance, parent: &str, child: &str) {
