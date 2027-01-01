@@ -7218,7 +7218,13 @@ impl PerspectiveInstance {
                 Some(&i) => groups[i].0.push((id, registration)),
                 None => {
                     evaluations.insert(key, groups.len());
-                    groups.push((vec![(id, registration)], query_string, model_params, viewer, widened));
+                    groups.push((
+                        vec![(id, registration)],
+                        query_string,
+                        model_params,
+                        viewer,
+                        widened,
+                    ));
                 }
             }
         }
