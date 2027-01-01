@@ -24,7 +24,7 @@ Writes: `perspective.mutate` is the one model write RPC (`instances::mutate`). I
 |---|---|
 | `create` (`class`, `id?`, `values`, `parent?`) | constructor actions; an interaction command receives all values, otherwise initial properties and collections are written; required properties must be present; `parent` adds it to a parent's relation or links it under a predicate |
 | `update` (`class`, `id`, `set`, `add`, `remove`) | setters for `set` (`null` or `""` clears; an array on a relation sets its members), then the remover and adder of each collection item |
-| `delete` (`class`, `id`) | destructor actions, else the links of the class's declared predicates; then every link that points at the instance |
+| `delete` (`class`, `id`) | destructor actions, then the links of the class's declared predicates (a flag by its own value; skipped when the destructor invokes a language); then every link that points at the instance |
 
 `returns` picks the answer: the ids (default), or `rows`, each written instance as a read shows it after the commit (only without `batch`). MCP and harness `instance_*` writes each run one op through the same mutate boundary, sharing its validation, deferred interactions, atomic graph writes and effect reporting; the MCP `execute_commands` tool runs a raw command list (`execute_commands`) with no shape check.
 
