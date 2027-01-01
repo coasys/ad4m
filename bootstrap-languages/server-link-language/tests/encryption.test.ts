@@ -243,7 +243,43 @@ describe("encryption: sealBatch / openBatch", () => {
         await assert.rejects(openBatch(handBatch([makeLink()], key), ring), /not \{additions, removals\}/);
         // Author, timestamp and proof always travel inside the batch: a link's data alone is not a link.
         const dataOnly = { additions: [{ source: "s", predicate: "p", target: "t" }], removals: [] };
-        await assert.rejects(openBatch(handBatch(dataOnly, key), ring), /not \{author, timestamp, proof, data\}/);
+        await assert.rejects(openBatch(handBatch(dataOnly, key), ring), /not a link expression/);
+    });
+
+    it("refuses a link the executor would not read, whatever field is wrong", async () => {
+        const key = generateRoomKey();
+        const ring = new Map([[1, key]]);
+        const link = makeLink();
+        const bad: Record<string, unknown> = {
+            "author is a number": { ...link, author: 7 },
+            "timestamp is a number": { ...link, timestamp: 7 },
+            "source is a number": { ...link, data: { ...link.data, source: 7 } },
+            "target is an object": { ...link, data: { ...link.data, target: {} } },
+            "predicate is a list": { ...link, data: { ...link.data, predicate: [] } },
+            "proof has no key": { ...link, proof: { signature: "sig" } },
+            "signature is null": { ...link, proof: { key: "key", signature: null } },
+            "anchor is a text": { ...link, proof: { ...link.proof, anchor: "3" } },
+            "anchor is negative": { ...link, proof: { ...link.proof, anchor: -1 } },
+            "status is unknown": { ...link, status: "secret" },
+        };
+        for (const [what, raw] of Object.entries(bad)) {
+            await assert.rejects(openBatch(handBatch({ additions: [link, raw], removals: [] }, key), ring), /not a link expression/, `${what}, added`);
+            await assert.rejects(openBatch(handBatch({ additions: [], removals: [raw] }, key), ring), /not a link expression/, `${what}, removed`);
+        }
+    });
+
+    it("opens every link the executor reads: no predicate, a null end, an anchor, each status", async () => {
+        const key = generateRoomKey();
+        const link = makeLink();
+        const good = [
+            { ...link, data: { source: "s", target: "t" } },
+            { ...link, data: { source: null, target: null, predicate: null } },
+            { ...link, proof: { ...link.proof, anchor: 3 } },
+            { ...link, proof: { ...link.proof, anchor: null } },
+            ...["SHARED", "LOCAL", "shared", "local"].map((status) => ({ ...link, status })),
+        ];
+        const opened = await openBatch(handBatch({ additions: good, removals: [] }, key), new Map([[1, key]]));
+        assert.deepEqual(opened.additions, good);
     });
 
     it("stops decompressing a batch at MAX_BATCH_BYTES: a small brotli bomb does not fill the memory", async () => {

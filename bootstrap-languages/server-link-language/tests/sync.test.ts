@@ -118,6 +118,28 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         assert.deepEqual(storage.listKeys(""), ["cursor"], "the language keeps its cursor, no link");
     });
 
+    it("a member's link with a wrong type costs that entry only: the next entry still arrives", async () => {
+        // The executor reads a diff into typed links and throws on this one.
+        const { server } = setup({
+            emitDiff: (diff) => {
+                for (const link of [...diff.additions, ...diff.removals]) {
+                    if (typeof link.author !== "string") throw new Error("expected a string");
+                }
+                emittedDiffs.push(diff);
+            },
+        });
+        cursorAt(server, 0);
+        const bad = { ...makeLink(), author: 7 } as unknown as LinkExpression;
+        const good = makeLink({ source: "after" });
+        await server.commit({ additions: [bad] }, TEST_KEY);
+        await server.commit({ additions: [good] }, TEST_KEY);
+
+        await syncModule.catchUp();
+
+        assert.deepEqual(emittedDiffs, [{ additions: [good], removals: [] }]);
+        assert.equal(store.cursorSequence(), 2);
+    });
+
     it("a push ahead of the next entry starts a pull, which brings the entries between in order", { timeout: 5_000 }, async () => {
         const { server, transport } = setup();
         cursorAt(server, 0);
