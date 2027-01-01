@@ -18,7 +18,9 @@ expectedDnaHash: string | null,
 joined: boolean, 
 /**
  * The signer of the stored provision (MainNet's for a legacy proof) when the universe
- * no longer trusts it: that wallet is not used, nothing installs or settles on it. Join again.
+ * no longer trusts it: that wallet is not used, nothing installs, sends or settles on it. A
+ * balance on it stays there: move it with the executor version that joined it before a join
+ * with `replace`, which removes the old cell.
  */
 untrustedSigner: string | null, bootstrapUrl: string, 
 /**

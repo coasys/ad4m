@@ -550,7 +550,9 @@ impl std::fmt::Display for UntrustedSigner {
         write!(
             f,
             "the stored Unyt wallet was joined through signer {}, which this universe does not \
-             trust: it is not joined, and nothing installs or settles on it. Join again",
+             trust: it is not joined, and nothing installs, sends or settles on it. A balance on \
+             that wallet stays there. Join again only after you have moved it with the executor \
+             version that joined it: a join with replace removes the old cell and its source chain",
             self.signer
         )
     }

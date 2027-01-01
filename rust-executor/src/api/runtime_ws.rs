@@ -1285,7 +1285,9 @@ pub struct UnytStatus {
     /// A provision from the hosting index is stored and its signer is trusted.
     pub joined: bool,
     /// The signer of the stored provision (MainNet's for a legacy proof) when the universe
-    /// no longer trusts it: that wallet is not used, nothing installs or settles on it. Join again.
+    /// no longer trusts it: that wallet is not used, nothing installs, sends or settles on it. A
+    /// balance on it stays there: move it with the executor version that joined it before a join
+    /// with `replace`, which removes the old cell.
     pub untrusted_signer: Option<String>,
     pub bootstrap_url: String,
     /// Other agents of the alliance DNA this node knows of.
