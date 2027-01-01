@@ -692,6 +692,11 @@ mod tests {
     /// while joins write it through `Ad4mDb`'s: a read-then-write transaction of `Ad4mDb` that
     /// begins deferred fails at once with `database is locked` (no wait for the busy timeout)
     /// when the other connection is about to commit, so a join under load failed.
+    ///
+    /// The other writer pauses 1 ms after each commit: it commits often, but it does not hold
+    /// the lock continuously, as the real one (the key-log cache) does not. A writer that
+    /// re-takes the lock the instant it releases it can starve `Ad4mDb`'s busy wait past the
+    /// 5 s busy timeout, and then the insert fails for a reason that is not what the test pins.
     #[test]
     fn tenant_writes_wait_for_a_writer_on_another_connection() {
         let dir = tempfile::tempdir().unwrap();
@@ -713,6 +718,7 @@ mod tests {
                     tx.execute("INSERT INTO chain_scratch VALUES (1)", [])
                         .unwrap();
                     tx.commit().unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             })
         };
