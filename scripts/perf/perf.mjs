@@ -37,7 +37,7 @@
 // ---- record ----------------------------------------------------------------------------------
 //
 //   scripts/perf/record --job JOB [--status passed|failed] [--ad4m-sha SHA] [--we-sha SHA]
-//                       [--run-id ID] [--run-at ISO] RESULTS...
+//                       [--run-id ID] [--run-at ISO] [--branch NAME] RESULTS...
 //
 //   RESULTS: results JSON files, or directories (every *.json directly inside). Writes one line
 //   per metric to $PERF_ARTIFACTS_DIR/records.jsonl, then appends them to the history, commits
@@ -45,7 +45,9 @@
 //   key, no network, not CI) it prints "perf record <job>: history not pushed: <reason>" and
 //   still exits 0. Defaults: --status passed; --ad4m-sha $CIRCLE_SHA1, else git HEAD; --we-sha
 //   $WE_SHA, else null; --run-id $PERF_RUN_ID, else circleci-$CIRCLE_BUILD_NUM, else
-//   local-<time>; --run-at now (--run-id and --run-at: to import older runs).
+//   local-<time>; --run-at now (--run-id and --run-at: to import older runs); --branch
+//   $CIRCLE_BRANCH, else null. A run of a branch other than dev is recorded with its `branch`
+//   but never makes a baseline (check judges it against dev's runs).
 //   Exit 2: a usage or input error, or no metrics in a passed run (a failed run with no
 //   metrics writes nothing and exits 0).
 //
@@ -66,10 +68,15 @@
 //   Prints a line per regression, then one summary line:
 //     perf check <job>: <n> metrics, <r> regressed, <k> report-only (<3 earlier runs) - OK|REGRESSION (...)
 //   Appends the verdict to <job>.checks.jsonl (a failed write only warns). A run found
-//   regressed is left out of later baselines. `--accept RUN_ID` takes its numbers as the new
-//   normal: it resets the baseline, so later runs compare only with RUN_ID and the passing runs
-//   after it (report-only until there are 3). A lasting step change needs one accept.
-//   Exit: 0 no serious regression, 1 a serious regression, 2 usage or input error.
+//   regressed is left out of later baselines. `--accept RUN_ID` takes a dev run's numbers as the
+//   new normal (a record with no branch counts as dev): it resets the baseline, so later runs
+//   compare only with RUN_ID and the passing runs after it (report-only until there are 3).
+//   A run of another branch is refused: only a dev run can become the baseline. A marker already
+//   written for one does not move the cutoff. A run recorded with status failed is refused too
+//   (the job failed; its numbers are not a baseline). A lasting step change is a run check found
+//   regressed: that run has status passed, and one accept takes it.
+//   Exit: 0 no serious regression, 1 a serious regression, 2 usage or input error
+//   (including --accept of a run whose branch is not dev, or whose status is failed).
 //
 // ---- report ----------------------------------------------------------------------------------
 //
@@ -85,6 +92,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  BASELINE_BRANCH,
   HERE,
   UsageError,
   appendLines,
@@ -144,7 +152,7 @@ function gitHead() {
 // ---- record ----------------------------------------------------------------------------------
 
 export function cmdRecord(argv, env = process.env) {
-  const a = parseArgs(argv, ["job", "status", "ad4m-sha", "we-sha", "run-id", "run-at"]);
+  const a = parseArgs(argv, ["job", "status", "ad4m-sha", "we-sha", "run-id", "run-at", "branch"]);
   const job = checkJob(a.one("job"));
   const status = a.one("status") ?? "passed";
   if (status !== "passed" && status !== "failed") throw new UsageError("--status must be passed or failed");
@@ -185,6 +193,7 @@ export function cmdRecord(argv, env = process.env) {
     host: os.hostname(),
     run_id: a.one("run-id") ?? defaultRunId(env) ?? `local-${runAt.replace(/[-:]/g, "")}`,
     status,
+    branch: a.one("branch") ?? (env.CIRCLE_BRANCH || null),
   };
   const records = metrics.map((m) => makeRecord(job, m, run));
   // The artifacts first: they keep the run when the history cannot be written.
@@ -224,7 +233,14 @@ function checkWith(store, job, a, env) {
 
   const accept = a.one("accept");
   if (accept !== undefined) {
-    if (!history.some((r) => r.run_id === accept)) throw new UsageError(`no records of run '${accept}' in the ${job} history`);
+    const own = history.filter((r) => r.run_id === accept);
+    if (own.length === 0) throw new UsageError(`no records of run '${accept}' in the ${job} history`);
+    // Same eligibility as passingRuns: a set branch other than dev is not a baseline, and a
+    // failed run is dropped from every baseline, so accepting it would only move the cutoff.
+    const off = own.find((r) => r.branch && r.branch !== BASELINE_BRANCH);
+    if (off) throw new UsageError(`run '${accept}' is on branch '${off.branch}'; only a dev run can become the baseline`);
+    const failed = own.find((r) => r.status === "failed");
+    if (failed) throw new UsageError(`run '${accept}' has status '${failed.status}'; a failed run cannot become the baseline`);
     const w = verdict(accept, "accepted", []);
     if (!w.ok) throw new UsageError(`verdict not written: ${w.reason}`);
     console.log(`perf check ${job}: run ${accept} accepted; later baselines start at it`);
