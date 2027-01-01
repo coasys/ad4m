@@ -145,6 +145,8 @@ pub struct RunArgs {
     pub hc_use_local_proxy: Option<bool>,
     #[arg(long, action, env = "AD4M_HC_USE_MDNS", value_parser = non_empty(BoolValueParser::new()))]
     pub hc_use_mdns: Option<bool>,
+    #[arg(long, action, env = "AD4M_HC_PUBLISH", value_parser = non_empty(BoolValueParser::new()))]
+    pub hc_publish: Option<bool>,
     #[arg(long, action, env = "AD4M_HC_USE_PROXY", value_parser = non_empty(BoolValueParser::new()))]
     pub hc_use_proxy: Option<bool>,
     #[arg(long, action, env = "AD4M_HC_PROXY_URL", value_parser = non_empty(StringValueParser::new()))]
@@ -617,6 +619,7 @@ impl RunArgs {
         config.hc_use_bootstrap = self.hc_use_bootstrap;
         config.hc_use_local_proxy = self.hc_use_local_proxy;
         config.hc_use_mdns = self.hc_use_mdns;
+        config.hc_publish = self.hc_publish;
         config.hc_use_proxy = self.hc_use_proxy;
         config.hc_proxy_url = self.hc_proxy_url;
         config.hc_bootstrap_url = self.hc_bootstrap_url;
