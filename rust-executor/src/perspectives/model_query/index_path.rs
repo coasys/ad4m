@@ -33,8 +33,9 @@
 //! - The class has a flag, its rule in the index is the rule of this shape,
 //!   and the class is ready.
 //! - The SPARQL path orders by the same flag triple (its timestamp probe), and
-//!   the type index's rule for the class is that flag triple alone: then the
-//!   index's members are the type index's members.
+//!   the membership rule of the class ([`membership_triples`]) is that flag
+//!   triple alone: then the index's members are the instances a model query
+//!   reads.
 //! - No member of the class has a time that is not a whole millisecond (or not
 //!   a time at all): the index orders by the millisecond, SPARQL by the
 //!   instant.
@@ -133,7 +134,7 @@ pub(super) fn index_page(
     // The index lists the members admitted shared links make: a caller with private members of
     // the class, and a read that includes the unadmitted, go through the dataset.
     if store.reads_unadmitted()
-        || store.viewer_holds_class(&rule.class)
+        || store.viewer_holds_flag(&rule.flag_predicate, &rule.flag_value)
         || parent_id(query).is_some_and(|id| store.viewer_holds_links_of(id))
     {
         return Ok(None);
@@ -332,8 +333,9 @@ fn indexed_rule(
 
 /// Whether the index can answer queries of `shape` under `rule`: the SPARQL
 /// path orders by the flag triple of `rule` (its timestamp probe), and the
-/// type index's rule for the class ([`membership_triples`]) is that flag
-/// triple alone, so the index's members are the type index's members. A shape
+/// membership rule of the class ([`membership_triples`]) is that flag
+/// triple alone, so the index's members are the instances a model query
+/// reads. A shape
 /// that fails this always goes to SPARQL, so the store does not index it
 /// ([`SparqlStore::scope_index_ensure`]).
 pub(crate) fn index_serves(shape: &ModelShape, rule: &ClassRule) -> bool {
@@ -361,8 +363,9 @@ fn probe_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
         .is_some_and(|p| is_rule_flag(p, rule))
 }
 
-/// Whether the type index's rule for the shape is the flag triple of `rule`
-/// alone: a model query's members are the instances the type index holds.
+/// Whether the membership rule of the shape ([`membership_triples`]) is the
+/// flag triple of `rule` alone: a model query's members are then the
+/// subjects of that triple.
 fn membership_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
     membership_triples(shape) == [(rule.flag_predicate.clone(), Some(rule.flag_value.clone()))]
 }
@@ -434,7 +437,12 @@ fn holds_through(
     }
     let sparql = format!(
         "SELECT ?_held WHERE {{ {} }} LIMIT 1",
-        edge_patterns(edge, &format!("<{id}>"), "?_held")
+        edge_patterns(
+            edge,
+            &format!("<{id}>"),
+            "?_held",
+            store.reads_private_only()
+        )
     );
     let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &sparql)?)?;
     Ok(!rows.is_empty())

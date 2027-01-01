@@ -105,10 +105,6 @@ mod hydration;
 mod id_list_plan_tests;
 #[cfg(test)]
 mod include_limit_tests;
-#[cfg(test)]
-mod index_measure_tests;
-#[cfg(test)]
-mod index_membership_tests;
 pub(crate) mod index_path;
 #[cfg(test)]
 mod index_path_tests;
@@ -122,6 +118,8 @@ mod link_status_relation_tests;
 #[cfg(test)]
 mod link_status_tests;
 mod links;
+#[cfg(test)]
+mod membership_tests;
 #[cfg(test)]
 mod page_before_resolve_tests;
 #[cfg(test)]

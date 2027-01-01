@@ -16,6 +16,7 @@ mod util;
 
 mod agent;
 mod expression;
+mod host;
 mod languages;
 mod neighbourhoods;
 mod perspectives;
@@ -115,6 +116,11 @@ enum Domain {
     Expression {
         #[command(subcommand)]
         command: ExpressionFunctions,
+    },
+    /// Operate a multi-user host: invite links
+    Host {
+        #[command(subcommand)]
+        command: host::HostFunctions,
     },
     /// Print the executor log
     Log,
@@ -285,6 +291,7 @@ async fn dispatch(args: ClapApp) -> Result<()> {
         Domain::Neighbourhoods { command } => neighbourhoods::run(ad4m_client, command).await?,
         Domain::Runtime { command } => runtime::run(ad4m_client, command).await?,
         Domain::Expression { command } => expression::run(ad4m_client, command).await?,
+        Domain::Host { command } => host::run(ad4m_client, command).await?,
         Domain::Unyt { command } => unyt::run(Some(ad4m_client), command).await?,
         Domain::Tui => {
             let auth = if args.admin_credential.is_some() {

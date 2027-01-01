@@ -1,0 +1,330 @@
+name: Relay
+
+# The TURN relay of a universe and its relay login, deployed on push:
+#
+#   push to `staging` or `main` that touches the relay login, its verifier, the relay's config, the
+#   scripts the relay's host runs or this workflow
+#     -> plan:   the universe of the branch (`staging` -> staging, `main` -> production), and its
+#                relay from `[env.<universe>]` of relay-login/wrangler.toml (STORE_KEYS and
+#                TURN_URLS; relay-login/scripts/relay-config.mjs refuses a universe without them)
+#     -> coturn: `deploy coturn <pinned image>` on the relay's host over SSH (the host's forced
+#                command, deploy/services/ssh-command.sh), with TURN_SECRET on stdin; deploy.sh
+#                renders the config with it, swaps, gates on the metrics and rolls back on its own.
+#                Then the host's relay scripts must be this push's: deploy.sh prints their id
+#                (deploy/services/coturn/scripts-id.sh), and the job fails when it is not the
+#                id at this commit (the host's checkout needs a `git pull`). Then the public
+#                check (deploy/services/coturn/check-relay.sh): TLS with a valid certificate on
+#                the `turns:` port, and a TURN allocation with a login made from TURN_SECRET.
+#     -> worker: the relay login's tests with the real identity-wasm verifier, then
+#                `wrangler deploy --env <universe>` with TURN_SECRET uploaded in the same version
+#                (--secrets-file), then a login without a pass (401 membrane-required: TURN_URLS and
+#                TURN_SECRET are set); a check that fails after the upload rolls the Worker back
+#                (`wrangler rollback`, which keeps the secret, the one coturn runs with).
+#
+# The Worker deploys after coturn has taken the secret, so it never hands out logins the relay
+# refuses for longer than the swap. A change of TURN_SECRET invalidates the logins already handed
+# out (clients log in again). coturn's image is pinned in deploy/services/coturn/image; its config
+# template and the scripts are the host's own checkout of this repo, which the operator updates
+# (deploy/services/README.md). The id check runs after the deploy, which has already run the
+# host's scripts: a failed check means the relay runs the host's older template and scripts, and
+# the relay login is not deployed until a run after the `git pull` passes.
+#
+# The development relay is not deployed here: no workflow deploys dev services
+# (deploy/dev/README.md).
+#
+# By hand (Run workflow): pick the branch `staging` or `main`. The run deploys that branch's head to
+# its universe, both parts; a part that has not changed changes nothing. Any other branch is
+# refused.
+#
+# One run per branch at a time, and a started run always finishes. A push run deploys nothing when
+# the branch has moved past its commit with a relay change: that newer run deploys, so an older
+# relay never replaces a newer one.
+#
+# Each universe has the GitHub environment relay-<universe>, whose deployment branch policy allows
+# only the universe's branch:
+#   secrets   TURN_SECRET (the shared secret of coturn and the relay login, both from this one
+#             value), CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, DEPLOY_SSH_KEY (a key whose
+#             authorized_keys line names only coturn)
+#   variables DEPLOY_SSH_TARGET, DEPLOY_SSH_KNOWN_HOSTS (the relay's host)
+# Setup: relay-login/README.md, "Deploy", and deploy/services/README.md, "The TURN relay".
+
+on:
+  push:
+    branches: [staging, main]
+    paths:
+      - 'relay-login/**'
+      - 'identity-wasm/**'
+      - 'ad4m-identity-core/**'
+      - 'Cargo.lock'
+      - 'deploy/services/coturn/**'
+      - 'deploy/services/deploy.sh'
+      - 'deploy/services/ssh-command.sh'
+      - 'deploy/services/http-ok.sh'
+      - '.github/actions/deploy-service/**'
+      - '.github/workflows/relay.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: relay-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      universe: ${{ steps.plan.outputs.universe }}
+      skip: ${{ steps.plan.outputs.skip }}
+      host: ${{ steps.relay.outputs.host }}
+      tls-port: ${{ steps.relay.outputs.tls-port }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Plan
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "$BRANCH" in
+            staging) universe=staging ;;
+            main) universe=production ;;
+            *)
+              echo "::error::the relay deploys from the branch staging or main, not from '$BRANCH'"
+              exit 1 ;;
+          esac
+          echo "universe=$universe" >> "$GITHUB_OUTPUT"
+          [ "$EVENT" = push ] || exit 0
+          # GitHub does not start runs in push order. Keep the paths in step with on.push.paths.
+          git fetch --quiet --no-tags --filter=blob:none --depth=200 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$BRANCH"; then
+            echo "::error::$GITHUB_SHA is not in the last 200 commits of $BRANCH; deploy by hand if it must run"
+            exit 1
+          fi
+          newer=$(git rev-list --full-history --count "$GITHUB_SHA..origin/$BRANCH" -- relay-login identity-wasm \
+            ad4m-identity-core Cargo.lock deploy/services/coturn deploy/services/deploy.sh \
+            deploy/services/ssh-command.sh deploy/services/http-ok.sh \
+            .github/actions/deploy-service .github/workflows/relay.yml)
+          if [ "$newer" != 0 ]; then
+            echo "::notice::$BRANCH moved past $GITHUB_SHA with a relay change; that run deploys"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: pnpm/action-setup@v4
+        if: steps.plan.outputs.skip != 'true'
+
+      - name: Use Node.js 24.x
+        if: steps.plan.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: 'pnpm'
+
+      # The relay login's own wrangler reads wrangler.toml as `wrangler deploy` does.
+      - name: The universe's relay
+        id: relay
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          UNIVERSE: ${{ steps.plan.outputs.universe }}
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --filter relay-login
+          node relay-login/scripts/relay-config.mjs "$UNIVERSE" >"$RUNNER_TEMP/relay"
+          cat "$RUNNER_TEMP/relay" >> "$GITHUB_OUTPUT"
+          sed 's/^/- /' "$RUNNER_TEMP/relay" >> "$GITHUB_STEP_SUMMARY"
+
+  coturn:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    # Production waits here for the reviewers of relay-production, if it has any.
+    environment: relay-${{ needs.plan.outputs.universe }}
+    timeout-minutes: 20
+    env:
+      UNIVERSE: ${{ needs.plan.outputs.universe }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/actions
+            deploy/services
+          persist-credentials: false
+
+      - name: Require the relay's secret
+        uses: ./.github/actions/require-secrets
+        env:
+          TURN_SECRET: ${{ secrets.TURN_SECRET }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        with:
+          names: TURN_SECRET DEPLOY_SSH_KEY
+          environment: relay-${{ env.UNIVERSE }}
+
+      - name: The pinned coturn image
+        id: image
+        run: |
+          set -euo pipefail
+          image=$(grep -v '^#' deploy/services/coturn/image | head -1)
+          if ! printf '%s' "$image" | grep -Eq '^docker\.io/coturn/coturn@sha256:[0-9a-f]{64}$'; then
+            echo "::error::deploy/services/coturn/image does not name docker.io/coturn/coturn by digest"
+            exit 1
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          {
+            echo "### coturn to $UNIVERSE"
+            echo "- image: \`$image\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The host renders the config with the secret it reads on stdin, gates on the metrics and goes
+      # back to the last good image and config on its own.
+      - uses: ./.github/actions/deploy-service
+        id: deploy
+        with:
+          service: coturn
+          image: ${{ steps.image.outputs.image }}
+          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
+          ssh-target: ${{ vars.DEPLOY_SSH_TARGET }}
+          known-hosts: ${{ vars.DEPLOY_SSH_KNOWN_HOSTS }}
+          stdin: ${{ secrets.TURN_SECRET }}
+
+      # The host runs its own checkout; a push it has not pulled changes nothing there.
+      - name: The relay's host runs this push's scripts
+        if: ${{ !cancelled() && steps.deploy.outcome != 'skipped' }}
+        env:
+          HOST_SCRIPTS: ${{ steps.deploy.outputs.scripts }}
+        run: |
+          set -euo pipefail
+          want=$(deploy/services/coturn/scripts-id.sh)
+          if [ "$HOST_SCRIPTS" = "$want" ]; then
+            echo "the relay's host runs the scripts of $GITHUB_SHA ($want)"
+            exit 0
+          fi
+          echo "::error::the relay host's checkout is at ${HOST_SCRIPTS:-scripts that print no id}, this push needs $want: run git pull there (deploy/services/README.md, \"The TURN relay\"), then Run workflow"
+          exit 1
+
+      - name: The relay answers TLS and takes a login
+        env:
+          TURN_SECRET: ${{ secrets.TURN_SECRET }}
+          RELAY_HOST: ${{ needs.plan.outputs.host }}
+          TLS_PORT: ${{ needs.plan.outputs.tls-port }}
+          COASYS_COTURN_IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          set -euo pipefail
+          # The relay can take a few seconds after its gate to accept TLS.
+          for attempt in 1 2 3 4 5 6; do
+            if deploy/services/coturn/check-relay.sh "$RELAY_HOST" "$TLS_PORT"; then exit 0; fi
+            echo "attempt $attempt failed"
+            sleep 10
+          done
+          echo "::error::the relay at $RELAY_HOST:$TLS_PORT failed its public check (TLS, a login made from TURN_SECRET); the relay login is not deployed. deploy/services/README.md, \"The TURN relay\""
+          exit 1
+
+  worker:
+    needs: [plan, coturn]
+    runs-on: ubuntu-latest
+    environment: relay-${{ needs.plan.outputs.universe }}
+    timeout-minutes: 45
+    env:
+      UNIVERSE: ${{ needs.plan.outputs.universe }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Use Node.js 24.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: 'pnpm'
+
+      # The relay login's own wrangler (its devDependency).
+      - name: Install the relay login's wrangler
+        run: pnpm install --frozen-lockfile --filter relay-login
+
+      - name: Require the secrets
+        uses: ./.github/actions/require-secrets
+        env:
+          TURN_SECRET: ${{ secrets.TURN_SECRET }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        with:
+          names: TURN_SECRET CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+          environment: relay-${{ env.UNIVERSE }}
+
+      - name: The universe's seed names its relay login
+        id: seed
+        run: |
+          set -euo pipefail
+          if ! url=$(jq -er '.relayLogin | strings' "seeds/$UNIVERSE.json"); then
+            echo "::error::seeds/$UNIVERSE.json names no relayLogin; set relayLogin of $UNIVERSE in universes.json and publish the seed first"
+            exit 1
+          fi
+          echo "url=${url%/}" >> "$GITHUB_OUTPUT"
+
+      # The Worker imports identity-wasm's pkg/. The wasm-bindgen CLI must be the version
+      # `Cargo.lock` pins; the build script refuses another.
+      - name: Set up Rust for the identity wasm package
+        run: |
+          rustup target add wasm32-unknown-unknown
+          WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+
+      - name: Build identity-wasm
+        run: pnpm --filter @coasys/identity-wasm run build
+
+      - name: Relay login tests
+        working-directory: relay-login
+        run: |
+          pnpm test
+          node --test src/wasm.test.mjs
+
+      # The secret goes up with the code, as one version: a file only this job reads, removed at
+      # once, never an argument or a log line.
+      - name: Deploy
+        id: deploy
+        working-directory: relay-login
+        env:
+          TURN_SECRET: ${{ secrets.TURN_SECRET }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          secrets=$(mktemp -p "$RUNNER_TEMP")
+          trap 'rm -f "$secrets"' EXIT
+          jq -n '{TURN_SECRET: env.TURN_SECRET}' >"$secrets"
+          unset TURN_SECRET
+          pnpm exec wrangler deploy --env "$UNIVERSE" --secrets-file "$secrets" \
+            --message "$GITHUB_REF_NAME $GITHUB_SHA, run $GITHUB_RUN_ID"
+
+      - name: A login without a pass is refused
+        env:
+          URL: ${{ steps.seed.outputs.url }}
+        run: |
+          set -euo pipefail
+          # 401 membrane-required, not 404 no-relay: the Worker has TURN_URLS and TURN_SECRET. The
+          # edge can serve the earlier version for a few seconds after the upload.
+          for _ in 1 2 3 4 5 6; do
+            answer=$(curl -sS -m 30 -w ' %{http_code}' -X POST "$URL/v1/login" || true)
+            [ "$answer" = '{"error":"membrane-required","reason":"missing"} 401' ] && exit 0
+            sleep 10
+          done
+          echo "::error::$URL answered a login without a pass with '$answer', not 401 membrane-required"
+          exit 1
+
+      # A check failed after the upload: serve the version before this one again. The secret stays
+      # (a rollback keeps secret values), so the Worker and coturn still share it.
+      - name: Roll back
+        if: failure() && steps.deploy.outcome == 'success'
+        working-directory: relay-login
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          pnpm exec wrangler rollback --env "$UNIVERSE" --yes --message "checks failed after $GITHUB_SHA, run $GITHUB_RUN_ID"
+          echo "::error::the relay login failed its checks after the deploy and serves the version before it again"

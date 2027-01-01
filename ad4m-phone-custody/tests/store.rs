@@ -1695,7 +1695,7 @@ fn a_restarted_phone_refuses_a_log_behind_the_one_it_admitted() {
     let restarted = open_identity(&phone.keys, &phone.http, &phone.master);
     let behind = restarted.status();
     assert!(
-        matches!(&behind, Err(PhoneKeyError::Refused { reason }) if reason.contains("old copy of your key log") && !reason.contains("store-behind")),
+        matches!(&behind, Err(PhoneKeyError::Refused { reason }) if reason.contains("old copy of your identity") && !reason.contains("store-behind")),
         "{behind:?}"
     );
 }

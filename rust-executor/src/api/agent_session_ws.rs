@@ -77,7 +77,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 // ── Contracts ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RunAgentRequest {
     pub uuid: String,

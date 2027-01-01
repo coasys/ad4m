@@ -15,10 +15,12 @@
 //!
 //! Whose key signs:
 //!
-//! - the agent the call runs for, when it speaks for an identity through a device key;
-//! - the main agent (the host), for a guest: a managed agent that speaks for no identity;
-//! - nobody, for an agent that speaks for no identity or whose key cannot be a device key: the
-//!   write goes out as it is ([`Membrane::Unsigned`]).
+//! - the agent the call runs for, when it is bound to an identity through a device key valid
+//!   at the trusted seq, a bot key included ([`IdentityService::pass_position`]);
+//! - the main agent (the host), for a guest: a managed agent bound to no identity;
+//! - nobody, for an agent bound to no identity, whose key is no valid device key, or whose key
+//!   is a sign-in key (the store gives it no pass): the write goes out as it is
+//!   ([`Membrane::Unsigned`]).
 //!
 //! A pass comes from `POST /v1/pass` at the identity store, kept for each signing agent and
 //! asked again [`RENEW_BEFORE_S`] before it ends. That request goes out from this module, not
@@ -256,7 +258,7 @@ async fn sign(
 ) -> Result<Membrane, String> {
     let signer = signing_agent(agent)?;
     let Some(position) = identity
-        .device_position(&signer)
+        .pass_position(&signer)
         .await
         .map_err(|e| e.message)?
     else {
@@ -873,6 +875,87 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    /// A store that answers every pass request with a pass for the key of `world`, whatever
+    /// its marks.
+    async fn store_with_pass_for_key(world: &Bound) -> (String, Arc<Mutex<Vec<String>>>) {
+        let pass = MembranePass {
+            did: ad4m_identity_core::did_of(&world.log.scid()),
+            key: world.key.clone(),
+            exp: now() + 3300,
+        };
+        let sig = sign_pass(&pass, |bytes| store_key().sign(bytes).to_bytes()).unwrap();
+        mock_store(
+            "200 OK",
+            serde_json::json!({ "pass": pass, "sig": sig }).to_string(),
+        )
+        .await
+    }
+
+    /// The store gives a bot key of a vouched identity a pass, so a bot's write carries the
+    /// header; the bot still speaks for no person.
+    #[tokio::test]
+    async fn a_bot_key_gets_a_pass_and_its_write_a_header() {
+        let mut world = Bound::with_life(93, ad4m_identity_core::KeyLife::Bot).await;
+        assert!(
+            world
+                .service
+                .device_position(&world.agent)
+                .await
+                .unwrap()
+                .is_none(),
+            "a bot does not write for the person"
+        );
+        let (store, seen) = store_with_pass_for_key(&world).await;
+        use_store(&mut world, store);
+        let url = url::Url::parse("http://g.example/object/k").unwrap();
+        let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
+            .await
+            .unwrap();
+        let Membrane::Header(header) = answer else {
+            panic!("a bot of a vouched identity gets a header, not {answer:?}");
+        };
+        let store_keys = [ad4m_hash_chain::encode_ed25519_multikey(
+            store_key().verifying_key().as_bytes(),
+        )];
+        let verified = verify_header(
+            &header,
+            &Expected {
+                aud: "g.example",
+                method: "POST",
+                path: "/object/k",
+                body: b"{}",
+                now: now(),
+                store_keys: &store_keys,
+            },
+        )
+        .unwrap();
+        assert_eq!(verified.did, ad4m_identity_core::did_of(&world.log.scid()));
+        assert_eq!(verified.key, world.key);
+        let asked = seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        let sent = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&asked[0])
+            .unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(sent["req"]["path"], "/v1/pass");
+        assert_eq!(sent["req"]["keyId"], "d2");
+    }
+
+    /// A sign-in key gets no pass from the store, so the executor does not ask: the write goes
+    /// out unsigned.
+    #[tokio::test]
+    async fn a_sign_in_key_asks_for_no_pass() {
+        let mut world = Bound::with_life(94, ad4m_identity_core::KeyLife::SignIn).await;
+        let (store, seen) = store_with_pass_for_key(&world).await;
+        use_store(&mut world, store);
+        let url = url::Url::parse("http://g.example/object/k").unwrap();
+        let answer = sign(&world.service, &world.agent, "POST", &url, b"{}")
+            .await
+            .unwrap();
+        assert_eq!(answer, Membrane::Unsigned);
+        assert!(seen.lock().unwrap().is_empty(), "the store is not asked");
     }
 
     #[tokio::test]

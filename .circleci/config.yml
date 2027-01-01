@@ -1760,6 +1760,10 @@ jobs:
           name: Install the gateway's wrangler
           command: pnpm --filter bootstrap-store-gateway --filter relay-login install
       - run:
+          # The deploy's guard (.github/workflows/gateway.yml) reads wrangler.toml with that wrangler.
+          name: bootstrap-store-gateway deploy guard test
+          command: node --test bootstrap-store-gateway/scripts/require-store-keys.test.mjs
+      - run:
           # The membrane of the infra services: a vouching service in the test (tests/js/helpers/vouch.ts),
           # no identity-services checkout.
           name: Run membrane integration tests (identity-store, link server, gateway Worker, two executors)
@@ -2407,7 +2411,8 @@ jobs:
 
   deploy-scripts:
     # Checks the shell scripts in deploy/staging and deploy/services (for the latter,
-    # shellcheck and the forced-command test; its Docker test builds both service images) and the
+    # shellcheck, the forced-command test and the relay's config rendering; its Docker tests build
+    # both service images and run coturn, by hand) and the
     # release's checksum script on every pipeline (about 20 s, no build needed), in these steps:
     #
     # 1. shellcheck, a static linter for shell scripts. It parses the script
@@ -2460,6 +2465,9 @@ jobs:
               deploy/dev/update.sh deploy/dev/test/update.test.sh \
               deploy/services/deploy.sh deploy/services/ssh-command.sh deploy/services/test/deploy.test.sh \
               deploy/services/test/ssh-command.test.sh deploy/services/http-ok.sh deploy/services/test/http-ok.test.sh \
+              deploy/services/coturn/render-config.sh deploy/services/coturn/check-relay.sh \
+              deploy/services/coturn/scripts-id.sh \
+              deploy/services/test/coturn-config.test.sh deploy/services/test/coturn.test.sh \
               scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-browser.sh \
               scripts/check-browser-build.sh scripts/browser-live.sh \
               scripts/find-packaged-executor.sh scripts/find-packaged-executor.test.sh
@@ -2482,6 +2490,11 @@ jobs:
       - run:
           name: http-ok.sh test
           command: deploy/services/test/http-ok.test.sh
+      - run:
+          # The relay's config: the secret, address and range filled in, every unsafe value
+          # refused. No Docker.
+          name: coturn config test
+          command: deploy/services/test/coturn-config.test.sh
       - run:
           # The `.sha256` line the release workflow publishes beside each executor binary
           # checks a download with `sha256sum -c` and refuses an altered one. No network.
