@@ -1507,8 +1507,10 @@ async fn a_memoised_receipt_evicted_by_an_earlier_miss_still_answers_for_the_rea
     // the fold reaches it first.
     f.seed_task("ad4m://task/evicts-early", "Settled first in the read")
         .await;
+    // Receipt URIs are hashes. With n tries, none sorts before R when R is the
+    // least of n + 1: one run in n + 1. A few tries are enough on average.
     let mut early = None;
-    for i in 0..64 {
+    for i in 0..10_000 {
         let receipt =
             fixture_minted_receipt(&f, &format!("evicts-early-{i}"), "ad4m://task/evicts-early")
                 .await;
