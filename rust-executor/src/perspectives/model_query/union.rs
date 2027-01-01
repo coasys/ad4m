@@ -17,7 +17,7 @@
 //!                      │      execute_model_query_inner and reads its rows
 //!                      ▼
 //!              2. count; a record one class returned is read as it, one several
-//!                      │      returned goes to indexed_class_iris_of ──▶ choose()
+//!                      │      returned is classified over its links ──▶ choose()
 //!                      │      among those classes; each record is kept once
 //!                      ▼
 //!              3. sort once (nulls last, then id), limit/offset once
@@ -64,9 +64,8 @@ use super::types::{
     ShapeResolver, WhereCondition,
 };
 use crate::perspectives::shacl_parser::class_name_of;
-use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
-use crate::perspectives::subject_classes_of::indexed_class_iris_of;
+use crate::perspectives::subject_classes_of::subject_class_iris_of_with_pending;
 use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -435,17 +434,6 @@ pub async fn execute_union_query_with_views(
         }
     }
 
-    // The id phase reads the index before any class goes through the read pipeline.
-    #[cfg(test)]
-    {
-        let shapes = requested
-            .iter()
-            .map(|class| shape_of(class))
-            .collect::<Result<Vec<_>, Error>>()?;
-        let roots: Vec<&ModelShape> = shapes.iter().map(Arc::as_ref).collect();
-        super::test_helpers::ensure_type_rules(store, &roots, resolver);
-    }
-
     let order = effective_order(query);
     // Projections an order key names are needed to sort; everything else the
     // caller asked to attach waits for the page.
@@ -555,7 +543,7 @@ pub async fn execute_union_query_with_views(
     let mut classified: HashMap<String, Vec<String>> = if shared.is_empty() {
         HashMap::new()
     } else {
-        indexed_class_iris_of(store, ALL_GRAPH, resolver, &shared)
+        subject_class_iris_of_with_pending(stop, store, resolver, &shared, &[])?
     };
     let preferred = query.prefer_classes.as_deref().unwrap_or(&[]);
     let mut union: Vec<Member> = Vec::with_capacity(all_ids.len());
@@ -577,7 +565,7 @@ pub async fn execute_union_query_with_views(
                     }
                 }
             }
-            // The type index has no entry for a class with no flag value and no
+            // The classifier reports no class for one with no flag value and no
             // required property; the id query still answers for it. Such a
             // record falls back to the first requested class that returned it.
             choose(&conforms, preferred)
@@ -625,12 +613,13 @@ pub async fn execute_union_query_with_views(
         .map(|m| m.id.clone())
         .collect();
     if !unclassified.is_empty() {
-        classified.extend(indexed_class_iris_of(
+        classified.extend(subject_class_iris_of_with_pending(
+            stop,
             store,
-            ALL_GRAPH,
             resolver,
             &unclassified,
-        ));
+            &[],
+        )?);
     }
 
     // 4. Hydrate the page as the caller asked, one query per chosen class.

@@ -251,7 +251,7 @@ impl Default for PayoutConfig {
 
 /// `hosting.setPayoutConfig` params: omitted fields keep their value.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SetPayoutConfigParams {
     #[ts(optional)]
@@ -499,7 +499,7 @@ pub struct PayoutStatus {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PayoutLogParams {
     /// Entries skipped from the newest; default 0.

@@ -1,6 +1,6 @@
 # Interpretation
 
-Interpretation and auto-processing read shared evidence only. With `includeUnverifiedByDefault` off, only admitted links contribute. Turning it on lets even invalid signatures affect transcripts, prompt context and processor inputs through the all-evidence dataset and its derived graphs. A caller’s query override cannot change these reads. Outputs remain shared links.
+Interpretation and auto-processing read shared evidence only. With `includeUnverifiedByDefault` off, only admitted links contribute. Turning it on lets even invalid signatures affect transcripts, prompt context and processor inputs through the all-evidence dataset. A caller’s query override cannot change these reads. Outputs remain shared links.
 
 **Interpretation** is an executor pass that sends a transcript (a list of text turns) and the perspective's subject classes to an LLM. It writes what the LLM extracts as instances: it creates new ones, updates known ones and links relations. An **interpretation run** (`InterpretationRun`) records each pass. Each instance written gets an **interpretation overlay** that records what the LLM inferred, so a person can accept or reject it.
 

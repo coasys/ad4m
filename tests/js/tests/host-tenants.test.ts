@@ -111,7 +111,7 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
         const joined = await h.client.host.join(did, opened.offerString, inviteSecret);
         const claim = await holder.send({ cmd: "waitClaim" });
         expect(claim.deviceKey).to.match(/^z6Mk/);
-        await holder.send({ cmd: "confirm", name: "Coasys cloud", kind: "server", keepMaster: false });
+        await holder.send({ cmd: "confirm", name: "Coasys", kind: "server", keepMaster: false });
         await pollUntil(async () => (await h.client.host.joinStatus(joined.joinHandle)).state === "active", {
             timeoutMs: 60_000, intervalMs: 500, label: "the join turns active",
         });

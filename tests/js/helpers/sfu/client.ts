@@ -200,7 +200,7 @@ export class InstrumentedClient {
     return this.timed(() =>
       this.wsCall("perspective.queryLinks", {
         uuid: perspectiveUuid,
-        query: params || {},
+        ...params,
       })
     );
   }

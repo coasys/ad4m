@@ -90,7 +90,7 @@ async fn log_filter(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
     Ok(serde_json::to_value(LogFilter::from(status))?)
 }
 
-/// `runtime.logTail { lines }`: the newest lines of this run's log file (at most 2000).
+/// `runtime.logTail { lines }`: the newest lines of the log files (at most 2000).
 async fn log_tail(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: LogTailParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -1249,6 +1249,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 
 /// `runtime.unytJoin` params: the hosting index's `request-membrane-proof` answer as it came.
 #[derive(Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct UnytJoinParams {
     #[ts(type = "Record<string, unknown>")]
@@ -1285,7 +1286,7 @@ pub struct UnytStatus {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeUnytWalletHistoryParams {
     #[ts(optional)]
@@ -1296,7 +1297,7 @@ pub struct RuntimeUnytWalletHistoryParams {
 
 /// `runtime.unytCommit` params.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeUnytCommitParams {
     /// The action hash of the incoming proposal, as `runtime.unytIncomingProposals` lists it.
@@ -1304,7 +1305,7 @@ pub struct RuntimeUnytCommitParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeUnytSendHotParams {
     pub recipient: String,
@@ -1313,6 +1314,7 @@ pub struct RuntimeUnytSendHotParams {
 
 /// `runtime.logTail` params.
 #[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct LogTailParams {
     /// How many of the newest lines; at most 2000 are returned.
@@ -1321,7 +1323,7 @@ pub struct LogTailParams {
 
 /// `runtime.setLogFilter` params.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct SetLogFilterParams {
     /// Directives like `ws_rpc=debug,sfu=debug`: a name matches whole module path segments
@@ -1357,7 +1359,7 @@ impl From<crate::log_filter::FilterStatus> for LogFilter {
     }
 }
 
-/// `runtime.logTail` result: the newest lines of this run's log file, oldest first.
+/// `runtime.logTail` result: the newest lines of the log files, oldest first.
 #[derive(serde::Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct LogTail {
@@ -1365,7 +1367,7 @@ pub struct LogTail {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeComputeLogParams {
     /// Defaults to the caller's own DID.
@@ -1380,14 +1382,14 @@ pub struct RuntimeComputeLogParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeFriendStatusParams {
     pub did: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeSendFriendMessageParams {
     pub did: String,
@@ -1407,7 +1409,7 @@ pub struct RuntimeUpdateNotificationParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeGrantNotificationParams {
     pub id: String,
@@ -1415,14 +1417,14 @@ pub struct RuntimeGrantNotificationParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeNotificationIdParams {
     pub id: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct RuntimeSetFreeHostingEnabledParams {
     pub enabled: bool,

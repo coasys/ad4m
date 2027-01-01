@@ -13,6 +13,9 @@
 //!
 //! [`DevicePosition`] is also what the inbox pull and the person's profile sign with: the
 //! agent's device key in its identity's log at the trusted seq, and the store-signed head there.
+//! Those write for the person, so a bot or sign-in key has no position for them
+//! ([`IdentityService::device_position`]); the membrane's pass request takes a bot key too
+//! ([`IdentityService::pass_position`]).
 
 use ad4m_identity_core::did_of;
 use ad4m_identity_core::Multikey;
@@ -95,12 +98,34 @@ impl DevicePosition {
 }
 
 impl IdentityService {
-    /// `agent`'s [`DevicePosition`]: bound to an identity (`identity_agents`), its key a device
-    /// key of that log valid at the trusted seq, without the bot or the sign-in mark. `None`
-    /// when the agent speaks for no one.
+    /// `agent`'s [`DevicePosition`] for a write for the person: bound to an identity
+    /// (`identity_agents`), its key a device key of that log valid at the trusted seq, without
+    /// the bot or the sign-in mark. `None` when the agent speaks for no one.
     pub async fn device_position(
         &self,
         agent: &AgentContext,
+    ) -> Result<Option<DevicePosition>, WsRpcError> {
+        self.position_where(agent, |state, id| state.speaks_for_person(id))
+            .await
+    }
+
+    /// `agent`'s [`DevicePosition`] for the membrane's pass request (`POST /v1/pass`): as
+    /// [`Self::device_position`], a bot key included (the store gives a bot of a vouched identity
+    /// a pass). `None` for a sign-in key, which the store gives none.
+    pub async fn pass_position(
+        &self,
+        agent: &AgentContext,
+    ) -> Result<Option<DevicePosition>, WsRpcError> {
+        self.position_where(agent, |state, id| !state.is_sign_in(id))
+            .await
+    }
+
+    /// `agent`'s device key in its bound identity's log at the trusted seq, when `admits` takes
+    /// its key id and the key is valid there.
+    async fn position_where(
+        &self,
+        agent: &AgentContext,
+        admits: impl Fn(&ad4m_identity_core::KeyState, &str) -> bool,
     ) -> Result<Option<DevicePosition>, WsRpcError> {
         let (agent_did, key) = device_key(agent).map_err(WsRpcError::internal)?;
         let Some(scid) = db(|db| db.agent_identity(&agent_did))? else {
@@ -111,7 +136,7 @@ impl IdentityService {
         };
         let (state, trusted) = (chain.state(), head.seq);
         let Some(key_id) = super::resolver::device_key_id(state, &key)
-            .filter(|id| state.speaks_for_person(id) && state.key_valid_at(id, trusted))
+            .filter(|id| admits(state, id) && state.key_valid_at(id, trusted))
         else {
             return Ok(None);
         };
@@ -385,6 +410,11 @@ pub(crate) mod tests {
 
     impl Bound {
         pub async fn new(seed: u8) -> Bound {
+            Bound::with_life(seed, ad4m_identity_core::KeyLife::Standing).await
+        }
+
+        /// [`Bound::new`] with the agent's key added as a `life` key (a bot's, a sign-in key).
+        pub async fn with_life(seed: u8, life: ad4m_identity_core::KeyLife) -> Bound {
             crate::test_utils::setup_wallet();
             crate::test_utils::setup_agent();
             let user = crate::test_utils::create_test_user(&format!(
@@ -399,7 +429,7 @@ pub(crate) mod tests {
                 id: chain.state().next_device_id(),
                 enc: enc_key_of(&key).unwrap(),
                 sign: key.clone(),
-                life: ad4m_identity_core::KeyLife::Standing,
+                life,
             };
             let mut add = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
             cosign(&mut add, "m0", &log.master).unwrap();

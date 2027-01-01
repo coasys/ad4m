@@ -128,11 +128,6 @@ impl AbstractIndex {
         })
     }
 
-    /// The stored abstract classes, by target class IRI.
-    pub fn abstract_class_iris(&self) -> impl Iterator<Item = &str> {
-        self.abstract_classes.iter().map(String::as_str)
-    }
-
     /// Whether `class` (a target class IRI, or a class name) is abstract.
     pub fn is_abstract(&self, class: &str) -> bool {
         self.abstract_classes

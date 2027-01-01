@@ -37,6 +37,8 @@ The multi-user flag lives in a `settings` row of SQLite. `run()` sets it when `e
 
 Other defaults from `Ad4mConfig::prepare`: `app_data_path = ~/.ad4m` (`~/.ad4m-staging` for a staging build, `~/.ad4m-dev` for a development build), `run_holochain = true`, `run_dapp_server = true`, Holochain bootstrap and proxy at `bootstrap.ad4m.dev`.
 
+`log_dir` (`--log-dir`, `AD4M_LOG_DIR`) sends the log to files in that folder; without it the executor logs to stdout. A run starts a new `executor-0.log`, and a file that reaches 50 MiB (`MAX_FILE_BYTES`) rotates: each file moves one index up, and the five newest (`executor-0.log` to `executor-4.log`) stay. The size is where a file rotates, not a cap: while a rotation fails the file grows past it, and one longer line goes whole into one file. The names `executor-0.log` to `executor-4.log` and `executor-new.log` belong to the executor, which replaces or removes a file under them whoever wrote it; other names stay. `runtime.logTail` (operator only) returns the newest lines across the kept files, at most 2000; without `log_dir` it answers `no-log-file` ([log_files.rs](../../../rust-executor/src/log_files.rs), [LOGGING.md](../../../rust-executor/LOGGING.md)).
+
 `ad4m-executor config print` prints the merged result with secrets redacted. At runtime the operator reads the config file with `runtime.config` and writes it with `runtime.setConfig`; a key that a flag or an environment variable pins is refused, and without `--config` nothing is written.
 
 </details>
