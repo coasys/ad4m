@@ -304,6 +304,22 @@ pub struct Event {
     /// goes to the socket of the connection that opened the query, and to no other, even a
     /// socket of the same agent. The key is not part of the wire message.
     pub connection: Option<String>,
+    /// The socket message of this event, built by the first socket that sends it and shared
+    /// by every other ([`WireCache`]). Leave it `Default::default()` in a literal; a copy of an
+    /// event whose `payload` changes must change it before the first send.
+    pub wire: WireCache,
+}
+
+/// The JSON socket message of one [`Event`], built once and shared by every socket that
+/// sends the event. `Clone` shares the built message.
+#[derive(Clone, Debug, Default)]
+pub struct WireCache(std::sync::OnceLock<std::sync::Arc<str>>);
+
+impl WireCache {
+    /// The cached message, built with `build` on the first call only.
+    pub fn get_or_build(&self, build: impl FnOnce() -> String) -> &std::sync::Arc<str> {
+        self.0.get_or_init(|| build().into())
+    }
 }
 
 impl Event {
@@ -328,6 +344,7 @@ impl Event {
             perspective,
             payload,
             connection: None,
+            wire: WireCache::default(),
         }
     }
 
