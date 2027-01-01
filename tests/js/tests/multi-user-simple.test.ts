@@ -1169,6 +1169,67 @@ describe("Multi-User Simple integration tests", () => {
             console.log("✅ Local neighbourhood sharing works correctly");
         });
 
+        /** Two users on one host: the first publishes a neighbourhood, the second joins it. */
+        async function shareNeighbourhood(prefix: string) {
+            const emailA = `${prefix}-a@example.com`;
+            const emailB = `${prefix}-b@example.com`;
+            await createTestUser(emailA);
+            await createTestUser(emailB);
+            const clientA = new Ad4mClient(baseUrl(apiPort), await tokenFor(emailA));
+            const clientB = new Ad4mClient(baseUrl(apiPort), await tokenFor(emailB));
+
+            const perspective = await clientA.perspective.add(`${prefix} shared`);
+            const linkLanguage = await clientA.languages.applyTemplateAndPublish(
+                DIFF_SYNC_OFFICIAL, JSON.stringify({uid: uuidv4(), name: `${prefix} link language`}));
+            const url = await clientA.neighbourhood.publishFromPerspective(
+                perspective.uuid, linkLanguage.address, new Perspective([]));
+            await clientB.neighbourhood.joinFromUrl(url);
+
+            let sharedUuid: string | undefined;
+            await pollUntil(async () => {
+                const a = (await clientA.perspective.all()).find(p => p.sharedUrl === url);
+                const b = (await clientB.perspective.all()).find(p => p.sharedUrl === url);
+                sharedUuid = a?.uuid;
+                return !!a && !!b && a.uuid === b.uuid;
+            }, { timeoutMs: 15000, label: `${prefix}: both owners list the shared perspective` });
+            return { clientA, clientB, uuid: sharedUuid!, name: `${prefix} shared` };
+        }
+
+        it("a co-owner's perspective.remove leaves the other owner's perspective", async () => {
+            const { clientA, clientB, uuid } = await shareNeighbourhood("coowner-remove");
+
+            const removed = await clientB.perspective.remove(uuid);
+            expect(removed.perspectiveRemove).to.be.true;
+
+            // The caller dropped out of the owners; the instance stays for the other owner.
+            expect(await clientA.perspective.byUUID(uuid)).to.not.be.null;
+            expect((await clientA.perspective.all()).some(p => p.uuid === uuid)).to.be.true;
+            expect((await clientB.perspective.all()).some(p => p.uuid === uuid)).to.be.false;
+
+            // The last owner's remove deletes the instance.
+            await clientA.perspective.remove(uuid);
+            expect((await clientA.perspective.all()).some(p => p.uuid === uuid)).to.be.false;
+        });
+
+        it("a co-owner cannot rename the other owner's perspective", async () => {
+            const { clientA, clientB, uuid, name } = await shareNeighbourhood("coowner-rename");
+
+            let refused: any;
+            try {
+                await clientB.perspective.update(uuid, "renamed by the co-owner");
+            } catch (e) {
+                refused = e;
+            }
+            expect(refused, "the co-owner's rename is refused").to.not.be.undefined;
+            expect(String(refused.message ?? refused)).to.match(/403|first owner/i);
+            expect((await clientA.perspective.byUUID(uuid))!.name).to.equal(name);
+
+            // The first owner still renames it, and both owners see the new name.
+            await clientA.perspective.update(uuid, "renamed by the creator");
+            expect((await clientA.perspective.byUUID(uuid))!.name).to.equal("renamed by the creator");
+            expect((await clientB.perspective.byUUID(uuid))!.name).to.equal("renamed by the creator");
+        });
+
         it("converges when two agents reorder the same ordered collection concurrently", async function () {
             this.timeout(300000);
 
