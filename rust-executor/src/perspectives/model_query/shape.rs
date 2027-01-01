@@ -14,6 +14,7 @@
 //! the integration test suite, which builds shapes from JSON fixtures
 //! without going through the SHACL writer.
 
+use super::hydration::ALWAYS_KEPT;
 use super::sparql_builder::shown_link_join;
 use super::types::{ModelShape, ShapeProperty, ShapeRelation, WhereCondition};
 use super::utils::escape_sparql_string;
@@ -123,6 +124,17 @@ fn class_of_shape(index: &[(String, String)], uri: &str) -> Option<String> {
         .map(|(class, _)| class)
         .min()
         .cloned()
+}
+
+/// The name a property or relation of a reserved name reads as; `None` for every other name.
+///
+/// Registration refuses `id`, `baseExpression` and `__links`, but a shape can also arrive by
+/// sync. A value of one of them would replace the instance's own key, and readers tell whose
+/// record it is by its `id`. It is renamed, not dropped: its flag and `min_count` still say who
+/// is an instance. Every place that names a shape's property asks here: the loader, and an
+/// abstract class's view, whose aliases rename after it.
+pub(super) fn unreserved(name: &str) -> Option<String> {
+    (ALWAYS_KEPT.contains(&name) || name == "__links").then(|| format!("__reserved_{name}"))
 }
 
 /// Load a model shape from the SHACL links stored in the Oxigraph store.
@@ -286,7 +298,7 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
         };
 
         // Extract local property name from prop_uri: "namespace://ClassName.propName" -> "propName"
-        let name = prop_uri
+        let mut name = prop_uri
             .rsplit_once('.')
             .map(|(_, n)| n.to_string())
             .unwrap_or_else(|| {
@@ -295,6 +307,13 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
                     .unwrap_or("unknown")
                     .to_string()
             });
+        if let Some(renamed) = unreserved(&name) {
+            log::warn!(
+                "SHACL shape for class '{class_name}': property '{prop_uri}' takes a key every \
+                 instance carries; it reads as '{renamed}'"
+            );
+            name = renamed;
+        }
 
         // Flags are detected structurally: sh:hasValue + sh:minCount >= 1
         // (canonical SHACL representation, written by shacl-gen for @Flag).

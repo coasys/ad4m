@@ -7,6 +7,8 @@ use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
 use crate::perspectives::register_perspective;
 use rmcp::handler::server::wrapper::Parameters;
 
+mod reserved_names;
+
 /// The shared check of a write's properties, its errors worded as the tools word them.
 fn validate_properties(
     shape: &ModelShape,
