@@ -229,6 +229,7 @@ fn unyt_join_answers_identity_services_refusals_with_their_status_and_code() {
         .into(),
     );
     assert_eq!(replace.code, 409);
+    assert_eq!(replace.data, Some(json!({ "code": "replace-needed" })));
 }
 
 // The SDK closes a socket that answers 401 (a refused executor session), so identity services'

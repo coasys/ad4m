@@ -823,7 +823,7 @@ async fn unyt_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
 
 /// The answer to a failed `runtime.unytJoin`. A refusal of identity services keeps their status
 /// ([`crate::unyt_join::JoinRequestError::status`]: 403 for their 401) and gives their `code` and
-/// `correlationId` in `data`.
+/// `correlationId` in `data`. A join that needs `replace` is 409 with `data.code` `replace-needed`.
 pub(crate) fn unyt_join_error(e: deno_core::error::AnyError) -> WsRpcError {
     let msg = e.to_string();
     if let Some(refusal) = e.downcast_ref::<crate::unyt_join::JoinRequestError>() {
@@ -842,8 +842,11 @@ pub(crate) fn unyt_join_error(e: deno_core::error::AnyError) -> WsRpcError {
     }
     if e.downcast_ref::<crate::unyt_join::ReplaceNeeded>()
         .is_some()
-        || msg.contains("Holochain")
     {
+        return WsRpcError::conflict(msg)
+            .with_data(serde_json::json!({ "code": "replace-needed" }));
+    }
+    if msg.contains("Holochain") {
         WsRpcError::conflict(msg)
     } else {
         WsRpcError::bad_request(format!("provision refused: {msg}"))
