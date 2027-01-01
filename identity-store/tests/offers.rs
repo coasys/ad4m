@@ -668,16 +668,24 @@ async fn no_row_and_no_response_holds_the_offer_secret() {
             .await
             .raw,
     );
+    let hidden = [&secret, &claim.s];
+    // The claimed row is deleted by the add, so the cells are read while it is there, and after.
+    let no_cell_holds = |t: &TestStore| {
+        for hidden in hidden {
+            assert!(t
+                .all_cells()
+                .iter()
+                .all(|cell| !cell.contains(hidden.as_str())));
+        }
+    };
+    no_cell_holds(&t);
     let add = alice.add_claimed(&offer.offer, &phone.view(&claim, t.now()));
     bodies.push(t.append_push(&mut alice, add).await.raw);
     bodies.push(t.get(&format!("/v1/logs/{}", alice.scid())).await.raw);
-    for hidden in [&secret, &claim.s] {
+    no_cell_holds(&t);
+    for hidden in hidden {
         for body in &bodies {
             assert!(!String::from_utf8_lossy(body).contains(hidden.as_str()));
         }
-        assert!(t
-            .all_cells()
-            .iter()
-            .all(|cell| !cell.contains(hidden.as_str())));
     }
 }

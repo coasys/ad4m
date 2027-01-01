@@ -1271,7 +1271,7 @@ fn build_link() -> Value {
             "r": r,
             "commit": device_codes().commit(),
             "reveal": reveal,
-            "input": String::from_utf8(input).unwrap(),
+            "input": String::from_utf8(input.to_vec()).unwrap(),
             "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), scanned),
         })
     };
@@ -1292,7 +1292,7 @@ fn build_link() -> Value {
             "offerId": link_offer_id(),
             "deviceKey": mk(&dev(2)),
             "s": s58,
-            "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)), MatchPath::Offer { s: &s58 })).unwrap(),
+            "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)), MatchPath::Offer { s: &s58 }).to_vec()).unwrap(),
             "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), MatchPath::Offer { s: &s58 }),
         },
         "matchDeviceString": match_vector(ShownBy::Device),
@@ -1351,7 +1351,7 @@ fn check_link(file: &Value) {
         m["s"].as_str().unwrap(),
     );
     assert_eq!(
-        match_input(scid, offer_id, key, MatchPath::Offer { s: offer_s }),
+        match_input(scid, offer_id, key, MatchPath::Offer { s: offer_s }).as_slice(),
         m["input"].as_str().unwrap().as_bytes()
     );
     assert_eq!(
@@ -1365,7 +1365,7 @@ fn check_link(file: &Value) {
         let kind: ShownBy = serde_json::from_value(m["kind"].clone()).unwrap();
         let scanned = Scanned { kind, r, reveal };
         assert_eq!(
-            match_input(scid, offer_id, key, MatchPath::Scanned(scanned)),
+            match_input(scid, offer_id, key, MatchPath::Scanned(scanned)).as_slice(),
             m["input"].as_str().unwrap().as_bytes()
         );
         assert_eq!(

@@ -15,13 +15,14 @@
 //! the offer id).
 
 use ad4m_hash_chain::{
-    canonical_json, decode_hash, decode_proof_value, encode_hash, sha256, Hash, Multikey,
+    canonical_json, canonical_json_exact, decode_hash, decode_proof_value, encode_hash, sha256,
+    Hash, Multikey,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::domain::{signing_bytes, verify_signed, DomainError};
+use crate::domain::{signing_bytes, verify_signed, DomainError, WipedJson};
 use crate::event::{Event, KeyLife, Op};
 use crate::keys::{is_ed25519_multikey, is_x25519_multikey};
 use crate::{KelChain, KeyId, KeyState};
@@ -733,25 +734,34 @@ pub enum MatchPath<'a> {
 /// from the QR code, keeps the store from computing the code, and `reveal`, unknown until the
 /// device claims, keeps one who read the QR code from searching for an offer with a chosen code
 /// ([`CodeChain`]).
-pub fn match_input(scid: &str, offer_id: &str, device_key: &str, path: MatchPath) -> Vec<u8> {
-    let mut value = json!({
+///
+/// The JSON copy and the bytes are wiped when they drop: on the offer-string path they hold `s`.
+pub fn match_input(
+    scid: &str,
+    offer_id: &str,
+    device_key: &str,
+    path: MatchPath,
+) -> Zeroizing<Vec<u8>> {
+    let mut value = WipedJson(json!({
         "scid": scid,
         "offerId": offer_id,
         "deviceKey": device_key,
         "domain": MATCH_LABEL,
-    });
+    }));
     match path {
-        MatchPath::Offer { s } => value["s"] = json!(s),
+        MatchPath::Offer { s } => value.0["s"] = json!(s),
         MatchPath::Scanned(scanned) => {
-            value["kind"] = json!(scanned.kind);
-            value["r"] = json!(scanned.r);
-            value["reveal"] = json!(scanned.reveal);
+            value.0["kind"] = json!(scanned.kind);
+            value.0["r"] = json!(scanned.r);
+            value.0["reveal"] = json!(scanned.reveal);
         }
         MatchPath::Request => {}
     }
-    canonical_json(&value)
-        .expect("an object of strings has a canonical form")
-        .into_bytes()
+    Zeroizing::new(
+        canonical_json_exact(&value.0)
+            .expect("an object of strings has a canonical form")
+            .into_bytes(),
+    )
 }
 
 /// The match code both devices show: the first 6 characters of base32 (RFC 4648, no padding) of
@@ -1083,7 +1093,7 @@ mod tests {
         let request = match_code("QmScid", "offer", "z6MkKey", MatchPath::Request);
         assert_ne!(code, request, "a request's code is no offer's");
         assert_eq!(
-            match_input("QmScid", "offer", "z6MkKey", MatchPath::Request),
+            match_input("QmScid", "offer", "z6MkKey", MatchPath::Request).as_slice(),
             br#"{"deviceKey":"z6MkKey","domain":"coasys:match","offerId":"offer","scid":"QmScid"}"#
         );
     }
