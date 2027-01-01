@@ -5,7 +5,7 @@ use perspective_diff_sync_integrity::{
 };
 
 use crate::errors::{SocialContextError, SocialContextResult};
-use crate::retriever::holochain::get_active_agents;
+use crate::retriever::holochain::{get_active_agents, newest_private_record};
 use crate::utils::dedup;
 
 pub fn set_online_status(status: PerspectiveExpression) -> SocialContextResult<()> {
@@ -19,30 +19,17 @@ pub fn get_online_status() -> SocialContextResult<OnlineAgentAndAction> {
     let my_did = get_my_did()?.ok_or(SocialContextError::NoDidFound)?;
 
     //Try and get my online status
-    let query = query(
-        QueryFilter::new()
-            .entry_type(EntryType::App(AppEntryDef {
-                entry_index: 6.into(),
-                zome_index: 0.into(),
-                visibility: EntryVisibility::Private,
-            }))
-            .include_entries(true)
-            .descending(),
-    );
+    let query = newest_private_record(6);
 
     let status = match query {
-        Ok(records) => {
-            if records.len() == 0 {
-                None
-            } else {
-                let record = records[0].clone();
-                let entry = record
-                    .entry
-                    .to_app_option::<PerspectiveExpression>()
-                    .unwrap()
-                    .unwrap();
-                Some((entry, record.action_address().to_owned()))
-            }
+        Ok(None) => None,
+        Ok(Some(record)) => {
+            let entry = record
+                .entry
+                .to_app_option::<PerspectiveExpression>()
+                .unwrap()
+                .unwrap();
+            Some((entry, record.action_address().to_owned()))
         }
         Err(e) => {
             debug!(
