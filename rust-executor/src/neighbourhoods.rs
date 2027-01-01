@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+
 use deno_core::anyhow::anyhow;
 use deno_core::error::AnyError;
 use uuid::Uuid;
@@ -141,66 +144,176 @@ fn register_owners_in_background(
     tokio::spawn(async move { perspective.update_local_agents().await });
 }
 
+/// The open perspective whose `shared_url` is `url`.
+fn loaded_neighbourhood(
+    url: &str,
+) -> Option<crate::perspectives::perspective_instance::PerspectiveInstance> {
+    all_perspectives()
+        .into_iter()
+        .find(|p| p.persisted.snapshot().shared_url.as_deref() == Some(url))
+}
+
+/// The stored handle whose `shared_url` is `url`, opened or not.
+fn stored_neighbourhood(url: &str) -> Result<Option<PerspectiveHandle>, AnyError> {
+    Ok(crate::db_backend::db_backend()
+        .get_all_perspectives()
+        .map_err(|e| anyhow!(e))?
+        .into_iter()
+        .find(|handle| handle.shared_url.as_deref() == Some(url)))
+}
+
+/// Adds `context` as an owner of a neighbourhood this executor already has.
+/// The handle write is under the perspective's lock, so concurrent joins
+/// cannot overwrite each other's owner.
+async fn join_loaded_neighbourhood(
+    perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
+    url: &str,
+    context: &crate::agent::AgentContext,
+) -> Result<PerspectiveHandle, AnyError> {
+    let owner_did = did_for_context(context)?;
+    log::info!(
+        "Adding agent {:?} to existing neighbourhood {}",
+        context,
+        url
+    );
+    crate::db_backend::db_backend().add_owner_to_neighbourhood(url, &owner_did)?;
+    let handle = update_perspective_with(&perspective.uuid, |h| h.add_owner(&owner_did))
+        .await
+        .map_err(|e| anyhow!(e))?;
+    register_owners_in_background(perspective);
+    log::info!(
+        "Added agent {} to existing neighbourhood {}. Registering the new owners with the link language in the background.",
+        owner_did,
+        url
+    );
+    Ok(handle)
+}
+
+/// Adds `context` as an owner of a neighbourhood `failed_to_open` names.
+/// There is no instance to update. The row is that neighbourhood: a second
+/// perspective is not created.
+async fn join_stored_neighbourhood(
+    url: &str,
+    context: &crate::agent::AgentContext,
+) -> Result<PerspectiveHandle, AnyError> {
+    let owner_did = did_for_context(context)?;
+    log::info!(
+        "Adding agent {:?} to existing neighbourhood {} before its perspective is open",
+        context,
+        url
+    );
+    crate::db_backend::db_backend().add_owner_to_neighbourhood(url, &owner_did)?;
+    stored_neighbourhood(url)?
+        .ok_or_else(|| anyhow!("Perspective with shared_url '{}' not found", url))
+}
+
+/// One lock per neighbourhood address, held for the whole join.
+///
+/// `add_perspective` writes the row, opens the store, then registers the
+/// instance. A second join in that gap finds the row and no instance. Two
+/// joins that both find no row each create a perspective. The guard is `Send`
+/// (`futures_util::lock`): a join is spawned, and the handler that awaits this
+/// function must stay `Send`.
+///
+/// The map keeps an entry only while a join holds it. This guard's drop
+/// removes the entry when it is the last holder ([`Arc::strong_count`] == 2:
+/// the map's and the `Arc` this drop took out), under the map lock. The drop
+/// takes that `Arc` out before it counts and lets it go while the map lock is
+/// still held, so two drops at once cannot both count their own holds. A join
+/// still waiting holds its own `Arc`, so the first drop leaves the entry.
+struct AddressLock {
+    url: String,
+    lock: Option<Arc<futures_util::lock::Mutex<()>>>,
+}
+
+impl AddressLock {
+    async fn lock(&self) -> futures_util::lock::MutexGuard<'_, ()> {
+        self.lock.as_ref().unwrap().lock().await
+    }
+}
+
+impl Drop for AddressLock {
+    fn drop(&mut self) {
+        let Some(locks) = LOCKS.get() else {
+            return;
+        };
+        let mut map = locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(lock) = self.lock.take() else {
+            return;
+        };
+        if map
+            .get(&self.url)
+            .is_some_and(|held| Arc::ptr_eq(held, &lock))
+            && Arc::strong_count(&lock) == 2
+        {
+            map.remove(&self.url);
+        }
+    }
+}
+
+static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<futures_util::lock::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn lock_for_address(url: &str) -> AddressLock {
+    let locks = LOCKS.get_or_init(StdMutex::default);
+    let mut map = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock = map
+        .entry(url.to_string())
+        .or_insert_with(|| Arc::new(futures_util::lock::Mutex::new(())))
+        .clone();
+    AddressLock {
+        url: url.to_string(),
+        lock: Some(lock),
+    }
+}
+
+/// Address locks still in the map. A finished join must not leave one behind.
+#[cfg(test)]
+fn retained_address_locks() -> usize {
+    LOCKS
+        .get()
+        .map(|locks| locks.lock().unwrap_or_else(|p| p.into_inner()).len())
+        .unwrap_or(0)
+}
+
 pub async fn install_neighbourhood_with_context(
     url: String,
     context: &crate::agent::AgentContext,
 ) -> Result<PerspectiveHandle, AnyError> {
     let _total = span(format!("join {}", url));
-    let perspectives = all_perspectives();
+    // Held until this function returns, so the second join finds the finished
+    // perspective. The `Arc` outlives the guard: the guard borrows it.
+    let address_lock = lock_for_address(&url);
+    let _address = address_lock.lock().await;
 
-    // Check if neighbourhood already exists
-    for p in perspectives.iter() {
-        let handle = p.persisted.snapshot();
-        if handle.shared_url == Some(url.clone()) {
-            // Neighbourhood exists - add this user as owner if it's a user context
-            log::info!(
-                "Adding agent {:?} to existing neighbourhood {}",
-                context,
-                url
-            );
-            if let Some(user_did) = context.managed_did().map(str::to_string) {
-                // Update database
-                crate::db_backend::db_backend().add_owner_to_neighbourhood(&url, &user_did)?;
-
-                // Add user to owners list, under the perspective's lock so
-                // concurrent joins cannot overwrite each other's owner
-                let handle = update_perspective_with(&p.uuid, |h| h.add_owner(&user_did))
-                    .await
-                    .map_err(|e| anyhow!(e))?;
-
-                // Update link language with new owners list
-                register_owners_in_background(p);
-
-                log::info!(
-                    "Added agent {} to existing neighbourhood {}. Registering the new owners with the link language in the background.",
-                    user_did,
-                    url
-                );
-                return Ok(handle.clone());
-            } else {
-                // Main agent trying to join existing neighbourhood
-                // Add main agent to owners list for access control
-                let main_agent_did = crate::agent::did_for_context(context)?;
-
-                // Update database
-                crate::db_backend::db_backend()
-                    .add_owner_to_neighbourhood(&url, &main_agent_did)?;
-
-                // Add main agent to owners list, under the perspective's lock
-                let handle = update_perspective_with(&p.uuid, |h| h.add_owner(&main_agent_did))
-                    .await
-                    .map_err(|e| anyhow!(e))?;
-
-                // Update link language with new owners list
-                register_owners_in_background(p);
-
-                log::info!(
-                    "Added main agent to existing neighbourhood {}. Registering the new owners with the link language in the background.",
-                    url
-                );
-                return Ok(handle.clone());
+    // One address is one perspective. The in-memory registry is filled from
+    // the database at start-up (`open_at_start`), after a join can arrive.
+    // A row for this address is that neighbourhood even while its instance
+    // is not in the registry yet: wait for the fill, then join that one.
+    // The web executor never calls `open_at_start`, so `opened()` does not
+    // end there.
+    if let Some(existing) = loaded_neighbourhood(&url) {
+        return join_loaded_neighbourhood(&existing, &url, context).await;
+    }
+    if let Some(stored) = stored_neighbourhood(&url)? {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::perspectives::opened().await;
+            if let Some(existing) = loaded_neighbourhood(&url) {
+                return join_loaded_neighbourhood(&existing, &url, context).await;
             }
         }
+        if crate::perspectives::failed_to_open(&stored.uuid) {
+            return join_stored_neighbourhood(&url, context).await;
+        }
+        return Err(anyhow!(
+            "Neighbourhood {} is already stored and its perspective is not open",
+            url
+        ));
     }
 
     let expression_ref = ExpressionRef::try_from(url.to_string())?;
@@ -501,5 +614,154 @@ mod tests {
             );
         }
         crate::perspectives::remove_perspective(&handle.uuid).await;
+    }
+
+    /// Joining an address this executor already stored returns that perspective,
+    /// also while start-up has not opened the registry yet (`open_at_start`
+    /// fills it from the database after the API can accept a join). A second
+    /// managed agent is added as an owner of that same perspective.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn joining_while_perspectives_are_still_loading_returns_the_existing_one() {
+        use futures::FutureExt;
+
+        crate::test_utils::setup_wallet();
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        AgentService::init_global_test_instance();
+
+        let url = "neighbourhood://already-on-this-executor".to_string();
+        let main_did = did_for_context(&AgentContext::main_agent()).unwrap();
+        let user_did = crate::test_utils::create_test_user("second-owner@test");
+        let mut handle = PerspectiveHandle::new_from_name("already joined".to_string());
+        handle.shared_url = Some(url.clone());
+        handle.state = PerspectiveState::Synced;
+        handle.owners = Some(vec![main_did.clone()]);
+        handle.neighbourhood = Some(DecoratedNeighbourhoodExpression {
+            author: "did:test:creator".to_string(),
+            timestamp: "0".to_string(),
+            data: crate::types::domain::Neighbourhood {
+                link_language: "already-joined-link-language".to_string(),
+                meta: crate::types::domain::Perspective::default(),
+            },
+            proof: DecoratedExpressionProof::default(),
+        });
+        // In the database only. The in-memory registry does not have it yet.
+        Ad4mDb::with_global_instance(|db| db.add_perspective(&handle)).unwrap();
+        let existing = handle.uuid.clone();
+        crate::perspectives::set_opened(false);
+
+        let main = AgentContext::main_agent();
+        let user = AgentContext::managed(user_did.clone());
+        let mut main_join = Box::pin(install_neighbourhood_with_context(url.clone(), &main));
+        let mut user_join = Box::pin(install_neighbourhood_with_context(url.clone(), &user));
+        // One poll: the lookup either misses the unopened perspective and
+        // finishes, or waits until start-up marks the registry opened.
+        let main_done = main_join.as_mut().now_or_never();
+        let user_done = user_join.as_mut().now_or_never();
+        if main_done.is_none() || user_done.is_none() {
+            for task in crate::perspectives::initialize_from_db() {
+                task.await.expect("opening the stored perspective");
+            }
+            crate::perspectives::set_opened(true);
+        }
+
+        let expect_existing =
+            |result: Result<PerspectiveHandle, AnyError>, who: &str| -> PerspectiveHandle {
+                let got = result.unwrap_or_else(|e| {
+                    panic!("{who} join of a neighbourhood this executor already has failed: {e}")
+                });
+                assert_eq!(
+                got.uuid, existing,
+                "{who} join returned a new perspective for an address this executor already has"
+            );
+                got
+            };
+        let main_handle = match main_done {
+            Some(result) => expect_existing(result, "the same agent"),
+            None => {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(5), main_join)
+                    .await
+                    .expect("the same agent's join did not return once the stored perspectives were open");
+                expect_existing(result, "the same agent")
+            }
+        };
+        let user_handle = match user_done {
+            Some(result) => expect_existing(result, "a second agent"),
+            None => {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(5), user_join)
+                    .await
+                    .expect("a second agent's join did not return once the stored perspectives were open");
+                expect_existing(result, "a second agent")
+            }
+        };
+
+        assert!(main_handle.owners.as_ref().unwrap().contains(&main_did));
+        assert!(
+            user_handle.owners.as_ref().unwrap().contains(&user_did),
+            "the second agent is an owner of the existing perspective"
+        );
+
+        let stored: Vec<_> = crate::db_backend::db_backend()
+            .get_all_perspectives()
+            .unwrap()
+            .into_iter()
+            .filter(|h| h.shared_url.as_deref() == Some(url.as_str()))
+            .collect();
+        assert_eq!(
+            stored.len(),
+            1,
+            "one perspective for the address, got {stored:?}"
+        );
+        assert_eq!(stored[0].uuid, existing);
+        let owners = stored[0].owners.clone().unwrap();
+        assert!(owners.contains(&main_did));
+        assert!(
+            owners.contains(&user_did),
+            "the second agent is an owner in the database"
+        );
+
+        crate::perspectives::set_opened(true);
+        crate::perspectives::remove_perspective(&existing).await;
+    }
+
+    /// The address lock is taken before the URL is parsed, so a bad address
+    /// still enters the map. Distinct failures must not leave those entries:
+    /// nothing stored corresponds to them.
+    #[tokio::test]
+    async fn failed_join_attempts_do_not_keep_address_locks() {
+        crate::test_utils::setup_wallet();
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        AgentService::init_global_test_instance();
+        let before = super::retained_address_locks();
+        for i in 0..32 {
+            let url = format!("not-a-neighbourhood-{i}");
+            let err = install_neighbourhood_with_context(url, &AgentContext::main_agent())
+                .await
+                .expect_err("an address that is not a URL was joined");
+            assert!(err.to_string().contains("Couldn't parse"), "{err}");
+        }
+        assert_eq!(
+            super::retained_address_locks(),
+            before,
+            "failed joins left address locks behind"
+        );
+    }
+
+    /// Dropping one holder must leave the entry while another join of that
+    /// address still holds it, and the entry goes when the last holder drops.
+    #[test]
+    fn an_address_lock_stays_while_another_join_holds_it() {
+        let url = format!("neighbourhood://held-{}", Uuid::new_v4());
+        let before = super::retained_address_locks();
+        let first = super::lock_for_address(&url);
+        let second = super::lock_for_address(&url);
+        assert_eq!(super::retained_address_locks(), before + 1);
+        drop(first);
+        assert_eq!(
+            super::retained_address_locks(),
+            before + 1,
+            "dropped the lock a join still holds"
+        );
+        drop(second);
+        assert_eq!(super::retained_address_locks(), before);
     }
 }
