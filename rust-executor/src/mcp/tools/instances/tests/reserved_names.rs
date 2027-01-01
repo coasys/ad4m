@@ -366,6 +366,21 @@ async fn a_getter_named_author_does_not_change_who_is_attributed() {
         read.contains(&format!("({}):\nhello", guest.did)) && !read.contains(&person.did),
         "{read}"
     );
+
+    // The generated `<class>_get` reads a class's SHACL nodes itself, and names them the same.
+    let generated = handler
+        .handle_dynamic_tool(
+            "block_get",
+            Some(props(&[
+                ("perspective_id", json!(uuid)),
+                ("expression_address", json!(id)),
+            ])),
+        )
+        .await
+        .expect("the tool answers");
+    let generated = parse(&tool_text(&generated));
+    assert_eq!(generated["__reserved_author"], person.did.as_str(), "{generated}");
+    assert_ne!(generated["author"], person.did.as_str(), "{generated}");
 }
 
 /// A block whose only text is `zzz`, aliased `text` for `TextContent`. The test renames `zzz` to

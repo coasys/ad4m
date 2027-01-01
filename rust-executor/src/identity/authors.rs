@@ -74,7 +74,8 @@ pub async fn authors_of(me: &str, dids: &[&str]) -> BTreeMap<String, AuthorFacts
 ///
 /// Reads what a link verdict reads ([`Resolver::prepare_at`]): the keys the key map does not know
 /// (`me` among them, each once, at most [`super::resolver::DISCOVERY_PER_BATCH`] in one answer),
-/// and a listed author's log again once its head is older than [`ADMIT_FRESHNESS`]. A `true`
+/// and a listed author's log again once its head is older than [`ADMIT_FRESHNESS`], `me`'s own
+/// log first. A `true`
 /// holds by the rule that admits a link: the store confirmed `me`'s log less than
 /// [`ADMIT_FRESHNESS`] ago, and no fork of it is recorded. So for up to that long after a
 /// revocation the revoked key can still read as the same identity, as its links are still
@@ -91,6 +92,11 @@ pub(crate) async fn authors_at(
     if dids.iter().all(|did| multikey_of(did).is_none()) {
         return facts;
     }
+    let listed = |key: &str| match map.lookup(key) {
+        KeyLookup::Listed { scid, .. } => Some(scid),
+        _ => None,
+    };
+    let my_log = multikey_of(me).and_then(listed);
     let me_unknown =
         multikey_of(me).is_some_and(|key| matches!(map.lookup(key), KeyLookup::Unknown));
     let mut asked: Vec<(String, Option<u64>)> = Vec::new();
@@ -99,6 +105,11 @@ pub(crate) async fn authors_at(
             asked.push((did.to_string(), None));
         }
     }
+    // The stale logs are read one after the other: the agent's own log goes first, so a slow
+    // read of another log cannot use up `wait` before it.
+    if my_log.is_some() {
+        asked.sort_by_key(|(did, _)| multikey_of(did).and_then(listed) != my_log);
+    }
     // In a task of its own: a read that outlasts `wait` still ends in the key map.
     let reads = crate::rt::spawn({
         let resolver = resolver.clone();
@@ -106,10 +117,6 @@ pub(crate) async fn authors_at(
     });
     // The hold keeps what was read in the map until the answer is made.
     let _hold = crate::rt::time::timeout(wait, reads).await;
-    let listed = |key: &str| match map.lookup(key) {
-        KeyLookup::Listed { scid, .. } => Some(scid),
-        _ => None,
-    };
     let mut mine = multikey_of(me)
         .and_then(listed)
         .filter(|scid| map.admits(scid, now, ADMIT_FRESHNESS));
@@ -534,6 +541,37 @@ pub(crate) mod tests {
             facts[&family.person].same_identity_as_you,
             SameIdentity::Unknown
         );
+    }
+
+    /// With both logs stale and another identity's read stalled, the agent's own log is read
+    /// first, so the agent's person still reads as the same identity.
+    #[tokio::test]
+    async fn the_agents_own_log_is_read_before_a_slow_other_log() {
+        let family = Family::new(90);
+        let other = TestLog::new(93);
+        accept_signed(&family.resolver_cache(), &family.log.events).await;
+        accept_signed(&family.resolver_cache(), &other.events).await;
+        family.age();
+        let then = now() - ADMIT_FRESHNESS - 5;
+        family.resolver.key_map().note_confirmed(&other.scid(), then);
+        family.resolver_cache().note_refreshed(&other.scid(), then);
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        family
+            .store
+            .stall_for
+            .lock()
+            .unwrap()
+            .insert(did_of(&other.scid()), stalled.clone());
+        let stranger = did(&other.device);
+        let facts = authors_at(
+            &family.resolver,
+            &family.me,
+            &[&stranger, &family.person],
+            now(),
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(facts[&family.person].same_identity_as_you, SameIdentity::Yes);
     }
 
     /// One answer about many links costs one lookup for each author, and the next one none.

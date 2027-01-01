@@ -5490,6 +5490,37 @@ async fn every_read_says_whose_key_an_author_is() {
     .await;
 }
 
+/// `resolve_authors` answers 64 DIDs and refuses 65: the plugin sends its batches by that bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_authors_takes_at_most_64_dids() {
+    use crate::mcp::tools::authors::ResolveAuthorsParams;
+    let (handler, _uuid, _guard) = setup_with(&[], false).await;
+    let dids: Vec<String> = (0..65)
+        .map(|_| crate::agent::signatures::TestSigner::generate().did)
+        .collect();
+
+    let answered = parse(
+        &handler
+            .resolve_authors(Parameters(ResolveAuthorsParams {
+                dids: dids[..64].to_vec(),
+            }))
+            .await,
+    );
+    assert!(answered.get("error").is_none(), "{answered}");
+    assert!(answered["authors"].is_object(), "{answered}");
+
+    let refused = parse(
+        &handler
+            .resolve_authors(Parameters(ResolveAuthorsParams { dids }))
+            .await,
+    );
+    assert_eq!(refused["status"], 400, "{refused}");
+    assert_eq!(
+        refused["error"], "65 DIDs, at most 64 in one call",
+        "{refused}"
+    );
+}
+
 #[tokio::test]
 async fn include_unverified_is_per_read() {
     use crate::mcp::tools::{labelled, perspectives::QueryLinksParams};
