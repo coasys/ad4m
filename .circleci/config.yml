@@ -488,7 +488,7 @@ commands:
           no_output_timeout: 15m
 
   restore_binaries:
-    description: "Restore the ad4m + ad4m-executor binaries that build stashed on this host"
+    description: "Restore the binaries that build stashed on this host: ad4m, ad4m-executor, ad4m-custody, identity-store, holder"
     steps:
       - run:
           name: Restore binaries from local stash (no CircleCI network storage needed — same host)
@@ -504,13 +504,13 @@ commands:
             set -eo pipefail
             CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
             src="$CI_ARTIFACT_DIR/${CIRCLE_SHA1}"
-            for bin in ad4m ad4m-executor identity-store holder; do
+            for bin in ad4m ad4m-executor ad4m-custody identity-store holder; do
               test -s "$src/$bin" || { echo "missing $src/$bin: rerun build"; exit 1; }
             done
             mkdir -p target/release/examples
             # Remove before copy: unlinking avoids ETXTBSY if a previous executor still holds the binary
-            rm -f target/release/ad4m target/release/ad4m-executor target/release/identity-store target/release/examples/holder
-            cp "$src/ad4m" "$src/ad4m-executor" "$src/identity-store" target/release/
+            rm -f target/release/ad4m target/release/ad4m-executor target/release/ad4m-custody target/release/identity-store target/release/examples/holder
+            cp "$src/ad4m" "$src/ad4m-executor" "$src/ad4m-custody" "$src/identity-store" target/release/
             cp "$src/holder" target/release/examples/holder
 
   restore_integration_inputs:
@@ -814,14 +814,24 @@ commands:
             pnpm --filter @coasys/identity-wasm run build
 
   build_custody:
-    description: "Build target/release/ad4m-custody, the custody service the local universe's executors make their identities with"
+    description: >-
+      Build target/release/ad4m-custody, the custody service (after build_adam). Only `build` runs
+      it: it stashes the binary, and restore_binaries hands it to the local universe's jobs.
     steps:
       - run:
-          # ad4m-custody links ad4m-client, which takes `ad4m-client/vendored`: no system OpenSSL here.
+          # A cargo call of its own: in the identity holder's, feature unification would give
+          # this binary `ad4m-identity-client/test-vault`. It links
+          # ad4m-client, which takes `ad4m-client/vendored`: OpenSSL is built in.
+          # Not under with-release-root.sh: a workdir that holds release-units/ would take the
+          # binary into release-units/target, and the stash reads target/.
           name: Build ad4m-custody
           command: |
-            bash .circleci/scripts/with-release-root.sh \
-              cargo build --release -p ad4m-custody --bin ad4m-custody --features ad4m-client/vendored
+            set -o pipefail
+            units_json=$(mktemp)
+            cargo build --release -p ad4m-custody --bin ad4m-custody --features ad4m-client/vendored \
+              --message-format=json-render-diagnostics > "$units_json"
+            bash .circleci/scripts/release-units.sh record < "$units_json"
+            rm -f "$units_json"
           no_output_timeout: 30m
 
 jobs:
@@ -907,6 +917,7 @@ jobs:
           command: bash .github/scripts/pkg-pr-new-publish.test.sh
       - build_adam
       - build_integration_inputs
+      - build_custody
       - run:
           # The newest glibc symbol the executor needs decides which Linux it runs on: one built
           # here needs at least the glibc of the machine that built it, as far as the symbols it
@@ -927,7 +938,7 @@ jobs:
             CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}"
             dst="$CI_ARTIFACT_DIR/${CIRCLE_SHA1}"
             mkdir -p "$dst"
-            for bin in ad4m ad4m-executor identity-store examples/holder; do
+            for bin in ad4m ad4m-executor ad4m-custody identity-store examples/holder; do
               # `a && b` inside a loop does not stop the step under bash -e.
               name="$(basename "$bin")"
               cp "target/release/$bin" "$dst/$name.tmp" || exit 1
@@ -1439,7 +1450,7 @@ jobs:
   # page headless against the first of two executors `build` made (scripts/browser-smoke.mjs). The world
   # is scripts/browser-live-world.mjs: the local universe of the identity-services checkout without the
   # hosting index, as in integration-tests-local-universe, and each executor with an identity made through
-  # ad4m-custody (built here), since the link server and the gateway take only a vouched identity.
+  # ad4m-custody (from build's stash), since the link server and the gateway take only a vouched identity.
   # The page connects, writes, shows the write after a reload, and the second executor gets it.
   browser-live:
     machine: true
@@ -1456,7 +1467,6 @@ jobs:
       - restore_binaries
       - test_artifacts_dir
       - checkout_identity_services
-      - build_custody
       # The gateway Worker and the link server check the membrane with `@coasys/identity-wasm`. The
       # shared workdir can hold an older `pkg/` from another branch, which the universe would not rebuild.
       - build_identity_wasm
@@ -1805,7 +1815,7 @@ jobs:
   # a job that has a read token for coasys/adam-executor-index clones it beside this one and drops
   # --no-hosting-index. The identity services are on their `dev` branch (CAPTCHA=local is there). The e2e
   # makes the identity with the captcha off, and checks the default captcha (`local`) through the Worker's
-  # API only (--api-only): the custody built here asks for the email in its own window, which sends no
+  # API only (--api-only): the custody built by `build` asks for the email in its own window, which sends no
   # captcha token. A custody that opens the email page in the browser needs no --api-only.
   # It also runs the sync phase: two executors share a space through the link server.
   integration-tests-local-universe:
@@ -1815,7 +1825,6 @@ jobs:
       - setup_integration_test_environment:
           local: true
       - checkout_identity_services
-      - build_custody
       - run:
           # link-server/dist comes from build's stash; this installs the native better-sqlite3
           # module that the link server and the e2e's room check need.

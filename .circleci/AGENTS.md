@@ -138,8 +138,8 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   `scripts/local-universe/stack.mjs`) and two executors of this checkout
   (`target/release/ad4m-executor` and `identity-store`, restored by `restore_binaries`) in it, each
   made by `executorWithIdentity` of that module, as the sync phase of
-  `integration-tests-local-universe` makes its two: its own `ad4m-custody` (built by the job's
-  `build_custody`) and a vouched identity made through the email check, since the link server and
+  `integration-tests-local-universe` makes its two: its own `ad4m-custody` (built by `build`,
+  restored by `restore_binaries`) and a vouched identity made through the email check, since the link server and
   the gateway take only an identity with a pass of the universe's store. A space `Live` is shared
   over the link server with the seed's server link language (the browser's `scripts/ad4m-world.mjs`
   starts one executor only). (4) It opens the page headless against the first executor
