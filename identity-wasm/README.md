@@ -2,7 +2,7 @@
 
 The master key holder's side of `did:scid:coasys:1` for the coasys.id site, as WebAssembly, built
 from `ad4m-identity-core`: make a master key and its 12 recovery words, create the key log, link a
-host's managed agent as a cloud device (open a node offer, check the host's claim, sign the `add`)
+host's managed agent as a hosted device (open a node offer, check the host's claim, sign the `add`)
 and sign a web login. The only secret the site keeps is the *current derived master key*, `{ index,
 secret }` (a 32-byte Ed25519 secret), sealed in the browser. It never keeps the 16-byte entropy of
 the words: a stolen entropy would give every later master key, so a rotation would not lock a thief

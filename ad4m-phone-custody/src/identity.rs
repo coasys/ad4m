@@ -219,11 +219,11 @@ fn answered_note(answered: requests::Answered) -> Option<String> {
             (late("Master key sent.", sent.record), deleted)
         }
         requests::Answered::Revoked { revoked, deleted } => {
-            (late("Devices removed.", revoked.record), deleted)
+            (late("Devices locked out.", revoked.record), deleted)
         }
         // Only an answer with the words rotates, which the phone does not take.
         requests::Answered::Rotated { rotated, deleted } => {
-            (late("Master key rotated.", rotated.record), deleted)
+            (late("Master key replaced.", rotated.record), deleted)
         }
     };
     let left = deleted.err().map(|e| format!("{NOT_REMOVED} ({e})"));
@@ -235,11 +235,11 @@ fn answered_note(answered: requests::Answered) -> Option<String> {
 
 /// The store served a log under the head this phone admitted before (`store-behind`).
 const OLD_LOG: &str =
-    "This phone got an old copy of your key log. Nothing was signed. Try again in a moment.";
+    "This phone got an old copy of your identity. Nothing was signed. Try again in a moment.";
 
 /// The store served a log that does not pass through the head this phone admitted (`fork`).
 const FORKED_LOG: &str =
-    "Your key log doesn't match the one this phone saw before. Nothing was signed.";
+    "Your identity doesn't match the one this phone saw before. Nothing was signed.";
 
 /// `ClientError` as the app sees it.
 pub(crate) fn phone_error(e: ClientError) -> PhoneKeyError {
@@ -289,7 +289,7 @@ pub(crate) fn phone_error(e: ClientError) -> PhoneKeyError {
             reason: FORKED_LOG.into(),
         },
         ClientError::WriteReceipt(_) => PhoneKeyError::Refused {
-            reason: "Saved, but this phone could not confirm it. Try again.".into(),
+            reason: "Saved, but this phone couldn't confirm it. Try again.".into(),
         },
         ClientError::Record(ad4m_identity_core::record::RecordError::StaleHolderFact {
             ..
@@ -338,7 +338,8 @@ pub(crate) fn vault_error(e: VaultError) -> PhoneKeyError {
             reason: "the master-key file does not match its tag".into(),
         },
         VaultError::StagedNewer { .. } => PhoneKeyError::Refused {
-            reason: "Your master key is being rotated on this phone. Try again in a moment.".into(),
+            reason: "Your master key is being replaced on this phone. Try again in a moment."
+                .into(),
         },
     }
 }
@@ -905,7 +906,7 @@ impl PhoneIdentity {
         .map_err(phone_error)?;
         self.retry_pushes(&exec, &did, pushes_left);
         Ok(revoked.record.err().map(|e| {
-            format!("Devices removed. Your device list shows this after its next change. ({e})")
+            format!("Devices locked out. Your device list shows this after its next change. ({e})")
         }))
     }
 

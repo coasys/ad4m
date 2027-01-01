@@ -1,5 +1,6 @@
-//! Add a cloud device: the host's side of the step (`IdentityStep::AddCloudDevice`). A host is an
-//! executor that takes tenants (AR-05). Here live the parts that need no identity flow: which
+//! Add a hosted device: the host's side of the step (`IdentityStep::AddHostedDevice`). A host is
+//! any executor that takes tenants (AR-05): a friend's computer, a community server, or the host
+//! Coasys runs, which is one host among many. Here live the parts that need no identity flow: which
 //! address a host has, what `host.info` says, how an invite is read, how a refusal of `host.join`
 //! is worded, and how the join is followed until the host serves the person.
 //!
@@ -13,16 +14,18 @@ use ad4m_identity_client::ExecutorRpc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// Coasys cloud (AR-05 4.11). `WE_COASYS_CLOUD_URL` replaces it (staging, a local host).
-pub const DEFAULT_CLOUD_URL: &str = "https://cloud.coasys.app";
+/// The address of the host Coasys runs (AR-05 4.11). `COASYS_HOST_URL` replaces it (staging, a
+/// local host).
+pub const DEFAULT_COASYS_HOST_URL: &str = "https://cloud.coasys.app";
 
-/// The environment variable that sets Coasys cloud's address.
-pub const CLOUD_URL_VAR: &str = "WE_COASYS_CLOUD_URL";
+/// The environment variable that sets the address of the host Coasys runs.
+pub const COASYS_HOST_URL_VAR: &str = "COASYS_HOST_URL";
 
-/// Coasys cloud's address: `WE_COASYS_CLOUD_URL` when it is set, else [`DEFAULT_CLOUD_URL`]; an error
-/// when that is not an address. The one place the address is read, so a change of domain is one edit.
+/// The address of the host Coasys runs: `COASYS_HOST_URL` when it is set, else
+/// [`DEFAULT_COASYS_HOST_URL`]; an error when that is not an address. The one place the address is
+/// read, so a change of domain is one edit.
 pub fn coasys_url() -> Result<String, String> {
-    CloudHost::Coasys.url(std::env::var(CLOUD_URL_VAR).ok().as_deref())
+    HostChoice::Coasys.url(std::env::var(COASYS_HOST_URL_VAR).ok().as_deref())
 }
 
 /// How long the host may take to activate a join after the holder confirmed: the host checks the
@@ -32,32 +35,32 @@ pub const ACTIVATION_WAIT: Duration = Duration::from_secs(120);
 /// How long the host may take to finish the WebSocket handshake.
 pub const CONNECT_WAIT: Duration = Duration::from_secs(15);
 
-/// Which host the person adds.
+/// Which host the person adds: any executor that takes tenants, such as a friend's computer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
-pub enum CloudHost {
-    /// Coasys cloud.
+pub enum HostChoice {
+    /// The host Coasys runs, one host among many.
     Coasys,
     /// A host the person types the address of.
     Address { url: String },
 }
 
-impl CloudHost {
+impl HostChoice {
     /// The host's address, as `https://name[:port]`, or `http://…` for a host on this computer.
-    /// `cloud_url` is what `WE_COASYS_CLOUD_URL` holds, when it is set.
-    pub fn url(&self, cloud_url: Option<&str>) -> Result<String, String> {
+    /// `coasys_host_url` is what `COASYS_HOST_URL` holds, when it is set.
+    pub fn url(&self, coasys_host_url: Option<&str>) -> Result<String, String> {
         match self {
-            CloudHost::Coasys => host_url(cloud_url.unwrap_or(DEFAULT_CLOUD_URL)),
-            CloudHost::Address { url } => host_url(url),
+            HostChoice::Coasys => host_url(coasys_host_url.unwrap_or(DEFAULT_COASYS_HOST_URL)),
+            HostChoice::Address { url } => host_url(url),
         }
     }
 }
 
-/// The origin of the address a person typed: `cloud.example.org` is `https://cloud.example.org`.
+/// The origin of the address a person typed: `friend.example.org` is `https://friend.example.org`.
 /// A path, query or fragment is dropped, because the host's RPC is at the origin. A plain `http`
 /// or `ws` address is refused unless it is this computer's own.
 pub fn host_url(typed: &str) -> Result<String, String> {
-    const NOT_AN_ADDRESS: &str = "That is not a host address. Check it and try again.";
+    const NOT_AN_ADDRESS: &str = "That isn't a host address. Check it and try again.";
     let typed = typed.trim();
     if typed.is_empty() {
         return Err("Type the host's address.".into());
@@ -118,10 +121,10 @@ impl HostInfo {
     /// Why the host cannot take this person, in words; `None` when it can.
     pub fn refuses(&self) -> Option<String> {
         if !self.multi_user {
-            return Some(format!("{} does not take other people.", self.name));
+            return Some(format!("{} doesn't take other people.", self.name));
         }
         if self.signup == Signup::NoOne {
-            return Some(format!("{} is not taking new people.", self.name));
+            return Some(format!("{} isn't taking new people.", self.name));
         }
         None
     }
@@ -136,7 +139,7 @@ pub async fn info<H: ExecutorRpc>(rpc: &H) -> Result<HostInfo, String> {
         .map_err(|e| unreachable_host(&e))?;
     serde_json::from_value(answer).map_err(|e| {
         log::warn!("custody: a host answered host.info in a shape this build does not know: {e}");
-        "That address is not a host this app can add.".to_string()
+        "That address isn't a host this app can add.".to_string()
     })
 }
 
@@ -149,19 +152,55 @@ pub fn unreachable_host(e: &RpcError) -> String {
     UNREACHABLE.into()
 }
 
-/// The invite's secret, from an invite link (`https://…#secret`) or the secret pasted alone.
-/// `None` when what was typed is not one: the secret is base64url.
-pub fn invite_secret(typed: &str) -> Option<String> {
+/// The text after the last `#` of what was typed, or all of it with no `#`.
+fn invite_fragment(typed: &str) -> &str {
     let typed = typed.trim();
-    let secret = typed
+    typed
         .rsplit_once('#')
-        .map_or(typed, |(_, fragment)| fragment);
+        .map_or(typed, |(_, fragment)| fragment)
+}
+
+/// The value of `name` in the `name=value&…` fragment of an invite link, percent-decoded.
+fn fragment_value(fragment: &str, name: &str) -> Option<String> {
+    url::form_urlencoded::parse(fragment.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+/// The invite's secret, from the link (`https://<site>/invite#host=<origin>&secret=<secret>`),
+/// the older link (`https://…#<secret>`) or the secret alone. `None` when what was typed holds
+/// none: the secret is base64url. The host the link names is not checked here
+/// ([`invite_secret_for`] does).
+pub fn invite_secret(typed: &str) -> Option<String> {
+    let fragment = invite_fragment(typed);
+    let secret = fragment_value(fragment, "secret").unwrap_or_else(|| fragment.to_string());
     let well_formed = !secret.is_empty()
         && secret.len() <= 256
         && secret
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    well_formed.then(|| secret.to_string())
+    well_formed.then_some(secret)
+}
+
+/// What the person reads when a pasted invite link names another host than the one being joined.
+pub const INVITE_FOR_ANOTHER_HOST: &str = "This invite link is for another host.";
+
+/// What the person reads when what was pasted holds no invite.
+pub const NOT_AN_INVITE: &str = "That isn't an invite. Check it and try again.";
+
+/// [`invite_secret`] of `typed` for the host at `host` (an origin as [`host_url`] gives it). A
+/// link that names a host (`host=`) must name this one in every `host=` it holds; a secret alone
+/// or an older link names none. The error is what the person reads.
+pub fn invite_secret_for(typed: &str, host: &str) -> Result<String, &'static str> {
+    let secret = invite_secret(typed).ok_or(NOT_AN_INVITE)?;
+    let this_host = host_url(host);
+    let names_another = url::form_urlencoded::parse(invite_fragment(typed).as_bytes())
+        .filter(|(key, _)| key == "host")
+        .any(|(_, named)| !matches!((host_url(&named), &this_host), (Ok(a), Ok(b)) if &a == b));
+    if names_another {
+        return Err(INVITE_FOR_ANOTHER_HOST);
+    }
+    Ok(secret)
 }
 
 /// What `host.join` answers.
@@ -190,17 +229,17 @@ pub fn join_refused(e: &RpcError) -> JoinRefused {
     let code = e.message.split(':').next().unwrap_or("").trim();
     let words = match code {
         "invite-invalid" => return JoinRefused::Invite,
-        "signups-closed" => "This host is not taking new people.",
+        "signups-closed" => "This host isn't taking new people.",
         "host-full" => "This host is full. Try another host.",
         "already-a-tenant" => "You already use this host.",
         "unknown-identity" => "The host can't find your identity. Try again in a minute.",
-        "offer-invalid" => "The host did not accept the link. Try again.",
+        "offer-invalid" => "The host didn't accept the link. Try again.",
         "rate-limited" => "Too many tries. Wait a few minutes and try again.",
-        "not-a-host" => "That address is not a host that takes people.",
+        "not-a-host" => "That address isn't a host that takes people.",
         "store-unreachable" => "The host can't reach the identity service now. Try again later.",
         _ => {
             log::warn!("custody: host.join was refused: {e}");
-            "The host did not take you. Try again later."
+            "The host didn't take you. Try again later."
         }
     };
     JoinRefused::Stopped(words.into())
@@ -372,14 +411,14 @@ mod tests {
     #[test]
     fn a_typed_address_becomes_the_origin_of_the_host() {
         for (typed, url) in [
-            ("cloud.example.org", "https://cloud.example.org"),
+            ("friend.example.org", "https://friend.example.org"),
             (
-                "  https://cloud.example.org/  ",
-                "https://cloud.example.org",
+                "  https://friend.example.org/  ",
+                "https://friend.example.org",
             ),
             (
-                "wss://cloud.example.org/api/v1/ws",
-                "https://cloud.example.org",
+                "wss://friend.example.org/api/v1/ws",
+                "https://friend.example.org",
             ),
             ("http://localhost:12000", "http://localhost:12000"),
             ("ws://localhost:12000/x?y=1#z", "http://localhost:12000"),
@@ -394,8 +433,8 @@ mod tests {
     #[test]
     fn a_plain_address_is_refused_unless_it_is_this_computer() {
         for typed in [
-            "http://cloud.example.org",
-            "ws://cloud.example.org:12000",
+            "http://friend.example.org",
+            "ws://friend.example.org:12000",
             "http://192.168.1.5:12000",
             "http://localhost.example.org",
         ] {
@@ -444,19 +483,19 @@ mod tests {
     }
 
     #[test]
-    fn coasys_cloud_has_its_own_address_and_a_staging_one_replaces_it() {
+    fn the_coasys_host_has_its_own_address_and_a_staging_one_replaces_it() {
         assert_eq!(
-            CloudHost::Coasys.url(None).as_deref(),
+            HostChoice::Coasys.url(None).as_deref(),
             Ok("https://cloud.coasys.app")
         );
         assert_eq!(
-            CloudHost::Coasys
+            HostChoice::Coasys
                 .url(Some("https://staging.example.org"))
                 .as_deref(),
             Ok("https://staging.example.org")
         );
         assert_eq!(
-            CloudHost::Address {
+            HostChoice::Address {
                 url: "host.example.org".into()
             }
             .url(None)
@@ -467,13 +506,13 @@ mod tests {
 
     #[test]
     fn the_host_step_crosses_ipc_in_the_windows_shape() {
-        let coasys: CloudHost = serde_json::from_value(json!({ "kind": "coasys" })).unwrap();
-        assert_eq!(coasys, CloudHost::Coasys);
-        let address: CloudHost =
+        let coasys: HostChoice = serde_json::from_value(json!({ "kind": "coasys" })).unwrap();
+        assert_eq!(coasys, HostChoice::Coasys);
+        let address: HostChoice =
             serde_json::from_value(json!({ "kind": "address", "url": "a.example.org" })).unwrap();
         assert_eq!(
             address,
-            CloudHost::Address {
+            HostChoice::Address {
                 url: "a.example.org".into()
             }
         );
@@ -489,9 +528,86 @@ mod tests {
             invite_secret("  abc-DEF_123 ").as_deref(),
             Some("abc-DEF_123")
         );
-        for typed in ["", " ", "https://coasys.id/i#", "has space", "a+b", "#"] {
+        for typed in [
+            "",
+            " ",
+            "https://coasys.id/i#",
+            "has space",
+            "a+b",
+            "#",
+            "https://coasys.id/invite#host=https%3A%2F%2Fh.example",
+            "https://coasys.id/invite#host=https%3A%2F%2Fh.example&secret=",
+            "https://coasys.id/invite#secret=has%20space",
+        ] {
             assert_eq!(invite_secret(typed), None, "{typed:?}");
         }
+    }
+
+    #[test]
+    fn an_invite_link_with_a_host_gives_its_secret() {
+        let link = "https://coasys.id/invite#host=https%3A%2F%2Fh.example&secret=abc-DEF_123";
+        assert_eq!(invite_secret(link).as_deref(), Some("abc-DEF_123"));
+        // Order does not matter, and a percent-encoded secret is decoded.
+        assert_eq!(
+            invite_secret(
+                "https://coasys.id/invite#secret=abc%2DDEF%5F1&host=https%3A%2F%2Fh.example"
+            )
+            .as_deref(),
+            Some("abc-DEF_1")
+        );
+    }
+
+    #[test]
+    fn an_invite_for_another_host_is_refused() {
+        let link = "https://coasys.id/invite#host=https%3A%2F%2Fh.example&secret=abc-DEF_123";
+        assert_eq!(
+            invite_secret_for(link, "https://h.example").as_deref(),
+            Ok("abc-DEF_123")
+        );
+        // The origin is compared as `host_url` reads it: a port, a path and a scheme spelling.
+        let spelled = "https://x/invite#host=wss%3A%2F%2FH.example%2Fpath&secret=s1";
+        assert_eq!(
+            invite_secret_for(spelled, "https://h.example").as_deref(),
+            Ok("s1")
+        );
+        assert_eq!(
+            invite_secret_for(link, "https://other.example"),
+            Err(INVITE_FOR_ANOTHER_HOST)
+        );
+        assert_eq!(
+            invite_secret_for(link, "https://h.example:8443"),
+            Err(INVITE_FOR_ANOTHER_HOST)
+        );
+        // Every `host=` counts: a second one cannot hide behind a first that names this host.
+        for twice in [
+            "https://x/invite#host=https%3A%2F%2Fh.example&host=https%3A%2F%2Fother.example&secret=s1",
+            "https://x/invite#host=https%3A%2F%2Fother.example&host=https%3A%2F%2Fh.example&secret=s1",
+            "https://x/invite#host=&host=https%3A%2F%2Fh.example&secret=s1",
+        ] {
+            assert_eq!(
+                invite_secret_for(twice, "https://h.example"),
+                Err(INVITE_FOR_ANOTHER_HOST),
+                "{twice}"
+            );
+        }
+        let unreadable = "https://x/invite#host=ftp%3A%2F%2Fh&secret=s1";
+        assert_eq!(
+            invite_secret_for(unreadable, "https://h.example"),
+            Err(INVITE_FOR_ANOTHER_HOST)
+        );
+        // No host named: the old link and the bare secret are for whichever host asks.
+        assert_eq!(
+            invite_secret_for("https://coasys.id/i#abc", "https://h.example").as_deref(),
+            Ok("abc")
+        );
+        assert_eq!(
+            invite_secret_for("abc", "https://h.example").as_deref(),
+            Ok("abc")
+        );
+        assert_eq!(
+            invite_secret_for("has space", "https://h.example"),
+            Err(NOT_AN_INVITE)
+        );
     }
 
     #[tokio::test]
@@ -507,16 +623,16 @@ mod tests {
         assert!(info(true, Signup::NoOne)
             .refuses()
             .unwrap()
-            .contains("not taking new people"));
+            .contains("isn't taking new people"));
         assert!(info(false, Signup::Anyone)
             .refuses()
             .unwrap()
-            .contains("does not take other people"));
+            .contains("doesn't take other people"));
 
         let host = FakeHost::new(vec![(
             "host.info",
             Ok(
-                json!({ "multiUser": true, "signup": "by_invite", "name": "Coasys cloud",
+                json!({ "multiUser": true, "signup": "by_invite", "name": "Coasys",
                        "runByCoasys": true, "full": false }),
             ),
         )]);
@@ -537,7 +653,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_that_is_not_host_info_is_not_a_host() {
         let host = FakeHost::new(vec![("host.info", Ok(json!({ "hello": 1 })))]);
-        assert!(info(&host).await.unwrap_err().contains("not a host"));
+        assert!(info(&host).await.unwrap_err().contains("isn't a host"));
         let down = FakeHost::new(vec![(
             "host.info",
             Err(RpcError {
@@ -555,13 +671,13 @@ mod tests {
             JoinRefused::Invite
         );
         for (code, says) in [
-            ("signups-closed", "not taking new people"),
+            ("signups-closed", "isn't taking new people"),
             ("host-full", "full"),
             ("already-a-tenant", "already use"),
             ("unknown-identity", "can't find your identity"),
-            ("offer-invalid", "did not accept"),
+            ("offer-invalid", "didn't accept"),
             ("rate-limited", "Too many"),
-            ("not-a-host", "not a host"),
+            ("not-a-host", "isn't a host"),
             ("store-unreachable", "identity service"),
             ("something-new", "Try again later"),
         ] {
