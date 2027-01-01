@@ -556,4 +556,48 @@ pub(crate) mod tests {
         // The first read of the log only: the answers after it rest on it for the window.
         assert_eq!(family.store.log_calls.load(Ordering::SeqCst), 1);
     }
+
+    /// The store holds a stale log's read and then fails it. Answers queued behind that read
+    /// share its failure: one store read for them all, not one each (each up to the store's
+    /// timeout).
+    #[tokio::test]
+    async fn answers_that_waited_for_a_failed_read_share_it() {
+        const ANSWERS: usize = 4;
+        let family = Arc::new(Family::new(90));
+        assert_eq!(
+            family.told(&family.person).await["same_identity_as_you"],
+            true
+        );
+        family.age();
+        let reads = family.store.log_calls.load(Ordering::SeqCst);
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        *family.store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        family.store.store_down.store(true, Ordering::SeqCst);
+
+        let answers: Vec<_> = (0..ANSWERS)
+            .map(|_| {
+                let family = family.clone();
+                tokio::spawn(async move { family.told(&family.person).await })
+            })
+            .collect();
+        entered.notified().await;
+        // Every answer is queued on the read before it fails.
+        let (cache, scid) = (family.resolver_cache(), family.log.scid());
+        while cache.refreshes_on_gate(&scid) < ANSWERS {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        release.notify_one();
+        for answer in answers {
+            let told = answer.await.unwrap();
+            assert_eq!(told["same_identity_as_you"], "unknown", "{told}");
+        }
+        assert_eq!(
+            family.store.log_calls.load(Ordering::SeqCst) - reads,
+            1,
+            "one store read for {ANSWERS} answers"
+        );
+    }
 }

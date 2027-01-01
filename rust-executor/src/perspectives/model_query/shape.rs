@@ -24,6 +24,7 @@ use crate::perspectives::shacl_parser::{
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use anyhow::Error;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// No SHACL is stored for `class_name`. Typed so a caller holding the error
@@ -126,6 +127,9 @@ fn class_of_shape(index: &[(String, String)], uri: &str) -> Option<String> {
         .cloned()
 }
 
+/// What [`unreserved`] puts before a name.
+const RESERVED_PREFIX: &str = "__reserved_";
+
 /// The name a property or relation of a reserved name reads as; `None` for every other name.
 ///
 /// Registration refuses `id`, `baseExpression`, `__links` and `author`, but a shape can also
@@ -133,11 +137,24 @@ fn class_of_shape(index: &[(String, String)], uri: &str) -> Option<String> {
 /// whose record it is by its `id`, and who wrote it by its `author` (a getter runs after
 /// hydration, so a getter named `author` would replace the link's author). It is renamed, not
 /// dropped: its flag and `min_count` still say who is an instance. Every place that names a
-/// shape's property asks here: the loader, and an abstract class's view, whose aliases rename
-/// after it.
-pub(super) fn unreserved(name: &str) -> Option<String> {
-    (ALWAYS_KEPT.contains(&name) || matches!(name, "__links" | "author"))
-        .then(|| format!("__reserved_{name}"))
+/// shape's property asks here, through [`loaded_name`]: the loader, the abstract-class index
+/// (which keys aliases by the loader's name), an abstract class's view, whose aliases rename
+/// after it, and the writers that find a property's SHACL node (its setter, adder, remover,
+/// resolve language) by the name a read gave.
+///
+/// A name that already starts with `__reserved_` is renamed too, so no two names of one shape
+/// meet: every renamed name starts with the prefix and no unchanged name does.
+fn unreserved(name: &str) -> Option<String> {
+    (ALWAYS_KEPT.contains(&name)
+        || matches!(name, "__links" | "author")
+        || name.starts_with(RESERVED_PREFIX))
+    .then(|| format!("{RESERVED_PREFIX}{name}"))
+}
+
+/// The name the loader gives the property or relation its SHACL node names `raw`: `raw`, or
+/// [`unreserved`]'s rename of it.
+pub(crate) fn loaded_name(raw: &str) -> Cow<'_, str> {
+    unreserved(raw).map_or(Cow::Borrowed(raw), Cow::Owned)
 }
 
 /// Load a model shape from the SHACL links stored in the Oxigraph store.
@@ -310,10 +327,10 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
                     .unwrap_or("unknown")
                     .to_string()
             });
-        if let Some(renamed) = unreserved(&name) {
+        if let Cow::Owned(renamed) = loaded_name(&name) {
             log::warn!(
-                "SHACL shape for class '{class_name}': property '{prop_uri}' takes a key every \
-                 instance carries; it reads as '{renamed}'"
+                "SHACL shape for class '{class_name}': property '{prop_uri}' takes a reserved \
+                 name; it reads as '{renamed}'"
             );
             name = renamed;
         }

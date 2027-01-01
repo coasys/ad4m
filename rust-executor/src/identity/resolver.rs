@@ -1319,14 +1319,16 @@ impl Resolver {
             };
             // Read when no read ran in the window, or when the last one confirmed no head
             // (it failed or ended unconfirmed) and [`REFRESH_RETRY`] has passed: a new link
-            // is `CantCheck` until the store confirms the head.
+            // is `CantCheck` until the store confirms the head. A read queued on one that
+            // failed after it asked takes that failure: a batch that came a moment
+            // later finds the failure noted and reads nothing until `REFRESH_RETRY`.
             let due = !self.cache.refreshed_within(&scid, now, ADMIT_FRESHNESS)
                 || (!map.admits(&scid, now, ADMIT_FRESHNESS)
                     && !self.cache.refreshed_within(&scid, now, REFRESH_RETRY));
             if due {
                 if let Err(e) = self
                     .cache
-                    .refresh(self.backend.as_ref(), &did_of(&scid))
+                    .refresh_or_give_up(self.backend.as_ref(), &did_of(&scid))
                     .await
                 {
                     log::info!("identity: refresh of {} failed ({e})", did_of(&scid));
