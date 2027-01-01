@@ -19,14 +19,14 @@ describe("HostClient", () => {
         const { api, calls } = recorder("http://127.0.0.1:12000");
         const host = new HostClient("http://127.0.0.1:12000", "token", api);
 
-        await host.join("did:scid:coasys:1:abc", "coasys:offer:1:x", "secret", "handle-1");
+        await host.join("did:scid:coasys:1:abc", "coasys:offer:2:x", "secret", "handle-1");
 
         expect(calls).toEqual([
             {
                 method: "host.join",
                 params: {
                     didScid: "did:scid:coasys:1:abc",
-                    offer: "coasys:offer:1:x",
+                    offer: "coasys:offer:2:x",
                     inviteSecret: "secret",
                     joinHandle: "handle-1",
                 },
@@ -38,7 +38,7 @@ describe("HostClient", () => {
         const { api, calls } = recorder("http://localhost:12000");
         const host = new HostClient("http://localhost:12000", "token", api);
 
-        await host.join("did:scid:coasys:1:abc", "coasys:offer:1:x");
+        await host.join("did:scid:coasys:1:abc", "coasys:offer:2:x");
 
         expect((calls[0].params as any).joinHandle).toBeNull();
         expect((calls[0].params as any).inviteSecret).toBeNull();
@@ -63,7 +63,7 @@ describe("HostClient", () => {
             const { api, calls } = recorder(url);
             const host = new HostClient(url, "token", api);
 
-            await expect(host.join("did:scid:coasys:1:abc", "coasys:offer:1:x", "secret")).rejects.toThrow(
+            await expect(host.join("did:scid:coasys:1:abc", "coasys:offer:2:x", "secret")).rejects.toThrow(
                 /https:\/\/ or wss:\/\//,
             );
             await expect(host.info()).rejects.toThrow(/https:\/\/ or wss:\/\//);

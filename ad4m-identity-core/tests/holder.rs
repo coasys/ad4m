@@ -130,6 +130,7 @@ fn a_node_offer_verifies_against_the_log_and_carries_its_secret() {
         .try_into()
         .unwrap();
     assert_eq!(link::offer_commit(&s), offer.commit);
+    assert_eq!(link::check_offer_string(offer, &string), Ok(()));
     // Another call opens another offer.
     let again =
         holder::open_offer(&seed, &events, "https://store.example", NOW, &mut OsRng).unwrap();
@@ -204,15 +205,16 @@ fn the_hosts_claim_is_checked_and_its_add_joins_the_log() {
     let device = SigningKey::from_bytes(&[41; 32]);
     let view = claim_of(&opened, &device);
 
-    let checked = holder::check_claim(&opened.signed_offer, &view).unwrap();
+    let checked = holder::check_claim(&opened.signed_offer, &opened.offer_string, &view).unwrap();
     assert_eq!(checked.device_key, device.key());
+    let string = OfferString::parse(&opened.offer_string).unwrap();
     assert_eq!(
         checked.match_code,
         link::match_code(
             &opened.signed_offer.offer.scid,
             &opened.signed_offer.offer.offer_id,
             &device.key(),
-            None
+            link::MatchPath::Offer { s: &string.s }
         )
     );
 
@@ -269,7 +271,7 @@ fn a_bot_offer_adds_a_bot_key_and_never_a_device() {
     let view = link::claim_view(&greedy, NOW);
     let reason = |f: holder::Failure| f.reason;
     assert_eq!(
-        holder::check_claim(&opened.signed_offer, &view).map_err(reason),
+        holder::check_claim(&opened.signed_offer, &opened.offer_string, &view).map_err(reason),
         Err("NotAHostOffer".into())
     );
     assert_eq!(
@@ -278,7 +280,8 @@ fn a_bot_offer_adds_a_bot_key_and_never_a_device() {
             .reason,
         "NotAHostOffer"
     );
-    let checked = holder::check_bot_claim(&opened.signed_offer, &view).unwrap();
+    let checked =
+        holder::check_bot_claim(&opened.signed_offer, &opened.offer_string, &view).unwrap();
     assert_eq!(checked.device_key, device.key());
     let add = holder::sign_bot_add(&seed, &events, &opened.signed_offer, &view).unwrap();
     assert_eq!(
@@ -293,7 +296,7 @@ fn a_bot_offer_adds_a_bot_key_and_never_a_device() {
     let host = holder::open_offer(&seed, &events, "https://s.example", NOW, &mut OsRng).unwrap();
     let view = claim_of(&host, &device);
     assert_eq!(
-        holder::check_bot_claim(&host.signed_offer, &view).map_err(reason),
+        holder::check_bot_claim(&host.signed_offer, &host.offer_string, &view).map_err(reason),
         Err("NotABotOffer".into())
     );
     assert_eq!(
@@ -302,6 +305,74 @@ fn a_bot_offer_adds_a_bot_key_and_never_a_device() {
             .reason,
         "NotABotOffer"
     );
+}
+
+/// A bot offer is bound to no key, so a store that answers the holder its own key in place of the
+/// bot's needs the person's screen to show the code the bot shows. What the store holds before it
+/// answers (the signed offer and the claim the bot posted) must leave that code unknown to it, or
+/// it could try keys offline until one gives the code.
+#[test]
+fn the_store_cannot_compute_the_code_a_bot_shows() {
+    let (master, events) = identity();
+    let opened =
+        holder::open_bot_offer(&master, &events, "https://s.example", NOW, &mut OsRng).unwrap();
+    let string = OfferString::parse(&opened.offer_string).unwrap();
+    let bot = SigningKey::from_bytes(&[48; 32]);
+    let posted = link::make_claim(
+        &string.scid,
+        &string.offer_id,
+        *link::decode_secret(&string.s).unwrap(),
+        &bot,
+        x25519_multikey_of(&X25519Secret::random_from_rng(OsRng)),
+        false,
+        None,
+    )
+    .unwrap();
+    let seen = serde_json::to_string(&json!([&opened.signed_offer, &posted])).unwrap();
+    assert!(
+        !seen.contains(&string.s),
+        "the store never sees the offer string's secret"
+    );
+    let view = claim_view(&posted, NOW + 1);
+    let checked =
+        holder::check_bot_claim(&opened.signed_offer, &opened.offer_string, &view).unwrap();
+    let offer = &opened.signed_offer.offer;
+    // The best the store can do: the claim's secret in place of the offer string's.
+    let guess = link::MatchPath::Offer { s: &posted.s };
+    assert_ne!(
+        link::match_code(&offer.scid, &offer.offer_id, &posted.device_key, guess),
+        checked.match_code,
+        "the code covers no more than the store holds"
+    );
+}
+
+/// The holder checks a claim against the offer string it opened: a string of another offer, or
+/// one with another secret, gives no code.
+#[test]
+fn a_claim_is_checked_only_with_its_own_offer_string() {
+    let (master, events) = identity();
+    let store = "https://s.example";
+    let bot = holder::open_bot_offer(&master, &events, store, NOW, &mut OsRng).unwrap();
+    let other = holder::open_bot_offer(&master, &events, store, NOW, &mut OsRng).unwrap();
+    let view = claim_of(&bot, &SigningKey::from_bytes(&[49; 32]));
+    let reason = |f: holder::Failure| f.reason;
+    let mut wrong_secret = OfferString::parse(&bot.offer_string).unwrap();
+    wrong_secret.s = OfferString::parse(&other.offer_string).unwrap().s;
+    assert_eq!(
+        holder::check_bot_claim(&bot.signed_offer, &wrong_secret.encode(), &view).map_err(reason),
+        Err("secret".into())
+    );
+    assert_eq!(
+        holder::check_bot_claim(&bot.signed_offer, &other.offer_string, &view).map_err(reason),
+        Err("malformed".into())
+    );
+    let node = holder::open_offer(&master, &events, store, NOW, &mut OsRng).unwrap();
+    let node_view = claim_of(&node, &SigningKey::from_bytes(&[49; 32]));
+    assert_eq!(
+        holder::check_claim(&node.signed_offer, &bot.offer_string, &node_view).map_err(reason),
+        Err("malformed".into())
+    );
+    assert!(holder::check_claim(&node.signed_offer, &node.offer_string, &node_view).is_ok());
 }
 
 /// An opened offer's string and link carry its secret, so its `Debug` shows neither.
@@ -387,7 +458,7 @@ fn a_claim_the_device_did_not_cosign_is_refused() {
     let mut swapped = claim_of(&opened, &device);
     swapped.enc_key = x25519_multikey_of(&X25519Secret::random_from_rng(OsRng));
     assert_eq!(
-        holder::check_claim(&opened.signed_offer, &swapped)
+        holder::check_claim(&opened.signed_offer, &opened.offer_string, &swapped)
             .unwrap_err()
             .reason,
         "cosig"

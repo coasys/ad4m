@@ -880,7 +880,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let params = serde_json::json!({
-            "offer": "coasys:offer:1:x",
+            "offer": "coasys:offer:2:x",
             "canKeepMaster": true,
             "enc": CUSTODY_ENC,
         });
@@ -1126,7 +1126,7 @@ mod tests {
             (
                 "identity.claimOffer",
                 serde_json::json!({
-                    "offer": "coasys:offer:1:x",
+                    "offer": "coasys:offer:2:x",
                     "canKeepMaster": true,
                     "enc": CUSTODY_ENC,
                 }),
@@ -1274,7 +1274,7 @@ mod tests {
             ))
         };
         let admin = || Arc::new(RequestContext::operator_for_test());
-        let offer = "coasys:offer:1:x";
+        let offer = "coasys:offer:2:x";
         let channel = crate::config::CustodyChannelForTest::on();
         let mut answers = vec![];
         for (caller, method, params) in [

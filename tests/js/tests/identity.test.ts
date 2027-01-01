@@ -264,7 +264,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
     it("links B, started with --operator, through `ad4m-executor claim`", async () => {
         b = await startNode("b", ["--operator", did]);
         const opened = await holder.send({ cmd: "open", did, store: store.url });
-        expect(opened.link).to.match(/^https:\/\/coasys\.id\/o#coasys:offer:1:/);
+        expect(opened.link).to.match(/^https:\/\/coasys\.id\/o#coasys:offer:2:/);
 
         const claim = new ClaimCommand(b.ports[0], opened.link, "server b");
         const bCode = await claim.matchCode();
@@ -1132,9 +1132,9 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         expect(store.holdsInboxMessage(sent.id)).to.equal(false);
         expect(await refused(home.client.identity.inboxSealed())).to.contain("no-custody-channel");
         // A claim saying it keeps the master key is refused there too, with or without a key.
-        expect(await refused(home.client.identity.claimOffer("coasys:offer:1:x", undefined, true)))
+        expect(await refused(home.client.identity.claimOffer("coasys:offer:2:x", undefined, true)))
             .to.contain("no-custody-channel");
-        expect(await refused(home.client.identity.claimOffer("coasys:offer:1:x", undefined, true, custodyEnc)))
+        expect(await refused(home.client.identity.claimOffer("coasys:offer:2:x", undefined, true, custodyEnc)))
             .to.contain("no-custody-channel");
     });
 

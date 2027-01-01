@@ -49,8 +49,10 @@ const botClaim = {
   deviceKey: identity.ed25519Multikey(new Uint8Array(32).fill(7)), encKey: identity.EncKey.generate().multikey(),
   canKeepMaster: false, hint: null, coSig: identity.proofValue(new Uint8Array(64)), claimedAt: 1_800_000_001,
 };
-assert.throws(() => identity.checkBotClaim(bot.signedOffer, botClaim), (e) => e.reason === "cosig");
-assert.throws(() => identity.checkBotClaim(opened.signedOffer, botClaim), (e) => e.reason === "NotABotOffer");
+assert.throws(() => identity.checkBotClaim(bot.signedOffer, bot.offerString, botClaim), (e) => e.reason === "cosig");
+// The holder checks a claim with the offer string it opened for that offer, and no other.
+assert.throws(() => identity.checkBotClaim(bot.signedOffer, opened.offerString, botClaim), (e) => e.reason === "malformed");
+assert.throws(() => identity.checkBotClaim(opened.signedOffer, opened.offerString, botClaim), (e) => e.reason === "NotABotOffer");
 assert.throws(() => identity.signBotAdd(held, created.events, opened.signedOffer, botClaim), (e) => e.reason === "NotABotOffer");
 
 const statement = {
@@ -82,7 +84,7 @@ assert.throws(
   () => identity.DeviceLink.open(held, created.events, deviceText, "https://store.example", "did:key:z6MkStore", 1_800_000_000, "device"),
   (e) => e.reason === "NotAnApp",
 );
-assert.throws(() => identity.checkClaim(requests.signedOffer, {}));
+assert.throws(() => identity.checkClaim(requests.signedOffer, "", {}));
 assert.throws(() => identity.statementBytes({ ...statement, client: { kind: "native" } }), (e) => e.reason === "NotWeb");
 // The private record: version 1 with the words' recovery key and this page as its first device.
 const scid = created.scid, store = `did:key:${deviceKey}`;

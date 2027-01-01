@@ -278,7 +278,7 @@ impl DeviceLink {
             &self.offer.scid,
             &self.offer.offer_id,
             &view.device_key,
-            Some(link::Scanned {
+            link::MatchPath::Scanned(link::Scanned {
                 kind: self.expects,
                 r: &self.r,
                 reveal: view.reveal.as_deref().unwrap_or_default(),

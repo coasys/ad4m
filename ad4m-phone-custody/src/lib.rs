@@ -298,7 +298,7 @@ impl DeviceKeys {
         Ok(public)
     }
 
-    /// The claim on the offer in `link` (an offer link, or the `coasys:offer:1:` string), to post
+    /// The claim on the offer in `link` (an offer link, or the `coasys:offer:2:` string), to post
     /// to the offer's store. Keeps the claim as pending until [`DeviceKeys::claim_answer`] hears
     /// how it ended, or [`DeviceKeys::cancel_claim`] drops it. One claim is pending at a time: a
     /// new one replaces the old, and answers are matched to a claim by the `offer_id` of the

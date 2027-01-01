@@ -846,7 +846,12 @@ fn the_phone_answers_a_request_behind_the_prompt() {
     let laptop_sign = ad4m_identity_core::build::Signer::key(&SigningKey::from_bytes(&[1; 32]));
     assert_eq!(
         request.code,
-        ad4m_identity_core::link::match_code(&scid(&did), &id, &laptop_sign, None)
+        ad4m_identity_core::link::match_code(
+            &scid(&did),
+            &id,
+            &laptop_sign,
+            ad4m_identity_core::link::MatchPath::Request,
+        )
     );
 
     phone.master.next(Finger::Invalidated);
@@ -1753,7 +1758,7 @@ fn a_device_code_of_another_store_is_refused() {
         refused.err()
     );
     assert!(matches!(
-        phone.identity.scan_device("coasys:offer:1:nope".into()),
+        phone.identity.scan_device("coasys:offer:2:nope".into()),
         Err(PhoneKeyError::Invalid { .. })
     ));
 }

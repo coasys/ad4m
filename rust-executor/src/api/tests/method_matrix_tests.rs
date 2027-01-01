@@ -696,7 +696,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ("identity.offers", || json!({ "request": signed_request() })),
     (
         "identity.claimOffer",
-        || json!({ "offer": "coasys:offer:1:x" }),
+        || json!({ "offer": "coasys:offer:2:x" }),
     ),
     ("identity.joinStatus", || json!({ "offerId": "o" })),
     ("identity.keyOwner", || json!({ "key": "z6Mk" })),
@@ -721,7 +721,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     // The host.
     (
         "host.join",
-        || json!({ "didScid": "did:scid:coasys:1:Qm", "offer": "coasys:offer:1:x", "inviteSecret": null }),
+        || json!({ "didScid": "did:scid:coasys:1:Qm", "offer": "coasys:offer:2:x", "inviteSecret": null }),
     ),
     ("host.joinStatus", || json!({ "joinHandle": "h" })),
     ("host.leave", || json!({ "keepData": true })),

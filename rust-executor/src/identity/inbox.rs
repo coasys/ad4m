@@ -1578,11 +1578,16 @@ mod tests {
         };
         assert_eq!(
             event.match_code,
-            link::match_code(&log.scid(), &offer_id, &main_key, Some(scanned))
+            link::match_code(
+                &log.scid(),
+                &offer_id,
+                &main_key,
+                link::MatchPath::Scanned(scanned)
+            )
         );
         assert_ne!(
             event.match_code,
-            link::match_code(&log.scid(), &offer_id, &main_key, None)
+            link::match_code(&log.scid(), &offer_id, &main_key, link::MatchPath::Request)
         );
         // With an operator record the claim sets none: it needs no accept.
         assert!(!event.needs_accept);

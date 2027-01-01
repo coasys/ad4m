@@ -257,9 +257,53 @@ fn a_claim_with_the_wrong_secret_fails_the_commit() {
     let offer = link_offer(&log, OfferKind::Device);
     let claim = link_claim(&log, 2, false);
     assert!(check_secret(&offer, &claim));
-    let mut wrong = claim;
+    let mut wrong = claim.clone();
     wrong.s = bs58::encode([7u8; 32]).into_string();
     assert!(!check_secret(&offer, &wrong));
+    // The claim carries the claim secret: the offer string's own secret opens no commit.
+    let mut bare = claim;
+    bare.s = bs58::encode(link_secret()).into_string();
+    assert!(!check_secret(&offer, &bare));
+}
+
+#[test]
+fn a_claim_never_carries_the_offer_strings_secret() {
+    let log = Log::new();
+    let claim = link_claim(&log, 2, false);
+    let s = bs58::encode(link_secret()).into_string();
+    assert_eq!(claim.s, claim_secret(&link_secret()));
+    assert_ne!(claim.s, s);
+    assert!(!serde_json::to_string(&claim).unwrap().contains(&s));
+}
+
+#[test]
+fn an_offer_string_checks_against_its_own_offer_only() {
+    let log = Log::new();
+    let offer = link_offer(&log, OfferKind::Bot);
+    let string = |scid: &str, offer_id: &str, s: [u8; 32]| OfferString {
+        store: "https://s.example".into(),
+        scid: scid.into(),
+        offer_id: offer_id.into(),
+        s: bs58::encode(s).into_string(),
+    };
+    let scid = log.chain.state().scid.clone();
+    assert_eq!(
+        check_offer_string(&offer, &string(&scid, &link_offer_id(), link_secret())),
+        Ok(())
+    );
+    assert_eq!(
+        check_offer_string(&offer, &string(&scid, &link_offer_id(), [7; 32])),
+        Err(LinkError::Secret)
+    );
+    for foreign in [
+        string("QmOther", &link_offer_id(), link_secret()),
+        string(&scid, "other-offer", link_secret()),
+    ] {
+        assert!(matches!(
+            check_offer_string(&offer, &foreign),
+            Err(LinkError::Malformed(_))
+        ));
+    }
 }
 
 #[test]
@@ -285,12 +329,20 @@ fn the_match_code_is_the_same_on_both_sides_and_names_the_key() {
     let log = Log::new();
     let scid = log.chain.state().scid.clone();
     let claim = link_claim(&log, 2, false);
-    let holder = match_code(&scid, &link_offer_id(), &claim.device_key, None);
-    let device = match_code(&scid, &claim.offer_id, &mk(&dev(2)), None);
+    let s = bs58::encode(link_secret()).into_string();
+    let path = MatchPath::Offer { s: &s };
+    let holder = match_code(&scid, &link_offer_id(), &claim.device_key, path);
+    let device = match_code(&scid, &claim.offer_id, &mk(&dev(2)), path);
     assert_eq!(holder, device);
     assert_ne!(
         holder,
-        match_code(&scid, &link_offer_id(), &mk(&dev(3)), None)
+        match_code(&scid, &link_offer_id(), &mk(&dev(3)), path)
+    );
+    // The store holds the claim secret, not `s`: with it, it gets another code.
+    let seen = MatchPath::Offer { s: &claim.s };
+    assert_ne!(
+        holder,
+        match_code(&scid, &link_offer_id(), &claim.device_key, seen)
     );
 }
 
@@ -406,10 +458,10 @@ fn offer_string() -> OfferString {
 #[test]
 fn the_offer_string_round_trips_bare_and_as_a_link() {
     let string = offer_string();
-    assert!(string.encode().starts_with("coasys:offer:1:"));
+    assert!(string.encode().starts_with("coasys:offer:2:"));
     assert!(string
         .link()
-        .starts_with("https://coasys.id/o#coasys:offer:1:"));
+        .starts_with("https://coasys.id/o#coasys:offer:2:"));
     assert_eq!(OfferString::parse(&string.encode()).unwrap(), string);
     assert_eq!(OfferString::parse_link(&string.link()).unwrap(), string);
     assert_eq!(OfferString::parse_link(&string.encode()).unwrap(), string);
@@ -418,8 +470,7 @@ fn the_offer_string_round_trips_bare_and_as_a_link() {
 #[test]
 fn the_offer_string_parser_refuses_other_prefixes_short_codes_and_extra_fields() {
     let string = offer_string();
-    let body = string.encode()["coasys:offer:1:".len()..].to_string();
-    assert!(OfferString::parse(&format!("coasys:offer:2:{body}")).is_err());
+    let body = string.encode()["coasys:offer:2:".len()..].to_string();
     assert!(OfferString::parse(&format!("coasys:device:1:{body}")).is_err());
     assert!(OfferString::parse("R7KQ2M").is_err());
     assert!(OfferString::parse_link("R7K Q2M").is_err());
@@ -427,12 +478,28 @@ fn the_offer_string_parser_refuses_other_prefixes_short_codes_and_extra_fields()
     let mut value = serde_json::to_value(&string).unwrap();
     value["kind"] = "device".into();
     let text = ad4m_hash_chain::canonical_json(&value).unwrap();
-    let extra = format!("coasys:offer:1:{}", bs58::encode(text).into_string());
+    let extra = format!("coasys:offer:2:{}", bs58::encode(text).into_string());
     assert!(OfferString::parse(&extra).is_err());
 
     let mut short = string.clone();
     short.s = bs58::encode([1u8; 16]).into_string();
     assert!(OfferString::parse(&short.encode()).is_err());
+}
+
+/// A build that reads version 1 sends the raw `s` and shows a code without it, so a version 1
+/// string is refused at the prefix, and a version 2 one is what such a build refuses.
+#[test]
+fn an_offer_string_of_another_version_is_refused_as_such() {
+    let string = offer_string();
+    let body = string.encode()[OFFER_STRING_PREFIX.len()..].to_string();
+    for version in ["1", "3"] {
+        let other = format!("coasys:offer:{version}:{body}");
+        let refused = LinkError::Malformed(OTHER_OFFER_VERSION.into());
+        assert_eq!(OfferString::parse(&other), Err(refused.clone()));
+        assert_eq!(OfferString::parse_link(&other), Err(refused.clone()));
+        let link = format!("https://coasys.id/o#{other}");
+        assert_eq!(OfferString::parse_link(&link), Err(refused));
+    }
 }
 
 #[test]

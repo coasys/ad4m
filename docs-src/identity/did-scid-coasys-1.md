@@ -530,13 +530,25 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   not, so a revoked key can never return to this identity. A host that requires one key per
   identity (section 14) also refuses it in every other log, so it can never speak for another
   identity there either.
-- The match code (6 base32 characters, 30 bits) is for a person comparing two screens, not an
-  authentication against grinding: someone who could claim an offer could try device keys
-  offline until one shows the code the person expects. What keeps a stranger's key out of a
-  link is the offer secret, which only the offer string or the sealed ticket carries, the
-  single claim an offer takes, and, for a scanned device string, the offer bound to that
-  device's key; the match code catches a claim by another device than the one in front of
-  the person.
+- The match code (6 base32 characters, 30 bits) is for a person comparing two screens. What
+  keeps a stranger's key out of a link is the offer secret `s`, which only the offer string or
+  the sealed ticket carries, the single claim an offer takes, and, for a scanned device string,
+  the offer bound to that device's key; the match code catches a claim by another device than
+  the one in front of the person. It is short, so its input must hold a value that whoever
+  could swap the claimed key never sees: else it could try keys offline until one gives the
+  code the real device shows.
+- **The offer string keeps `s` from the store.** An offer the holder shows as a string is bound
+  to no key (a bot's, a host's, a phone's), so the store could answer the holder a claim by a
+  key of its own. The claim therefore carries the claim secret
+  `base58btc(sha256("coasys:offer-claim" ‖ s))`, never `s`, and the offer commits to it:
+  `commit = multihash(sha256("coasys:offer" ‖ sha256("coasys:offer-claim" ‖ s)))`. The match
+  code on this path covers `s` (`match_input` adds `"s"`, vector `link.json` `match`), which the
+  holder takes from the offer string it opened and checks against the offer's `commit`. The
+  store sees the offer and the claim but not `s`, so it cannot compute the code of a key it
+  would swap in: it passes only by a blind guess, one in 2^30. The offer string of this rule is
+  version 2, `coasys:offer:2:…`. A claimant of version 1 would send `s` itself and show a code
+  without it, so every build refuses an offer string of another version at its prefix, before it
+  sends anything: "this link is from another version of Coasys: update both apps".
 - **A browser linked by a phone's page** ("link this browser") shows its device string as a link,
   `https://coasys.id/d#<device string>`. The page that scans it holds the master key, so it asks
   the person to type the code the other screen shows, and never shows a code itself: whoever
@@ -568,7 +580,8 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   step does not follow from it. The holder refuses a claim whose `reveal` does not lead to the
   scanned `commit`, so a claimant cannot choose its step after it saw the offer. This holds for
   every device that shows a device string: a computer, a phone and a browser. An offer string (the
-  device scans the holder's code) has no such step.
+  device scans the holder's code) has no such step: the holder drew its offer id before it saw a
+  key, and the code covers its `s` (above).
 - **The device string says what shows it** (`kind`: `device` or `sign-in`), and the match code
   covers it. The holder opens an offer of kind `sign-in` for a sign-in string and never another
   one, whether the string is scanned as a link or bare. If another party changes `kind` on its
@@ -601,7 +614,7 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   key.
 - A log listing a key does not prove that the key's holder agreed. An `incept` carries a
   signature by every key it lists (rule K4), so replay proves their consent. An `add` is
-  signed by the master key only: its `coSig` covers the claim, which holds the offer secret and
+  signed by the master key only: its `coSig` covers the claim, which holds the claim secret and
   a private hint that never enter the log, so replay cannot check it (`fold` does not read it,
   section 3). Only the host that admitted the `add` checked the claim (section 14). So a
   controller can write a log that replays correctly and lists another person's device key. A
@@ -827,7 +840,8 @@ Ed25519 (the value is an object without a `domain` member). The registry is
 `coasys:session`, `coasys:account`, `coasys:room-key`, `coasys:membrane-pass`,
 `coasys:membrane-request`. These labels enter a hash or a key
 derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
-`coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:code-step`, `coasys:wrap:1`, `coasys:auth:1`,
+`coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:offer-claim` (the claim secret),
+`coasys:code-step`, `coasys:wrap:1`, `coasys:auth:1`,
 `coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`
 prefix: `coasys:offer` (the offer commit) and `coasys:inbox` (the inbox seal, section 17).
 

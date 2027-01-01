@@ -447,7 +447,10 @@ tests name them by these names.
   `rotate` (signed by the committed next key, which the current master alone does not give)
   is taken, retires the rival's signer and so ends the freeze. The log and head stay readable
   as held throughout.
-- Never store or answer an offer's secret `s`: `tests/offers.rs` scans every table and response.
+- Never store or answer a claim's claim secret. The offer string's `s` never reaches the store
+  (the claim carries `sha256("coasys:offer-claim" ‖ s)`, which `check_secret` opens the commit
+  with), so the match code that covers `s` stays out of the store's reach: `tests/offers.rs`
+  scans every table and response for both.
 - **The device inbox and the record keep ciphertext and signed envelopes only; the request
   box keeps signed, unencrypted bodies.** The store reads the outer fields (who wrote, for
   whom, until when) and never an inbox payload or a record's plaintext;

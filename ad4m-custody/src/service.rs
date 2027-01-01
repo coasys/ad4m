@@ -4950,7 +4950,12 @@ async fn repair_mark_on<R: ExecutorRpc>(
             Ok(Refreshed::Asked(id)) => Screen::Asked {
                 key_id: status.key_id.clone().unwrap_or_default(),
                 fingerprint: crate::keylog::fingerprint(&status.device_key),
-                code: ad4m_identity_core::link::match_code(scid, &id, &status.device_key, None),
+                code: ad4m_identity_core::link::match_code(
+                    scid,
+                    &id,
+                    &status.device_key,
+                    ad4m_identity_core::link::MatchPath::Request,
+                ),
             },
             Ok(Refreshed::Ended) => Screen::Failed {
                 message: "This identity has ended. The master key kept here was removed.".into(),
@@ -5106,8 +5111,13 @@ async fn ask_master_on<R: ExecutorRpc>(
         Ok(id) => Screen::Asked {
             key_id,
             fingerprint: crate::keylog::fingerprint(&status.device_key),
-            // A request answers no device string, so the code covers no `r`.
-            code: ad4m_identity_core::link::match_code(scid, &id, &status.device_key, None),
+            // A request answers no offer: the asking key is in the log already.
+            code: ad4m_identity_core::link::match_code(
+                scid,
+                &id,
+                &status.device_key,
+                ad4m_identity_core::link::MatchPath::Request,
+            ),
         },
         Err(e) => failed(&ClientError::from(e)),
     }
@@ -5246,7 +5256,12 @@ async fn answer_on<R: ExecutorRpc>(
             }),
         );
     }
-    let code = ad4m_identity_core::link::match_code(scid, &request.id, &logged.sign, None);
+    let code = ad4m_identity_core::link::match_code(
+        scid,
+        &request.id,
+        &logged.sign,
+        ad4m_identity_core::link::MatchPath::Request,
+    );
     let device = name_of(&request.by);
     let card = |error: Option<String>| Screen::Request {
         id: id.clone(),
@@ -8935,7 +8950,7 @@ mod tests {
 
     #[test]
     fn an_offer_link_becomes_a_qr_code() {
-        let svg = qr_svg("https://coasys.id/o#coasys:offer:1:abc");
+        let svg = qr_svg("https://coasys.id/o#coasys:offer:2:abc");
         assert!(svg.starts_with("<?xml") || svg.starts_with("<svg"));
     }
 
@@ -11784,7 +11799,12 @@ mod tests {
         assert_eq!(*fingerprint, crate::keylog::fingerprint(key.as_str()));
         assert_eq!(
             *code,
-            ad4m_identity_core::link::match_code(LINKED_SCID, "r1", key.as_str(), None)
+            ad4m_identity_core::link::match_code(
+                LINKED_SCID,
+                "r1",
+                key.as_str(),
+                ad4m_identity_core::link::MatchPath::Request
+            )
         );
         assert_eq!(
             executor.rpc().called("identity.postRequest"),
@@ -11935,7 +11955,12 @@ mod tests {
                 assert_eq!(*fingerprint, crate::keylog::fingerprint(key.as_str()));
                 assert_eq!(
                     *code,
-                    ad4m_identity_core::link::match_code(&scid, "r1", key.as_str(), None)
+                    ad4m_identity_core::link::match_code(
+                        &scid,
+                        "r1",
+                        key.as_str(),
+                        ad4m_identity_core::link::MatchPath::Request
+                    )
                 );
                 assert_eq!(device, "Device d2");
             } else {
@@ -12591,7 +12616,7 @@ mod tests {
             .unwrap_err()
             .contains("different identity store"));
         assert!(
-            check_code("coasys:offer:1:zzz", "https://store.example", 999)
+            check_code("coasys:offer:2:zzz", "https://store.example", 999)
                 .unwrap_err()
                 .contains("isn't a device code")
         );
@@ -14103,7 +14128,7 @@ mod tests {
             }
         );
         assert!(
-            matches!(&offer, Screen::Offer { bot: true, link, .. } if link.contains("coasys:offer:1:")),
+            matches!(&offer, Screen::Offer { bot: true, link, .. } if link.contains("coasys:offer:2:")),
             "{offer:?}"
         );
         let opened = executor.rpc().rpc().called("identity.openOffer");
@@ -14363,7 +14388,7 @@ mod tests {
             joins[0]["offer"]
                 .as_str()
                 .unwrap()
-                .starts_with("coasys:offer:1:"),
+                .starts_with("coasys:offer:2:"),
             "{}",
             joins[0]
         );

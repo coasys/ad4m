@@ -133,7 +133,7 @@ impl JoinRoute {
 #[ts(export)]
 pub struct JoinRequest {
     pub did_scid: String,
-    /// The `coasys:offer:1:...` string or link.
+    /// The `coasys:offer:2:...` string or link.
     pub offer: String,
     /// Base64url, from the invite link's fragment.
     pub invite_secret: Option<String>,

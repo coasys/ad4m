@@ -95,8 +95,8 @@ use ad4m_identity_core::inbox::{
     InboxPayload, PreInboxAuth,
 };
 use ad4m_identity_core::link::{
-    decode_secret, make_claim, match_code, CodeChain, DeviceString, OfferString, Scanned, ShownBy,
-    CONFIRM_GRACE_S, OFFER_TTL_S,
+    decode_secret, make_claim, match_code, CodeChain, DeviceString, MatchPath, OfferString,
+    Scanned, ShownBy, CONFIRM_GRACE_S, OFFER_TTL_S,
 };
 use ad4m_identity_core::record::{
     envelope_signing_bytes, HolderFact, SealedRecord, VaultId, RECORD_KEY_LEN,
@@ -1373,6 +1373,7 @@ impl ViaStore {
                 Auth::None,
             )
             .await?;
+        let path = scanned.map_or(MatchPath::Offer { s: &offer.s }, MatchPath::Scanned);
         // A repeat of a claim keeps what the person decided about it.
         let accepted = self
             .joins()
@@ -1387,7 +1388,7 @@ impl ViaStore {
         Ok(json!({
             "did": did_of(&offer.scid),
             "offerId": offer.offer_id,
-            "matchCode": match_code(&offer.scid, &offer.offer_id, &self.device.key(), scanned),
+            "matchCode": match_code(&offer.scid, &offer.offer_id, &self.device.key(), path),
             "kind": receipt["kind"],
             "expires": receipt["expires"],
             "needsAccept": !accepted,

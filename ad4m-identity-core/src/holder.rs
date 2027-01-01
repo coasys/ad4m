@@ -272,7 +272,8 @@ pub(crate) fn at_head(
 }
 
 /// An offer opened: the signed offer to `POST` to the store, and the offer string (the text a
-/// host's `host.join` takes), which carries the secret.
+/// host's `host.join` takes), which carries the secret. The holder keeps the offer string until
+/// the person confirms: the match code covers its secret ([`check_claim`]).
 /// `Debug` prints neither text.
 #[derive(Clone)]
 pub struct Opened {
@@ -423,24 +424,40 @@ fn for_a_bot(offer: &Offer) -> Result<(), Failure> {
 }
 
 /// Checks the claim `view` the store listed against the offer: the device's co-signature covers
-/// the claim as listed, and an offer bound to a key names that key. A node offer carries no `r`,
-/// so the match code covers the claim alone.
-pub fn check_claim(signed_offer: &SignedOffer, view: &ClaimView) -> Result<Checked, Failure> {
+/// the claim as listed, and an offer bound to a key names that key. `offer_string` is the one
+/// [`open_offer`] gave: the match code covers its secret, which the store never sees, so a store
+/// that answers a key of its own cannot make the code the host shows.
+pub fn check_claim(
+    signed_offer: &SignedOffer,
+    offer_string: &str,
+    view: &ClaimView,
+) -> Result<Checked, Failure> {
     for_a_host(&signed_offer.offer)?;
-    checked(&signed_offer.offer, view)
+    checked(&signed_offer.offer, offer_string, view)
 }
 
-/// [`check_claim`] for the claim of a bot offer. The person adds the bot only when it shows the
-/// same match code.
-pub fn check_bot_claim(signed_offer: &SignedOffer, view: &ClaimView) -> Result<Checked, Failure> {
+/// [`check_claim`] for the claim of a bot offer, with the offer string [`open_bot_offer`] gave.
+/// The person adds the bot only when it shows the same match code.
+pub fn check_bot_claim(
+    signed_offer: &SignedOffer,
+    offer_string: &str,
+    view: &ClaimView,
+) -> Result<Checked, Failure> {
     for_a_bot(&signed_offer.offer)?;
-    checked(&signed_offer.offer, view)
+    checked(&signed_offer.offer, offer_string, view)
 }
 
-fn checked(offer: &Offer, view: &ClaimView) -> Result<Checked, Failure> {
+fn checked(offer: &Offer, offer_string: &str, view: &ClaimView) -> Result<Checked, Failure> {
+    let string = OfferString::parse(offer_string)?;
+    link::check_offer_string(offer, &string)?;
     link::verify_claim_view(offer, view)?;
     Ok(Checked {
-        match_code: link::match_code(&offer.scid, &offer.offer_id, &view.device_key, None),
+        match_code: link::match_code(
+            &offer.scid,
+            &offer.offer_id,
+            &view.device_key,
+            link::MatchPath::Offer { s: &string.s },
+        ),
         device_key: view.device_key.clone(),
         enc_key: view.enc_key.clone(),
         can_keep_master: view.can_keep_master,
@@ -449,16 +466,18 @@ fn checked(offer: &Offer, view: &ClaimView) -> Result<Checked, Failure> {
 }
 
 /// The `add` event that spends the claim `view` of `signed_offer`, signed by the current master
-/// key at the head of `events`; the site publishes it. The offer is checked first
-/// ([`link::verify_offer_signer`]: this identity's, signed as it stands by this master), then the
-/// claim ([`check_claim`]). Whether the offer ran out is the store's to say.
+/// key at the head of `events`; the site publishes it once the person saw the same code on both
+/// screens ([`check_claim`]). The offer is checked first ([`link::verify_offer_signer`]: this
+/// identity's, signed as it stands by this master), then the claim: a host's offer, and a view
+/// the device co-signed ([`link::verify_claim_view`]). Whether the offer ran out is the store's
+/// to say.
 pub fn sign_add(
     master: &MasterKey,
     events: &[Value],
     signed_offer: &SignedOffer,
     view: &ClaimView,
 ) -> Result<Event, Failure> {
-    sign_claimed(check_claim, master, events, signed_offer, view)
+    sign_claimed(for_a_host, master, events, signed_offer, view)
 }
 
 /// [`sign_add`] for a bot offer ([`check_bot_claim`]): the key joins the log with the bot mark.
@@ -468,11 +487,11 @@ pub fn sign_bot_add(
     signed_offer: &SignedOffer,
     view: &ClaimView,
 ) -> Result<Event, Failure> {
-    sign_claimed(check_bot_claim, master, events, signed_offer, view)
+    sign_claimed(for_a_bot, master, events, signed_offer, view)
 }
 
 fn sign_claimed(
-    check: fn(&SignedOffer, &ClaimView) -> Result<Checked, Failure>,
+    for_kind: fn(&Offer) -> Result<(), Failure>,
     master: &MasterKey,
     events: &[Value],
     signed_offer: &SignedOffer,
@@ -480,7 +499,8 @@ fn sign_claimed(
 ) -> Result<Event, Failure> {
     let (chain, signer, _) = at_head(master, events)?;
     link::verify_offer_signer(signed_offer, &chain)?;
-    check(signed_offer, view)?;
+    for_kind(&signed_offer.offer)?;
+    link::verify_claim_view(&signed_offer.offer, view)?;
     Ok(add_claimed(&chain, &signer, &signed_offer.offer, view)?)
 }
 

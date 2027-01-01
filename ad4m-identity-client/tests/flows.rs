@@ -381,11 +381,16 @@ impl TestExecutor {
         .unwrap();
         let reveal = r.map(|r| codes_of(r).reveal_for(&offer.offer_id).unwrap());
         claim.reveal = reveal.clone();
-        let scanned = r.zip(reveal.as_deref()).map(|(r, reveal)| link::Scanned {
-            kind: link::ShownBy::Device,
-            r,
-            reveal,
-        });
+        let scanned = r.zip(reveal.as_deref()).map_or(
+            link::MatchPath::Offer { s: &offer.s },
+            |(r, reveal)| {
+                link::MatchPath::Scanned(link::Scanned {
+                    kind: link::ShownBy::Device,
+                    r,
+                    reveal,
+                })
+            },
+        );
         let (code, body) = self
             .store
             .send(
@@ -2699,7 +2704,7 @@ async fn link_adds_a_second_executor_with_one_unlock_and_one_match_code() {
     .unwrap();
     assert!(flow
         .link()
-        .starts_with("https://coasys.id/o#coasys:offer:1:"));
+        .starts_with("https://coasys.id/o#coasys:offer:2:"));
     let parsed = OfferString::parse_link(&flow.link()).unwrap();
     assert_eq!(parsed.store, STORE_URL);
 

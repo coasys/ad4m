@@ -184,7 +184,12 @@ impl App {
         };
         (
             claim_view(&claim, NOW + 5),
-            link::match_code(&ticket.scid, &ticket.offer_id, &me, Some(scanned)),
+            link::match_code(
+                &ticket.scid,
+                &ticket.offer_id,
+                &me,
+                link::MatchPath::Scanned(scanned),
+            ),
         )
     }
 }
@@ -363,7 +368,7 @@ fn a_store_cannot_swap_the_key_or_skip_the_code() {
     );
     // The host path, which asks for no code, takes no scanned sign-in offer.
     for refused in [
-        holder::check_claim(&requests.signed_offer, &view).err(),
+        holder::check_claim(&requests.signed_offer, "", &view).err(),
         holder::sign_add(&master, &events, &requests.signed_offer, &view).err(),
     ] {
         assert_eq!(refused.unwrap().reason, "NotAHostOffer");

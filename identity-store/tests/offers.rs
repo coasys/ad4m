@@ -6,7 +6,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use ad4m_identity_core::build;
-use ad4m_identity_core::link::{match_code, OfferKind, CONFIRM_GRACE_S};
+use ad4m_identity_core::link::{match_code, MatchPath, OfferKind, CONFIRM_GRACE_S};
 use ad4m_identity_core::{DeviceKey, KeyLife};
 use axum::http::StatusCode;
 use identity_store::Fault;
@@ -72,9 +72,22 @@ async fn an_offer_is_claimed_listed_and_spent_once_by_its_add() {
     // Both sides compute the same match code.
     let view: ad4m_identity_core::link::ClaimView =
         serde_json::from_value(state["claim"].clone()).unwrap();
+    let s58 = bs58::encode(s).into_string();
+    let path = MatchPath::Offer { s: &s58 };
     assert_eq!(
-        match_code(&alice.scid(), &id, &view.device_key, None),
-        match_code(&alice.scid(), &id, &phone.sign_key(), None)
+        match_code(&alice.scid(), &id, &view.device_key, path),
+        match_code(&alice.scid(), &id, &phone.sign_key(), path)
+    );
+    // What the store keeps of the claim gives it another code than the one both sides show.
+    let stored = ad4m_identity_core::link::claim_secret(&s);
+    assert_ne!(
+        match_code(&alice.scid(), &id, &view.device_key, path),
+        match_code(
+            &alice.scid(),
+            &id,
+            &view.device_key,
+            MatchPath::Offer { s: &stored }
+        )
     );
 
     let progress_reply = progress(&t, &alice.scid(), &id, &phone.sign_key()).await;
@@ -634,6 +647,8 @@ async fn squatting_state_polls_stop_neither_the_claimants_poll_nor_the_owners_li
     }
 }
 
+/// The store never gets the offer string's `s` (a claim carries the claim secret) and keeps or
+/// answers neither.
 #[tokio::test]
 async fn no_row_and_no_response_holds_the_offer_secret() {
     let t = TestStore::new();
@@ -644,6 +659,7 @@ async fn no_row_and_no_response_holds_the_offer_secret() {
     let secret = bs58::encode(s).into_string();
     let mut bodies = vec![t.open_offer(&offer).await.raw];
     let claim = phone.claim(&alice.scid(), &offer.offer.offer_id, s, true);
+    assert!(!serde_json::to_string(&claim).unwrap().contains(&secret));
     bodies.push(t.claim(&alice.scid(), &claim).await.raw);
     bodies.push(t.claim(&alice.scid(), &claim).await.raw);
     bodies.push(list(&t, &alice, None).await.raw);
@@ -652,11 +668,24 @@ async fn no_row_and_no_response_holds_the_offer_secret() {
             .await
             .raw,
     );
+    let hidden = [&secret, &claim.s];
+    // The claimed row is deleted by the add, so the cells are read while it is there, and after.
+    let no_cell_holds = |t: &TestStore| {
+        for hidden in hidden {
+            assert!(t
+                .all_cells()
+                .iter()
+                .all(|cell| !cell.contains(hidden.as_str())));
+        }
+    };
+    no_cell_holds(&t);
     let add = alice.add_claimed(&offer.offer, &phone.view(&claim, t.now()));
     bodies.push(t.append_push(&mut alice, add).await.raw);
     bodies.push(t.get(&format!("/v1/logs/{}", alice.scid())).await.raw);
-    for body in bodies {
-        assert!(!String::from_utf8_lossy(&body).contains(&secret));
+    no_cell_holds(&t);
+    for hidden in hidden {
+        for body in &bodies {
+            assert!(!String::from_utf8_lossy(body).contains(hidden.as_str()));
+        }
     }
-    assert!(t.all_cells().iter().all(|cell| !cell.contains(&secret)));
 }

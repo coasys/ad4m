@@ -94,7 +94,8 @@ pub struct LinkFlow<'a, R: ExecutorRpc> {
     _secret: Secret<[u8; 32]>,
     /// The `kind`, the `r` and the `commit` of the device string the offer is bound to: the match
     /// code covers `kind`, `r` and the claim's `reveal`, which opens `commit`, so nobody can search for an
-    /// offer whose code the device shows. `None` on the offer-string path.
+    /// offer whose code the device shows. `None` on the offer-string path, where the code covers
+    /// `offer_string.s` instead.
     scanned: Option<(link::ShownBy, zeroize::Zeroizing<String>, String)>,
     /// `confirm` got past the add and ran the steps after it (the push, the record write).
     followed_up: Cell<bool>,
@@ -337,12 +338,12 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         Ok(())
     }
 
-    /// The offer link (`https://coasys.id/o#coasys:offer:1:…`): the QR code shows it.
+    /// The offer link (`https://coasys.id/o#coasys:offer:2:…`): the QR code shows it.
     pub fn link(&self) -> String {
         self.offer_string.link()
     }
 
-    /// The offer string alone (`coasys:offer:1:…`), for a server's CLI.
+    /// The offer string alone (`coasys:offer:2:…`), for a server's CLI.
     pub fn offer_string(&self) -> String {
         self.offer_string.encode()
     }
@@ -413,18 +414,22 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                 Some(OfferState::Claimed { claim }) => {
                     let view: ClaimView = serde_json::from_value(json!(claim))
                         .map_err(|e| ClientError::Protocol(e.to_string()))?;
-                    // The match code covers the device key only, and `fold` never reads the
-                    // co-signature: check that the device signed this very view (its `encKey`
-                    // and `canKeepMaster` too) before the master can sign it into the log.
+                    // The match code covers the device key, not the rest of the view, and
+                    // `fold` never reads the co-signature: check that the device signed this
+                    // very view (its `encKey` and `canKeepMaster` too) before the master can
+                    // sign it into the log.
                     link::verify_claim_view(&self.offer, &view)?;
-                    // Only the device-string path has these: on the offer-string path the
-                    // device scanned this offer, so its id was fixed before the device key
-                    // was known.
-                    let scanned = match &self.scanned {
-                        None => None,
+                    // On the offer-string path the code covers the string's `s`, which the
+                    // store never sees; on the device-string path the string's `kind` and `r`
+                    // and the claim's `reveal`, which opens its `commit`.
+                    let path = match &self.scanned {
+                        None => link::MatchPath::Offer {
+                            s: &self.offer_string.s,
+                        },
                         Some((kind, r, commit)) => {
                             link::check_reveal(commit, view.reveal.as_deref())?;
-                            view.reveal.as_deref().map(|reveal| link::Scanned {
+                            let reveal = view.reveal.as_deref().ok_or(link::LinkError::Reveal)?;
+                            link::MatchPath::Scanned(link::Scanned {
                                 kind: *kind,
                                 r,
                                 reveal,
@@ -436,7 +441,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                             &self.offer.scid,
                             &self.offer.offer_id,
                             &view.device_key,
-                            scanned,
+                            path,
                         ),
                         device_key: view.device_key.clone(),
                         hint: view.hint.clone(),

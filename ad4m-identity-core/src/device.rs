@@ -300,7 +300,10 @@ fn unsigned_claim(
 ) -> Claim {
     Claim {
         offer_id: ticket.offer_id.clone(),
-        s: ticket.s.clone(),
+        // A ticket's secret that is not 32 bytes gives an empty one, which `verify_claim` refuses.
+        s: link::decode_secret(&ticket.s)
+            .map(|s| link::claim_secret(&s))
+            .unwrap_or_default(),
         device_key: device_key.to_string(),
         enc_key: enc_key.to_string(),
         can_keep_master,
@@ -340,7 +343,7 @@ pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: &str, reveal:
         scid,
         offer_id,
         device_key,
-        Some(link::Scanned {
+        link::MatchPath::Scanned(link::Scanned {
             kind: ShownBy::SignIn,
             r,
             reveal,

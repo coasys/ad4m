@@ -583,7 +583,7 @@ async fn check_8_an_offer_that_does_not_parse_or_names_another_identity_is_offer
     let env = FakeEnv::new();
     env.knows(&did("a"));
     let mut garbled = request("a", None);
-    garbled.offer = "coasys:offer:1:zzz".into();
+    garbled.offer = "coasys:offer:2:zzz".into();
     let limiter = RateLimiter::new(99, 9);
     assert_eq!(
         join(&env, &limiter, "p", garbled, None).await.unwrap_err(),

@@ -701,7 +701,7 @@ mod tests {
         let joined = join(
             &host,
             "did:scid:abc",
-            "coasys:offer:1:x",
+            "coasys:offer:2:x",
             Some("secret"),
             Some("h0"),
         )
@@ -714,7 +714,7 @@ mod tests {
             host.asked.borrow()[0],
             (
                 "host.join".to_string(),
-                json!({ "didScid": "did:scid:abc", "offer": "coasys:offer:1:x",
+                json!({ "didScid": "did:scid:abc", "offer": "coasys:offer:2:x",
                         "inviteSecret": "secret", "joinHandle": "h0" })
             )
         );

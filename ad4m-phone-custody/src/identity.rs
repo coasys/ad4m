@@ -19,7 +19,7 @@ use ad4m_identity_client::{
     ClientError, OsRandom, RpcError, StoreEndpoint, SystemClock, Vault, VaultError, ViaExecutor,
     ViaStore,
 };
-use ad4m_identity_core::link::{match_code, may_keep_master};
+use ad4m_identity_core::link::{match_code, may_keep_master, MatchPath};
 use ad4m_identity_core::record::{claims_master, DeviceEntry, DeviceKind, HoldsMaster};
 use ad4m_identity_core::{did_of, Event, KelChain};
 use ad4m_identity_steps::{rpc_sentence, NEWER_FORMAT};
@@ -708,7 +708,7 @@ impl PhoneIdentity {
         let key_id = status.key_id.ok_or(PhoneKeyError::NoIdentity)?;
         let id = block_on(requests::ask_for_master(&exec, None)).map_err(phone_error)?;
         Ok(AskedView {
-            code: match_code(&scid, &id, &status.device_key, None),
+            code: match_code(&scid, &id, &status.device_key, MatchPath::Request),
             request_id: id,
             key_id,
             fingerprint: fingerprint(&status.device_key),
@@ -766,7 +766,7 @@ impl PhoneIdentity {
                     kind: request_kind(&r.body).to_string(),
                     device: device_name(&devices, &r.by),
                     fingerprint: fingerprint(&sign),
-                    code: match_code(&scid, &r.id, &sign, None),
+                    code: match_code(&scid, &r.id, &sign, MatchPath::Request),
                     targets,
                     target_keys,
                     rotate,

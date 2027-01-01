@@ -62,7 +62,7 @@ export class HostClient {
     }
 
     /**
-     * Starts a join. `offer` is the `coasys:offer:1:` string the person's identity made for this
+     * Starts a join. `offer` is the `coasys:offer:2:` string the person's identity made for this
      * host's device key; `inviteSecret` is the invite link's fragment when the host asks for one.
      * Answers at once with a handle: poll `joinStatus` until `active`. To retry a join that is
      * still pending, pass the handle the earlier attempt got as `joinHandle`: the host replaces a

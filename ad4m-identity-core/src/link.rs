@@ -4,8 +4,9 @@
 //! The holder opens an [`Offer`] (a commit of a 32-byte secret `s`, an expiry, an optional bound
 //! key) and signs it with the current master key ([`sign_offer`], domain
 //! `coasys:offer`). It hands the device an offer string that carries `s` ([`OfferString`]). The
-//! device makes a [`Claim`]: its signing key, its X25519 key, `s`, and a co-signature over
-//! [`ClaimBody`] (domain `coasys:claim`). Both sides show the [`match_code`]; the holder checks
+//! device makes a [`Claim`]: its signing key, its X25519 key, the claim secret of `s`
+//! ([`claim_secret`]), and a co-signature over [`ClaimBody`] (domain `coasys:claim`). The store
+//! sees the claim secret, never `s`. Both sides show the [`match_code`]; the holder checks
 //! the store's [`ClaimView`] with [`verify_claim_view`], then appends the `add` that spends the
 //! claim (`build::add_claimed`), and the store checks it with [`check_add`] (the claim check of
 //! `identity-store/AGENTS.md`).
@@ -14,13 +15,14 @@
 //! the offer id).
 
 use ad4m_hash_chain::{
-    canonical_json, decode_hash, decode_proof_value, encode_hash, sha256, Hash, Multikey,
+    canonical_json, canonical_json_exact, decode_hash, decode_proof_value, encode_hash, sha256,
+    Hash, Multikey,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::domain::{signing_bytes, verify_signed, DomainError};
+use crate::domain::{signing_bytes, verify_signed, DomainError, WipedJson};
 use crate::event::{Event, KeyLife, Op};
 use crate::keys::{is_ed25519_multikey, is_x25519_multikey};
 use crate::{KelChain, KeyId, KeyState};
@@ -35,12 +37,23 @@ pub const MAX_OPEN_OFFERS: usize = 5;
 pub const OFFER_DOMAIN: &str = "coasys:offer";
 /// The signing domain of claim co-signatures.
 pub const CLAIM_DOMAIN: &str = "coasys:claim";
-/// The prefix of the offer commit `sha256("coasys:offer" ‖ s)` (a hash input, not a signature).
+/// The prefix of the offer commit `sha256("coasys:offer" ‖ claim_secret(s))` (a hash input, not
+/// a signature).
 pub const OFFER_COMMIT_PREFIX: &str = "coasys:offer";
+/// The hash label of the claim secret `sha256("coasys:offer-claim" ‖ s)` (one of
+/// [`crate::domain::LABELS`]).
+pub const CLAIM_SECRET_LABEL: &str = "coasys:offer-claim";
 /// The match code's hash label (one of [`crate::domain::LABELS`]).
 pub const MATCH_LABEL: &str = "coasys:match";
-/// The prefix of an offer string.
-pub const OFFER_STRING_PREFIX: &str = "coasys:offer:1:";
+/// The prefix of an offer string. Version 2: the claim carries the claim secret and the match
+/// code covers `s`. A build that reads version 1 stops at the prefix, before it sends `s`.
+pub const OFFER_STRING_PREFIX: &str = "coasys:offer:2:";
+/// What every version of an offer string starts with: a string of another version is refused
+/// with [`OTHER_OFFER_VERSION`].
+const OFFER_STRING_FAMILY: &str = "coasys:offer:";
+/// The refusal of an offer string of another version.
+pub const OTHER_OFFER_VERSION: &str =
+    "this link is from another version of Coasys: update both apps";
 /// The prefix of a device string.
 pub const DEVICE_STRING_PREFIX: &str = "coasys:device:1:";
 /// The page that opens an offer link; the offer string sits only in the fragment.
@@ -94,7 +107,7 @@ pub struct Offer {
     /// 16 random bytes, base58btc.
     pub offer_id: String,
     pub kind: OfferKind,
-    /// `multihash_b58(sha256("coasys:offer" ‖ s))`.
+    /// `multihash_b58(sha256("coasys:offer" ‖ claim_secret(s)))` ([`offer_commit`]).
     pub commit: Hash,
     /// Unix seconds, at most issue time + [`OFFER_TTL_S`].
     pub expires: u64,
@@ -128,7 +141,9 @@ pub struct SignedOffer {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Claim {
     pub offer_id: String,
-    /// 32 bytes, base58btc. The store checks it against `commit` and never stores it.
+    /// The claim secret of the offer string's `s` ([`claim_secret`]): 32 bytes, base58btc. The
+    /// store checks it against `commit` and never stores it. It never sees `s` itself, which the
+    /// match code of an offer string covers ([`MatchPath::Offer`]).
     pub s: String,
     /// Ed25519, made on the device.
     pub device_key: Multikey,
@@ -290,11 +305,31 @@ pub fn decode_secret(s: &str) -> Option<Zeroizing<[u8; SECRET_LEN]>> {
     (len == SECRET_LEN).then_some(secret)
 }
 
-/// The offer commit: `multihash_b58(sha256("coasys:offer" ‖ s))`.
+/// The offer commit of the offer string's secret `s`:
+/// `multihash_b58(sha256("coasys:offer" ‖ claim_secret(s)))`.
 pub fn offer_commit(s: &[u8; SECRET_LEN]) -> Hash {
-    let mut input = OFFER_COMMIT_PREFIX.as_bytes().to_vec();
-    input.extend_from_slice(s);
+    claim_commit(&claim_secret_bytes(s))
+}
+
+/// The commit of a claim secret, the value a claim carries.
+fn claim_commit(claimed: &[u8; SECRET_LEN]) -> Hash {
+    let mut input = Zeroizing::new(OFFER_COMMIT_PREFIX.as_bytes().to_vec());
+    input.extend_from_slice(claimed);
     encode_hash(&sha256(&input))
+}
+
+fn claim_secret_bytes(s: &[u8; SECRET_LEN]) -> Zeroizing<[u8; SECRET_LEN]> {
+    let mut input = Zeroizing::new(CLAIM_SECRET_LABEL.as_bytes().to_vec());
+    input.extend_from_slice(s);
+    Zeroizing::new(sha256(&input))
+}
+
+/// What a claim carries in place of the offer string's secret `s`:
+/// `base58btc(sha256("coasys:offer-claim" ‖ s))`. It proves the claimant read the offer string,
+/// and `s` does not follow from it, so the store, which sees the claim, cannot compute the match
+/// code of an offer string ([`MatchPath::Offer`]).
+pub fn claim_secret(s: &[u8; SECRET_LEN]) -> String {
+    bs58::encode(&claim_secret_bytes(s)[..]).into_string()
 }
 
 /// The bytes the master key signs for an offer: `signing_bytes("coasys:offer", {offer, by})`.
@@ -411,7 +446,7 @@ pub fn make_claim(
 ) -> Result<Claim, LinkError> {
     let mut claim = Claim {
         offer_id: offer_id.to_string(),
-        s: bs58::encode(s).into_string(),
+        s: claim_secret(&s),
         device_key: device.key(),
         enc_key: enc,
         can_keep_master,
@@ -461,13 +496,14 @@ pub fn verify_claim(scid: &str, c: &Claim) -> Result<(), LinkError> {
 /// The holder's check of a [`ClaimView`] the store answered for `offer`: the keys are well
 /// formed, the hint is short, and the co-signature by `device_key` covers `scid`, `offer_id`,
 /// `device_key`, `enc_key` and `can_keep_master`, and a sign-in claim does not ask for the
-/// master key ([`check_keep_master`]). The match code covers `device_key` only, so
+/// master key ([`check_keep_master`]). Of the view the match code covers `device_key` only, so
 /// without this check a store could answer a view with another `enc_key` (where the device's
 /// messages, and later the master key, are sealed to) or another `can_keep_master`, and the
 /// master would sign it into the log. The co-signature cannot stop a store that swaps the whole
-/// key (its own `device_key` and `enc_key` and a fresh co-signature), so for a bound offer the
-/// view must name the offer's `device_key` (`Bound`). A holder calls it before
-/// `build::add_claimed`. Needs no `s`.
+/// key (its own `device_key` and `enc_key` and a fresh co-signature): for a bound offer the
+/// view must name the offer's `device_key` (`Bound`), and for an unbound one the match code,
+/// which covers a value the store never sees ([`MatchPath`]), shows the swap. A holder calls it
+/// before `build::add_claimed`. Needs no `s`.
 pub fn verify_claim_view(offer: &Offer, view: &ClaimView) -> Result<(), LinkError> {
     if offer
         .device_key
@@ -569,9 +605,23 @@ fn claimed_can_keep_master(
     verify_signed(CLAIM_DOMAIN, &body, sign, &sig)
 }
 
-/// True when the claim's `s` hashes to the offer's commit.
+/// True when the claim's secret ([`claim_secret`]) hashes to the offer's commit.
 pub fn check_secret(offer: &Offer, c: &Claim) -> bool {
-    decode_secret(&c.s).is_some_and(|s| offer_commit(&s) == offer.commit)
+    decode_secret(&c.s).is_some_and(|claimed| claim_commit(&claimed) == offer.commit)
+}
+
+/// Whether `string` is `offer`'s offer string: it names the offer's identity and id, and its `s`
+/// leads to the offer's commit. A holder checks the string it kept before its match code covers
+/// `s`, and a device checks a ticket's string before it claims.
+pub fn check_offer_string(offer: &Offer, string: &OfferString) -> Result<(), LinkError> {
+    if offer.scid != string.scid || offer.offer_id != string.offer_id {
+        return Err(malformed("the offer string is not this offer's"));
+    }
+    let s = decode_secret(&string.s).ok_or(LinkError::Secret)?;
+    if offer_commit(&s) != offer.commit {
+        return Err(LinkError::Secret);
+    }
+    Ok(())
 }
 
 /// Offers one device string can be claimed on: the steps of a [`CodeChain`].
@@ -651,7 +701,7 @@ pub fn check_reveal(commit: &str, reveal: Option<&str>) -> Result<(), LinkError>
     Err(LinkError::Reveal)
 }
 
-/// What the match code covers beside the claim on the device-string path.
+/// What the match code covers beside the claim on the device-string path ([`MatchPath::Scanned`]).
 #[derive(Clone, Copy)]
 pub struct Scanned<'a> {
     /// The device string's `kind`: the holder takes it from the string it scanned, the device
@@ -663,44 +713,68 @@ pub struct Scanned<'a> {
     pub reveal: &'a str,
 }
 
+/// The path a link took, and what its match code covers for it beside the identity, the offer and
+/// the claimed key: on a link, a value the store never sees, so that it cannot compute the code of
+/// a key it would answer in place of the claimed one.
+#[derive(Clone, Copy)]
+pub enum MatchPath<'a> {
+    /// The device took the holder's offer string (a scanned QR code, a link to a bot, a host's
+    /// `host.join`): the string's `s`, base58btc. The claim carries its [`claim_secret`] only.
+    Offer { s: &'a str },
+    /// The holder scanned the device's string.
+    Scanned(Scanned<'a>),
+    /// No link: a device request ([`crate::requests`]), whose `offerId` is the request's id. The
+    /// asking key is in the key log and signed the request, so the store has no key to swap in;
+    /// the code only shows that both screens hold the same request.
+    Request,
+}
+
 /// The bytes the match code hashes: `JCS({scid, offerId, deviceKey, domain: "coasys:match"})`,
-/// with `kind`, `r` and `reveal` added on the device-string path. `kind` keeps the two sides from
-/// agreeing on a code when the string's kind was changed on its way. On that path the sender of a ticket
-/// picks `scid` and `offerId` after it has seen the device key: `r`, from the QR code, keeps the
-/// store from computing the code, and `reveal`, unknown until the device claims, keeps one who
-/// read the QR code from searching for an offer with a chosen code ([`CodeChain`]). The
-/// offer-string path (the device scans the holder's offer) passes `None`.
+/// with `s` added on the offer-string path and `kind`, `r` and `reveal` on the device-string path
+/// (nothing added for a [`MatchPath::Request`]).
+///
+/// On the offer-string path the offer is bound to no key, so a store could answer the holder a
+/// key of its own; `s`, which it never sees (the claim carries [`claim_secret`]), keeps it from
+/// searching for a key whose code is the one the device shows. On the device-string path `kind`
+/// keeps the two sides from agreeing on a code when the string's kind was changed on its way.
+/// There the sender of a ticket picks `scid` and `offerId` after it has seen the device key: `r`,
+/// from the QR code, keeps the store from computing the code, and `reveal`, unknown until the
+/// device claims, keeps one who read the QR code from searching for an offer with a chosen code
+/// ([`CodeChain`]).
+///
+/// The JSON copy and the bytes are wiped when they drop: on the offer-string path they hold `s`.
 pub fn match_input(
     scid: &str,
     offer_id: &str,
     device_key: &str,
-    scanned: Option<Scanned>,
-) -> Vec<u8> {
-    let mut value = json!({
+    path: MatchPath,
+) -> Zeroizing<Vec<u8>> {
+    let mut value = WipedJson(json!({
         "scid": scid,
         "offerId": offer_id,
         "deviceKey": device_key,
         "domain": MATCH_LABEL,
-    });
-    if let Some(scanned) = scanned {
-        value["kind"] = json!(scanned.kind);
-        value["r"] = json!(scanned.r);
-        value["reveal"] = json!(scanned.reveal);
+    }));
+    match path {
+        MatchPath::Offer { s } => value.0["s"] = json!(s),
+        MatchPath::Scanned(scanned) => {
+            value.0["kind"] = json!(scanned.kind);
+            value.0["r"] = json!(scanned.r);
+            value.0["reveal"] = json!(scanned.reveal);
+        }
+        MatchPath::Request => {}
     }
-    canonical_json(&value)
-        .expect("an object of strings has a canonical form")
-        .into_bytes()
+    Zeroizing::new(
+        canonical_json_exact(&value.0)
+            .expect("an object of strings has a canonical form")
+            .into_bytes(),
+    )
 }
 
 /// The match code both devices show: the first 6 characters of base32 (RFC 4648, no padding) of
 /// `sha256(match_input)`, as two groups of three (`"R7K Q2M"`, 30 bits).
-pub fn match_code(
-    scid: &str,
-    offer_id: &str,
-    device_key: &str,
-    scanned: Option<Scanned>,
-) -> String {
-    let digest = sha256(&match_input(scid, offer_id, device_key, scanned));
+pub fn match_code(scid: &str, offer_id: &str, device_key: &str, path: MatchPath) -> String {
+    let digest = sha256(&match_input(scid, offer_id, device_key, path));
     let code = base32(&digest[..4]);
     format!("{} {}", &code[0..3], &code[3..6])
 }
@@ -817,7 +891,7 @@ pub struct OfferString {
 }
 
 impl OfferString {
-    /// `coasys:offer:1:<base58btc(JCS({store, scid, offerId, s}))>`.
+    /// `coasys:offer:2:<base58btc(JCS({store, scid, offerId, s}))>`.
     pub fn encode(&self) -> String {
         encode_string(
             OFFER_STRING_PREFIX,
@@ -830,9 +904,13 @@ impl OfferString {
         format!("{OFFER_LINK_PAGE}#{}", self.encode())
     }
 
-    /// Parses an offer string. Refuses any other prefix, any extra field, a short code, a
-    /// secret that is not 32 bytes and an offer id that is not 16 bytes.
+    /// Parses an offer string. Refuses any other prefix (an offer string of another version with
+    /// [`OTHER_OFFER_VERSION`]), any extra field, a short code, a secret that is not 32 bytes and
+    /// an offer id that is not 16 bytes.
     pub fn parse(text: &str) -> Result<OfferString, LinkError> {
+        if !text.starts_with(OFFER_STRING_PREFIX) && text.starts_with(OFFER_STRING_FAMILY) {
+            return Err(malformed(OTHER_OFFER_VERSION));
+        }
         let value = decode_string(OFFER_STRING_PREFIX, text)?;
         let parsed: OfferString =
             serde_json::from_value(value).map_err(|e| malformed(e.to_string()))?;
@@ -855,7 +933,7 @@ impl OfferString {
     /// its fragment. A link with a query, or with the string anywhere but the fragment, is refused.
     pub fn parse_link(text: &str) -> Result<OfferString, LinkError> {
         let text = text.trim();
-        if text.starts_with(OFFER_STRING_PREFIX) {
+        if text.starts_with(OFFER_STRING_FAMILY) {
             return OfferString::parse(text);
         }
         let (page, fragment) = text
@@ -864,7 +942,7 @@ impl OfferString {
         if page.contains('?') {
             return Err(malformed("an offer link has no query"));
         }
-        if page.contains(OFFER_STRING_PREFIX) {
+        if page.contains(OFFER_STRING_FAMILY) {
             return Err(malformed("the offer string sits only in the fragment"));
         }
         OfferString::parse(fragment)
@@ -1009,14 +1087,26 @@ mod tests {
 
     #[test]
     fn match_code_is_two_groups_of_three() {
-        let code = match_code("QmScid", "offer", "z6MkKey", None);
+        let code = match_code("QmScid", "offer", "z6MkKey", MatchPath::Offer { s: "s" });
         assert_eq!(code.len(), 7);
         assert_eq!(&code[3..4], " ");
         assert!(code
             .chars()
             .filter(|c| *c != ' ')
             .all(|c| BASE32.contains(&(c as u8))));
-        assert_ne!(code, match_code("QmScid", "offer", "z6MkOther", None));
+        let other = |key, s| match_code("QmScid", "offer", key, MatchPath::Offer { s });
+        assert_ne!(code, other("z6MkOther", "s"));
+        assert_ne!(
+            code,
+            other("z6MkKey", "t"),
+            "the code covers the offer string's secret"
+        );
+        let request = match_code("QmScid", "offer", "z6MkKey", MatchPath::Request);
+        assert_ne!(code, request, "a request's code is no offer's");
+        assert_eq!(
+            match_input("QmScid", "offer", "z6MkKey", MatchPath::Request).as_slice(),
+            br#"{"deviceKey":"z6MkKey","domain":"coasys:match","offerId":"offer","scid":"QmScid"}"#
+        );
     }
 
     #[test]
