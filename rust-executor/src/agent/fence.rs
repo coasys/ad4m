@@ -4,7 +4,8 @@
 //! key before the `unlink` reaches the store, so no link signed with the key after that point
 //! can carry an anchor the unlink will not cover. The fence lives in memory and is filled from
 //! the intents at startup ([`load`]); the intent is the durable part. Every signing path of
-//! the executor goes through [`super::sign_for_context`], which refuses a fenced key. The one
+//! the executor goes through [`super::sign_for_context`] or, for a batch,
+//! [`super::sign_many_for_context`]; both refuse a fenced key. The one
 //! exception is the `unlink` event itself ([`super::sign_for_context_unfenced`]).
 
 use std::collections::HashSet;

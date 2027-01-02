@@ -12,7 +12,7 @@ use super::shacl_parser::ShapeNode;
 use super::sparql_store::{EvalStop, SparqlStore};
 use super::update_perspective_with;
 use super::utils::prolog_get_all_string_bindings;
-use crate::agent::{create_signed_expression_anchored, create_signed_link, did_for_context};
+use crate::agent::{create_signed_expressions_anchored, create_signed_link, did_for_context};
 use crate::agent::{AgentContext, AgentService};
 use crate::events::{Audience, Event, Topic};
 use crate::identity::verdict::LinkVerdict;
@@ -945,10 +945,12 @@ async fn read_back_logs(stored: &[DecoratedLinkExpression]) -> Result<(), String
 static SIGNING_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Signs each link's expression off the async workers: every
-/// [`create_signed_expression_anchored`] takes the process-wide wallet lock
-/// several times, and concurrent calls convoy on it — run on a worker, the
-/// waits park it and stall every other task on the runtime for the burst.
+/// Signs each link's expression off the async workers, with one wallet call
+/// for the batch ([`create_signed_expressions_anchored`]). The wallet's lock
+/// is process-wide and concurrent batches convoy on it: run on a worker, the
+/// waits park it and stall every other task on the runtime for the burst. One
+/// call per batch derives the key once, so a batch does not wait for every
+/// other batch's links.
 async fn sign_link_batch(
     links: Vec<Link>,
     context: &AgentContext,
@@ -962,13 +964,9 @@ async fn sign_link_batch(
             .lock()
             .unwrap()
             .push(std::thread::current().id());
-        links
-            .into_iter()
-            .map(|l| {
-                create_signed_expression_anchored(l.normalize(), &context, anchor)
-                    .map(LinkExpression::from)
-            })
-            .collect()
+        let links = links.iter().map(Link::normalize).collect();
+        create_signed_expressions_anchored(links, &context, anchor)
+            .map(|signed| signed.into_iter().map(LinkExpression::from).collect())
     })
     .await?;
     crate::call_diag::phase("sign_batch", sign_at.elapsed());
@@ -8434,10 +8432,9 @@ mod tests {
         }
     }
 
-    /// A batch of link signatures runs off the tokio worker: every
-    /// `create_signed_expression_anchored` takes the process-wide wallet lock
-    /// several times, and a convoy of calls parking on it stalled every other
-    /// task on the runtime for the burst's duration. A beacon spawned before
+    /// A batch of link signatures runs off the tokio worker: the batch takes
+    /// the process-wide wallet lock, and a convoy of batches parking on it
+    /// stalled every other task on the runtime for the burst's duration. A beacon spawned before
     /// the call cannot watch for the yield: a `spawn_blocking` join that
     /// finishes before its first poll resolves at once, so the beacon may
     /// never run although the signing did leave the worker. The loop records
