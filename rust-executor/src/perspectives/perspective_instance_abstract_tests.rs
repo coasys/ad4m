@@ -93,7 +93,7 @@ fn rows(json: &str) -> Vec<(String, String, String)> {
     rows
 }
 
-const ALL: &str = r#"{"includeUnverified":true}"#;
+const ALL: &str = "{}";
 
 async fn install(p: &mut PerspectiveInstance, ctx: &AgentContext, class: &str, sdna: &str) {
     p.register_shape_json(sdna, ctx)
@@ -137,19 +137,21 @@ async fn update(
 
 /// `prop` of the `class` instance at `id`, read as that class.
 async fn read(p: &PerspectiveInstance, class: &str, id: &str, prop: &str) -> Value {
-    let query = format!(r#"{{"includeUnverified":true,"where":{{"id":"{id}"}}}}"#);
+    let query = format!(r#"{{"where":{{"id":"{id}"}}}}"#);
     let json = p.model_query_classes(&one(class), &query).await.unwrap();
     serde_json::from_str::<Value>(&json).unwrap()["instances"][0][prop].clone()
 }
 
 fn links_on(p: &PerspectiveInstance, source: &str, predicate: &str) -> usize {
-    p.get_links_local(&LinkQuery {
-        source: Some(source.into()),
-        predicate: Some(predicate.into()),
-        ..Default::default()
-    })
-    .unwrap()
-    .len()
+    // The forged flags this suite plants are unadmitted: count them too.
+    p.with_unadmitted()
+        .get_links_local(&LinkQuery {
+            source: Some(source.into()),
+            predicate: Some(predicate.into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .len()
 }
 
 /// `m1` is a Message, a Poll and a Task (outside TextContent); `m2` only a
@@ -381,7 +383,9 @@ async fn relation_setup() -> (PerspectiveInstance, AgentContext) {
 
 /// The targets of `source`'s links at `predicate`, sorted.
 fn targets_on(p: &PerspectiveInstance, source: &str, predicate: &str) -> Vec<String> {
+    // The forged links this suite plants are the point: read them too.
     let mut targets: Vec<String> = p
+        .with_unadmitted()
         .get_links_local(&LinkQuery {
             source: Some(source.into()),
             predicate: Some(predicate.into()),
@@ -497,7 +501,7 @@ async fn an_abstract_class_is_read_on_its_own() {
     let empty: Value = serde_json::from_str(&empty.unwrap()).unwrap();
     assert_eq!(empty["instances"], serde_json::json!([]), "{empty}");
     assert!(empty.get("totalCount").is_none(), "{empty}");
-    let counted = r#"{"includeUnverified":true,"count":true}"#;
+    let counted = r#"{"count":true}"#;
     let counted = p.model_query_classes(&one("TextContent"), counted).await;
     let counted: Value = serde_json::from_str(&counted.unwrap()).unwrap();
     assert_eq!(counted["totalCount"], 0, "{counted}");
@@ -564,6 +568,7 @@ impl Sub {
                 ALL.into(),
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
+                None,
                 None,
             )
             .await
@@ -1280,26 +1285,36 @@ async fn mutate_add_and_remove_through_an_abstract_class_reach_each_classs_colle
     );
 }
 
-/// A signed link in the store, `Shared` or `Local`; `forge` breaks the signature.
-fn put(p: &PerspectiveInstance, s: &str, pr: &str, t: &str, status: LinkStatus, forge: bool) {
+/// The author of the link.
+fn put(
+    p: &PerspectiveInstance,
+    s: &str,
+    pr: &str,
+    t: &str,
+    status: LinkStatus,
+    forge: bool,
+) -> String {
     let mut le = LinkExpression::from(TestSigner::generate().sign(link(s, pr, t).normalize()));
     le.status = Some(status);
     if forge {
         le.proof.signature = "ab".repeat(64);
     }
-    p.sparql_store.add_link(&le).unwrap();
+    p.sparql_store.view_for(&le.author).add_link(&le).unwrap();
+    le.author
 }
 
-fn index(p: &PerspectiveInstance, graph: &str, s: &str) -> Vec<String> {
-    crate::perspectives::sparql_store::type_index::types_of(&p.sparql_store, graph, s)
+/// The class IRIs the classifier reports for `s`, sorted.
+fn index(p: &PerspectiveInstance, s: &str) -> Vec<String> {
+    let mut classes = p.subject_class_iris_with_pending(s, &[]).unwrap();
+    classes.sort();
+    classes
 }
 
 /// Registering a shape again reclassifies the subjects that exist: a new class takes its
-/// members, an abstract class takes the classes it reads, and a class turned abstract loses
-/// its members (and gives them back when it is concrete again).
+/// members, and a class turned abstract loses its members (and gives them back when it is
+/// concrete again). Only concrete classes classify; an abstract class reads them at query time.
 #[tokio::test(flavor = "multi_thread")]
-async fn registering_a_shape_again_reclassifies_the_index() {
-    use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
+async fn registering_a_shape_again_reclassifies_the_subjects() {
     let (mut p, _shapes, ctx) =
         setup_perspective_no_llm(&[("TextContent", TEXT_CONTENT_SDNA), ("Chat", CHAT_SDNA)]).await;
     put(
@@ -1318,47 +1333,37 @@ async fn registering_a_shape_again_reclassifies_the_index() {
         LinkStatus::Shared,
         false,
     );
-    let chat = ["ad4m://TextContent", "ns://Chat", "ns://TextContent"];
-    assert_eq!(index(&p, ALL_GRAPH, "ad4m://c1"), chat);
-    assert!(
-        index(&p, ALL_GRAPH, "ad4m://m1").is_empty(),
-        "no Message class yet"
-    );
+    let chat = ["ns://Chat"];
+    assert_eq!(index(&p, "ad4m://c1"), chat);
+    assert!(index(&p, "ad4m://m1").is_empty(), "no Message class yet");
 
     // A new class takes the subjects that already carry its flag.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
-    assert_eq!(
-        index(&p, ALL_GRAPH, "ad4m://m1"),
-        ["ad4m://TextContent", "ns://Message", "ns://TextContent"]
-    );
+    assert_eq!(index(&p, "ad4m://m1"), ["ns://Message"]);
 
-    // Chat becomes abstract: it is no concrete class, and TextContent no longer reads it.
+    // Chat becomes abstract: it is no concrete class.
     let abstract_chat = CHAT_SDNA.replacen("{\n", "{\"abstract\":true,\n", 1);
     install(&mut p, &ctx, "Chat", &abstract_chat).await;
     assert!(
-        index(&p, ALL_GRAPH, "ad4m://c1").is_empty(),
+        index(&p, "ad4m://c1").is_empty(),
         "{:?}",
-        index(&p, ALL_GRAPH, "ad4m://c1")
+        index(&p, "ad4m://c1")
     );
 
     // Concrete again: the members come back.
     install(&mut p, &ctx, "Chat", CHAT_SDNA).await;
-    assert_eq!(index(&p, ALL_GRAPH, "ad4m://c1"), chat);
+    assert_eq!(index(&p, "ad4m://c1"), chat);
 
-    // An alias that moves from one property to another keeps the abstract membership.
+    // A class whose flag moves to another property classifies by the new one.
     install(&mut p, &ctx, "Message", MESSAGE_MOVED_SDNA).await;
-    assert_eq!(
-        index(&p, ALL_GRAPH, "ad4m://m1"),
-        ["ad4m://TextContent", "ns://Message", "ns://TextContent"]
-    );
+    assert_eq!(index(&p, "ad4m://m1"), ["ns://Message"]);
 }
 
-/// A flag that does not count never classifies: a forged proof in neither graph, a `Local`
-/// link in the all graph only (the shared graph backs a shared-only read, which a `Local`
-/// flag must not widen).
+/// A flag that does not count never classifies: a forged proof never does, and a `Local` link
+/// classifies for its author's reads only, not for the shared store.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_invalid_or_local_flag_does_not_classify_in_the_shared_graph() {
-    use crate::perspectives::sparql_store::type_index::{ALL_GRAPH, SHARED_GRAPH};
+async fn an_invalid_or_local_flag_does_not_classify_in_the_shared_store() {
+    use crate::perspectives::sparql_store::EvalStop;
     let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
     put(
         &p,
@@ -1368,7 +1373,7 @@ async fn an_invalid_or_local_flag_does_not_classify_in_the_shared_graph() {
         LinkStatus::Shared,
         true,
     );
-    put(
+    let author = put(
         &p,
         "ad4m://local",
         "ns://type",
@@ -1384,21 +1389,77 @@ async fn an_invalid_or_local_flag_does_not_classify_in_the_shared_graph() {
         LinkStatus::Shared,
         false,
     );
-    for graph in [ALL_GRAPH, SHARED_GRAPH] {
-        assert!(index(&p, graph, "ad4m://forged").is_empty(), "{graph}");
-    }
-    let chat = ["ad4m://TextContent", "ns://Chat"];
-    assert_eq!(index(&p, ALL_GRAPH, "ad4m://local"), chat);
-    assert!(index(&p, SHARED_GRAPH, "ad4m://local").is_empty());
-    assert_eq!(index(&p, SHARED_GRAPH, "ad4m://shared"), chat);
+    assert!(index(&p, "ad4m://forged").is_empty());
+    let chat = ["ns://Chat"];
+    // The shared store has no `Local` evidence; the author's own view classifies it.
+    assert!(index(&p, "ad4m://local").is_empty());
+    let mine = p.sparql_store.view_for(&author);
+    let mut local = crate::perspectives::subject_classes_of::subject_class_iris_of_with_pending(
+        &EvalStop::none(),
+        &mine,
+        &p.shape_resolver(),
+        &["ad4m://local".to_string()],
+        &[],
+    )
+    .unwrap()
+    .remove("ad4m://local")
+    .unwrap_or_default();
+    local.sort();
+    assert_eq!(local, chat);
+    assert_eq!(index(&p, "ad4m://shared"), chat);
 }
 
-/// Containment and class-less members do not depend on the index: a parent and a child with
-/// no class flag have no `rdf:type` triple, and `Container` is never materialised, yet a
-/// query over `Container` still returns the parent.
+/// A `local` handle classifies a subject only with a `Local` link that matches the class's own
+/// patterns: a `Local` link with the flag's predicate but another value is no evidence, even
+/// when the `Shared` links prove the class.
 #[tokio::test(flavor = "multi_thread")]
-async fn containment_and_classless_members_stay_outside_the_index() {
-    use crate::perspectives::sparql_store::type_index::{ALL_GRAPH, SHARED_GRAPH};
+async fn a_local_handle_classifies_only_by_a_local_link_with_the_flag_value() {
+    use crate::perspectives::sparql_store::EvalStop;
+    let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
+    put(
+        &p,
+        "ad4m://shared-chat",
+        "ns://type",
+        "ns://chat",
+        LinkStatus::Shared,
+        false,
+    );
+    // Both `Local` links are one author's, in that author's private store.
+    let signer = TestSigner::generate();
+    let mut author = String::new();
+    for (s, t) in [
+        ("ad4m://shared-chat", "ns://other"),
+        ("ad4m://local-chat", "ns://chat"),
+    ] {
+        let mut le = LinkExpression::from(signer.sign(link(s, "ns://type", t).normalize()));
+        le.status = Some(LinkStatus::Local);
+        p.sparql_store.view_for(&le.author).add_link(&le).unwrap();
+        author = le.author;
+    }
+    let local = p.sparql_store.view_for(&author).private_only();
+    let classes = crate::perspectives::subject_classes_of::subject_class_iris_of_with_pending(
+        &EvalStop::none(),
+        &local,
+        &p.shape_resolver(),
+        &[
+            "ad4m://shared-chat".to_string(),
+            "ad4m://local-chat".to_string(),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(classes.get("ad4m://shared-chat"), None, "{classes:?}");
+    assert_eq!(
+        classes.get("ad4m://local-chat").map(Vec::as_slice),
+        Some(["ns://Chat".to_string()].as_slice()),
+        "{classes:?}"
+    );
+}
+
+/// Containment and class-less members are no classified instances: a parent and a child with
+/// no class flag have no class, yet a query over `Container` still returns the parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn containment_and_classless_members_have_no_class() {
     let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
     put(
         &p,
@@ -1408,10 +1469,8 @@ async fn containment_and_classless_members_stay_outside_the_index() {
         LinkStatus::Shared,
         false,
     );
-    for graph in [ALL_GRAPH, SHARED_GRAPH] {
-        for s in ["ad4m://parent", "ad4m://child"] {
-            assert!(index(&p, graph, s).is_empty(), "{graph} {s}");
-        }
+    for s in ["ad4m://parent", "ad4m://child"] {
+        assert!(index(&p, s).is_empty(), "{s}");
     }
     let rows = p
         .model_query_classes(&one("ad4m://Container"), ALL)
@@ -1427,12 +1486,11 @@ async fn containment_and_classless_members_stay_outside_the_index() {
     assert!(ids.contains(&"ad4m://parent"), "{rows}");
 }
 
-/// A read of a class under a parent, written as plain SPARQL 1.1 over the type index, gives the
-/// ids the model query gives: class by `rdf:type` in the derived graph, transitive parent by a
-/// property path, a node that is no instance left out, an instance outside the tree left out.
+/// A read of a class under a parent, written as plain SPARQL 1.1 over the links, gives the
+/// ids the model query gives: class by its flag triple, transitive parent by a property path,
+/// a node that is no instance left out, an instance outside the tree left out.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_class_read_under_a_parent_is_plain_sparql_over_the_type_index() {
-    use crate::perspectives::sparql_store::type_index::SHARED_GRAPH;
+async fn a_class_read_under_a_parent_is_plain_sparql_over_the_links() {
     let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
     for c in ["c1", "c2", "c3", "c4"] {
         put(
@@ -1460,9 +1518,9 @@ async fn a_class_read_under_a_parent_is_plain_sparql_over_the_type_index() {
         );
     }
 
-    let sparql = format!(
-        "SELECT ?s WHERE {{ GRAPH <{SHARED_GRAPH}> {{ ?s a <ns://Chat> }} \
-         <ns://root> <ns://reply>+ ?s }} ORDER BY ?s"
+    let sparql = String::from(
+        "SELECT ?s WHERE { ?s <ns://type> <ns://chat> . \
+         <ns://root> <ns://reply>+ ?s } ORDER BY ?s",
     );
     let rows = p
         .sparql_store
@@ -1480,7 +1538,7 @@ async fn a_class_read_under_a_parent_is_plain_sparql_over_the_type_index() {
         .collect();
     assert_eq!(plain, ["ns://c1", "ns://c2", "ns://c3"]);
 
-    let scoped = r#"{"includeUnverified":true,"parent":{"ids":["ns://root"],"predicate":"ns://reply","transitive":true}}"#;
+    let scoped = r#"{"parent":{"ids":["ns://root"],"predicate":"ns://reply","transitive":true}}"#;
     let model = p.model_query_classes(&one("Chat"), scoped).await.unwrap();
     let model: Value = serde_json::from_str(&model).unwrap();
     let mut ids: Vec<&str> = model["instances"]
@@ -1545,7 +1603,7 @@ async fn a_construct_over_a_page_of_roots_returns_what_hydration_returns() {
 
     let t = std::time::Instant::now();
     let hydrated = p
-        .model_query_classes(&one("Chat"), r#"{"includeUnverified":true,"limit":20}"#)
+        .model_query_classes(&one("Chat"), r#"{"limit":20}"#)
         .await
         .unwrap();
     let hydration = t.elapsed();

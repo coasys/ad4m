@@ -457,6 +457,76 @@ mod tests {
         }
     }
 
+    /// A snapshot carries the private stores: the restored perspective gives a Local link
+    /// to its author, and to no one else.
+    #[test]
+    fn checkpointed_private_stores_restore_with_their_local_links_for_their_owner_only() {
+        use crate::agent::signatures::TestSigner;
+        use crate::perspectives::sparql_store::EvalStop;
+        use crate::types::{Link, LinkExpression, LinkStatus};
+        use std::sync::Arc;
+
+        let signer = TestSigner::generate();
+        let link = |i: usize, status: LinkStatus| {
+            let signed = signer.sign(
+                Link {
+                    source: format!("ad4m://s/{i}"),
+                    predicate: Some("ad4m://p".to_string()),
+                    target: format!("ad4m://t/{i}"),
+                }
+                .normalize(),
+            );
+            LinkExpression {
+                author: signed.author,
+                timestamp: signed.timestamp,
+                data: signed.data,
+                proof: signed.proof,
+                status: Some(status),
+            }
+        };
+
+        let live = TempDir::new().unwrap();
+        let dir = live.path().join("perspectives").join("uuid-a");
+        let store = Arc::new(SparqlStore::new(Some(dir.to_str().unwrap())).unwrap());
+        let shared = link(1, LinkStatus::Shared);
+        let local = link(2, LinkStatus::Local);
+        store.add_link(&shared).unwrap();
+        store.view_for(&local.author).add_link(&local).unwrap();
+        let author = shared.author.clone();
+
+        let staging = live.path().join(".snapshot-test");
+        let persp_dir = checkpoint_stores(&[("uuid-a".to_string(), store)], &staging).unwrap();
+        let data = create_snapshot(&persp_dir).unwrap();
+
+        let restored = TempDir::new().unwrap();
+        restore_snapshot(restored.path(), &data).unwrap();
+        let dir = restored.path().join("perspectives").join("uuid-a");
+        let store = SparqlStore::new(Some(dir.to_str().unwrap())).unwrap();
+        assert_eq!(
+            store.get_all_links(&EvalStop::none()).unwrap().len(),
+            1,
+            "the shared store holds the Shared link only"
+        );
+        assert_eq!(
+            store
+                .view_for(&author)
+                .get_all_links(&EvalStop::none())
+                .unwrap()
+                .len(),
+            2,
+            "the owner reads both"
+        );
+        assert_eq!(
+            store
+                .view_for("did:key:someone-else")
+                .get_all_links(&EvalStop::none())
+                .unwrap()
+                .len(),
+            1,
+            "another agent reads the Shared link only"
+        );
+    }
+
     /// A stored perspective whose store is not open yet blocks the backup.
     #[test]
     fn a_stored_perspective_without_an_open_store_is_missing() {

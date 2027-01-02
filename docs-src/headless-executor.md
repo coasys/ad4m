@@ -60,26 +60,28 @@ Expected: no output. `readlink ~/.local/share/ad4m/current` prints
 
 Each release on GitHub carries the headless executor for Linux x86_64
 (`ad4m-cli-executor-linux-<version>-x64`) and macOS on Apple silicon
-(`ad4m-cli-executor-macos-<version>-aarch64`), each with a `.sha256` file
-beside it. There is no macOS Intel and no Windows build. Download the
-binary and its `.sha256` into one directory and check it there:
+(`ad4m-cli-executor-macos-<version>-aarch64`), and the `ad4m` client beside it
+(`ad4m-cli-client-linux-<version>-x64`, `ad4m-cli-client-macos-<version>-aarch64`),
+each with a `.sha256` file. There is no macOS Intel and no Windows build.
+Download both binaries and their `.sha256` files into one directory and check
+them there:
 
 ```bash
-sha256sum -c ad4m-cli-executor-linux-<version>-x64.sha256
+sha256sum -c ad4m-cli-executor-linux-<version>-x64.sha256 ad4m-cli-client-linux-<version>-x64.sha256
 ```
 
-On macOS: `shasum -a 256 -c ad4m-cli-executor-macos-<version>-aarch64.sha256`.
-Expected: `ad4m-cli-executor-...: OK`. Anything else is a damaged or altered
-download; do not run it. Then install it under its version. On Linux:
+On macOS: `shasum -a 256 -c ad4m-cli-executor-macos-<version>-aarch64.sha256 ad4m-cli-client-macos-<version>-aarch64.sha256`.
+Expected: `ad4m-cli-...: OK` for each. Anything else is a damaged or altered
+download; do not run it. Then install them under their version. On Linux:
 
 ```bash
-v=<version> && install -D -m 0755 ad4m-cli-executor-linux-$v-x64 ~/.local/share/ad4m/releases/$v/ad4m-executor && ln -sfn releases/$v ~/.local/share/ad4m/current
+v=<version> && install -D -m 0755 ad4m-cli-executor-linux-$v-x64 ~/.local/share/ad4m/releases/$v/ad4m-executor && install -m 0755 ad4m-cli-client-linux-$v-x64 ~/.local/share/ad4m/releases/$v/ad4m && ln -sfn releases/$v ~/.local/share/ad4m/current
 ```
 
 On macOS (its `install` has no `-D`):
 
 ```bash
-v=<version> && mkdir -p ~/.local/share/ad4m/releases/$v && install -m 0755 ad4m-cli-executor-macos-$v-aarch64 ~/.local/share/ad4m/releases/$v/ad4m-executor && ln -sfn releases/$v ~/.local/share/ad4m/current
+v=<version> && mkdir -p ~/.local/share/ad4m/releases/$v && install -m 0755 ad4m-cli-executor-macos-$v-aarch64 ~/.local/share/ad4m/releases/$v/ad4m-executor && install -m 0755 ad4m-cli-client-macos-$v-aarch64 ~/.local/share/ad4m/releases/$v/ad4m && ln -sfn releases/$v ~/.local/share/ad4m/current
 ```
 
 The release build already holds the dapp and the Deno snapshot; the steps
@@ -367,7 +369,12 @@ they can always revoke it. Who may join is the host's sign-up policy
 (`host.info`, `host.setPolicy`). An account holder gets a user agent of
 their own, not operator access. For a public executor, set the policy to
 `ByInvite` or `NoOne`, or put the executor behind something that limits who
-can reach it.
+can reach it. With `ByInvite`, make one link per person on the executor's
+machine, with the admin credential from setup step 4:
+`~/.local/share/ad4m/current/ad4m --admin-credential "$(cat ~/.config/ad4m/secrets/admin-credential)" host invite create --public-url https://<your public origin>`
+(`host invite list` and `host invite revoke <id>`, with the same option, manage them). A
+person opens the link at the universe's identity site and the host joins their
+list; set `public_origins` in the config file to leave out `--public-url`.
 
 ## Behind a reverse proxy
 

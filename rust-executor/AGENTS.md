@@ -45,7 +45,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `config_file.rs` | The `run --config` JSON file shared with the launcher (`launcher-state.json` key names), secret resolution (`AD4M_*_FILE`), and the one mapping to `Ad4mConfig` | `docs-src/pages/developer-guides/executor-config.mdx` |
 | `config_rpc.rs` | The config file as RPC (`runtime.config`, `runtime.setConfig`, handlers in `api/config_ws.rs`): key classes (`restart`, `machine`), atomic 0600 writes, pinned keys, validators (`register_config_key`), `config-changed`. A value is written only when the file still maps to `Ad4mConfig` as the next start maps it (`to_ad4m_config`), else `invalid` | — |
 | `exit.rs` | The run contract a supervisor reads: `ExitReason` (0, 75, 78, 79, 80), `StartRefused`, the graceful stop (`request_shutdown`), `--watch-stdin` (`stop_when_closed`, on the process's buffered `Stdin`, after the custody line when `--custody-channel` took one), the data-folder lock (`executor.lock`, taken before the log folder rotates, so a refused start leaves the running executor's log alone and reports to stdout), no core dumps on Linux | — |
-| `log_files.rs` | `--log-dir`: one file per run (`executor-0.log`), five runs kept, 50 MiB cap per file, `tail` for `runtime.logTail` | — |
+| `log_files.rs` | `--log-dir`: a file rotates at 50 MiB, within a run too (a target, not a cap: a failed rotation or a longer line lets it grow past), `executor-0.log` is the newest, the five newest kept; `executor-0.log` to `executor-4.log` and `executor-new.log` are the executor's and get replaced, other names are left alone; `tail` across files for `runtime.logTail`, opened under the lock rotations hold | — |
 | `api/` | axum WS RPC (`/api/v1/ws`), event stream, OpenAI-compatible `/v1` | `src/api/AGENTS.md` |
 | `mcp/` | MCP server + tools (static + SHACL-generated dynamic tools) | `src/mcp/AGENTS.md` |
 | `perspectives/` | Perspective registry, `PerspectiveInstance`, SPARQL store, SHACL/model queries, flows, interpretation, auto-processor | `src/perspectives/AGENTS.md` |
@@ -53,7 +53,6 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `ai_sessions/` | AI chat sessions (`ai.session*`): transcripts in `db/ai_sessions.rs` (`ai_sessions`/`ai_messages`, owner-DID scoped), one detached turn per session through `ai_service::harness`, `ai-session-changed` events | — |
 | `prolog_service/` | Scryer Prolog engine pools. **Disabled by default** (`PROLOG_MODE`), kept as an option | `src/prolog_service/AGENTS.md` |
 | `languages/` + `js_core/` | Language runtime: one Deno isolate per Language on its own thread; install, templates, expressions | `src/languages/AGENTS.md`, `src/js_core/AGENTS.md` |
-| `tool_bundles/` | Tool bundles: an app's JS for its agents' tools, one bare `JsRuntime` per bundle with two ops (random bytes, a log line); time limit on load and every call, memory cap on heap and ArrayBuffers. `builtin.rs` compiles in WE's template tools (`template_read` / `template_update` in `mcp/`), downloaded from a WE release by `build.rs` (version and sha256 pinned there) | `src/tool_bundles/AGENTS.md` |
 | `holochain_service/` | Embedded Holochain conductor behind an actor channel; signal fan-in | `src/holochain_service/AGENTS.md` |
 | `agent/` | Agent keys/DID, signing, multi-user (managed agents by DID; a user's email is only the login name), `capabilities/` (auth tokens, capability defs) | — |
 | `identity/` | `did:scid:coasys:1` on the executor: `KelCache` (key logs on `ad4m-hash-chain`'s `SqliteChainStore` in `ad4m_db.sqlite`), the agent-language backend, the operator record and first-link rule, `ClaimService`, the `identity.*` calls (handlers in `api/identity_ws.rs`), the device inbox, the private record and the request box, the `identity-fork`, `link-ticket` and `inbox-message` events | `src/identity/AGENTS.md` |
@@ -126,9 +125,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   (`js_core/agent_extension.rs`, "The agent a call acts as"). No token means no agent: the op
   refuses. Host code that enters language JS goes through the token machinery
   (`__ad4mRunCall` via `LanguageRuntime::execute_as_host` for scripts, `__ad4mEnterCallAgent`
-  via `JsCore::load_module_from_source` for the bundle's `mod_evaluate`), never a bare `execute`. The one
-  other kind of JS runtime is a tool bundle's (`tool_bundles/sandbox.rs`), and it gets none of
-  them: only its own `tool_bundle_host` extension. Never register a `js_core` extension there.
+  via `JsCore::load_module_from_source` for the bundle's `mod_evaluate`), never a bare `execute`.
   Languages are called by building JS source strings and evaluating them (`languages/mod.rs`).
 - **Agents and sessions**: an executor hosts N agents, and **an agent is its DID**.
   `AgentContext` (`agent/mod.rs`) is `main_agent()` (agent #0, `is_main_agent()`) or

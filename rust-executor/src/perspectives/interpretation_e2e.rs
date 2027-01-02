@@ -1097,7 +1097,7 @@ async fn link_under_channel(
                 predicate: Some(contains.into()),
                 target: base.into(),
             },
-            LinkStatus::Local,
+            LinkStatus::Shared,
             None,
             ctx,
         )
@@ -1513,7 +1513,7 @@ async fn auto_processor_pass_lands_interpretation_instance() {
                     predicate: Some("ns://body".into()),
                     target: format!("literal:string:{body}"),
                 },
-                LinkStatus::Local,
+                LinkStatus::Shared,
                 None,
                 &ctx,
             )
@@ -1526,7 +1526,7 @@ async fn auto_processor_pass_lands_interpretation_instance() {
                     predicate: Some("ns://author".into()),
                     target: author.into(),
                 },
-                LinkStatus::Local,
+                LinkStatus::Shared,
                 None,
                 &ctx,
             )
@@ -1714,7 +1714,7 @@ async fn auto_processor_two_configs_no_cross_contamination() {
                     predicate: Some("ns://body".into()),
                     target: format!("literal:string:{body}"),
                 },
-                LinkStatus::Local,
+                LinkStatus::Shared,
                 None,
                 &ctx,
             )
@@ -1727,7 +1727,7 @@ async fn auto_processor_two_configs_no_cross_contamination() {
                     predicate: Some("ns://author".into()),
                     target: author.into(),
                 },
-                LinkStatus::Local,
+                LinkStatus::Shared,
                 None,
                 &ctx,
             )
@@ -1975,7 +1975,7 @@ async fn auto_processor_high_level_signal_driven_pass() {
                 perspective
                     .add_link(
                         Link { source: uri.into(), predicate: Some(pred.into()), target },
-                        LinkStatus::Local,
+                        LinkStatus::Shared,
                         None,
                         &ctx,
                     )
@@ -2149,7 +2149,7 @@ async fn auto_processor_two_users_one_executor_no_double_processing() {
                 perspective
                     .add_link(
                         Link { source: uri.into(), predicate: Some(pred.into()), target },
-                        LinkStatus::Local,
+                        LinkStatus::Shared,
                         None,
                         &ctx_main,
                     )
@@ -2461,7 +2461,7 @@ async fn e2e_run_interpretation_honours_parent_scope() {
                 predicate: Some("ns://contains".into()),
                 target: "soa://tree-b/task/staging-db".into(),
             },
-            LinkStatus::Local,
+            LinkStatus::Shared,
             None,
             &ctx,
         )

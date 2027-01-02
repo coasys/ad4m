@@ -87,12 +87,24 @@ map.method::<AiIdParams, bool>("ai.removeTask", remove_task)
 (400) → the guard's capability (403) → the guard's rule (403, or 404 for a resource) → the
 handler. `HandlerMap::admit` runs the steps before the handler alone.
 
+A params struct `P` carries `#[serde(deny_unknown_fields)]`, so a field it does not name is a
+400 naming the field instead of a filter dropped in silence. The rule covers the top-level
+params only: a nested input (`model`, `task`) does not carry it and drops a field it does not
+name. A `NoParams` method accepts any params. Serde cannot combine the rule with
+`#[serde(flatten)]`: a `P` that flattens another type (the link mutations, the batch calls,
+`perspective.update`, `perspective.getSubjectData`, `runtime.updateNotification`,
+`ai.sessionUpdate`) accepts extra fields. A struct a handler
+parses from the same params for a part of them (`AddLinkRequest` above) sees every field and
+does not carry it. `every_method_refuses_a_param_field_it_does_not_take` in
+`tests/method_matrix_tests.rs` sends each method an unknown field. A new flattening `P` goes
+into its `FLATTENED_PARAMS`; it finds the `NoParams` methods itself.
+
 | Guard | Rule after the capability |
 |---|---|
 | `Open` | no capability and no rule: every caller, anonymous included, reaches the handler, which decides |
 | `Operator` | no capability; `ctx.is_operator()` (the admin credential, or no token on a loopback listener of an executor without one), else 403 "Admin credential required" (`guards::OPERATOR_ONLY`), whatever the caller's capabilities |
 | `Cap(cap)` | none: any caller holding `cap`. An anonymous caller holds only the anonymous set (request a capability, redeem it, sign up, log in, verify an email); the handler acts on `ctx.acts_as()` |
-| `Executor(cap)` | the operator or a grant on the main agent: 403 naming the method to a session on a managed agent, whatever its capabilities, and to an anonymous caller. A grant on the main agent passes (D5): WE web administers a local executor with an app token holding `*` |
+| `Executor(cap)` | the operator or a grant on the main agent: 403 naming the method to a session on a managed agent, whatever its capabilities, and to an anonymous caller. A grant on the main agent passes (D5): a web app administers a local executor with an app token holding `*` |
 | `UserOrOperator(cap)` | the operator, or a session on a managed agent (a user, or an app the user approved): 403 "<method> for the main agent needs the admin credential" to a grant on the main agent, whatever its capabilities, and to an anonymous caller. For calls that bind the caller's agent for good (`identity.cosignIncept`, `identity.publish`) or speak for this device to its identity's other devices (`identity.record`, `identity.recordPut`, `identity.requests`, `identity.postRequest`, `identity.deleteRequest`): every app holds their capabilities by default |
 | `UserLoginOrOperator(cap)` | the operator, or a user's own session on a managed agent (`LiveGrant::is_login`: a password login, which answers no capability request, or a key session, whose key binding is not delegated): 403 "<method> may not be called by an app, a user must call it" to an app the user approved, though it holds the capability; 403 "<method> for the main agent needs the admin credential" to a grant on the main agent and to an anonymous caller. For a call that ends the device's key for good (`identity.unlinkSelf`) |
 | `Owns { cap, id, owner }` | the resource `id` reads from the params exists and the operator or the session's agent owns it (`guards::owns`), else 404, missing or not |
@@ -212,7 +224,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-277 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 57, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 24.
+279 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 57, Owns 68, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 24.
 
 | Method | Guard |
 |---|---|
@@ -376,6 +388,7 @@ the guard checked:
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
+| `perspective.getIncludeUnverifiedByDefault` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.languageLog` | `Owns(Perspective uuid, perspective:READ)` |
@@ -399,6 +412,7 @@ the guard checked:
 | `perspective.runAgent` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.runInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.runInterpretationWithHarness` | `Owns(Perspective uuid, perspective:UPDATE)` |
+| `perspective.setIncludeUnverifiedByDefault` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.shapes` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.snapshot` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.status` | `Owns(Perspective uuid, perspective:READ)` |

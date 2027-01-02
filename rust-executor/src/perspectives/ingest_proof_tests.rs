@@ -344,6 +344,17 @@ fn links_from(p: &PerspectiveInstance, source: &str) -> Vec<DecoratedLinkExpress
         .collect()
 }
 
+/// The links of `source` that the agent `did` reads: the shared ones and its own Local ones.
+fn links_as(p: &PerspectiveInstance, did: &str, source: &str) -> Vec<DecoratedLinkExpression> {
+    p.sparql_store
+        .view_for(did)
+        .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.data.source == source)
+        .collect()
+}
+
 /// A remote addition whose signature does not verify against its author is
 /// not stored: no row, verified or not.
 #[tokio::test]
@@ -387,19 +398,33 @@ async fn ingest_an_equivalent_encoding_does_not_overwrite_the_signed_bytes() {
     assert_row_is(&only_link(links_from(&p, "ingest://wire")), &genuine);
 }
 
-/// T4: a remote diff never touches a link stored as `Local`. A valid copy
-/// of it does not relabel it `Shared`, and a removal does not delete it.
+/// T4: a remote diff never touches a link its author holds as `Local`: the
+/// Local link is in the author's private store, and the diff reaches the
+/// shared store alone. A valid copy of it does not relabel it, and a removal
+/// does not delete it.
 #[tokio::test]
 async fn ingest_leaves_a_local_link_alone() {
-    let mut p = perspective().await;
+    let p = perspective().await;
     let alice = TestSigner::generate();
     let local = signed(&alice, "ingest://local", "ingest://t");
-    p.add_link_expression(local.clone(), LinkStatus::Local, None)
+    p.viewed_as(Some(&alice.did))
+        .add_link_expression(local.clone(), LinkStatus::Local, None)
         .await
         .unwrap();
+    assert_eq!(
+        links_from(&p, "ingest://local"),
+        vec![],
+        "a Local link is not in the shared store"
+    );
 
+    // The author's Local copy wins over a delivery of the same signed link.
     ingest(&p, vec![local.clone()], vec![]).await;
-    let row = only_link(links_from(&p, "ingest://local"));
+    assert_eq!(
+        links_from(&p, "ingest://local"),
+        vec![],
+        "no shared copy is written"
+    );
+    let row = only_link(links_as(&p, &local.author, "ingest://local"));
     assert_eq!(
         row.status,
         Some(LinkStatus::Local),
@@ -407,15 +432,18 @@ async fn ingest_leaves_a_local_link_alone() {
     );
 
     ingest(&p, vec![], vec![local.clone()]).await;
-    let row = only_link(links_from(&p, "ingest://local"));
-    assert_eq!(row.status, Some(LinkStatus::Local));
+    let row = only_link(links_as(&p, &local.author, "ingest://local"));
+    assert_eq!(
+        row.status,
+        Some(LinkStatus::Local),
+        "the removal left the Local link"
+    );
     assert_row_is(&row, &local);
 }
 
 /// A local write of the same link that lands between the ingest filter and
-/// the store write is not relabelled `Shared` by the remote addition, nor
-/// deleted by a remote removal: the `Local` check and the remote write are
-/// one store operation.
+/// the store write goes to the author's private store, so the remote addition
+/// and removal act on the shared store alone and leave it.
 #[tokio::test]
 async fn ingest_leaves_a_local_link_written_after_the_filter_alone() {
     let p = perspective().await;
@@ -429,16 +457,21 @@ async fn ingest_leaves_a_local_link_written_after_the_filter_alone() {
         ("removal", vec![], vec![shared.clone()]),
     ] {
         p.sparql_store.clear().unwrap();
-        let store = p.sparql_store.clone();
+        let store = p.sparql_store.view_for(&alice.did);
         let concurrent = local.clone();
         *p.ingest_gap_hook.lock().unwrap() = Some(Box::new(move || {
             store.add_link(&concurrent).unwrap();
         }));
 
         ingest(&p, additions, removals).await;
-        let row = only_link(links_from(&p, "ingest://race"));
-        assert_eq!(row.status, Some(LinkStatus::Local), "{label}");
+        let row = only_link(links_as(&p, &local.author, "ingest://race"));
         assert_row_is(&row, &shared);
+        assert_eq!(row.status, Some(LinkStatus::Local), "{label}");
+        assert_eq!(
+            links_from(&p, "ingest://race"),
+            vec![],
+            "{label}: the shared store holds no copy"
+        );
     }
 }
 

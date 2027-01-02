@@ -2,7 +2,7 @@
 
 The master key holder's side of `did:scid:coasys:1` for the coasys.id site, as WebAssembly, built
 from `ad4m-identity-core`: make a master key and its 12 recovery words, create the key log, link a
-host's managed agent as a cloud device (open a node offer, check the host's claim, sign the `add`)
+host's managed agent as a hosted device (open a node offer, check the host's claim, sign the `add`)
 and sign a web login. The only secret the site keeps is the *current derived master key*, `{ index,
 secret }` (a 32-byte Ed25519 secret), sealed in the browser. It never keeps the 16-byte entropy of
 the words: a stolen entropy would give every later master key, so a rotation would not lock a thief
@@ -12,7 +12,8 @@ browser", below).
 
 ```ts
 import init, { newMaster, masterWords, masterEntropyFromWords, createLog, currentMaster,
-  openNodeOffer, checkClaim, signAdd, signStoreRequest, signWebLogin, KelChain }
+  openNodeOffer, checkClaim, signAdd, openBotOffer, checkBotClaim, signBotAdd, signStoreRequest,
+  signWebLogin, KelChain }
   from "@coasys/identity-wasm";
 
 await init(); // loads identity_bg.wasm next to the module
@@ -26,6 +27,11 @@ const { scid, did, events, master } = createLog(entropy); // event 0, no devices
 const { signedOffer, offerString } = openNodeOffer(master, events, storeUrl, nowSeconds);
 const checked = checkClaim(signedOffer, claimView);   // { matchCode, deviceKey, encKey, canKeepMaster, hint? }
 const add = signAdd(master, events, signedOffer, claimView);
+// A bot of the person, the same three steps. Its key joins the log with the bot mark, whatever its claim says:
+const bot = openBotOffer(master, events, storeUrl, nowSeconds); // { signedOffer, offerString, offerLink }: give the link to the bot
+// `botClaimView`: the claim the store lists for this offer; a claim is good for its own offer only.
+const { matchCode } = checkBotClaim(bot.signedOffer, botClaimView); // add it only when the bot shows the same code
+const addBot = signBotAdd(master, events, bot.signedOffer, botClaimView);
 const { statement, sig } = signWebLogin(master, unsignedStatement); // client.kind "web" only
 ```
 
@@ -58,7 +64,7 @@ const proof = signedStatement(statement, await sign(statementBytes(statement)));
 The phone's page (`master` is the current derived master key, `store` the store's `did:key`):
 
 ```ts
-const link = BrowserLink.open(master, events, scannedText, storeUrl, store, now);           // 2
+const link = DeviceLink.open(master, events, scannedText, storeUrl, store, now, "sign-in"); // 2; a browser's code only
 const { signedOffer, inboxPath, inboxBody, inboxHeader } = link.requests();
 // POST /v1/offers/{scid} signedOffer; then PUT inboxPath inboxBody, X-Coasys-Request: inboxHeader.
 // Poll GET /v1/offers/{scid} (signStoreRequest) until link.offerId is `claimed`:
@@ -68,6 +74,18 @@ const add = link.approve(master, events, claimView, typedCode, now);            
 // After any error: DELETE /v1/offers/{scid}/{link.offerId} (signStoreRequest), and scan again.
 const revoke = signRevoke(master, events, [keyId]); // later, to end that browser
 ```
+
+The same page links an app. Its key acts as the person everywhere, so read the kind first and ask with the words for it:
+
+```ts
+const kind = deviceStringKind(scannedText);   // "sign-in": a browser, "device": an app. Nothing is sent
+// Ask the person about this kind, and go on only after their yes.
+const link = DeviceLink.open(master, events, scannedText, storeUrl, store, now, kind);
+```
+
+`open` throws `NotASignIn` or `NotAnApp` for a code of the other kind. `checkClaim` answers `canKeepMaster: true` for an app: it
+is what the app says of itself, and no export of this link sends the master key. In the private record the app is
+`{ type: "app", keyId, name }`.
 
 ## The person's hosts (the private record)
 
@@ -221,7 +239,7 @@ still checks: it shows the log up to `info.time`, and cannot show that the log g
 
 See `pkg/identity.d.ts`: `newMaster`, `masterWords`, `masterEntropyFromWords`, `createLog`,
 `currentMaster`, `openNodeOffer`, `signStoreRequest` (the `X-Coasys-Request` header value for the store, signed by the
-master at the log's head), `checkClaim`, `signAdd`, `signWebLogin`, `BrowserLink`, `signRevoke`, the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `listDevices`, `WordsRotation`, `settleRotation`, `sendMaster`, `keyLogFile`, `verifyKeyLogFile`, `KelChain` / `KelHandle` (replay
+master at the log's head), `checkClaim`, `signAdd`, `openBotOffer`, `checkBotClaim`, `signBotAdd`, `signWebLogin`, `DeviceLink`, `deviceStringKind`, `signRevoke`, the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `listDevices`, `WordsRotation`, `settleRotation`, `sendMaster`, `keyLogFile`, `verifyKeyLogFile`, `KelChain` / `KelHandle` (replay
 and read a log), `ed25519Multikey`. A failure throws `{ code, reason, detail }`. A signing step
 throws `NotMaster` unless `master` is the log's current master key at its head.
 

@@ -52,7 +52,7 @@ use crate::perspectives::instances::{
 use crate::types::RequestContext;
 
 use super::guards::Guard;
-use super::perspectives_ws::{check_credits, guarded_perspective};
+use super::perspectives_ws::{check_credits, guarded_perspective_as};
 use super::ws_handler::{HandlerMap, WsRpcError};
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS)]
@@ -251,7 +251,7 @@ async fn mutate(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
             "returns rows needs a call without batch: a caller's batch is not committed yet",
         ));
     }
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
     // A write that runs a language interaction needs `expression:update`, the
     // capability `expression.interact` checks: the interaction runs as the
     // caller's agent. Whether one can run depends on the shapes the ops reach,

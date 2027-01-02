@@ -22,7 +22,7 @@ fn hexs(b: &[u8]) -> String {
 }
 
 #[test]
-#[ignore = "writes the WE identity-site fixture; run by hand"]
+#[ignore = "writes the identity site's fixture; run by hand"]
 fn world() {
     let browser = dev(4);
     let enc4 = enc_secret(4);

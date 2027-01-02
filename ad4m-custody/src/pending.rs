@@ -83,8 +83,8 @@
 //! another's epoch, an identity kept by a build before epochs were): its entry is made with its
 //! first stage, change or mark.
 //!
-//! The folder is shared by every desktop app and build on this computer, and two can run at once (a
-//! WE build and a white-labelled one each hold their own single-instance lock). So each read and
+//! The folder is shared by every desktop app and build on this computer, and two can run at once (an
+//! app's build and a white-labelled one each hold their own single-instance lock). So each read and
 //! each read-modify-write holds an advisory lock on `<dir>/pending-incepts.lock` for its length,
 //! across processes — the in-process mutex alone let two services each write back a list without
 //! the other's incept. Every list takes that one lock, and so does every read-decide-write of the

@@ -26,8 +26,11 @@ const language = defineLanguage({
 
     expression: {
         async create(neighbourhood: object): Promise<string> {
-            const address = hash(JSON.stringify(neighbourhood));
+            // The address hashes the signed data: the signer sorts its keys, so the
+            // address does not depend on the key order the caller sent, and it is
+            // the content address of the stored expression's data.
             const expression = agentCreateSignedExpression(neighbourhood);
+            const address = hash(JSON.stringify(expression.data));
 
             const neighbourhoodPostData = {
                 key: address,

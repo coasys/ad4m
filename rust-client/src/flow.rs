@@ -606,6 +606,14 @@ pub struct FlowStateEntry {
     pub derived_at: Option<String>,
 }
 
+/// One `perspective.flowFired` row: the proposals of `instance` this replica
+/// marked fired, sorted (empty when it marked none).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct FlowFiredEntry {
+    pub instance: String,
+    pub fired: Vec<String>,
+}
+
 /// One fired transition — `FireOutcome`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -936,13 +944,13 @@ impl FlowApi {
             .await
     }
 
-    /// `perspective.flowFired` — the proposals of `instance` this replica
+    /// `perspective.flowFired` — per instance, the proposals this replica
     /// recorded as fired.
-    pub async fn flow_fired(&self, instance: &str) -> Result<Vec<String>> {
+    pub async fn flow_fired(&self, instances: &[String]) -> Result<Vec<FlowFiredEntry>> {
         self.ws
             .call(
                 "perspective.flowFired",
-                json!({ "uuid": self.uuid, "instance": instance }),
+                json!({ "uuid": self.uuid, "instances": instances }),
             )
             .await
     }
@@ -1970,5 +1978,38 @@ mod tests {
             assert!(is_missing_shape_error(msg), "{msg}");
         }
         assert!(!is_missing_shape_error("connection reset"));
+    }
+
+    /// `flow_fired` sends the contract's `instances` list (the executor
+    /// refuses any other field) and reads the per-instance rows back.
+    #[tokio::test]
+    async fn flow_fired_sends_instances_and_reads_entries() {
+        use crate::testkit::FakeExecutor;
+
+        let server = FakeExecutor::start().await;
+        let ws = Arc::new(WsRpcClient::connect(server.url(), "").await.unwrap());
+        let api = FlowApi::new(&ws, "p1");
+        let instances = vec!["ad4m://flow/instance/1".to_string()];
+        let call = tokio::spawn(async move { api.flow_fired(&instances).await });
+
+        let req = server.next_request().await;
+        assert_eq!(req["type"], "perspective.flowFired");
+        assert_eq!(
+            req["params"],
+            json!({"uuid": "p1", "instances": ["ad4m://flow/instance/1"]})
+        );
+        server
+            .reply(
+                &req,
+                json!([{"instance": "ad4m://flow/instance/1", "fired": ["ad4m://proposal/a"]}]),
+            )
+            .await;
+        assert_eq!(
+            call.await.unwrap().unwrap(),
+            vec![FlowFiredEntry {
+                instance: "ad4m://flow/instance/1".into(),
+                fired: vec!["ad4m://proposal/a".into()],
+            }]
+        );
     }
 }

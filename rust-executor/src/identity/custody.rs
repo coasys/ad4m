@@ -185,7 +185,7 @@ mod tests {
         // A restore from the 12 words finds the identity whose `m0` they derive through the
         // key index before it claims as a keeper (`ad4m-identity-client` `flows/restore.rs`).
         assert!(admit_call("identity.keyOwner", &custody).is_ok());
-        // The first run's email check reads `universe.identityServices` (`ad4m-custody` `platform.rs`).
+        // The first run's email check reads `universe.identityServices` (`ad4m-custody` `email_page.rs`).
         assert!(admit_call("runtime.info", &custody).is_ok());
 
         let remote = custody.on_network();
