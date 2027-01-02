@@ -361,20 +361,20 @@ impl Wallet {
     }
 
     pub fn sign(&self, name: &String, message: &[u8]) -> Option<Vec<u8>> {
-        self.sign_many(name, &[message])?.pop()
+        Some(self.signing_key(name)?.sign(message))
     }
 
-    /// Signs each of `messages` with the key named `name`, in order. The key pair is derived
-    /// once for all of them: a derivation costs about as much as a signature.
-    pub fn sign_many(&self, name: &String, messages: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+    /// The key pair that signs for the key named `name`. None if the key is missing or its
+    /// secret was destroyed. A derivation costs about as much as a signature, so a batch
+    /// derives it once.
+    pub fn signing_key(&self, name: &String) -> Option<PatchedKeyPair> {
         let key = self
             .keys
             .as_ref()?
             .by_name
             .get(name)
             .filter(|key| !key.secret.is_empty())?;
-        let key = key_pair(&key.public, Some(&key.secret));
-        Some(messages.iter().map(|message| key.sign(message)).collect())
+        Some(key_pair(&key.public, Some(&key.secret)))
     }
 
     pub fn lock(&mut self, passphrase: String) {
@@ -795,8 +795,14 @@ impl WalletBackend for LocalWallet {
     }
 
     fn sign_many(&self, name: &str, messages: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
-        let wallet = self.inner.lock().expect("wallet lock");
-        wallet.sign_many(&name.to_string(), messages)
+        // The lock covers only the key lookup: the batch signs after it is released, so
+        // concurrent batches do not sign one after another.
+        let key = self
+            .inner
+            .lock()
+            .expect("wallet lock")
+            .signing_key(&name.to_string())?;
+        Some(messages.iter().map(|message| key.sign(message)).collect())
     }
 
     fn list_key_names(&self) -> Vec<String> {
