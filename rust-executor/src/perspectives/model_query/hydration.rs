@@ -7,8 +7,7 @@
 //!
 //! - Parsing `literal:` URIs into native JSON types (string, number, boolean)
 //! - Collecting collection (relation) values into arrays
-//! - Selecting the current value for single-valued properties, by the rule of
-//!   the current-value graphs ([`current`](crate::perspectives::sparql_store::current))
+//! - Selecting the current value for single-valued properties ([`supersedes`])
 //! - Attaching computed metadata: `createdAt`, `updatedAt`, `author`,
 //!   `timestamp`
 //!
@@ -22,7 +21,26 @@ use super::utils::parse_literal_value;
 use crate::perspectives::ordering::{
     create_strategy, parse_ordering_entries, COLLECTION_ORDER_PREDICATE,
 };
-use crate::perspectives::sparql_store::current::supersedes;
+use chrono::{DateTime, FixedOffset};
+
+/// Whether the link `(timestamp, target)` replaces `held` as the current value of a
+/// single-valued property: the later instant wins, and with equal instants the greater target.
+/// The target is in the wire form of the link.
+pub(crate) fn supersedes(link: (&str, &str), held: (&str, &str)) -> bool {
+    order(link) > order(held)
+}
+
+/// The order of a link: its time as an instant, so `.123Z` is before `.123001Z` and two
+/// spellings of one instant are equal; then the target. A time that is no RFC 3339 time comes
+/// before every instant, in the order of its text.
+fn order<'a>(
+    (timestamp, target): (&'a str, &'a str),
+) -> (Option<DateTime<FixedOffset>>, &'a str, &'a str) {
+    match DateTime::parse_from_rfc3339(timestamp) {
+        Ok(instant) => (Some(instant), "", target),
+        Err(_) => (None, timestamp, target),
+    }
+}
 
 /// Group raw SPARQL result rows by `?source` IRI.
 ///

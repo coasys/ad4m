@@ -1,0 +1,86 @@
+# Keeps one open pull request that moves the browser pin (browser.ref) to the head of the Coasys
+# browser's main branch.
+#
+# Every run starts from dev, commits the new browser.ref and force-pushes it to one branch, so there
+# is at most one such PR and it always names the newest commit. When dev's browser.ref already is
+# the browser's head, the run does nothing, and closes a PR that is left over.
+#
+# A PR opened with GITHUB_TOKEN starts no workflows of its own, so this starts "Build browser" on
+# the branch itself. Opening a PR needs the repository setting "Allow GitHub Actions to create and
+# approve pull requests" (Settings -> Actions -> General).
+name: Bump browser
+
+on:
+  schedule:
+    - cron: '47 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write # push the branch
+  pull-requests: write # open and update the PR
+  actions: write # start Build browser on the branch
+
+concurrency:
+  group: bump-browser
+  cancel-in-progress: false
+
+env:
+  BRANCH: bot/bump-browser
+  BROWSER_URL: https://github.com/coasys/coasys-browser.git
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+
+      - name: Move the browser pin to the browser's main head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url="$BROWSER_URL"
+          head="$(git ls-remote "$url" refs/heads/main | cut -f1)"
+          [ -n "$head" ] || { echo "::error::$url has no main branch"; exit 1; }
+          current="$(tr -d '[:space:]' < browser.ref)"
+          number="$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=${GITHUB_REPOSITORY_OWNER}:$BRANCH&state=open" -q '.[0].number // empty')"
+
+          if [ "$head" = "$current" ]; then
+            echo "browser.ref is already at the browser's main head, $head"
+            if [ -n "$number" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -f state=closed -q .html_url
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH"
+            fi
+            exit 0
+          fi
+
+          # Nothing to push when the branch already holds this commit and still merges into dev.
+          if [ -n "$number" ] && git fetch -q --depth 1 origin "$BRANCH" &&
+            [ "$(git show FETCH_HEAD:browser.ref | tr -d '[:space:]')" = "$head" ] &&
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number" -q .mergeable)" != false ]; then
+            echo "#$number is already at $head"
+            exit 0
+          fi
+
+          title="chore: move the browser pin (browser.ref) to coasys/coasys-browser@${head:0:9}"
+          printf '%s\n' \
+            "Moves the browser pin (browser.ref) to the head of the browser's main branch: https://github.com/coasys/coasys-browser/compare/$current...$head" \
+            "" \
+            "### Changelog" \
+            "" \
+            "The Coasys apps are built from coasys/coasys-browser@${head:0:9}." > "$RUNNER_TEMP/body.md"
+
+          git switch -c "$BRANCH"
+          echo "$head" > browser.ref
+          git add browser.ref
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "$title"
+          git push --force origin "$BRANCH"
+
+          if [ -n "$number" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -f title="$title" -F body="@$RUNNER_TEMP/body.md" -q .html_url
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/pulls" -f base=dev -f head="$BRANCH" -f title="$title" -F body="@$RUNNER_TEMP/body.md" -q .html_url
+          fi
+          gh workflow run build-browser.yml --ref "$BRANCH"

@@ -70,7 +70,7 @@ pub use ad4m_identity_steps::RestoreDevice;
 use ad4m_identity_steps::{
     enrol_again, finish_restore, joined, linked_entry, listed, lock_out_of, record_note,
     revoke_again, rotate_with_words as rotate_words, without_denial, words_refused, MakeWords,
-    NewDevice, PublishError, NOT_THESE_WORDS, WRONG_CONFIRM,
+    NewDevice, PublishError, Refused, NOT_THESE_WORDS, WRONG_CONFIRM,
 };
 
 static CLOCK: SystemClock = SystemClock;
@@ -124,12 +124,16 @@ pub enum IdentityStep {
     Create,
     /// The holder adds a server by an offer link it gives.
     AddDevice,
-    /// The holder adds a host (Coasys cloud, or one by its address) as a device: the host's
+    /// The holder adds a host (the host Coasys runs, or any other by its address) as a device: the host's
     /// managed agent claims an offer, the person confirms the match code, and the key log lists the
     /// host's key (AR-05 4.5). Asks for an invite where the host wants one; the host's sign-up
-    /// policy alone decides who joins.
-    AddCloudDevice {
-        host: crate::cloud::CloudHost,
+    /// policy alone decides who joins. `invite`: the invite link the person pasted, or its secret
+    /// (`hosted::invite_secret_for` reads it, and refuses a link for another host); its secret goes with the join only when
+    /// the host wants an invite, so the invite screen shows only when the host refuses it.
+    AddHostedDevice {
+        host: crate::hosted::HostChoice,
+        #[serde(default)]
+        invite: Option<String>,
     },
     /// The holder adds a device by the code that device shows ("Enter code").
     ScanDevice,
@@ -215,15 +219,15 @@ pub enum Screen {
     /// The host asks for an invite. `error`: why the last one did not work. On this screen and
     /// the two after it, `host` is the name the host gives itself and `address` the URL the
     /// person opened: the name is the host's claim, the address is what they chose.
-    CloudInvite {
+    HostInvite {
         host: String,
         address: String,
         error: Option<String>,
     },
     /// Nothing to ask: the window sends `WaitClaim`, and the host is asked to claim the offer.
-    CloudJoining { host: String, address: String },
+    HostJoining { host: String, address: String },
     /// The host claimed the offer. Both show this code; the person confirms when they match.
-    CloudMatch {
+    HostMatch {
         code: String,
         host: String,
         address: String,
@@ -231,7 +235,7 @@ pub enum Screen {
     /// The key log lists the host's key. `active`: the host serves the person now; false while it
     /// is still setting up, which the Devices page shows too. `note`: the device list could not
     /// be written, so the host is in the key log but not yet in the list.
-    CloudAdded {
+    HostedAdded {
         host: String,
         active: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -369,7 +373,7 @@ pub enum Screen {
         /// rotated.
         #[serde(rename = "mayHoldMaster")]
         may_hold_master: bool,
-        /// Whether "Also rotate master key" starts ticked: when the device may hold a copy.
+        /// Whether "Also replace master key" starts ticked: when the device may hold a copy.
         rotate: bool,
         passphrase: bool,
         error: Option<String>,
@@ -457,14 +461,22 @@ pub enum Screen {
     PendingRefused { did: String, message: String },
     /// The step stopped. Nothing was published unless the message says so.
     Failed { message: String },
-    /// The email check before a new identity: type an email address, to get a code at it.
-    /// `error`: why the last one did not go.
-    EnterEmail { error: Option<String> },
-    /// The code the vouching service sent to `email`. `error`: why the last code was refused.
-    EnterEmailCode {
-        email: String,
-        error: Option<String>,
+    /// The email check before a new identity runs on the identity services' page, in the system
+    /// browser. `urlOpened`: the browser was asked to open it (when not, the window says so, and
+    /// [`StepInput::OpenEmailPage`] asks again). `note`: why the check starts again. The window
+    /// sends [`StepInput::WaitEmailCheck`] and draws the screen until it is answered; Cancel
+    /// ends the step. `discard`: the check is of an identity already made here and kept (the
+    /// store wants a token for it), and [`StepInput::Discard`] is accepted: it asks to forget
+    /// that identity (the same confirmation as for one the store refused for good).
+    CheckEmailInBrowser {
+        #[serde(rename = "urlOpened")]
+        url_opened: bool,
+        note: Option<String>,
+        discard: bool,
     },
+    /// The email page was not answered in time. [`StepInput::OpenEmailPage`] starts the check
+    /// again, with a new page and the same DID.
+    EmailCheckTimedOut,
 }
 
 impl Screen {
@@ -484,7 +496,7 @@ impl Screen {
             | Screen::MasterRotated { .. }
             | Screen::Restored { .. }
             | Screen::MasterRemoved
-            | Screen::CloudAdded { .. } => Some(StepOutcome::Done),
+            | Screen::HostedAdded { .. } => Some(StepOutcome::Done),
             Screen::Failed { .. } => Some(StepOutcome::Failed),
             _ => None,
         }
@@ -570,7 +582,7 @@ pub enum StepInput {
         #[serde(default)]
         this_name: Option<String>,
     },
-    /// On `CloudInvite`: the invite link, or its secret alone.
+    /// On `HostInvite`: the invite link, or its secret alone.
     Invite {
         code: String,
     },
@@ -634,23 +646,19 @@ pub enum StepInput {
     },
     /// Yes on `RemoveMaster`.
     Remove,
-    /// Forget the identity on `PendingRefused`, which can never be published.
+    /// Forget the identity on `PendingRefused`, which can never be published. On
+    /// `CheckEmailInBrowser` with `discard` set: ask to forget the pending identity (answered
+    /// with `PendingRefused`, whose `Discard` does it).
     Discard,
     /// On `MasterNotKept` (type the 12 words again) or `RestoreNotLinked` (link this computer
     /// again).
     TryAgain,
-    /// On `EnterEmail`: the address to send a code to.
-    Email {
-        email: String,
-    },
-    /// On `EnterEmailCode`: the code from the email.
-    EmailCode {
-        code: String,
-    },
-    /// On `EnterEmailCode`: send a new code to the same address.
-    NewCode,
-    /// On `EnterEmailCode`: go back to `EnterEmail`, to type another address.
-    ChangeEmail,
+    /// On `CheckEmailInBrowser`: wait for the page's answer. Answered with the screen of the
+    /// step after the check (the window sends it once, right after it draws the waiting screen).
+    WaitEmailCheck,
+    /// On `CheckEmailInBrowser`: open the same page again, in the browser (answered with the
+    /// same screen, `urlOpened` set). On `EmailCheckTimedOut`: start the check again.
+    OpenEmailPage,
 }
 
 impl std::fmt::Debug for StepInput {
@@ -677,10 +685,8 @@ impl std::fmt::Debug for StepInput {
             StepInput::Remove => "remove",
             StepInput::Discard => "discard",
             StepInput::TryAgain => "try-again",
-            StepInput::Email { .. } => "email",
-            StepInput::EmailCode { .. } => "email-code",
-            StepInput::NewCode => "new-code",
-            StepInput::ChangeEmail => "change-email",
+            StepInput::WaitEmailCheck => "wait-email-check",
+            StepInput::OpenEmailPage => "open-email-page",
         };
         f.write_str(name)
     }
@@ -721,8 +727,8 @@ pub struct CustodyPublic {
     /// warns by: the record's `holdsMaster` alone is any linked device's to write. False when the
     /// record or the log cannot be read now.
     pub another_copy: bool,
-    /// Coasys cloud's address ([`crate::cloud::coasys_url`]), for the window's tenant view of it.
-    pub cloud_url: String,
+    /// The address of the host Coasys runs ([`crate::hosted::coasys_url`]), for the window's tenant view of it.
+    pub coasys_host_url: String,
     /// The key log lets this computer keep the master key but lists an enc key for it that is not
     /// the one kept here ([`CustodyEncKey`]): lost or replaced. Nothing sealed to this computer
     /// opens any more — no master key it is sent, no device list — and that key cannot be made
@@ -745,7 +751,7 @@ pub struct CustodyPublic {
 /// What the person reads when [`CustodyPublic::enc_mismatch`] is set.
 pub const ENC_MISMATCH: &str =
     "This computer has lost the key that opens your master key and your device list, so it can \
-     no longer receive either. On a device that holds your master key, revoke this computer, then \
+     no longer receive either. On a device that holds your master key, lock out this computer, then \
      link it again.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -958,7 +964,7 @@ fn behind<R: ExecutorRpc>(rpc: R, enc: CustodyEncKey) -> ViaExecutor<WithEncKey<
 /// What the person reads when this computer's store cannot keep or read its enc key: every step
 /// stops there, and the main window says so rather than calling the executor offline.
 fn enc_key_unkept(e: &VaultError) -> String {
-    format!("This computer could not keep the key that opens your master key: {e}")
+    format!("This computer couldn't keep the key that opens your master key: {e}")
 }
 
 /// What a step says when the store serves an older interface than this build needs
@@ -983,7 +989,7 @@ fn store_block(status: &IdentityStatus) -> Option<&'static str> {
 /// or it was given a store URL without that store's key — before the step starts and whenever the
 /// executor refuses for that reason (`no-store-keys`).
 pub const NO_STORE: &str =
-    "This universe has no identity store, or a store URL without its key, so this computer cannot \
+    "This universe has no identity store, or a store URL without its key, so this computer can't \
      make or change an identity. Nothing was changed.";
 
 /// The store a step publishes through, which an offer names: the one `identity.status` reports the
@@ -1009,12 +1015,12 @@ fn names_no_store(e: &ClientError) -> bool {
 
 /// A step stopped because this computer lost its count of the changes to the master key it keeps
 /// (`custody-epochs.json`, or an identity's entry in it, gone from the custody folder). The way
-/// back is the words-gated recovery (`ad4m_identity_steps::recover_lost_epoch`): in "Rotate master key"
+/// back is the words-gated recovery (`ad4m_identity_steps::recover_lost_epoch`): in "Replace master key"
 /// ([`rotate_with_words`]) on a linked computer, in "Restore with recovery phrase"
 /// ([`restore_on`]) on one not linked yet.
 const LOST_EPOCH: &str = "This computer lost track of changes to its master key, so it won't \
      change or remove the key. Your master key is still here. To fix this, go to Settings > \
-     Devices and choose Rotate master key, or Restore with recovery phrase if this computer \
+     Devices and choose Replace master key, or Restore with recovery phrase if this computer \
      isn't linked.";
 
 /// A step stopped because the keyring this computer keeps keys in is locked
@@ -1030,7 +1036,7 @@ const ONLY_COPY: &str = "This computer has the only copy of your master key. Sen
 /// Why a key an earlier version kept, with nothing to say which master it is, is neither
 /// removed nor rotated.
 const UNKNOWN_KEY: &str = "The master key saved on this computer doesn't say which key it \
-     is, so it can't be rotated or removed here. Nothing changed. Delete it by hand from your \
+     is, so it can't be replaced or removed here. Nothing changed. Delete it by hand from your \
      keychain or this app's custody folder.";
 
 /// Said on the remove screen when a removal stopped at a call that was not answered.
@@ -1042,7 +1048,7 @@ const STILL_KEPT: &str = "Your master key is still on this computer: it changed 
      being removed. Check Devices and try again.";
 
 const STAGED_NEWER: &str =
-    "Another app on this computer is rotating your master key. Try again in a moment.";
+    "Another app on this computer is replacing your master key. Try again in a moment.";
 
 const CUSTODY_MOVED: &str =
     "What this computer keeps of your master key changed meanwhile. Try again.";
@@ -1055,12 +1061,12 @@ fn failed(e: &ClientError) -> Screen {
             "The unlock was cancelled. Nothing changed.".into()
         }
         ClientError::Vault(VaultError::NotFound) => {
-            "This computer does not keep your master key.".into()
+            "This computer doesn't keep your master key.".into()
         }
         ClientError::Vault(e) if crate::pending::is_lost_epoch(e) => LOST_EPOCH.into(),
         ClientError::Vault(e) if crate::store::is_keyring_locked(e) => KEYRING_LOCKED_WORDS.into(),
         ClientError::Vault(VaultError::Unavailable(why)) => {
-            format!("This computer could not keep your master key: {why}")
+            format!("This computer couldn't keep your master key: {why}")
         }
         // Another app's rotation staged a later key: nothing of this one was written over it.
         ClientError::Vault(VaultError::StagedNewer { .. }) => STAGED_NEWER.into(),
@@ -1072,7 +1078,7 @@ fn failed(e: &ClientError) -> Screen {
              to finish it; no other identity can be made here until it is."
         ),
         ClientError::OfferEnded(state) => {
-            format!("The offer ended ({state}) before it was confirmed. Nothing was added.")
+            format!("The link ended ({state}) before it was confirmed. Nothing was added.")
         }
         ClientError::NotAKeeper(_) => "That device can't have the master key. Only the app on \
                                        a computer or phone can. Nothing was sent."
@@ -1082,31 +1088,31 @@ fn failed(e: &ClientError) -> Screen {
             "This request couldn't be verified. Nothing changed.".into()
         }
         ClientError::NeedsWords => {
-            "This also rotates your master key, which needs your recovery phrase.".into()
+            "This also replaces your master key, which needs your recovery phrase.".into()
         }
         // Never the word itself, nor the list word nearest it: either may be one of the 12.
         ClientError::Words(e) => words_refused(e).0,
         ClientError::NotTheseWords(_) => NOT_THESE_WORDS.into(),
-        ClientError::LogBusy => "Another device kept changing your key log. Nothing \
+        ClientError::LogBusy => "Another device kept changing your identity. Nothing \
                                  changed. Try again in a moment."
             .into(),
         ClientError::OnlyCopy => ONLY_COPY.into(),
         // Both are refused before the master key signs anything.
         ClientError::ServedLog { .. } | ClientError::LogBehind { .. } => {
             log::warn!("custody: the key log served is behind: {e}");
-            "This computer got an old copy of your key log. Nothing was signed. Try again in a \
+            "This computer got an old copy of your identity. Nothing was signed. Try again in a \
              moment."
                 .into()
         }
         ClientError::ForkedLog { .. } => {
             log::warn!("custody: the key log served is another branch: {e}");
-            "Your key log doesn't match the one this computer saw before. Nothing was signed."
+            "Your identity doesn't match the one this computer saw before. Nothing was signed."
                 .into()
         }
         // The store may hold the write: its answer did not prove it.
         ClientError::WriteReceipt(why) => {
             log::warn!("custody: the record write was not confirmed: {why}");
-            "Saved, but this device could not confirm it. Try again.".into()
+            "Saved, but this device couldn't confirm it. Try again.".into()
         }
         ClientError::Record(ad4m_identity_core::record::RecordError::StaleHolderFact {
             ..
@@ -1119,7 +1125,7 @@ fn failed(e: &ClientError) -> Screen {
         ClientError::NewerFormat { .. } => ad4m_identity_steps::NEWER_FORMAT.to_string(),
         ClientError::RotatedNotRevoked { pending, cause } => {
             let rotated = format!(
-                "Your master key was rotated (master #{}), but the devices are not revoked yet.",
+                "Your master key was replaced (master #{}), but the devices aren't locked out yet.",
                 pending.index
             );
             match **cause {
@@ -1303,8 +1309,8 @@ async fn run_step(step: IdentityStep, reads: &mut StateReads<'_>, rx: &mut Rx, r
             let flow = run_link(vault, address, &mut flow_rx, reply, OfferKind::Node);
             beside(reads, rx, to_flow, flow).await
         }
-        IdentityStep::AddCloudDevice { host } => {
-            let flow = run_cloud_link(vault, address, &mut flow_rx, reply, &host);
+        IdentityStep::AddHostedDevice { host, invite } => {
+            let flow = run_host_link(vault, address, &mut flow_rx, reply, &host, invite);
             beside(reads, rx, to_flow, flow).await
         }
         IdentityStep::ScanDevice => {
@@ -1658,7 +1664,7 @@ async fn public_state_on<R: ExecutorRpc>(
         record_owed,
         another_copy,
         enc_mismatch,
-        cloud_url: crate::cloud::coasys_url().unwrap_or_default(),
+        coasys_host_url: crate::hosted::coasys_url().unwrap_or_default(),
     }
 }
 
@@ -2046,7 +2052,7 @@ fn unfinished(e: &ClientError) -> Screen {
     }
     Screen::Failed {
         message: format!(
-            "Your identity was made on this computer but is not published yet. {message} \
+            "Your identity was made on this computer but isn't published yet. {message} \
              Trying again finishes the same identity."
         ),
     }
@@ -2092,12 +2098,26 @@ async fn create_on<R: ExecutorRpc>(
     if let Err(PublishError::Failed(e)) = &finished {
         if ad4m_identity_steps::needs_vouch(e) {
             if let Some(did) = pending_did(executor, vault).await {
-                let Some(token) = vouch_token(executor, &did, vault, address, rx, reply).await
-                else {
-                    return;
-                };
-                if let Some(token) = token {
-                    finished = finish_pending(executor, vault, Some(token.as_str())).await;
+                // The person may discard the pending identity instead of checking an address.
+                match vouch_token(executor, &did, None, true, vault, address, rx, reply).await {
+                    EmailCheck::Token(token) => {
+                        finished = finish_pending(executor, vault, Some(token.as_str())).await;
+                    }
+                    EmailCheck::NotAsked => {}
+                    EmailCheck::Ended => return,
+                    EmailCheck::Discard => {
+                        let asked = PublishError::Refused(Refused {
+                            message: format!(
+                                "{did} was made here, and the identity store wants an email \
+                                 check for it before it takes it."
+                            ),
+                            key_taken: false,
+                        });
+                        if !offer_discard(executor, vault, address, rx, reply, &asked).await {
+                            return;
+                        }
+                        finished = Ok(None);
+                    }
                 }
             }
         }
@@ -2147,7 +2167,7 @@ async fn create_on<R: ExecutorRpc>(
         return answer(
             reply,
             Ok(Screen::Failed {
-                message: "The words were not made.".into(),
+                message: "The recovery phrase wasn't made.".into(),
             }),
         );
     };
@@ -2199,18 +2219,17 @@ async fn create_on<R: ExecutorRpc>(
         }
     }
 
-    // The universe's identity services check an email address before a new identity: the token
-    // they give for the right code is bound to the DID the words make, and goes to the store
+    // The universe's identity services check an email address before a new identity, on their
+    // page: the token the page gives is bound to the DID the words make, and goes to the store
     // with event #0.
     let did = match flow.new_did(&status) {
         Ok(did) => did,
         Err(e) => return answer(reply, Ok(failed(&e))),
     };
-    let Some(token) = vouch_token(executor, &did, vault, address, rx, reply).await else {
-        return;
-    };
-    if let Some(token) = token {
-        flow.vouched_by(token.as_str());
+    match vouch_token(executor, &did, None, false, vault, address, rx, reply).await {
+        EmailCheck::Token(token) => flow.vouched_by(token.as_str()),
+        EmailCheck::NotAsked => {}
+        EmailCheck::Ended | EmailCheck::Discard => return,
     }
 
     // A new identity's item goes where a new item goes. The macOS keychain asks when the item is
@@ -2229,10 +2248,35 @@ async fn create_on<R: ExecutorRpc>(
     // The create flow names the vault beside master #0 (`Vault::vault_id`) once the identity has
     // its scid; nothing is known of it here.
     let this = this_computer(None, true, None);
-    let screen = match flow
-        .finish(executor, &unlocking, this, &CLOCK, &RANDOM)
-        .await
-    {
+    // A token the store refuses (it ran out its 30 minutes, or was spent) starts the check again
+    // for the same DID; the incept kept here is published with the new token.
+    let finished = loop {
+        let finished = flow
+            .finish(executor, &unlocking, this.clone(), &CLOCK, &RANDOM)
+            .await;
+        match &finished {
+            Err(e) if ad4m_identity_steps::needs_vouch(e) => {
+                match vouch_token(
+                    executor,
+                    &did,
+                    Some(TOKEN_REFUSED),
+                    false,
+                    vault,
+                    address,
+                    rx,
+                    reply,
+                )
+                .await
+                {
+                    EmailCheck::Token(token) => flow.vouched_by(token.as_str()),
+                    EmailCheck::NotAsked => break finished,
+                    EmailCheck::Ended | EmailCheck::Discard => return,
+                }
+            }
+            _ => break finished,
+        }
+    };
+    let screen = match finished {
         Ok(created) => {
             let note = match &created.record {
                 Some(Err(e)) => {
@@ -2257,188 +2301,183 @@ async fn create_on<R: ExecutorRpc>(
 
 // ─── the email check ─────────────────────────────────────────────────────────────
 
-/// What the code screen says when the vouching service does not answer as it should.
-const CHECKS_UNAVAILABLE: &str = "Email checks are not available now. Try again later.";
-
-/// Why `email` is not an address to send a code to, or `None`. Only its form: the service says
-/// nothing of whether an address exists.
-fn email_problem(email: &str) -> Option<&'static str> {
-    let well_formed = email.len() <= 254
-        && !email.chars().any(char::is_whitespace)
-        && email.split_once('@').is_some_and(|(name, domain)| {
-            !name.is_empty()
-                && !domain.contains('@')
-                && domain.split('.').count() >= 2
-                && domain.split('.').all(|part| !part.is_empty())
-        });
-    (!well_formed).then_some("That is not an email address. Check it and try again.")
-}
-
-/// The code as the person typed it, without spaces or dashes; `None` when it is empty or longer
-/// than the service's codes.
-fn email_code(typed: &str) -> Option<String> {
-    let code: String = typed
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .collect();
-    (!code.is_empty() && code.len() <= 32).then_some(code)
-}
-
-/// Words a person reads for an answer of the vouching service that is not one of the code's own
-/// refusals.
-fn platform_problem(e: &crate::platform::PlatformError) -> String {
-    use crate::platform::PlatformError;
-    match e {
-        PlatformError::Unreachable(why) => {
-            log::warn!("custody: the vouching service did not answer: {why}");
-            "Could not reach the email check service. Check your connection and try again.".into()
-        }
-        PlatformError::Refused { status: 400, .. } => {
-            "The email check service did not take that email address. Check it and try again."
-                .into()
-        }
-        PlatformError::Refused { status: 429, .. } => {
-            "Too many tries. Wait a few minutes and try again.".into()
-        }
-        PlatformError::Refused { status, error } => {
-            log::warn!("custody: the vouching service answered {status} {error:?}");
-            CHECKS_UNAVAILABLE.into()
-        }
-        PlatformError::WrongCode { .. }
-        | PlatformError::TooManyTries
-        | PlatformError::Expired
-        | PlatformError::AlreadyVouched => {
-            unreachable!("the code's own refusals are worded where verify is called")
-        }
-    }
+/// How an email check ended ([`vouch_token`]).
+enum EmailCheck {
+    /// The page's one-use token, for event #0.
+    Token(zeroize::Zeroizing<String>),
+    /// The universe has no identity services: no check, no token.
+    NotAsked,
+    /// The person asked to discard the pending identity (offered only for one kept here). The
+    /// request is the reply.
+    Discard,
+    /// The step ended: cancelled, failed or the app gone, and the screen is answered.
+    Ended,
 }
 
 /// The vouching token for `did`, from the universe's identity services' email check
-/// ([`check_email`]). `Some(None)` when the universe has no identity services; `None` when the
-/// step has ended (the person left, or a failure was answered).
+/// ([`check_email`]); `note` is what the window is told first, when the check starts again. The
+/// one place both creates (a new identity, and the pending one the store wants a token for) start
+/// the check. `discardable`: the identity is kept here, so the check offers
+/// [`StepInput::Discard`].
+#[allow(clippy::too_many_arguments)]
 async fn vouch_token<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     did: &str,
+    note: Option<&str>,
+    discardable: bool,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
-) -> Option<Option<zeroize::Zeroizing<String>>> {
+) -> EmailCheck {
     match executor.identity_services().await {
         Ok(Some(services)) => {
-            let platform = crate::platform::Platform::new(&services);
-            check_email(&platform, did, vault, address, rx, reply)
-                .await
-                .map(Some)
+            check_email(&services, did, note, discardable, vault, address, rx, reply).await
         }
-        Ok(None) => Some(None),
+        Ok(None) => EmailCheck::NotAsked,
         Err(e) => {
             answer(reply, Ok(failed(&ClientError::Rpc(e))));
-            None
+            EmailCheck::Ended
         }
     }
 }
 
-/// The email check of a new identity `did`: an address, then the code the vouching service sends
-/// to it, then the service's one-use token, which the caller sends with event #0. `None` when the
-/// step ended first (a cancel, a closed window). The token goes nowhere but the executor.
+/// The email check of a new identity `did`, on the identity services' page at `site`: custody
+/// listens on the loopback ([`crate::email_page`]), opens the page in the system browser, and
+/// takes the one-use token the page sends back, which the caller sends with event #0. The window
+/// draws [`Screen::CheckEmailInBrowser`] and sends [`StepInput::WaitEmailCheck`], which this holds
+/// until the page answers; [`StepInput::OpenEmailPage`] opens the page again meanwhile. The
+/// token, the state and the address are never logged, and the address never comes here. With
+/// `discardable`, the screen offers [`StepInput::Discard`]: the step answers the wait it holds
+/// with `NoStep`, keeps the request of the discard as the reply, and answers
+/// [`EmailCheck::Discard`].
+#[allow(clippy::too_many_arguments)]
 async fn check_email(
-    platform: &crate::platform::Platform,
+    site: &str,
     did: &str,
+    note: Option<&str>,
+    discardable: bool,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
-) -> Option<zeroize::Zeroizing<String>> {
-    use crate::platform::PlatformError;
-    answer(reply, Ok(Screen::EnterEmail { error: None }));
-
-    // The address the last code went to; `None` on `EnterEmail`.
-    let mut sent: Option<String> = None;
-    loop {
-        let input = next_input(vault, address, rx, reply).await?;
-        let screen = match (input, sent.clone()) {
-            (StepInput::Email { email }, None) => {
-                let email = email.trim().to_string();
-                if let Some(problem) = email_problem(&email) {
-                    Screen::EnterEmail {
-                        error: Some(problem.into()),
-                    }
-                } else {
-                    match platform.start(&email, did).await {
-                        Ok(()) => {
-                            sent = Some(email.clone());
-                            Screen::EnterEmailCode { email, error: None }
-                        }
-                        Err(e) => Screen::EnterEmail {
-                            error: Some(platform_problem(&e)),
-                        },
-                    }
-                }
-            }
-            (StepInput::ChangeEmail, Some(_)) => {
-                sent = None;
-                Screen::EnterEmail { error: None }
-            }
-            (StepInput::NewCode, Some(email)) => {
-                let error = platform.start(&email, did).await.err();
-                Screen::EnterEmailCode {
-                    email,
-                    error: error.map(|e| platform_problem(&e)),
-                }
-            }
-            (StepInput::EmailCode { code }, Some(email)) => {
-                let Some(code) = email_code(&code) else {
+) -> EmailCheck {
+    use crate::email_page::{open_in_browser, EmailListener, PageAnswer};
+    let mut note = note.map(str::to_string);
+    'page: loop {
+        // The listener is bound before the browser opens, and a new page has its own state.
+        let mut listener =
+            match EmailListener::bind_for(site, did, crate::email_page::lifetime()).await {
+                Ok(listener) => listener,
+                Err(e) => {
+                    log::warn!("custody: the email page could not be set up: {e}");
                     answer(
                         reply,
-                        Ok(Screen::EnterEmailCode {
-                            email,
-                            error: Some("Type the code from the email.".into()),
+                        Ok(Screen::Failed {
+                            message: "The email check could not start on this computer.".into(),
                         }),
                     );
-                    continue;
-                };
-                let refused = |error: String| Screen::EnterEmailCode {
-                    email: email.clone(),
-                    error: Some(error),
-                };
-                match platform.verify(&email, did, &code).await {
-                    Ok(token) => {
-                        // The window is told the check passed by the screen of the next step.
-                        return Some(token);
-                    }
-                    Err(PlatformError::WrongCode { tries_left }) => {
-                        refused(format!("That code is not right. {tries_left} tries left."))
-                    }
-                    Err(PlatformError::TooManyTries) => {
-                        sent = None;
-                        Screen::EnterEmail {
-                            error: Some("Too many wrong codes. Send a new code.".into()),
+                    return EmailCheck::Ended;
+                }
+            };
+        let mut url_opened = open_in_browser(listener.url());
+        answer(
+            reply,
+            Ok(Screen::CheckEmailInBrowser {
+                url_opened,
+                note: note.take(),
+                discard: discardable,
+            }),
+        );
+        let mut waiting = false;
+        loop {
+            let request = tokio::select! {
+                page = listener.answer(), if waiting => {
+                    match page {
+                        PageAnswer::Token(token) => return EmailCheck::Token(token),
+                        PageAnswer::Cancelled => {
+                            answer_ended(reply, EMAIL_CANCELLED);
+                            return EmailCheck::Ended;
+                        }
+                        PageAnswer::TimedOut => {
+                            answer(reply, Ok(Screen::EmailCheckTimedOut));
+                            break;
                         }
                     }
-                    Err(PlatformError::Expired) => refused(
-                        "That code has expired, or none is waiting. Send a new code.".into(),
-                    ),
-                    Err(PlatformError::AlreadyVouched) => {
-                        sent = None;
-                        Screen::EnterEmail {
-                            error: Some(
-                                "This email address already checks another identity. Use another address."
-                                    .into(),
-                            ),
-                        }
-                    }
-                    Err(e) => refused(platform_problem(&e)),
+                }
+                request = rx.recv() => request,
+            };
+            match request {
+                None => return EmailCheck::Ended,
+                Some(Request::Cancel(r)) => {
+                    // The wait the window holds is answered, so no call of it is left hanging.
+                    answer_ended(reply, EMAIL_CANCELLED);
+                    let _ = r.send(None);
+                    return EmailCheck::Ended;
+                }
+                Some(Request::Step(StepInput::WaitEmailCheck, r)) if !waiting => {
+                    waiting = true;
+                    *reply = Some(r);
+                }
+                Some(Request::Step(StepInput::OpenEmailPage, r)) => {
+                    url_opened = open_in_browser(listener.url());
+                    // The screen is the answer to this request; a wait stays held.
+                    let _ = r.send(Ok(Screen::CheckEmailInBrowser {
+                        url_opened,
+                        note: None,
+                        discard: discardable,
+                    }));
+                }
+                Some(Request::Step(StepInput::Discard, r)) if discardable => {
+                    // A wait the window holds is ended; the discard's own answer is the next
+                    // screen.
+                    answer(reply, Err(CustodyError::NoStep));
+                    *reply = Some(r);
+                    return EmailCheck::Discard;
+                }
+                Some(Request::Step(_, r)) => {
+                    let _ = r.send(Err(CustodyError::WrongInput));
+                }
+                Some(Request::Start(_, r)) => {
+                    let _ = r.send(Err(CustodyError::Busy));
+                }
+                Some(Request::Forget(r)) => {
+                    let _ = r.send(Err(CustodyError::Busy));
+                }
+                Some(Request::Public(r)) => {
+                    let _ = r.send(public_state(vault, address).await);
                 }
             }
-            _ => {
-                answer(reply, Err(CustodyError::WrongInput));
-                continue;
+        }
+        // Timed out: the person starts the check again, or cancels.
+        drop(listener);
+        loop {
+            match next_input(vault, address, rx, reply).await {
+                None => return EmailCheck::Ended,
+                Some(StepInput::OpenEmailPage) => continue 'page,
+                Some(_) => answer(reply, Err(CustodyError::WrongInput)),
             }
-        };
-        answer(reply, Ok(screen));
+        }
     }
 }
+
+/// The step ends with `message` (the person cancelled on the page).
+fn answer_ended(reply: &mut Reply, message: &str) {
+    answer(
+        reply,
+        Ok(Screen::Failed {
+            message: message.into(),
+        }),
+    );
+}
+
+/// What a cancelled email check says.
+// Neutral on purpose: a check for a kept identity, or after a refused token, leaves that identity
+// kept, so "nothing was made" would not always be true.
+const EMAIL_CANCELLED: &str = "The email check was cancelled.";
+
+/// What the window is told when the store refused the token and the check starts again.
+const TOKEN_REFUSED: &str = "The email check ran out of time. Check your email address again.";
 
 /// After `finish_pending` failed in a create: whether the create goes on to new words.
 ///
@@ -2508,8 +2547,8 @@ async fn offer_discard<R: ExecutorRpc>(
                 reply,
                 Ok(Screen::Failed {
                     message: format!(
-                        "{did} is discarded. This computer's key is already in a key log, so the \
-                         identity store would refuse a new identity made with it too."
+                        "{did} is discarded. This computer's key is already used by another identity, so the \
+                         identity service would refuse a new identity made with it too."
                     ),
                 }),
             );
@@ -2543,20 +2582,51 @@ async fn run_link(
 }
 
 /// The holder adds a host the person chose as a device: the host's managed agent claims the
-/// offer ([`follow_cloud`]) where [`run_link`] shows it as a link.
-async fn run_cloud_link(
+/// offer ([`follow_host`]) where [`run_link`] shows it as a link.
+async fn run_host_link(
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
-    host: &crate::cloud::CloudHost,
+    host: &crate::hosted::HostChoice,
+    invite: Option<String>,
 ) {
+    // A secret or link that holds no secret ends the step; the host a link names is checked once
+    // the host is reached.
+    if invite
+        .as_deref()
+        .is_some_and(|text| crate::hosted::invite_secret(text).is_none())
+    {
+        return answer(
+            reply,
+            Ok(Screen::Failed {
+                message: "That invite link doesn't work. Ask the host for a new one.".into(),
+            }),
+        );
+    }
     let executor = match connect(address, vault).await {
         Ok(e) => e,
         Err(message) => return answer(reply, Ok(Screen::Failed { message })),
     };
-    let target = match reach_host(host, crate::cloud::CONNECT_WAIT, vault, address, rx).await {
-        Some(Ok(target)) => target,
+    let target = match reach_host(host, crate::hosted::CONNECT_WAIT, vault, address, rx).await {
+        Some(Ok(target)) => {
+            // A link names its host: one for another host sends no secret.
+            let invite = match invite {
+                Some(text) => match crate::hosted::invite_secret_for(&text, &target.url) {
+                    Ok(secret) => Some(secret),
+                    Err(message) => {
+                        return answer(
+                            reply,
+                            Ok(Screen::Failed {
+                                message: message.into(),
+                            }),
+                        )
+                    }
+                },
+                None => None,
+            };
+            HostTarget { invite, ..target }
+        }
         Some(Err(message)) => return answer(reply, Ok(Screen::Failed { message })),
         None => return answer(reply, Err(CustodyError::NoStep)),
     };
@@ -2575,52 +2645,56 @@ async fn run_cloud_link(
 
 /// The host a person chose, reached with no credential: `host.info`, `host.join` and
 /// `host.joinStatus` are open to anyone and carry their own proof.
-struct CloudTarget<H> {
+struct HostTarget<H> {
     rpc: H,
     url: String,
     coasys: bool,
+    /// The secret of a pasted invite link: sent with the join before the host asks for one.
+    invite: Option<String>,
 }
 
 /// [`connect_host`], ended early by the window's cancel (`None`; the cancel is answered).
 async fn reach_host(
-    host: &crate::cloud::CloudHost,
+    host: &crate::hosted::HostChoice,
     wait: Duration,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
-) -> Option<Result<CloudTarget<WsRpcClient>, String>> {
+) -> Option<Result<HostTarget<WsRpcClient>, String>> {
     tokio::select! {
         target = connect_host(host, wait) => Some(target),
         () = wait_cancel(vault, address, rx) => None,
     }
 }
 
-/// Reaches the host at its address (Coasys cloud's is [`crate::cloud::DEFAULT_CLOUD_URL`]), or
+/// Reaches the host at its address (the host Coasys runs is at
+/// [`crate::hosted::DEFAULT_COASYS_HOST_URL`]), or
 /// gives up after `wait`: a host that accepts the connection and never finishes the handshake
 /// would hold the step open.
 async fn connect_host(
-    host: &crate::cloud::CloudHost,
+    host: &crate::hosted::HostChoice,
     wait: Duration,
-) -> Result<CloudTarget<WsRpcClient>, String> {
+) -> Result<HostTarget<WsRpcClient>, String> {
     let url = match host {
-        crate::cloud::CloudHost::Coasys => crate::cloud::coasys_url()?,
+        crate::hosted::HostChoice::Coasys => crate::hosted::coasys_url()?,
         address => address.url(None)?,
     };
     let rpc = match tokio::time::timeout(wait, WsRpcClient::connect(&url, "")).await {
         Ok(Ok(rpc)) => rpc,
         Ok(Err(e)) => {
             log::warn!("custody: the host at {url} did not answer: {e}");
-            return Err(crate::cloud::UNREACHABLE.to_string());
+            return Err(crate::hosted::UNREACHABLE.to_string());
         }
         Err(_) => {
             log::warn!("custody: the host at {url} did not finish connecting in {wait:?}");
-            return Err(crate::cloud::UNREACHABLE.to_string());
+            return Err(crate::hosted::UNREACHABLE.to_string());
         }
     };
-    Ok(CloudTarget {
+    Ok(HostTarget {
         rpc,
         url,
-        coasys: matches!(host, crate::cloud::CloudHost::Coasys),
+        coasys: matches!(host, crate::hosted::HostChoice::Coasys),
+        invite: None,
     })
 }
 
@@ -2638,12 +2712,12 @@ async fn link_on<R: ExecutorRpc>(
     link_with::<R, WsRpcClient>(executor, None, vault, address, rx, reply, clock, kind).await
 }
 
-/// [`link_on`], or with a `target` host the offer is handed to ([`follow_cloud`]) instead of
+/// [`link_on`], or with a `target` host the offer is handed to ([`follow_host`]) instead of
 /// being shown as a link.
 #[allow(clippy::too_many_arguments)]
 async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
     executor: &ViaExecutor<R>,
-    target: Option<CloudTarget<H>>,
+    target: Option<HostTarget<H>>,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
@@ -2662,9 +2736,9 @@ async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
     };
     // A host is asked before the person unlocks anything: one that is closed or not a host
     // costs no passphrase.
-    let cloud = match target {
-        Some(target) => match cloud_prelude(target, vault, address, rx, reply).await {
-            Some(cloud) => Some(cloud),
+    let joining = match target {
+        Some(target) => match host_prelude(target, vault, address, rx, reply).await {
+            Some(joining) => Some(joining),
             None => return,
         },
         None => None,
@@ -2704,9 +2778,9 @@ async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
             Err(e) => return answer(reply, Ok(failed(&e))),
         }
     };
-    if let Some(cloud) = cloud {
-        return follow_cloud(
-            &flow, executor, &unlocking, &did, cloud, vault, address, rx, reply,
+    if let Some(joining) = joining {
+        return follow_host(
+            &flow, executor, &unlocking, &did, joining, vault, address, rx, reply,
         )
         .await;
     }
@@ -2738,8 +2812,8 @@ async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
 }
 
 /// The host a person adds, asked what anyone may ask before the flow goes on.
-struct CloudJoin<H> {
-    target: CloudTarget<H>,
+struct HostJoin<H> {
+    target: HostTarget<H>,
     name: String,
     needs_invite: bool,
 }
@@ -2748,15 +2822,15 @@ struct CloudJoin<H> {
 /// screen said why) or the window cancelled meanwhile (answered). The host's sign-up policy alone
 /// decides who joins: nothing here checks the person's email. Whether it is full is left to
 /// `host.join`, which admits the person's own pending join and refuses the rest.
-async fn cloud_prelude<H: ExecutorRpc>(
-    target: CloudTarget<H>,
+async fn host_prelude<H: ExecutorRpc>(
+    target: HostTarget<H>,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
-) -> Option<CloudJoin<H>> {
+) -> Option<HostJoin<H>> {
     let asked = tokio::select! {
-        info = crate::cloud::info(&target.rpc) => Some(info),
+        info = crate::hosted::info(&target.rpc) => Some(info),
         () = wait_cancel(vault, address, rx) => None,
     };
     let Some(info) = asked else {
@@ -2774,10 +2848,10 @@ async fn cloud_prelude<H: ExecutorRpc>(
         answer(reply, Ok(Screen::Failed { message }));
         return None;
     }
-    Some(CloudJoin {
+    Some(HostJoin {
         target,
         name: info.name,
-        needs_invite: info.signup == crate::cloud::Signup::ByInvite,
+        needs_invite: info.signup == crate::hosted::Signup::ByInvite,
     })
 }
 
@@ -2785,35 +2859,40 @@ async fn cloud_prelude<H: ExecutorRpc>(
 /// (the host's managed agent claims the offer), the match code, and the holder's confirm, which
 /// publishes the add. Ends when the host serves the person, or says it is still setting up.
 #[allow(clippy::too_many_arguments)]
-async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
+async fn follow_host<R: ExecutorRpc, H: ExecutorRpc>(
     flow: &LinkFlow<'_, R>,
     executor: &ViaExecutor<R>,
     unlocking: &Unlocking<'_>,
     did: &str,
-    cloud: CloudJoin<H>,
+    joining: HostJoin<H>,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
 ) {
-    use crate::cloud::{self, JoinRefused};
-    let host = cloud.name.clone();
-    let mut invite: Option<String> = None;
+    use crate::hosted::{self, JoinRefused};
+    let host = joining.name.clone();
+    // A host that takes anyone gets no secret.
+    let mut invite: Option<String> = joining
+        .target
+        .invite
+        .clone()
+        .filter(|_| joining.needs_invite);
     // The host may start to ask for an invite after `host.info` said it did not.
-    let mut needs_invite = cloud.needs_invite;
-    let ask_invite = |error: Option<&str>| Screen::CloudInvite {
+    let mut needs_invite = joining.needs_invite;
+    let ask_invite = |error: Option<&str>| Screen::HostInvite {
         host: host.clone(),
-        address: cloud.target.url.clone(),
+        address: joining.target.url.clone(),
         error: error.map(str::to_string),
     };
     answer(
         reply,
-        Ok(if needs_invite {
+        Ok(if needs_invite && invite.is_none() {
             ask_invite(None)
         } else {
-            Screen::CloudJoining {
+            Screen::HostJoining {
                 host: host.clone(),
-                address: cloud.target.url.clone(),
+                address: joining.target.url.clone(),
             }
         }),
     );
@@ -2824,23 +2903,18 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
         };
         match input {
             StepInput::Invite { code } if needs_invite && claimed.is_none() => {
-                match cloud::invite_secret(&code) {
-                    Some(secret) => {
+                match hosted::invite_secret_for(&code, &joining.target.url) {
+                    Ok(secret) => {
                         invite = Some(secret);
                         answer(
                             reply,
-                            Ok(Screen::CloudJoining {
+                            Ok(Screen::HostJoining {
                                 host: host.clone(),
-                                address: cloud.target.url.clone(),
+                                address: joining.target.url.clone(),
                             }),
                         );
                     }
-                    None => answer(
-                        reply,
-                        Ok(ask_invite(Some(
-                            "That is not an invite. Check it and try again.",
-                        ))),
-                    ),
+                    Err(message) => answer(reply, Ok(ask_invite(Some(message)))),
                 }
             }
             StepInput::WaitClaim if claimed.is_none() && (invite.is_some() || !needs_invite) => {
@@ -2851,10 +2925,10 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 // the handle, and answers "already a tenant" to any other until it expires. So
                 // the handle of the first call is kept and sent with the next call to this host.
                 let offer = flow.offer_string();
-                let earlier = cloud::pending_join(did, &cloud.target.url);
+                let earlier = hosted::pending_join(did, &joining.target.url);
                 let asked = tokio::select! {
-                    joined = cloud::join(
-                        &cloud.target.rpc,
+                    joined = hosted::join(
+                        &joining.target.rpc,
                         did,
                         &offer,
                         invite.as_deref(),
@@ -2867,14 +2941,14 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 };
                 let joined = match asked {
                     Ok(joined) => joined,
-                    Err(e) => match cloud::join_refused(&e) {
+                    Err(e) => match hosted::join_refused(&e) {
                         JoinRefused::Invite => {
                             invite = None;
                             needs_invite = true;
                             answer(
                                 reply,
                                 Ok(ask_invite(Some(
-                                    "That invite does not work. Ask for a new one.",
+                                    "That invite doesn't work. Ask for a new one.",
                                 ))),
                             );
                             continue;
@@ -2884,32 +2958,33 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                         }
                     },
                 };
-                cloud::keep_join(did, &cloud.target.url, &joined.join_handle);
+                hosted::keep_join(did, &joining.target.url, &joined.join_handle);
                 // A host that kept this person's data serves them again at once and claims no
                 // offer: there is no device to confirm.
                 // Only a join the host confirms pending waits for the claim: a status that
                 // could not be read says nothing of whether this offer is claimed at all.
                 let Some(state) =
-                    first_status(&cloud.target.rpc, &joined.join_handle, vault, address, rx).await
+                    first_status(&joining.target.rpc, &joined.join_handle, vault, address, rx)
+                        .await
                 else {
                     return answer(reply, Err(CustodyError::NoStep));
                 };
                 match state {
-                    Ok(cloud::JoinState::Pending) => {}
-                    Ok(cloud::JoinState::Active) => {
-                        cloud::forget_join(did, &cloud.target.url);
+                    Ok(hosted::JoinState::Pending) => {}
+                    Ok(hosted::JoinState::Active) => {
+                        hosted::forget_join(did, &joining.target.url);
                         return answer(
                             reply,
-                            Ok(Screen::CloudAdded {
+                            Ok(Screen::HostedAdded {
                                 host,
                                 active: true,
                                 note: None,
                             }),
                         );
                     }
-                    Ok(cloud::JoinState::Ended(why)) => {
+                    Ok(hosted::JoinState::Ended(why)) => {
                         log::warn!("custody: the host ended the join: {why}");
-                        cloud::forget_join(did, &cloud.target.url);
+                        hosted::forget_join(did, &joining.target.url);
                         return answer(
                             reply,
                             Ok(Screen::Failed {
@@ -2922,7 +2997,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                         return answer(
                             reply,
                             Ok(Screen::Failed {
-                                message: cloud::unreachable_host(&e),
+                                message: hosted::unreachable_host(&e),
                             }),
                         );
                     }
@@ -2933,10 +3008,10 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 };
                 match outcome {
                     Some(Ok(claim)) => {
-                        let screen = Screen::CloudMatch {
+                        let screen = Screen::HostMatch {
                             code: claim.match_code.clone(),
                             host: host.clone(),
-                            address: cloud.target.url.clone(),
+                            address: joining.target.url.clone(),
                         };
                         claimed = Some((claim, joined.join_handle));
                         answer(reply, Ok(screen));
@@ -2947,7 +3022,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
             }
             StepInput::Confirm { name, .. } if claimed.is_some() => {
                 let (claim, handle) = claimed.take().expect("checked above");
-                let (kind, place) = if cloud.target.coasys {
+                let (kind, place) = if joining.target.coasys {
                     (DeviceKind::CoasysCloud, Place::CoasysCloud)
                 } else {
                     (DeviceKind::CommunityHost, Place::CommunityHost)
@@ -2956,7 +3031,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                     name: given_name(name).unwrap_or_else(|| host.clone()),
                     kind,
                     place: Some(place),
-                    address: Some(cloud.target.url.clone()),
+                    address: Some(joining.target.url.clone()),
                     runs_executor: true,
                     holds_master: Holds::No,
                     master_index: None,
@@ -2972,11 +3047,11 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 let note = host_listed_note(&linked.record);
                 // The add stands: the host serves the person once it sees it, and a join of
                 // this person later is a new one.
-                cloud::forget_join(did, &cloud.target.url);
+                hosted::forget_join(did, &joining.target.url);
                 // The pending pushes run beside the wait for the host, not before it: the
                 // window's reply and its cancel do not wait on an unlock or an executor call.
-                return finish_cloud_add(
-                    &cloud.target.rpc,
+                return finish_hosted_add(
+                    &joining.target.rpc,
                     &handle,
                     host,
                     note,
@@ -3001,9 +3076,9 @@ async fn status_unless_cancelled<H: ExecutorRpc>(
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
-) -> Option<Result<crate::cloud::JoinState, ad4m_identity_client::RpcError>> {
+) -> Option<Result<crate::hosted::JoinState, ad4m_identity_client::RpcError>> {
     tokio::select! {
-        state = crate::cloud::status(rpc, handle) => Some(state),
+        state = crate::hosted::status(rpc, handle) => Some(state),
         () = wait_cancel(vault, address, rx) => None,
     }
 }
@@ -3019,7 +3094,7 @@ async fn first_status<H: ExecutorRpc>(
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
-) -> Option<Result<crate::cloud::JoinState, ad4m_identity_client::RpcError>> {
+) -> Option<Result<crate::hosted::JoinState, ad4m_identity_client::RpcError>> {
     let mut state = status_unless_cancelled(rpc, handle, vault, address, rx).await?;
     for _ in 1..FIRST_STATUS_LOOKS {
         if state.is_ok() {
@@ -3035,14 +3110,14 @@ async fn first_status<H: ExecutorRpc>(
 }
 
 /// The end of the add, once the holder's confirm published it: follows the host's join until it
-/// serves the person. A cancel during the wait is answered with the same `cloud-added` screen as the
+/// serves the person. A cancel during the wait is answered with the same `hosted-added` screen as the
 /// pending step, with its `note`: the add stands, only whether the host serves yet is left unknown
 /// (`active: false`), and a host that closes the window on the cancel's reply must not lose the note.
 /// `retry` (the retry of pushes that wait for the network) runs beside the wait, so neither the
 /// reply of the add nor a cancel waits for it; what the wait leaves of it runs on after the reply,
 /// as a push it delivered is off the retry list and its mark would never be written.
 #[allow(clippy::too_many_arguments)]
-async fn finish_cloud_add<H: ExecutorRpc>(
+async fn finish_hosted_add<H: ExecutorRpc>(
     rpc: &H,
     handle: &str,
     host: String,
@@ -3053,7 +3128,8 @@ async fn finish_cloud_add<H: ExecutorRpc>(
     rx: &mut Rx,
     reply: &mut Reply,
 ) {
-    let follow = crate::cloud::until_active(rpc, handle, JOIN_POLL, crate::cloud::ACTIVATION_WAIT);
+    let follow =
+        crate::hosted::until_active(rpc, handle, JOIN_POLL, crate::hosted::ACTIVATION_WAIT);
     tokio::pin!(follow, retry);
     // `retry` (the pushes on the retry list) is best effort: the reply and a cancel never wait
     // for it, and it is never dropped half way (see the end).
@@ -3073,7 +3149,7 @@ async fn finish_cloud_add<H: ExecutorRpc>(
         }
         None => false,
     };
-    let screen = Screen::CloudAdded { host, active, note };
+    let screen = Screen::HostedAdded { host, active, note };
     let mut cancels: Vec<CancelReply> = cancel.into_iter().collect();
     // Cancels queued by now are this cancel's too: a second left to the idle service would be
     // answered with no screen, and the window would close over the note.
@@ -3138,7 +3214,7 @@ async fn holder_of<R: ExecutorRpc>(
 
 fn wrong_passphrase() -> Screen {
     Screen::EnterPassphrase {
-        error: Some("That passphrase does not open your master key.".into()),
+        error: Some("That passphrase doesn't open your master key.".into()),
     }
 }
 
@@ -3973,8 +4049,8 @@ async fn follow_claim<R: ExecutorRpc>(
                         key_id: key_id.to_string(),
                     },
                     _ => Screen::Failed {
-                        message: "The link was confirmed, but this computer isn't in your key \
-                                  log. Show a new code to try again."
+                        message: "The link was confirmed, but this computer isn't one of your \
+                                  devices yet. Show a new code to try again."
                             .into(),
                     },
                 })
@@ -5057,8 +5133,8 @@ async fn run_answer(
 }
 
 /// A `confirm-revoke` request that names this computer's own key: refused, never answered.
-const OWN_KEY_IN_REQUEST: &str = "This request asks to remove this computer's own key, which this \
-     computer cannot do. Nothing was removed. If you didn't expect this request, a device that \
+const OWN_KEY_IN_REQUEST: &str = "This request asks to lock out this computer, which this \
+     computer can't do. Nothing was locked out. If you didn't expect this request, a device that \
      made it may be in the wrong hands.";
 
 /// [`run_answer`] once the executor answers.
@@ -5133,7 +5209,7 @@ async fn answer_on<R: ExecutorRpc>(
                         reply,
                         Ok(Screen::Failed {
                             message: format!(
-                                "This request asks to remove {key_id}, which isn't in your key log."
+                                "This request asks to lock out {key_id}, which isn't one of your devices."
                             ),
                         }),
                     );
@@ -5153,7 +5229,7 @@ async fn answer_on<R: ExecutorRpc>(
         return answer(
             reply,
             Ok(Screen::Failed {
-                message: "The device asking isn't in your key log.".into(),
+                message: "The device asking isn't one of your devices.".into(),
             }),
         );
     };
@@ -5211,7 +5287,7 @@ async fn answer_on<R: ExecutorRpc>(
             Err(ClientError::NeedsWords) if needs && !opens(&unlocking, &did) => answer(
                 reply,
                 Ok(card(Some(
-                    "That passphrase does not open your master key.".into(),
+                    "That passphrase doesn't open your master key.".into(),
                 ))),
             ),
             Err(ClientError::NeedsWords) => {
@@ -5294,7 +5370,7 @@ async fn answer_on<R: ExecutorRpc>(
             Err(ClientError::Vault(VaultError::Cancelled)) if needs => answer(
                 reply,
                 Ok(card(Some(
-                    "That passphrase does not open your master key.".into(),
+                    "That passphrase doesn't open your master key.".into(),
                 ))),
             ),
             Err(e) => return answer(reply, Ok(failed(&e))),
@@ -5546,7 +5622,7 @@ fn since_sentence(message: &str) -> Option<String> {
         "That is before this device was added. Pick a later time.".into()
     } else {
         log::warn!("custody: the store refused the revoke's time: {message}");
-        "That time was not accepted. Pick a time after the device was linked.".into()
+        "That time wasn't accepted. Pick a time after the device was linked.".into()
     })
 }
 
@@ -5606,7 +5682,7 @@ async fn unlink_on<R: ExecutorRpc>(
         executor,
         vault,
         &key_id,
-        "This computer cannot unlink its own key. Unlink it from another device.",
+        "This computer can't remove itself. Remove it from another device.",
     )
     .await
     {
@@ -5651,7 +5727,7 @@ async fn unlink_on<R: ExecutorRpc>(
                 Ok(Screen::UnlinkConfirm {
                     key_id: key_id.clone(),
                     passphrase: true,
-                    error: Some("That passphrase does not open your master key.".into()),
+                    error: Some("That passphrase doesn't open your master key.".into()),
                 }),
             ),
             Err(e) => return answer(reply, Ok(failed(&e))),
@@ -5673,7 +5749,7 @@ async fn run_revoke(
     revoke_on(&executor, vault, address, rx, reply, key_id).await
 }
 
-/// [`run_revoke`] once the executor answers. With "Also rotate master key" ticked (by
+/// [`run_revoke`] once the executor answers. With "Also replace master key" ticked (by
 /// default when the key log says the device may hold a copy, [`may_hold_master`]), the 12 words
 /// are asked next and the revoke is one rotation to a new master key: the revoked device's copy
 /// stops acting with it.
@@ -5689,7 +5765,7 @@ async fn revoke_on<R: ExecutorRpc>(
         executor,
         vault,
         &key_id,
-        "This computer cannot revoke its own key. Revoke it from another device.",
+        "This computer can't lock itself out. Lock it out from another device.",
     )
     .await
     {
@@ -5731,7 +5807,7 @@ async fn revoke_on<R: ExecutorRpc>(
                 answer(
                     reply,
                     Ok(confirm(Some(
-                        "That passphrase does not open your master key.".into(),
+                        "That passphrase doesn't open your master key.".into(),
                     ))),
                 );
                 continue;
@@ -5823,7 +5899,7 @@ async fn revoke_on<R: ExecutorRpc>(
             Err(ClientError::Vault(VaultError::Cancelled)) if needs => answer(
                 reply,
                 Ok(confirm(Some(
-                    "That passphrase does not open your master key.".into(),
+                    "That passphrase doesn't open your master key.".into(),
                 ))),
             ),
             Err(e) => match since_refusal(&e) {
@@ -5855,14 +5931,14 @@ fn key_names(pending: &PendingRevoke) -> Vec<String> {
 /// not the current master's): the master key stands rotated, so the step never says that nothing
 /// changed.
 fn failed_after_rotation(e: &ClientError) -> Screen {
-    revoke_stopped(e, "Revoke them again from Devices.")
+    revoke_stopped(e, "Lock them out again from Devices.")
 }
 
 /// [`failed_after_rotation`] with what to do `next`.
 fn revoke_stopped(e: &ClientError, next: &str) -> Screen {
     Screen::Failed {
         message: format!(
-            "Your master key was rotated, but the devices are not revoked: {} {next}",
+            "Your master key was replaced, but the devices aren't locked out: {} {next}",
             after_publish(e)
         ),
     }
@@ -5905,7 +5981,7 @@ fn not_revoked_reason(cause: &ClientError) -> String {
     }
     since_refusal(cause).unwrap_or_else(|| {
         log::warn!("custody: the revoke was refused: {cause}");
-        "The revoke was not accepted. Try again.".into()
+        "The lock-out wasn't accepted. Try again.".into()
     })
 }
 
@@ -6125,9 +6201,7 @@ fn rotation_done(
 /// stands.
 fn after_publish(e: &ClientError) -> String {
     match e {
-        e if names_no_store(e) => {
-            "This universe has no identity store this computer can use.".into()
-        }
+        e if names_no_store(e) => "The identity service isn't set up for this computer.".into(),
         ClientError::Vault(VaultError::Cancelled) => "The unlock was cancelled.".into(),
         ClientError::Vault(VaultError::NotFound) => {
             "The new master key went missing on this computer.".into()
@@ -6137,7 +6211,7 @@ fn after_publish(e: &ClientError) -> String {
             "Your keyring is locked. Unlock it when your desktop asks for its password.".into()
         }
         ClientError::Vault(VaultError::Unavailable(why)) => format!("Key storage error: {why}"),
-        ClientError::LogBusy => "Another device kept changing your key log.".into(),
+        ClientError::LogBusy => "Another device kept changing your identity.".into(),
         ClientError::OfferEnded(state) => {
             log::warn!("custody: linking this computer ended unconfirmed ({state})");
             "Linking this computer wasn't confirmed.".into()
@@ -6151,11 +6225,11 @@ fn after_publish(e: &ClientError) -> String {
         // [`failed`] says nothing was signed for these, which is not so after a publish.
         ClientError::ServedLog { .. } | ClientError::LogBehind { .. } => {
             log::warn!("custody: the key log served is behind: {e}");
-            "This computer got an old copy of your key log.".into()
+            "This computer got an old copy of your identity.".into()
         }
         ClientError::ForkedLog { .. } => {
             log::warn!("custody: the key log served is another branch: {e}");
-            "Your key log doesn't match the one this computer saw before.".into()
+            "Your identity doesn't match the one this computer saw before.".into()
         }
         // `failed`'s sentences that say nothing changed hold before a publish only.
         e => match failed(e) {
@@ -6318,7 +6392,7 @@ fn handed_over(
 pub const NOT_HANDED_OVER: &str =
     "Your other devices weren't sent the new master key, because this computer has lost the key \
      that opens your device list. When one of them asks for it, review the request in Settings > \
-     Devices here to send it. Then, on that device, revoke this computer and link it again.";
+     Devices here to send it. Then, on that device, lock out this computer and link it again.";
 
 /// Whether the hand-over of a new master key stopped at the record, before any push, because this
 /// computer cannot open it. ad4m's hand-over reads the record as `Reader::Recovery`:
@@ -6576,7 +6650,7 @@ async fn restore_on<R: ExecutorRpc>(
     let name = entry.name.clone();
     // Before the stage the rotation makes: a custody epoch of this identity this computer lost
     // (a first restore stopped, a file of the custody folder gone) is recovered here, the words
-    // checked first to make the identity's current master. "Rotate master key", the way back
+    // checked first to make the identity's current master. "Replace master key", the way back
     // on a linked computer, refuses this one: it is not linked yet.
     // Read again, last before the rotation: choosing the devices takes a while, and this computer
     // may have joined an identity meanwhile (a link finished in another window or app). The flow
@@ -6622,7 +6696,7 @@ async fn restore_on<R: ExecutorRpc>(
             }
             // This computer is not linked yet, so another restore is what revokes them.
             Err(e) if rotated => {
-                let next = "Restore with your recovery phrase again to revoke them.";
+                let next = "Restore with your recovery phrase again to lock them out.";
                 return answer(reply, Ok(revoke_stopped(&e, next)));
             }
             Err(e) => return answer(reply, Ok(failed(&e))),
@@ -6828,6 +6902,8 @@ mod tests {
         device: KeySigner,
         held: RefCell<Option<String>>,
         refuse_publish: Cell<bool>,
+        /// Vouching tokens the store refuses event #0 for (`403 forbidden: "vouch"`).
+        refuse_vouch: RefCell<Vec<String>>,
         /// A store that wants a vouching token: a publish without `vouchToken` answers
         /// `vouch-required`.
         vouch_required: Cell<bool>,
@@ -6885,6 +6961,7 @@ mod tests {
                 device: KeySigner::new(&[5u8; 32], 0),
                 held: RefCell::new(None),
                 refuse_publish: Cell::new(false),
+                refuse_vouch: RefCell::new(Vec::new()),
                 vouch_required: Cell::new(false),
                 refuse_for_good: RefCell::new(None),
                 publish_attempts: Cell::new(0),
@@ -7128,6 +7205,16 @@ mod tests {
                 }
                 "identity.publish" => {
                     self.publish_attempts.set(self.publish_attempts.get() + 1);
+                    // The store's refusal of a vouching token, as the executor words it.
+                    if p["vouchToken"]
+                        .as_str()
+                        .is_some_and(|t| self.refuse_vouch.borrow().iter().any(|r| r == t))
+                    {
+                        return Err(RpcError {
+                            code: 403,
+                            message: "forbidden: \"vouch\"".into(),
+                        });
+                    }
                     if let Some((code, message)) = self.refuse_for_good.borrow().clone() {
                         return Err(RpcError { code, message });
                     }
@@ -7912,95 +7999,242 @@ mod tests {
             .unwrap());
     }
 
-    /// A create in a universe with identity services: the words, then the email check, then the
-    /// identity, whose event #0 goes out with the service's token, bound to the DID the words
-    /// make.
-    #[tokio::test]
-    async fn a_create_checks_the_email_and_publishes_with_the_services_token() {
-        let (services, taken) = crate::platform::tests::fake_service(vec![
-            (202, json!({})),
-            (400, json!({ "error": "code", "triesLeft": 4 })),
-            (200, json!({ "token": "t-1" })),
-        ])
-        .await;
+    /// The words of a create, as a person confirms them: the screen after them.
+    async fn confirm_words(window: &Window, first: Screen) -> Screen {
+        let Screen::ShowWords { words } = first else {
+            panic!("{first:?}");
+        };
+        let Screen::ConfirmWords { positions, .. } = window.step(StepInput::WordsWritten).await
+        else {
+            panic!("expected the confirm screen");
+        };
+        let answers = [
+            words[positions[0] - 1].clone().into(),
+            words[positions[1] - 1].clone().into(),
+        ];
+        window.step(StepInput::Words { answers }).await
+    }
+
+    /// An executor in a universe whose identity services are at `https://dev.coasys.id`, and the
+    /// opens of the system browser recorded.
+    fn executor_with_email_page() -> ViaExecutor<FakeExecutor> {
+        crate::email_page::tests::record_opens();
         let executor = ViaExecutor::new(FakeExecutor::new());
         executor.rpc().answer(
             "runtime.info",
-            json!({ "universe": { "name": "development", "identityServices": services } }),
+            json!({ "universe": { "name": "development", "identityServices": "https://dev.coasys.id" } }),
         );
+        executor
+    }
+
+    /// What the email page in the browser does: sends `answer` (the query after `state=`) to the
+    /// listener of the page last opened, and what the other requests a browser makes did.
+    async fn page_answers(answer: &str) {
+        use crate::email_page::tests::{get, opens, parts};
+        let url = opens().pop().expect("the browser was opened");
+        let (state, port) = parts(&url);
+        // Requests that are not the page's answer change nothing.
+        assert!(get(port, "/favicon.ico").await.starts_with("HTTP/1.1 404"));
+        let wrong = "W".repeat(state.len());
+        assert!(get(port, &format!("/email?state={wrong}&{answer}"))
+            .await
+            .starts_with("HTTP/1.1 404"));
+        assert!(get(port, &format!("/email?state={state}&{answer}"))
+            .await
+            .starts_with("HTTP/1.1 200"));
+    }
+
+    /// A create in a universe with identity services: the words, then the email check on the
+    /// services' page in the browser, then the identity, whose event #0 goes out with the token
+    /// the page sent back, bound to the DID the words make.
+    #[tokio::test]
+    async fn a_create_checks_the_email_in_the_browser_and_publishes_with_the_token() {
+        let executor = executor_with_email_page();
         let vault = memory_vault(crate::store::StoreKind::Keychain);
         let screens = run_create_on(&executor, &vault, |window, first| async move {
-            let Screen::ShowWords { words } = first else {
-                panic!("{first:?}");
-            };
-            let Screen::ConfirmWords { positions, .. } = window.step(StepInput::WordsWritten).await
-            else {
-                panic!("expected the confirm screen");
-            };
-            let answers = [
-                words[positions[0] - 1].clone().into(),
-                words[positions[1] - 1].clone().into(),
-            ];
-            let mut seen = vec![window.step(StepInput::Words { answers }).await];
-            for input in [
-                StepInput::Email {
-                    email: "not an address".into(),
-                },
-                StepInput::Email {
-                    email: " a@example.org ".into(),
-                },
-                StepInput::EmailCode {
-                    code: "000000".into(),
-                },
-                StepInput::EmailCode {
-                    code: "123 456".into(),
-                },
-            ] {
-                seen.push(window.step(input).await);
-            }
+            let mut seen = vec![confirm_words(&window, first).await];
+            // The page again: the same page, for the same listener.
+            seen.push(window.step(StepInput::OpenEmailPage).await);
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("token=tok-1")
+            );
+            seen.push(waited);
             seen
         })
         .await;
-        assert_eq!(screens[0], Screen::EnterEmail { error: None });
-        assert!(
-            matches!(&screens[1], Screen::EnterEmail { error: Some(e) } if e.contains("not an email")),
-            "{screens:?}"
-        );
-        assert_eq!(
-            screens[2],
-            Screen::EnterEmailCode {
-                email: "a@example.org".into(),
-                error: None
-            }
-        );
-        assert!(
-            matches!(&screens[3], Screen::EnterEmailCode { error: Some(e), .. } if e.contains("4 tries left")),
-            "{screens:?}"
-        );
-        let Screen::IdentityReady { did, .. } = &screens[4] else {
+        let waiting = Screen::CheckEmailInBrowser {
+            url_opened: true,
+            note: None,
+            discard: false,
+        };
+        assert_eq!(screens[0], waiting);
+        assert_eq!(screens[1], waiting);
+        let Screen::IdentityReady { did, .. } = &screens[2] else {
             panic!("{screens:?}");
         };
-        let taken = taken.lock().unwrap().clone();
-        assert_eq!(
-            taken,
-            vec![
-                (
-                    "/api/vouch/email/start".to_string(),
-                    json!({ "email": "a@example.org", "did": did })
-                ),
-                (
-                    "/api/vouch/email/verify".to_string(),
-                    json!({ "email": "a@example.org", "did": did, "code": "000000" })
-                ),
-                (
-                    "/api/vouch/email/verify".to_string(),
-                    json!({ "email": "a@example.org", "did": did, "code": "123456" })
-                ),
-            ]
-        );
+        let opens = crate::email_page::tests::opens();
+        assert_eq!(opens.len(), 2);
+        assert_eq!(opens[0], opens[1], "the same page, state and listener");
+        let url = url::Url::parse(&opens[0]).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(url.host_str(), Some("dev.coasys.id"));
+        assert_eq!(url.path(), "/email");
+        assert_eq!(query["did"], *did);
+        assert!(query["return"].starts_with("http://127.0.0.1:"));
+        assert!(query["return"].ends_with("/email"));
         let published = executor.rpc().called("identity.publish");
         assert_eq!(published.len(), 1);
-        assert_eq!(published[0]["vouchToken"], json!("t-1"));
+        assert_eq!(published[0]["vouchToken"], json!("tok-1"));
+    }
+
+    /// The store refuses the token (expired): the check starts again for the same DID, with a new
+    /// page and state, and the identity is published with the new token.
+    #[tokio::test]
+    async fn a_token_the_store_refuses_starts_the_email_check_again_for_the_same_did() {
+        let executor = executor_with_email_page();
+        executor.rpc().refuse_vouch.borrow_mut().push("old".into());
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let mut seen = vec![confirm_words(&window, first).await];
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("token=old")
+            );
+            seen.push(waited);
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("token=new")
+            );
+            seen.push(waited);
+            seen
+        })
+        .await;
+        assert_eq!(
+            screens[1],
+            Screen::CheckEmailInBrowser {
+                url_opened: true,
+                note: Some(TOKEN_REFUSED.into()),
+                discard: false
+            }
+        );
+        let Screen::IdentityReady { did, .. } = &screens[2] else {
+            panic!("{screens:?}");
+        };
+        let opens = crate::email_page::tests::opens();
+        assert_eq!(opens.len(), 2);
+        let did_of = |url: &str| {
+            url::Url::parse(url)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "did")
+                .map(|(_, v)| v.into_owned())
+        };
+        assert_eq!(did_of(&opens[0]).as_deref(), Some(did.as_str()));
+        assert_eq!(did_of(&opens[1]).as_deref(), Some(did.as_str()));
+        assert_ne!(
+            crate::email_page::tests::parts(&opens[0]).0,
+            crate::email_page::tests::parts(&opens[1]).0,
+            "a new page has a state of its own"
+        );
+        let tokens: Vec<_> = executor
+            .rpc()
+            .called("identity.publish")
+            .iter()
+            .map(|p| p["vouchToken"].clone())
+            .collect();
+        assert_eq!(tokens, vec![json!("old"), json!("new")]);
+    }
+
+    /// `error=cancelled` from the page ends the step with nothing made, and closes the listener.
+    #[tokio::test]
+    async fn a_cancel_on_the_email_page_ends_the_step() {
+        let executor = executor_with_email_page();
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let mut seen = vec![confirm_words(&window, first).await];
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("error=cancelled")
+            );
+            seen.push(waited);
+            seen
+        })
+        .await;
+        assert!(
+            matches!(&screens[1], Screen::Failed { message } if message.contains("cancelled")),
+            "{screens:?}"
+        );
+        assert!(executor.rpc().called("identity.publish").is_empty());
+        let (_, port) = crate::email_page::tests::parts(&crate::email_page::tests::opens()[0]);
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err());
+    }
+
+    /// The window's Cancel ends the step and closes the listener, with or without a wait held.
+    #[tokio::test]
+    async fn the_windows_cancel_ends_the_email_check_and_closes_the_listener() {
+        let executor = executor_with_email_page();
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let seen = vec![confirm_words(&window, first).await];
+            let (wait_tx, wait) = oneshot::channel();
+            window
+                .tx
+                .send(Request::Step(StepInput::WaitEmailCheck, wait_tx))
+                .unwrap();
+            let (cancel_tx, cancel) = oneshot::channel();
+            window.tx.send(Request::Cancel(cancel_tx)).unwrap();
+            assert_eq!(cancel.await.unwrap(), None);
+            // The held wait is answered, not left hanging.
+            assert!(matches!(wait.await.unwrap(), Ok(Screen::Failed { .. })));
+            seen
+        })
+        .await;
+        assert!(matches!(screens[0], Screen::CheckEmailInBrowser { .. }));
+        let (_, port) = crate::email_page::tests::parts(&crate::email_page::tests::opens()[0]);
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err());
+        assert!(executor.rpc().called("identity.publish").is_empty());
+    }
+
+    /// A page not answered in time says so and offers the check again, with a new listener.
+    #[tokio::test]
+    async fn an_email_page_not_answered_in_time_can_be_started_again() {
+        let executor = executor_with_email_page();
+        crate::email_page::tests::set_lifetime(Duration::from_millis(150));
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let mut seen = vec![confirm_words(&window, first).await];
+            seen.push(window.step(StepInput::WaitEmailCheck).await);
+            seen.push(window.step(StepInput::OpenEmailPage).await);
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("token=tok-2")
+            );
+            seen.push(waited);
+            seen
+        })
+        .await;
+        assert_eq!(screens[1], Screen::EmailCheckTimedOut);
+        assert!(matches!(
+            screens[2],
+            Screen::CheckEmailInBrowser {
+                url_opened: true,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&screens[3], Screen::IdentityReady { .. }),
+            "{screens:?}"
+        );
+        let opens = crate::email_page::tests::opens();
+        assert_eq!(opens.len(), 2);
+        assert_ne!(opens[0], opens[1]);
+        let published = executor.rpc().called("identity.publish");
+        assert_eq!(published[0]["vouchToken"], json!("tok-2"));
     }
 
     /// A universe with no identity services asks for no email, and publishes with no token.
@@ -8034,20 +8268,11 @@ mod tests {
 
     /// A pending identity whose first send carried no token the store took (`vouch-required`) is
     /// not refused for good: the create offers the email check again for the same pending DID,
-    /// and publishes the kept incept with the new token.
+    /// on the page, and publishes the kept incept with the new token.
     #[tokio::test]
     async fn a_pending_incept_the_store_wants_a_token_for_gets_a_new_email_check() {
-        let (services, taken) = crate::platform::tests::fake_service(vec![
-            (202, json!({})),
-            (200, json!({ "token": "t-2" })),
-        ])
-        .await;
         let dir = tempfile::tempdir().unwrap();
-        let executor = ViaExecutor::new(FakeExecutor::new());
-        executor.rpc().answer(
-            "runtime.info",
-            json!({ "universe": { "name": "development", "identityServices": services } }),
-        );
+        let executor = executor_with_email_page();
         executor.rpc().refuse_publish.set(true);
         executor.rpc().vouch_required.set(true);
         let vault = open_vault(dir.path());
@@ -8066,137 +8291,196 @@ mod tests {
 
         let screens = run_create_on(&executor, &vault, |window, first| async move {
             let mut seen = vec![first];
-            for input in [
-                StepInput::Email {
-                    email: "a@example.org".into(),
-                },
-                StepInput::EmailCode {
-                    code: "123456".into(),
-                },
-            ] {
-                seen.push(window.step(input).await);
-            }
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("token=t-2")
+            );
+            seen.push(waited);
             seen
         })
         .await;
         assert_eq!(
             screens[0],
-            Screen::EnterEmail { error: None },
+            Screen::CheckEmailInBrowser {
+                url_opened: true,
+                note: None,
+                discard: true
+            },
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[1], Screen::EnterEmailCode { .. }),
+            matches!(&screens[1], Screen::IdentityReady { did: made, .. } if *made == did),
             "{screens:?}"
         );
-        assert!(
-            matches!(&screens[2], Screen::IdentityReady { did: made, .. } if *made == did),
-            "{screens:?}"
-        );
-        let taken = taken.lock().unwrap().clone();
-        assert_eq!(taken[0].1["did"], json!(did));
+        let opens = crate::email_page::tests::opens();
+        assert_eq!(opens.len(), 1);
+        let url = url::Url::parse(&opens[0]).unwrap();
+        let page_did = url
+            .query_pairs()
+            .find(|(k, _)| k == "did")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(page_did.as_deref(), Some(did.as_str()));
         let published = executor.rpc().called("identity.publish");
         assert_eq!(published.last().unwrap()["vouchToken"], json!("t-2"));
         assert!(vault.pending_incepts().unwrap().is_empty());
     }
 
-    /// The email check's own refusals: a spent code or an address that vouches another identity
-    /// sends the person back to the address, an expired code asks for a new one to the same
-    /// address, the address can be changed, and a service that fails is not the person's fault.
+    /// The email check of a pending identity offers to discard it: the discard asks the same
+    /// confirmation as for one the store refused for good, and then nothing is pending.
     #[tokio::test]
-    async fn the_email_check_words_each_refusal_of_the_service() {
-        let (services, taken) = crate::platform::tests::fake_service(vec![
-            (202, json!({})),
-            (429, json!({ "error": "tries" })),
-            (202, json!({})),
-            (409, json!({ "error": "already-vouched" })),
-            (202, json!({})),
-            (202, json!({})),
-            (410, json!({ "error": "expired" })),
-            (202, json!({})),
-            (503, json!({ "error": "vouch-unavailable" })),
-        ])
-        .await;
-        let executor = ViaExecutor::new(FakeExecutor::new());
-        executor.rpc().answer(
-            "runtime.info",
-            json!({ "universe": { "name": "development", "identityServices": services } }),
-        );
-        let vault = memory_vault(crate::store::StoreKind::Keychain);
+    async fn the_email_check_of_a_pending_incept_can_discard_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = executor_with_email_page();
+        executor.rpc().refuse_publish.set(true);
+        executor.rpc().vouch_required.set(true);
+        let vault = open_vault(dir.path());
+        let failed_create = confirmed(42)
+            .finish(
+                &executor,
+                &vault.unlocking(pass()),
+                this_computer(None, true, Some((0, VaultId([1; 16])))),
+                &CLOCK,
+                &RANDOM,
+            )
+            .await;
+        assert!(failed_create.is_err(), "{failed_create:?}");
+        let scid = vault.pending_incepts().unwrap()[0].scid.clone();
+        let did = did_of(&scid);
+
         let screens = run_create_on(&executor, &vault, |window, first| async move {
-            let Screen::ShowWords { words } = first else {
-                panic!("{first:?}");
-            };
-            let Screen::ConfirmWords { positions, .. } = window.step(StepInput::WordsWritten).await
-            else {
-                panic!("expected the confirm screen");
-            };
-            let answers = [
-                words[positions[0] - 1].clone().into(),
-                words[positions[1] - 1].clone().into(),
-            ];
-            let mut seen = vec![window.step(StepInput::Words { answers }).await];
-            let email = || StepInput::Email {
-                email: "a@example.org".into(),
-            };
-            let code = || StepInput::EmailCode {
-                code: "111111".into(),
-            };
-            for input in [
-                email(),
-                code(),
-                email(),
-                code(),
-                email(),
-                StepInput::NewCode,
-                code(),
-                StepInput::ChangeEmail,
-                email(),
-                code(),
-            ] {
-                seen.push(window.step(input).await);
-            }
+            let mut seen = vec![first];
+            seen.push(window.step(StepInput::Discard).await);
+            seen.push(window.step(StepInput::Discard).await);
             seen
         })
         .await;
-        let code_error = |screen: &Screen| match screen {
-            Screen::EnterEmailCode { error, .. } => error.clone(),
-            other => panic!("{other:?}"),
-        };
-        let address_error = |screen: &Screen| match screen {
-            Screen::EnterEmail { error } => error.clone(),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(screens.len(), 11, "{screens:?}");
-        assert!(matches!(
-            screens[1],
-            Screen::EnterEmailCode { error: None, .. }
-        ));
-        assert!(address_error(&screens[2])
-            .unwrap()
-            .contains("Too many wrong codes"));
-        assert!(address_error(&screens[4])
-            .unwrap()
-            .contains("already checks another identity"));
         assert_eq!(
-            code_error(&screens[6]),
-            None,
-            "a new code went to the address"
+            screens[0],
+            Screen::CheckEmailInBrowser {
+                url_opened: true,
+                note: None,
+                discard: true
+            },
+            "{screens:?}"
         );
-        assert!(code_error(&screens[7]).unwrap().contains("expired"));
-        assert_eq!(address_error(&screens[8]), None);
-        assert!(matches!(
-            screens[9],
-            Screen::EnterEmailCode { error: None, .. }
-        ));
-        assert!(code_error(&screens[10]).unwrap().contains("not available"));
-        let paths: Vec<String> = taken
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(p, _)| p.clone())
-            .collect();
-        assert_eq!(paths.len(), 9);
-        assert!(executor.rpc().called("identity.publish").is_empty());
+        assert!(
+            matches!(&screens[1], Screen::PendingRefused { did: asked, .. } if *asked == did),
+            "{screens:?}"
+        );
+        // Discarded: the create goes on to new words.
+        assert!(
+            matches!(&screens[2], Screen::ShowWords { words } if words.len() == 12),
+            "{screens:?}"
+        );
+        assert!(vault.pending_incepts().unwrap().is_empty());
+        assert_eq!(vault.publishing().refusal_of(&scid), None);
+    }
+
+    /// Asked on the email check but not confirmed, the pending identity stays kept.
+    #[tokio::test]
+    async fn a_discard_asked_on_the_email_check_is_not_done_until_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = executor_with_email_page();
+        executor.rpc().refuse_publish.set(true);
+        executor.rpc().vouch_required.set(true);
+        let vault = open_vault(dir.path());
+        let _ = confirmed(43)
+            .finish(
+                &executor,
+                &vault.unlocking(pass()),
+                this_computer(None, true, Some((0, VaultId([1; 16])))),
+                &CLOCK,
+                &RANDOM,
+            )
+            .await;
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            vec![first, window.step(StepInput::Discard).await]
+        })
+        .await;
+        assert!(
+            matches!(&screens[1], Screen::PendingRefused { .. }),
+            "{screens:?}"
+        );
+        assert_eq!(vault.pending_incepts().unwrap().len(), 1);
+    }
+
+    /// A fresh create's check has nothing kept to discard: it does not offer it, and refuses it.
+    #[tokio::test]
+    async fn the_email_check_of_a_new_identity_does_not_offer_discard() {
+        let executor = executor_with_email_page();
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let checking = confirm_words(&window, first).await;
+            let (tx, rx) = oneshot::channel();
+            window
+                .tx
+                .send(Request::Step(StepInput::Discard, tx))
+                .unwrap();
+            let refused = rx.await.unwrap();
+            assert!(
+                matches!(refused, Err(CustodyError::WrongInput)),
+                "{refused:?}"
+            );
+            vec![checking]
+        })
+        .await;
+        assert!(
+            matches!(
+                &screens[0],
+                Screen::CheckEmailInBrowser { discard: false, .. }
+            ),
+            "{screens:?}"
+        );
+    }
+
+    /// A second quiet finish does not ask the store again for a token it said it wants; a finish
+    /// with a token publishes; forgetting clears what was remembered.
+    #[tokio::test]
+    async fn a_store_that_wants_a_token_is_not_asked_again_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = ViaExecutor::new(FakeExecutor::new());
+        executor.rpc().refuse_publish.set(true);
+        executor.rpc().vouch_required.set(true);
+        let vault = open_vault(dir.path());
+        let _ = confirmed(44)
+            .finish(
+                &executor,
+                &vault.unlocking(pass()),
+                this_computer(None, true, Some((0, VaultId([1; 16])))),
+                &CLOCK,
+                &RANDOM,
+            )
+            .await;
+        let scid = vault.pending_incepts().unwrap()[0].scid.clone();
+        let before = executor.rpc().publish_attempts.get();
+
+        // The first finish asks the store, which wants a token.
+        let first = finish_pending(&executor, &vault, None).await;
+        let Err(PublishError::Failed(e)) = &first else {
+            panic!("{first:?}");
+        };
+        assert!(ad4m_identity_steps::needs_vouch(e), "{e:?}");
+        assert_eq!(executor.rpc().publish_attempts.get(), before + 1);
+
+        // Reads and further finishes with no token answer the same, asking nothing.
+        finish_pending_quietly(&executor, &vault).await;
+        let again = finish_pending(&executor, &vault, None).await;
+        let Err(PublishError::Failed(e)) = &again else {
+            panic!("{again:?}");
+        };
+        assert!(ad4m_identity_steps::needs_vouch(e), "{e:?}");
+        assert_eq!(executor.rpc().publish_attempts.get(), before + 1);
+
+        // Forgotten, the store is asked again.
+        vault.publishing().forget(&scid);
+        let _ = finish_pending(&executor, &vault, None).await;
+        assert_eq!(executor.rpc().publish_attempts.get(), before + 2);
+
+        // A token is always offered to the store, and the incept publishes.
+        let created = finish_pending(&executor, &vault, Some("t-3")).await;
+        assert!(matches!(created, Ok(Some(_))), "{created:?}");
+        assert_eq!(executor.rpc().publish_attempts.get(), before + 3);
+        assert!(vault.pending_incepts().unwrap().is_empty());
     }
 
     #[test]
@@ -8281,31 +8565,28 @@ mod tests {
             (screen["screen"].as_str(), screen["keyId"].as_str()),
             (Some("unlinked"), Some("d2"))
         );
-        let screen = serde_json::to_value(Screen::EnterEmailCode {
-            email: "a@example.org".into(),
-            error: None,
-        })
-        .unwrap();
         assert_eq!(
-            (screen["screen"].as_str(), screen["email"].as_str()),
-            (Some("enter-email-code"), Some("a@example.org"))
+            serde_json::to_value(Screen::CheckEmailInBrowser {
+                url_opened: false,
+                note: None,
+                discard: true
+            })
+            .unwrap(),
+            json!({
+                "screen": "check-email-in-browser",
+                "urlOpened": false,
+                "note": null,
+                "discard": true
+            })
         );
         assert_eq!(
-            serde_json::to_value(Screen::EnterEmail { error: None }).unwrap()["screen"],
-            "enter-email"
+            serde_json::to_value(Screen::EmailCheckTimedOut).unwrap(),
+            json!({ "screen": "email-check-timed-out" })
         );
-        let input: StepInput =
-            serde_json::from_str(r#"{"kind":"email","email":"a@example.org"}"#).unwrap();
-        assert!(matches!(input, StepInput::Email { .. }));
-        let input: StepInput =
-            serde_json::from_str(r#"{"kind":"email-code","code":"123456"}"#).unwrap();
-        assert!(matches!(input, StepInput::EmailCode { .. }));
-        for (kind, want) in [("new-code", true), ("change-email", false)] {
-            let input: StepInput =
-                serde_json::from_str(&format!(r#"{{"kind":"{kind}"}}"#)).unwrap();
-            assert_eq!(matches!(input, StepInput::NewCode), want, "{kind}");
-            assert_eq!(matches!(input, StepInput::ChangeEmail), !want, "{kind}");
-        }
+        let input: StepInput = serde_json::from_str(r#"{"kind":"wait-email-check"}"#).unwrap();
+        assert!(matches!(input, StepInput::WaitEmailCheck));
+        let input: StepInput = serde_json::from_str(r#"{"kind":"open-email-page"}"#).unwrap();
+        assert!(matches!(input, StepInput::OpenEmailPage));
         let step: IdentityStep = serde_json::from_str(r#"{"kind":"add-device"}"#).unwrap();
         assert_eq!(step, IdentityStep::AddDevice);
         let step: IdentityStep = serde_json::from_str(r#"{"kind":"retry-send"}"#).unwrap();
@@ -8344,7 +8625,7 @@ mod tests {
             record_owed: true,
             another_copy: true,
             enc_mismatch: true,
-            cloud_url: "https://cloud.example.org".into(),
+            coasys_host_url: "https://friend.example.org".into(),
             pending: Some("did:scid:coasys:1:Qm".into()),
             unsent: true,
             master_left: true,
@@ -8354,7 +8635,7 @@ mod tests {
         assert_eq!(public["unsent"], true);
         assert_eq!(public["masterLeft"], true);
         assert_eq!(public["anotherCopy"], true);
-        assert_eq!(public["cloudUrl"], "https://cloud.example.org");
+        assert_eq!(public["coasysHostUrl"], "https://friend.example.org");
         assert_eq!(public["devices"][0]["keyId"], "d1");
         assert_eq!(public["devices"][0]["kind"], "desktop-app");
         assert_eq!(public["devices"][0]["holdsMaster"], "offered");
@@ -8625,7 +8906,7 @@ mod tests {
         let blocked = public.blocked.expect("the person is told");
         assert_eq!(
             blocked,
-            "This computer could not keep the key that opens your master key: the vault is \
+            "This computer couldn't keep the key that opens your master key: the vault is \
              unavailable: Secret Service: the collection would not unlock"
         );
         // The step's own refusal is the same words.
@@ -9070,7 +9351,7 @@ mod tests {
             panic!("{screens:?}");
         };
         assert_eq!(*refused, did);
-        assert!(message.contains("different log"), "{message}");
+        assert!(message.contains("different version"), "{message}");
         // Discarded: the create goes on to new words, and nothing is pending.
         assert!(
             matches!(&screens[1], Screen::ShowWords { words } if words.len() == 12),
@@ -9110,7 +9391,7 @@ mod tests {
             panic!("{screens:?}");
         };
         assert!(
-            message.contains("discarded") && message.contains("key log"),
+            message.contains("discarded") && message.contains("another identity"),
             "{message}"
         );
         assert!(vault.pending_incepts().unwrap().is_empty());
@@ -11971,7 +12252,7 @@ mod tests {
         let screen = first_answer_screen(&executor).await;
         assert!(
             matches!(&screen, Screen::Failed { message } if message.contains("d3")
-                && message.contains("isn't in your key log")),
+                && message.contains("isn't one of your devices")),
             "{screen:?}"
         );
     }
@@ -12062,17 +12343,17 @@ mod tests {
         let said = not_revoked_reason(&raw);
         assert_eq!(
             said,
-            "That time was not accepted. Pick a time after the device was linked."
+            "That time wasn't accepted. Pick a time after the device was linked."
         );
         assert!(said.ends_with('.') && !said.contains("executor"), "{said}");
         assert_eq!(
             not_revoked_reason(&refused(503, "busy")),
-            "The revoke was not accepted. Try again."
+            "The lock-out wasn't accepted. Try again."
         );
         // A plain 409 is not "another device changed it" here.
         assert_eq!(
             not_revoked_reason(&refused(409, "conflict: x")),
-            "The revoke was not accepted. Try again."
+            "The lock-out wasn't accepted. Try again."
         );
         assert_eq!(
             not_revoked_reason(&refused(400, "since is later than now")),
@@ -12112,7 +12393,7 @@ mod tests {
             message
         };
         let upgrade = rotated(newer());
-        assert!(upgrade.contains("rotated (master #2)"), "{upgrade}");
+        assert!(upgrade.contains("replaced (master #2)"), "{upgrade}");
         assert!(
             upgrade.contains(ad4m_identity_steps::NEWER_FORMAT),
             "{upgrade}"
@@ -12122,7 +12403,7 @@ mod tests {
             code: 409,
             message: "conflict: x".into(),
         }));
-        assert!(plain.contains("rotated (master #2)"), "{plain}");
+        assert!(plain.contains("replaced (master #2)"), "{plain}");
         assert!(!plain.contains("another device"), "{plain}");
         assert!(
             !plain.contains(ad4m_identity_steps::NEWER_FORMAT),
@@ -12156,8 +12437,9 @@ mod tests {
                 assert_eq!(
                     screen,
                     Screen::Failed {
-                        message: "This computer cannot unlink its own key. Unlink it from another device."
-                            .into()
+                        message:
+                            "This computer can't remove itself. Remove it from another device."
+                                .into()
                     }
                 );
             } else {
@@ -13832,23 +14114,24 @@ mod tests {
     }
 
     #[test]
-    fn the_add_cloud_device_step_and_its_screens_cross_ipc_in_the_windows_shapes() {
+    fn the_add_hosted_device_step_and_its_screens_cross_ipc_in_the_windows_shapes() {
         let step: IdentityStep = serde_json::from_value(
-            json!({ "kind": "add-cloud-device", "host": { "kind": "address", "url": "h.example.org" } }),
+            json!({ "kind": "add-hosted-device", "host": { "kind": "address", "url": "h.example.org" } }),
         )
         .unwrap();
         assert!(matches!(
             &step,
-            IdentityStep::AddCloudDevice { host: crate::cloud::CloudHost::Address { url } } if url == "h.example.org"
+            IdentityStep::AddHostedDevice { host: crate::hosted::HostChoice::Address { url }, invite: None } if url == "h.example.org"
         ));
         let coasys: IdentityStep = serde_json::from_value(
-            json!({ "kind": "add-cloud-device", "host": { "kind": "coasys" } }),
+            json!({ "kind": "add-hosted-device", "host": { "kind": "coasys" } }),
         )
         .unwrap();
         assert!(matches!(
             coasys,
-            IdentityStep::AddCloudDevice {
-                host: crate::cloud::CloudHost::Coasys
+            IdentityStep::AddHostedDevice {
+                host: crate::hosted::HostChoice::Coasys,
+                invite: None
             }
         ));
         let input: StepInput =
@@ -13857,63 +14140,63 @@ mod tests {
         // The invite is a credential: the debug form never prints it.
         assert_eq!(format!("{input:?}"), "invite");
         assert_eq!(
-            serde_json::to_value(Screen::CloudInvite {
-                host: "Coasys cloud".into(),
+            serde_json::to_value(Screen::HostInvite {
+                host: "Coasys".into(),
                 address: "https://cloud.coasys.app".into(),
                 error: None
             })
             .unwrap(),
-            json!({ "screen": "cloud-invite", "host": "Coasys cloud",
+            json!({ "screen": "host-invite", "host": "Coasys",
                     "address": "https://cloud.coasys.app", "error": null })
         );
         assert_eq!(
-            serde_json::to_value(Screen::CloudJoining {
+            serde_json::to_value(Screen::HostJoining {
                 host: "H".into(),
                 address: "https://h.example".into()
             })
             .unwrap(),
-            json!({ "screen": "cloud-joining", "host": "H", "address": "https://h.example" })
+            json!({ "screen": "host-joining", "host": "H", "address": "https://h.example" })
         );
         assert_eq!(
-            serde_json::to_value(Screen::CloudMatch {
+            serde_json::to_value(Screen::HostMatch {
                 code: "R7K Q2M".into(),
                 host: "H".into(),
                 address: "https://h.example".into()
             })
             .unwrap(),
-            json!({ "screen": "cloud-match", "code": "R7K Q2M", "host": "H",
+            json!({ "screen": "host-match", "code": "R7K Q2M", "host": "H",
                     "address": "https://h.example" })
         );
-        let added = Screen::CloudAdded {
+        let added = Screen::HostedAdded {
             host: "H".into(),
             active: true,
             note: None,
         };
         assert_eq!(
             serde_json::to_value(&added).unwrap(),
-            json!({ "screen": "cloud-added", "host": "H", "active": true })
+            json!({ "screen": "hosted-added", "host": "H", "active": true })
         );
         assert_eq!(
-            serde_json::to_value(Screen::CloudAdded {
+            serde_json::to_value(Screen::HostedAdded {
                 host: "H".into(),
                 active: false,
                 note: Some("n".into())
             })
             .unwrap(),
-            json!({ "screen": "cloud-added", "host": "H", "active": false, "note": "n" })
+            json!({ "screen": "hosted-added", "host": "H", "active": false, "note": "n" })
         );
         assert_eq!(added.outcome(), Some(StepOutcome::Done));
         for open in [
-            Screen::CloudInvite {
+            Screen::HostInvite {
                 host: "H".into(),
                 address: "https://h.example".into(),
                 error: None,
             },
-            Screen::CloudJoining {
+            Screen::HostJoining {
                 host: "H".into(),
                 address: "https://h.example".into(),
             },
-            Screen::CloudMatch {
+            Screen::HostMatch {
                 code: "c".into(),
                 host: "H".into(),
                 address: "https://h.example".into(),
@@ -13938,17 +14221,18 @@ mod tests {
     }
 
     /// A host that answers `host.info` as `signup` says.
-    fn host_with(signup: &'static str, full: bool) -> (CloudTarget<SharedHost>, Rc<FakeExecutor>) {
+    fn host_with(signup: &'static str, full: bool) -> (HostTarget<SharedHost>, Rc<FakeExecutor>) {
         let host = Rc::new(FakeExecutor::new());
         host.answer(
             "host.info",
             json!({ "multiUser": true, "signup": signup, "name": "Garden host",
                     "runByCoasys": false, "full": full }),
         );
-        let target = CloudTarget {
+        let target = HostTarget {
             rpc: SharedHost(host.clone()),
             url: "https://garden.example".into(),
             coasys: false,
+            invite: None,
         };
         (target, host)
     }
@@ -14010,10 +14294,26 @@ mod tests {
                         .await,
                 );
                 assert!(host.called("host.join").is_empty());
+                // A link for another host is refused on the screen, and no secret goes anywhere.
+                let other = window
+                    .step(StepInput::Invite {
+                        code:
+                            "https://coasys.id/invite#host=https%3A%2F%2Fother.example&secret=zzz"
+                                .into(),
+                    })
+                    .await;
+                assert!(
+                    matches!(&other, Screen::HostInvite { error: Some(m), .. }
+                        if m == "This invite link is for another host."),
+                    "{other:?}"
+                );
+                assert!(host.called("host.join").is_empty());
+                // The link the CLI prints, for this host.
                 shown.push(
                     window
                         .step(StepInput::Invite {
-                            code: "https://coasys.id/i#abc-123".into(),
+                            code: "https://coasys.id/invite#host=https%3A%2F%2Fgarden.example&secret=abc-123"
+                                .into(),
                         })
                         .await,
                 );
@@ -14032,24 +14332,24 @@ mod tests {
             }
         );
         assert!(
-            matches!(&screens[0], Screen::CloudInvite { host, address, error: None }
+            matches!(&screens[0], Screen::HostInvite { host, address, error: None }
                 if host == "Garden host" && address == "https://garden.example"),
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("not an invite")),
+            matches!(&screens[1], Screen::HostInvite { error: Some(m), .. } if m.contains("isn't an invite")),
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[2], Screen::CloudJoining { .. }),
+            matches!(&screens[2], Screen::HostJoining { .. }),
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[3], Screen::CloudInvite { error: Some(m), .. } if m.contains("does not work")),
+            matches!(&screens[3], Screen::HostInvite { error: Some(m), .. } if m.contains("doesn't work")),
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[4], Screen::CloudJoining { .. }),
+            matches!(&screens[4], Screen::HostJoining { .. }),
             "{screens:?}"
         );
         assert!(
@@ -14072,6 +14372,145 @@ mod tests {
             .unwrap()
             .starts_with("did:scid:"));
         assert_eq!(executor.rpc().rpc().publishes.get(), 0);
+    }
+
+    /// A pasted invite link: the join carries its secret with no invite screen first, and the
+    /// screen comes only when the host refuses that secret.
+    #[tokio::test]
+    async fn a_pasted_invite_is_sent_with_the_join_and_asked_again_only_when_refused() {
+        let (executor, vault) = holder_with_head();
+        let (target, host) = host_with("by_invite", false);
+        let target = HostTarget {
+            invite: Some("abc-123".into()),
+            ..target
+        };
+        host.refuse("host.join", 403, "invite-invalid: used");
+        let (address, mut rx, mut reply, window, first) = opened();
+        let ((), screens) = tokio::join!(
+            link_with(
+                &executor,
+                Some(target),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+                &CLOCK,
+                OfferKind::Node
+            ),
+            async {
+                let mut shown = vec![first.await.unwrap().unwrap()];
+                shown.push(window.step(StepInput::WaitClaim).await);
+                // The person types another invite; a refusal other than the invite ends the step.
+                shown.push(
+                    window
+                        .step(StepInput::Invite {
+                            code: "typed-456".into(),
+                        })
+                        .await,
+                );
+                host.refuse("host.join", 403, "host-full: no room");
+                shown.push(window.step(StepInput::WaitClaim).await);
+                shown
+            }
+        );
+        assert!(
+            matches!(&screens[0], Screen::HostJoining { host, .. } if host == "Garden host"),
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[1], Screen::HostInvite { error: Some(m), .. } if m.contains("doesn't work")),
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[3], Screen::Failed { message } if message.contains("full")),
+            "{screens:?}"
+        );
+        let joins = host.called("host.join");
+        assert_eq!(joins.len(), 2);
+        assert_eq!(joins[0]["inviteSecret"], "abc-123");
+        assert_eq!(joins[1]["inviteSecret"], "typed-456");
+    }
+
+    /// A host that takes anyone gets no secret, even when a link was pasted.
+    #[tokio::test]
+    async fn a_pasted_invite_is_not_sent_to_a_host_that_takes_anyone() {
+        let (executor, vault) = holder_with_head();
+        let (target, host) = host_with("anyone", true);
+        let target = HostTarget {
+            invite: Some("abc-123".into()),
+            ..target
+        };
+        host.refuse("host.join", 403, "host-full: no room");
+        let (address, mut rx, mut reply, window, first) = opened();
+        let ((), _) = tokio::join!(
+            link_with(
+                &executor,
+                Some(target),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+                &CLOCK,
+                OfferKind::Node
+            ),
+            async {
+                first.await.unwrap().unwrap();
+                window.step(StepInput::WaitClaim).await
+            }
+        );
+        assert_eq!(host.called("host.join")[0]["inviteSecret"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_secret_that_is_not_one_ends_the_add_a_hosted_device_step() {
+        for bad in ["", "a b", "abc!", "https://coasys.id/invite?secret=abc"] {
+            let vault = holder_with_head().1;
+            let (address, mut rx, mut reply, _window, first) = opened();
+            let ((), shown) = tokio::join!(
+                run_host_link(
+                    &vault,
+                    &address,
+                    &mut rx,
+                    &mut reply,
+                    &crate::hosted::HostChoice::Coasys,
+                    Some(bad.into()),
+                ),
+                async { first.await.unwrap().unwrap() }
+            );
+            assert!(
+                matches!(&shown, Screen::Failed { message }
+                    if message == "That invite link doesn't work. Ask the host for a new one."),
+                "{bad:?}: {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_add_hosted_device_step_takes_an_invite_and_still_reads_the_old_form() {
+        let old: IdentityStep =
+            serde_json::from_str(r#"{"kind":"add-hosted-device","host":{"kind":"coasys"}}"#)
+                .unwrap();
+        assert_eq!(
+            old,
+            IdentityStep::AddHostedDevice {
+                host: crate::hosted::HostChoice::Coasys,
+                invite: None
+            }
+        );
+        // WE sends the host's address and the secret it read from the pasted link.
+        let with: IdentityStep = serde_json::from_str(
+            r#"{"kind":"add-hosted-device","host":{"kind":"address","url":"https://h.example"},"invite":"abc-123"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with,
+            IdentityStep::AddHostedDevice {
+                host: crate::hosted::HostChoice::Address {
+                    url: "https://h.example".into()
+                },
+                invite: Some("abc-123".into())
+            }
+        );
     }
 
     /// A host that took anyone and now wants an invite: its refusal shows the invite screen, and
@@ -14117,11 +14556,11 @@ mod tests {
             }
         );
         assert!(
-            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("does not work")),
+            matches!(&screens[1], Screen::HostInvite { error: Some(m), .. } if m.contains("doesn't work")),
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[2], Screen::CloudJoining { .. }),
+            matches!(&screens[2], Screen::HostJoining { .. }),
             "{screens:?}"
         );
         assert_eq!(host.called("host.join")[1]["inviteSecret"], "abc-123");
@@ -14161,7 +14600,7 @@ mod tests {
         assert!(
             matches!(
                 &last,
-                Screen::CloudAdded {
+                Screen::HostedAdded {
                     active: true,
                     note: None,
                     ..
@@ -14182,8 +14621,8 @@ mod tests {
         let (address, mut rx, mut reply, window, first) = opened();
         let (cancel, cancelled) = oneshot::channel();
         window.tx.send(Request::Cancel(cancel)).unwrap();
-        let cloud = cloud_prelude(target, &vault, &address, &mut rx, &mut reply).await;
-        assert!(cloud.is_none());
+        let joining = host_prelude(target, &vault, &address, &mut rx, &mut reply).await;
+        assert!(joining.is_none());
         assert_eq!(first.await.unwrap(), Err(CustodyError::NoStep));
         assert_eq!(cancelled.await.unwrap(), None);
     }
@@ -14225,7 +14664,7 @@ mod tests {
 
     /// A join the window cancelled after the host took it stays pending at the host, which
     /// replaces it only for the call that holds its handle: the retry sends the handle the first
-    /// call got, and the cloud screens carry the address the person opened.
+    /// call got, and the host screens carry the address the person opened.
     #[tokio::test]
     async fn a_retry_of_a_cancelled_join_sends_the_handle_of_the_first_and_screens_show_the_address(
     ) {
@@ -14279,7 +14718,7 @@ mod tests {
             }
         );
         assert!(
-            matches!(&shown, Screen::CloudJoining { address, .. } if address == "https://retry.example"),
+            matches!(&shown, Screen::HostJoining { address, .. } if address == "https://retry.example"),
             "{shown:?}"
         );
         assert_eq!(step, Err(CustodyError::NoStep));
@@ -14319,7 +14758,7 @@ mod tests {
             }
         );
         assert_eq!(host.called("host.join")[1]["joinHandle"], "h-cancel");
-        crate::cloud::forget_join(
+        crate::hosted::forget_join(
             host.called("host.join")[1]["didScid"].as_str().unwrap(),
             "https://retry.example",
         );
@@ -14358,7 +14797,7 @@ mod tests {
             }
         );
         assert!(
-            matches!(&last, Screen::CloudAdded { active: true, .. }),
+            matches!(&last, Screen::HostedAdded { active: true, .. }),
             "{last:?}"
         );
         assert_eq!(host.called("host.joinStatus").len(), 2);
@@ -14414,7 +14853,7 @@ mod tests {
         let (two, two_reply) = oneshot::channel();
         window.tx.send(Request::Cancel(one)).unwrap();
         window.tx.send(Request::Cancel(two)).unwrap();
-        finish_cloud_add(
+        finish_hosted_add(
             &SharedHost(host.clone()),
             "h1",
             "Garden host".into(),
@@ -14426,7 +14865,7 @@ mod tests {
             &mut reply,
         )
         .await;
-        let added = Screen::CloudAdded {
+        let added = Screen::HostedAdded {
             host: "Garden host".into(),
             active: false,
             note: Some(HOST_NOT_LISTED.into()),
@@ -14462,15 +14901,15 @@ mod tests {
             status_unless_cancelled(&SharedHost(host.clone()), "h1", &vault, &address, &mut rx)
                 .await;
         assert!(
-            matches!(read, Some(Ok(crate::cloud::JoinState::Active))),
+            matches!(read, Some(Ok(crate::hosted::JoinState::Active))),
             "{read:?}"
         );
     }
 
     /// The add is published once the holder confirmed: a cancel while the host is still setting up
-    /// ends on `cloud-added` with its note, not on a step that shows nothing.
+    /// ends on `hosted-added` with its note, not on a step that shows nothing.
     #[tokio::test]
-    async fn a_cancel_while_the_host_sets_up_ends_on_cloud_added_with_its_note() {
+    async fn a_cancel_while_the_host_sets_up_ends_on_hosted_added_with_its_note() {
         let (_target, host) = host_with("anyone", false);
         host.answer(
             "host.joinStatus",
@@ -14480,7 +14919,7 @@ mod tests {
         let (address, mut rx, mut reply, window, first) = opened();
         let (cancel, cancelled) = oneshot::channel();
         window.tx.send(Request::Cancel(cancel)).unwrap();
-        finish_cloud_add(
+        finish_hosted_add(
             &SharedHost(host.clone()),
             "h1",
             "Garden host".into(),
@@ -14492,7 +14931,7 @@ mod tests {
             &mut reply,
         )
         .await;
-        let added = Screen::CloudAdded {
+        let added = Screen::HostedAdded {
             host: "Garden host".into(),
             active: false,
             note: Some(HOST_NOT_LISTED.into()),
@@ -14503,9 +14942,9 @@ mod tests {
     }
 
     /// Pending master-key pushes that wait for an unlock do not hold the add's reply: the host
-    /// serves the person, so the window gets `cloud-added` while the pushes are still waiting.
+    /// serves the person, so the window gets `hosted-added` while the pushes are still waiting.
     #[tokio::test(start_paused = true)]
-    async fn the_cloud_added_reply_does_not_wait_for_pending_pushes() {
+    async fn the_hosted_added_reply_does_not_wait_for_pending_pushes() {
         let (_target, host) = host_with("anyone", false);
         host.answer(
             "host.joinStatus",
@@ -14514,7 +14953,7 @@ mod tests {
         let vault = memory_vault(crate::store::StoreKind::Keychain);
         let (address, mut rx, mut reply, _window, first) = opened();
         let shared = SharedHost(host.clone());
-        let add = finish_cloud_add(
+        let add = finish_hosted_add(
             &shared,
             "h1",
             "Garden host".into(),
@@ -14531,7 +14970,7 @@ mod tests {
         };
         assert_eq!(
             screen,
-            Screen::CloudAdded {
+            Screen::HostedAdded {
                 host: "Garden host".into(),
                 active: true,
                 note: None,
@@ -14552,7 +14991,7 @@ mod tests {
         let (cancel, cancelled) = oneshot::channel();
         window.tx.send(Request::Cancel(cancel)).unwrap();
         let shared = SharedHost(host.clone());
-        let add = finish_cloud_add(
+        let add = finish_hosted_add(
             &shared,
             "h1",
             "Garden host".into(),
@@ -14567,7 +15006,7 @@ mod tests {
             () = add => panic!("the add ends only with its retry"),
             screen = first => screen.unwrap().unwrap(),
         };
-        let added = Screen::CloudAdded {
+        let added = Screen::HostedAdded {
             host: "Garden host".into(),
             active: false,
             note: None,
@@ -14596,7 +15035,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 marked.set(true);
             };
-            finish_cloud_add(
+            finish_hosted_add(
                 &SharedHost(host.clone()),
                 "h1",
                 "Garden host".into(),
@@ -14630,7 +15069,7 @@ mod tests {
             marked.set(true);
         };
         let shared = SharedHost(host.clone());
-        let add = finish_cloud_add(
+        let add = finish_hosted_add(
             &shared,
             "h1",
             "Garden host".into(),
@@ -14669,7 +15108,7 @@ mod tests {
     #[tokio::test]
     async fn a_host_that_never_finishes_connecting_is_given_up_on_or_cancelled() {
         let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let host = crate::cloud::CloudHost::Address {
+        let host = crate::hosted::HostChoice::Address {
             url: format!("http://{}", stalled.local_addr().unwrap()),
         };
         let vault = memory_vault(crate::store::StoreKind::Keychain);
@@ -14677,7 +15116,7 @@ mod tests {
         let gave_up =
             reach_host(&host, Duration::from_millis(100), &vault, &address, &mut rx).await;
         assert!(
-            matches!(&gave_up, Some(Err(m)) if m == crate::cloud::UNREACHABLE),
+            matches!(&gave_up, Some(Err(m)) if m == crate::hosted::UNREACHABLE),
             "{:?}",
             gave_up.map(|r| r.err())
         );
@@ -14720,7 +15159,7 @@ mod tests {
             }
         );
         assert!(
-            matches!(&first_screen, Screen::CloudJoining { host, address }
+            matches!(&first_screen, Screen::HostJoining { host, address }
                 if host == "Garden host" && address == "https://garden.example"),
             "{first_screen:?}"
         );
@@ -14856,7 +15295,7 @@ mod tests {
             after_publish(&ClientError::Vault(lost)),
         ] {
             assert_eq!(message, LOST_EPOCH);
-            assert!(message.contains("Rotate master key"), "{message}");
+            assert!(message.contains("Replace master key"), "{message}");
         }
     }
 
@@ -15302,7 +15741,8 @@ mod tests {
             panic!("{:?}", screens[3]);
         };
         assert!(
-            message.starts_with("Your master key was rotated, but the devices are not revoked: "),
+            message
+                .starts_with("Your master key was replaced, but the devices aren't locked out: "),
             "{message}"
         );
         assert_eq!(says_nothing_changed(&screens[3..]), None);
@@ -15395,7 +15835,7 @@ mod tests {
 
     /// On a computer not linked to an identity yet, a lost custody epoch of the identity the words
     /// name is recovered by "Restore with recovery phrase" — the way back the lost-epoch screen
-    /// names there, "Rotate master key" refusing an unlinked computer. The words are checked
+    /// names there, "Replace master key" refusing an unlinked computer. The words are checked
     /// against the log's current master first. Both losses: the whole epochs file, and the
     /// identity's entry in a file that is there. Another identity noted and lost stays lost.
     #[tokio::test]
@@ -15632,17 +16072,17 @@ mod tests {
             screen => panic!("{screen:?}"),
         };
         let behind =
-            "This computer got an old copy of your key log. Nothing was signed. Try again \
+            "This computer got an old copy of your identity. Nothing was signed. Try again \
                       in a moment.";
         assert_eq!(said(ClientError::ServedLog { served: 1, used: 2 }), behind);
         assert_eq!(said(ClientError::LogBehind { index: 2 }), behind);
         assert_eq!(
             said(ClientError::ForkedLog { seq: 2 }),
-            "Your key log doesn't match the one this computer saw before. Nothing was signed."
+            "Your identity doesn't match the one this computer saw before. Nothing was signed."
         );
         assert_eq!(
             said(ClientError::WriteReceipt(RecordError::NoEntry("d1".into()))),
-            "Saved, but this device could not confirm it. Try again."
+            "Saved, but this device couldn't confirm it. Try again."
         );
         assert_eq!(
             said(ClientError::Vault(VaultError::StagedNewer { staged: 2 })),
@@ -15670,7 +16110,7 @@ mod tests {
         ] {
             let said = after_publish(&e);
             assert!(!said.contains("Nothing"), "{said}");
-            assert!(said.contains("key log"), "{said}");
+            assert!(said.contains("identity"), "{said}");
         }
     }
 
@@ -16846,7 +17286,7 @@ mod tests {
         assert_eq!(executor.rpc().rpc().publishes.get(), 0);
     }
 
-    /// Nor by a revoke with "Also rotate master key": refused before a word is asked, with
+    /// Nor by a revoke with "Also replace master key": refused before a word is asked, with
     /// nothing published.
     #[tokio::test]
     async fn a_revoke_that_would_rotate_a_key_of_unknown_index_publishes_nothing() {
@@ -17643,7 +18083,7 @@ mod tests {
         (executor, scid)
     }
 
-    /// "Rotate master key" on a computer whose log lists an enc key it lost: the words sign the
+    /// "Replace master key" on a computer whose log lists an enc key it lost: the words sign the
     /// rotation and this computer keeps the new key. With no `"recovery"` entry in the record, ad4m's
     /// hand-over cannot open it, stops there and pushes to no one, and the screen says so — not that
     /// the device list catches up. The same record with this computer's own key listed opens, `d1` is

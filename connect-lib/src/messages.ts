@@ -23,6 +23,8 @@ export type ConnectRequest = {
   state: string;
   /** `base64url(SHA-256(codeVerifier))`, the PKCE S256 challenge the login statement is bound to. */
   codeChallenge: string;
+  /** The executor the app signed in to last: the site signs there without a picker when it can. */
+  host?: string;
 };
 
 /** Site to app: the person chose a device and the executor answered a one-time code. */

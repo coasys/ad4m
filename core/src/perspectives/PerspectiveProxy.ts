@@ -40,18 +40,6 @@ export interface RegisteredShape {
     hash: string;
 }
 
-/** Extract namespace prefix from a URI (everything up to and including the last / or #) */
-function extractNamespaceFromUri(uri: string): string {
-    const hashIdx = uri.lastIndexOf('#');
-    if (hashIdx >= 0) return uri.substring(0, hashIdx + 1);
-    const slashIdx = uri.lastIndexOf('/');
-    if (slashIdx >= 0) return uri.substring(0, slashIdx + 1);
-    const colonIdx = uri.lastIndexOf(':');
-    if (colonIdx >= 0) return uri.substring(0, colonIdx + 1);
-    return uri;
-}
-
-
 /** Link status argument. The executor accepts either case and returns links
  *  with the upper-case form (`LinkExpression.status`). */
 export type LinkStatus = "shared" | "local" | "SHARED" | "LOCAL"
@@ -513,7 +501,15 @@ export class PerspectiveProxy {
      * @param options - Optional call options (e.g. AbortSignal for cancellation)
      * @returns Query results as parsed JSON
      */
-    async querySparql<T = any>(query: string, options?: CallOptions): Promise<T> {
+    async getIncludeUnverifiedByDefault(): Promise<boolean> {
+        return this.#client.getIncludeUnverifiedByDefault(this.#handle.uuid);
+    }
+
+    async setIncludeUnverifiedByDefault(enabled: boolean): Promise<boolean> {
+        return this.#client.setIncludeUnverifiedByDefault(this.#handle.uuid, enabled);
+    }
+
+    async querySparql<T = any>(query: string, options?: CallOptions & { includeUnverified?: boolean }): Promise<T> {
         return this.#client.querySparql<T>(this.#handle.uuid, query, options);
     }
 
@@ -1315,9 +1311,9 @@ export class PerspectiveProxy {
      *  live.dispose();
      *  ```
      */
-    liveSparql<T = SparqlRows>(sparql: string, options: LiveOptions = {}): LiveQuery<T> {
+    liveSparql<T = SparqlRows>(sparql: string, options: LiveOptions & { includeUnverified?: boolean } = {}): LiveQuery<T> {
         return this.#client.liveQuery<T>(
-            this.uuid, { sparql },
+            this.uuid, { sparql, includeUnverified: options.includeUnverified },
             // A copy: the subscription keeps the raw result to apply later diffs to.
             rows => structuredClone(rows),
             options,

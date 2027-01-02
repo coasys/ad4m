@@ -272,7 +272,10 @@ jobs:
       image: *ci-image
     # One environment per universe, the universe of this branch; each holds that
     # universe's own AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE (the key of an
-    # agent in the universe's trustedAgents in universes.json). Each environment
+    # agent in the universe's trustedAgents in universes.json), and BOOTSTRAP_GATEWAY_TOKEN
+    # (the REPLACE_TOKEN of that universe's gateway: the trusted agent is a did:key with no
+    # Coasys ID, so it can get no pass, and the gateway takes a write without a membrane
+    # only with this token). Each environment
     # allows only its own branch: development only dev, staging only staging,
     # production only main. The universe comes from this workflow file, which a
     # push controls, so the environment's branch rule is what keeps a push to
@@ -305,11 +308,18 @@ jobs:
         env:
           AD4M_BOOTSTRAP_AGENT_JSON: ${{ secrets.AD4M_BOOTSTRAP_AGENT_JSON }}
           AD4M_BOOTSTRAP_PASSPHRASE: ${{ secrets.AD4M_BOOTSTRAP_PASSPHRASE }}
+          # The executor reads it (identity/membrane.rs) and sends it as `authorization: Bearer`
+          # on each write to the universe's gateway.
+          AD4M_GATEWAY_TOKEN: ${{ secrets.BOOTSTRAP_GATEWAY_TOKEN }}
           UNIVERSE: ${{ steps.universe.outputs.universe }}
         run: |
           set -euo pipefail
           if [ -z "$AD4M_BOOTSTRAP_AGENT_JSON" ] || [ -z "$AD4M_BOOTSTRAP_PASSPHRASE" ]; then
             echo "::error::The bootstrap-publish-$UNIVERSE environment is missing AD4M_BOOTSTRAP_AGENT_JSON or AD4M_BOOTSTRAP_PASSPHRASE"
+            exit 1
+          fi
+          if [ -z "$AD4M_GATEWAY_TOKEN" ]; then
+            echo "::error::The bootstrap-publish-$UNIVERSE environment is missing BOOTSTRAP_GATEWAY_TOKEN (the REPLACE_TOKEN of the universe's gateway)"
             exit 1
           fi
           # Every file written from here on, the agent copy in
@@ -318,7 +328,8 @@ jobs:
           agent="$RUNNER_TEMP/agent.json"
           trap 'rm -f "$agent"; rm -rf "$HOME"/.ad4m-publish "$HOME"/.ad4m-publish-*' EXIT
           printf '%s' "$AD4M_BOOTSTRAP_AGENT_JSON" > "$agent"
-          # Neither secret is left in the environment the executor inherits.
+          # The agent file and the passphrase are not left in the environment the executor inherits;
+          # AD4M_GATEWAY_TOKEN is, because the executor sends it to the gateway.
           passphrase="$AD4M_BOOTSTRAP_PASSPHRASE"
           unset AD4M_BOOTSTRAP_AGENT_JSON AD4M_BOOTSTRAP_PASSPHRASE
           chmod +x ../target/release/ad4m-executor

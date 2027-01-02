@@ -803,7 +803,7 @@ pub(crate) fn feed_outcome(errors: &[String], stream_count: usize) -> Result<(),
 // ── Contracts ──
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiIdParams {
     pub id: String,
@@ -826,7 +826,7 @@ pub enum AiDiscoverModelsParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiUpdateEndpointParams {
     pub id: String,
@@ -834,7 +834,7 @@ pub struct AiUpdateEndpointParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiRemoveEndpointParams {
     pub id: String,
@@ -846,7 +846,7 @@ pub struct AiRemoveEndpointParams {
 
 /// A model on an Ollama endpoint, by the id Ollama knows it by.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiUpstreamModelParams {
     pub endpoint_id: String,
@@ -854,14 +854,14 @@ pub struct AiUpstreamModelParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiAddModelParams {
     pub model: ModelInput,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiUpdateModelParams {
     pub id: String,
@@ -869,7 +869,7 @@ pub struct AiUpdateModelParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiSetDefaultModelParams {
     pub id: String,
@@ -877,35 +877,35 @@ pub struct AiSetDefaultModelParams {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiGetDefaultModelParams {
     pub model_type: ModelType,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiAddTaskParams {
     pub task: AITaskInput,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiUpdateTaskParams {
     pub task: AITask,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiTranscriptionOpenParams {
     pub model_id: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AiTranscriptionCloseParams {
     pub stream_id: String,

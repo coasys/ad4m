@@ -1,13 +1,9 @@
 //! A perspective after an executor restart: its store is on disk, and
-//! `initialize_from_db` opens it. Scope builds can briefly retain the first store.
-//!
-//! The type index is read without a model query: a test-build one would give a
-//! store with no type rules its own and hide a missing install.
+//! `initialize_from_db` opens it.
 
 use super::*;
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::interpretation_test_support::{ensure_db_init, TASK_SDNA};
-use crate::perspectives::sparql_store::type_index::{types_of, ALL_GRAPH};
 use crate::perspectives::{get_app_data_path, set_app_data_path, APP_DATA_PATH};
 use serde_json::json;
 
@@ -88,19 +84,39 @@ fn signed(source: &str, predicate: &str, target: &str) -> LinkExpression {
     expression
 }
 
-/// Which of `bases` `ad4m://derived/all` holds as a Task.
+/// Which of `bases` the classifier reports as a Task.
 fn tasks_among<'a>(p: &PerspectiveInstance, bases: &[&'a str]) -> Vec<&'a str> {
+    let uris: Vec<String> = bases.iter().map(|b| b.to_string()).collect();
+    let classes = p.subject_classes_of(&uris).unwrap();
     bases
         .iter()
-        .filter(|b| types_of(&p.sparql_store, ALL_GRAPH, b).contains(&"ns://Task".to_string()))
+        .filter(|b| {
+            classes
+                .get(**b)
+                .is_some_and(|c| c.contains(&"Task".to_string()))
+        })
         .copied()
         .collect()
 }
 
-/// Writes after a restart change the type index, though no shape changes: a
-/// new instance is in it and a removed one is not.
+/// The `?v` bindings of `query` over every link of `p`, admitted or not.
+fn values_of(p: &PerspectiveInstance, query: &str) -> Vec<serde_json::Value> {
+    let rows = p
+        .sparql_store
+        .with_unadmitted()
+        .query(&EvalStop::none(), query)
+        .unwrap();
+    serde_json::from_str::<Vec<serde_json::Value>>(&rows)
+        .unwrap()
+        .into_iter()
+        .map(|row| row["v"].clone())
+        .collect()
+}
+
+/// Writes after a restart change the classification, though no shape changes: a
+/// new instance is a Task and a removed one is not.
 #[tokio::test(flavor = "multi_thread")]
-async fn writes_after_a_restart_change_the_type_index() {
+async fn writes_after_a_restart_change_membership() {
     let persisted = Persisted::new();
     let bases = ["ad4m://t1", "ad4m://t2", "ad4m://t3"];
     let first = persisted.with_tasks(&bases[..2]).await;
@@ -121,7 +137,6 @@ async fn writes_after_a_restart_change_the_type_index() {
     p.remove_link(flag, None).await.unwrap();
 
     assert_eq!(tasks_among(&p, &bases), bases[1..]);
-    // A read that asks the rules which classes of the index are concrete ones.
     let classes = p.subject_classes_of(&[bases[1].to_string()]).unwrap();
     assert_eq!(
         classes.get(bases[1]),
@@ -131,19 +146,11 @@ async fn writes_after_a_restart_change_the_type_index() {
     crate::perspectives::remove_perspective(&p.uuid).await;
 }
 
-/// The startup sweep removes a forged verdict, and with it the evidence the
-/// type index took from it: the index is built from what the sweep leaves.
+/// A `proofValid` triple a link states about another link's reifier admits
+/// nothing: the classifier leaves that link out, before and after a restart. The
+/// startup sweep removes the triple.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_type_index_of_a_restarted_perspective_follows_the_startup_sweep() {
-    sweep_case(false).await;
-}
-
-#[tokio::test]
-async fn purge_updates_types_and_current_immediately() {
-    sweep_case(true).await;
-}
-
-async fn sweep_case(direct: bool) {
+async fn a_forged_verdict_admits_nothing_and_the_startup_sweep_removes_it() {
     let persisted = Persisted::new();
     let bases = ["ad4m://genuine", "ad4m://forged"];
     let first = persisted.with_tasks(&bases[..1]).await;
@@ -155,72 +162,37 @@ async fn sweep_case(direct: bool) {
     first.sparql_store.add_link(&flag).unwrap();
     let title = signed(bases[1], "ns://title", "literal:string:t");
     first.sparql_store.add_link(&title).unwrap();
-    let rows = first
-        .sparql_store
-        .query(
-            &EvalStop::none(),
-            "SELECT ?r WHERE { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
-             <<( <ad4m://forged> <ns://type> <ns://task> )>> }",
-        )
-        .unwrap();
-    let reifier = serde_json::from_str::<serde_json::Value>(&rows).unwrap()[0]["r"]
-        .as_str()
-        .expect("the flag link has a reifier")
-        .to_string();
-    assert_eq!(tasks_among(&first, &bases), bases[..1], "unverified");
+    // The flag link is not admitted, so only a read that includes those finds it.
+    let reifier = values_of(
+        &first,
+        "SELECT ?v WHERE { ?v <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
+         <<( <ad4m://forged> <ns://type> <ns://task> )>> }",
+    )
+    .pop()
+    .and_then(|v| v.as_str().map(str::to_string))
+    .expect("the flag link has a reifier");
     let forged = signed(
         &reifier,
         "ad4m://ontology/proofValid",
         "literal:string:true",
     );
     first.sparql_store.add_link_unguarded(&forged).unwrap();
-    // The index of the first life takes the forged verdict.
-    first.refresh_type_index();
-    assert_eq!(tasks_among(&first, &bases), bases);
-    if direct {
-        let current = || {
-            first.sparql_store.query(&EvalStop::none(),"SELECT ?v WHERE { GRAPH <ad4m://derived/current> { <ad4m://forged> <ns://title> ?v } }").unwrap()
-        };
-        assert_ne!(current(), "[]");
-        assert_eq!(first.sparql_store.purge_link_metadata_links().unwrap(), 1);
-        assert_eq!(tasks_among(&first, &bases), bases[..1]);
-        assert_eq!(current(), "[]");
-        crate::perspectives::remove_perspective(&first.uuid).await;
-        return;
-    }
+    let verdicts = format!("SELECT ?v WHERE {{ <{reifier}> <ad4m://ontology/proofValid> ?v }}");
+    assert_eq!(
+        values_of(&first, &verdicts).len(),
+        2,
+        "its own and the forged one"
+    );
+    assert_eq!(tasks_among(&first, &bases), bases[..1]);
     drop(first);
 
     let p = persisted.restart().await;
+    assert_eq!(
+        values_of(&p, &verdicts).len(),
+        1,
+        "the sweep removed the forged one"
+    );
     assert_eq!(tasks_among(&p, &bases), bases[..1]);
-    crate::perspectives::remove_perspective(&p.uuid).await;
-}
-
-#[tokio::test]
-async fn failed_shape_refresh_reads_new_membership() {
-    let persisted = Persisted::new();
-    let mut p = persisted.with_tasks(&["ad4m://old"]).await;
-    for (pred, obj) in [
-        ("ns://type", "ns://replacement"),
-        ("ns://title", "literal:string:t"),
-    ] {
-        p.sparql_store
-            .add_link(&signed("ad4m://new", pred, obj))
-            .unwrap();
-    }
-    super::FAIL_REFRESH.with(|v| v.set(true));
-    let result = p
-        .register_shape_json(
-            &TASK_SDNA.replace("ns://task", "ns://replacement"),
-            &AgentContext::main_agent(),
-        )
-        .await;
-    super::FAIL_REFRESH.with(|v| v.set(false));
-    result.unwrap();
-    assert!(p.sparql_store.types_dirty());
-    let rows: serde_json::Value =
-        serde_json::from_str(&p.model_query("ns://Task", "{}").await.unwrap()).unwrap();
-    assert_eq!(rows["instances"].as_array().unwrap().len(), 1, "{rows}");
-    assert_eq!(rows["instances"][0]["id"], "ad4m://new");
     crate::perspectives::remove_perspective(&p.uuid).await;
 }
 
@@ -443,16 +415,38 @@ async fn a_perspective_whose_sweep_fails_is_reported_failed_until_it_opens() {
     crate::perspectives::remove_perspective(&private_uuid).await;
 }
 
-/// Removing a closed perspective deletes its row and its files, as for an open one.
+/// A `Local` link signed by `signer`.
+fn local_link(signer: &TestSigner, source: &str) -> LinkExpression {
+    let link = Link {
+        source: source.to_string(),
+        predicate: Some("ns://p".to_string()),
+        target: "ns://t".to_string(),
+    };
+    let mut expression = LinkExpression::from(signer.sign(link.normalize()));
+    expression.status = Some(LinkStatus::Local);
+    expression
+}
+
+/// Removing a closed perspective deletes its row and its files, as for an open one: the
+/// shared store and the private stores.
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_a_closed_perspective_deletes_its_row_and_files() {
     let persisted = Persisted::new();
     let uuid = persisted.handle.uuid.clone();
-    drop(persisted.with_tasks(&["ad4m://t1"]).await);
+    let agent = TestSigner::generate();
+    {
+        let first = persisted.with_tasks(&["ad4m://t1"]).await;
+        first
+            .sparql_store
+            .view_for(&agent.did)
+            .add_link(&local_link(&agent, "ns://mine"))
+            .unwrap();
+    }
     start_up().await;
     assert!(crate::perspectives::find_open_perspective(&uuid).is_none());
     let dir = crate::perspectives::perspective_dir(&uuid).unwrap();
     assert!(dir.exists());
+    assert!(crate::perspectives::has_private_store(&uuid, &agent.did));
 
     // No instance to hand back: a closed perspective was never opened.
     assert!(crate::perspectives::remove_perspective(&uuid)
@@ -465,4 +459,61 @@ async fn removing_a_closed_perspective_deletes_its_row_and_files() {
         .iter()
         .any(|h| h.uuid == uuid));
     assert!(crate::perspectives::get_perspective(&uuid).is_none());
+}
+
+/// A re-key moves a retired DID's private store in a closed perspective: the perspective opens
+/// for the move, and the `Local` link is the new DID's. A closed perspective with no private
+/// store of the retired DID stays closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rekey_moves_the_private_store_of_a_closed_perspective() {
+    let (old, new) = (TestSigner::generate(), TestSigner::generate());
+    let persisted = Persisted::new();
+    let mut with_private = persisted.handle.clone();
+    with_private.owners = Some(vec![old.did.clone()]);
+    crate::db_backend::db_backend()
+        .update_perspective(&with_private)
+        .unwrap();
+    let mut without_private = PerspectiveHandle::new_from_name("untouched".to_string());
+    without_private.owners = Some(vec![old.did.clone()]);
+    crate::db_backend::db_backend()
+        .add_perspective(&without_private)
+        .unwrap();
+    {
+        let first = PerspectiveInstance::new(with_private.clone(), None);
+        first
+            .sparql_store
+            .view_for(&old.did)
+            .add_link(&local_link(&old, "ns://mine"))
+            .unwrap();
+    }
+    drop(PerspectiveInstance::new(without_private.clone(), None));
+    let (moved, untouched) = (with_private.uuid, without_private.uuid);
+    start_up().await;
+    assert!(crate::perspectives::find_open_perspective(&moved).is_none());
+
+    let failed = crate::identity::rekey::move_from_retired(&[old.did.clone()], &new.did).await;
+
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(
+        crate::perspectives::find_open_perspective(&untouched).is_none(),
+        "a perspective with nothing to move stays closed"
+    );
+    assert_eq!(
+        crate::perspectives::find_handle(&untouched).and_then(|h| h.owners),
+        Some(vec![new.did.clone()])
+    );
+    let p = crate::perspectives::find_open_perspective(&moved).expect("opened for the move");
+    assert!(!crate::perspectives::has_private_store(&moved, &old.did));
+    assert!(crate::perspectives::has_private_store(&moved, &new.did));
+    let mine: Vec<String> = p
+        .sparql_store
+        .view_for(&new.did)
+        .get_all_links(&EvalStop::none())
+        .unwrap()
+        .into_iter()
+        .map(|l| l.data.source)
+        .collect();
+    assert_eq!(mine, ["ns://mine"]);
+    crate::perspectives::remove_perspective(&moved).await;
+    crate::perspectives::remove_perspective(&untouched).await;
 }

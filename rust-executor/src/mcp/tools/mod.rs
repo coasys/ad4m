@@ -439,15 +439,6 @@ impl Ad4mMcpHandler {
             .with_route((Self::instance_query_tool_attr(), Self::instance_query))
             .with_route((Self::instance_get_tool_attr(), Self::instance_get))
             .with_route((Self::instance_update_tool_attr(), Self::instance_update))
-            // instances/template_tools.rs: described by the bundle that runs them
-            .with_route((
-                instances::template_tools::from_bundle(Self::template_read_tool_attr()),
-                Self::template_read,
-            ))
-            .with_route((
-                instances::template_tools::from_bundle(Self::template_update_tool_attr()),
-                Self::template_update,
-            ))
             .with_route((
                 Self::instance_add_to_collection_tool_attr(),
                 Self::instance_add_to_collection,
@@ -668,6 +659,13 @@ impl Ad4mMcpHandler {
                 "Perspective {uuid} not found"
             )))
         })?;
+        // The perspective as the caller sees it: the shared links and its own `Local` ones,
+        // unless the context reads shared links only.
+        let perspective = if self.context.shared_links_only {
+            perspective.viewed_as(None)
+        } else {
+            perspective.for_caller(&session.acts_as())
+        };
         Ok((perspective, session))
     }
 

@@ -190,6 +190,107 @@ pub(crate) struct ConnStats {
     /// Arrival time of each ping whose pong is still queued, and the bytes written by then.
     /// Pongs leave in the order their pings came: the queue is one FIFO.
     pings: std::sync::Mutex<std::collections::VecDeque<(Instant, u64)>>,
+    /// The connection's `rpc.error` lines in the current minute (see [`error_budget`]).
+    errors: std::sync::Mutex<ErrorLines>,
+}
+
+/// How many `rpc.error` lines one connection writes in a minute. A caller can make a call
+/// fail at will, so a client in a retry loop would otherwise push every other line out of
+/// the log's kept files.
+const RPC_ERROR_LINES_PER_MINUTE: u32 = 60;
+
+/// How many `rpc.error` lines all connections together write in a minute (432,000 a day). At
+/// that rate many failing clients push the warnings and operator actions out of the kept files
+/// ([`KEPT_FILES`](crate::log_files::KEPT_FILES) ×
+/// [`MAX_FILE_BYTES`](crate::log_files::MAX_FILE_BYTES), 250 MiB) in about a day and a half at
+/// 400 bytes a line, and in about 7 hours at the 2 KiB a line can reach
+/// (`an_rpc_error_line_is_bounded`). No limit under test: the tests of one process share it.
+const RPC_ERROR_LINES_PER_MINUTE_ALL: u32 = if cfg!(test) { u32::MAX } else { 300 };
+
+/// The `rpc.error` lines of all connections in the current minute.
+static ALL_ERROR_LINES: std::sync::Mutex<ErrorLines> = std::sync::Mutex::new(ErrorLines::NEW);
+
+/// Whether a failed call at `now` writes its `rpc.error` line: `shown(n)` (the log filter
+/// writes the line that carries `n` suppressed lines), then the connection's budget `own`,
+/// then `all`, the budget of all connections with its limit. `Some(n)`: yes, and `n` lines of
+/// this connection were suppressed since the last one it wrote. A line the filter hides spends
+/// no budget and keeps that count.
+fn error_budget(
+    own: &std::sync::Mutex<ErrorLines>,
+    (all, all_limit): (&std::sync::Mutex<ErrorLines>, u32),
+    shown: impl FnOnce(u64) -> bool,
+    now: Instant,
+) -> Option<u64> {
+    let mut own = own.lock().unwrap_or_else(|e| e.into_inner());
+    // Under the connection's lock, so the count the filter sees is the one the line carries.
+    if !shown(own.suppressed) {
+        return None;
+    }
+    let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+    if !own.has_room(now, RPC_ERROR_LINES_PER_MINUTE) || !all.has_room(now, all_limit) {
+        own.suppressed += 1;
+        return None;
+    }
+    own.written += 1;
+    all.written += 1;
+    Some(std::mem::take(&mut own.suppressed))
+}
+
+/// The fields of a failed call's `rpc.error` line at `now`, if it is written: [`error_budget`],
+/// with `shown` (whether the log filter writes a line of that text; its `/regex` reads the
+/// message) asked about the line as it will be written, `suppressed` included. A line the
+/// filter hides spends no budget.
+fn rpc_error_line(
+    fields: Vec<(&'static str, String)>,
+    own: &std::sync::Mutex<ErrorLines>,
+    all: (&std::sync::Mutex<ErrorLines>, u32),
+    shown: impl FnOnce(&str) -> bool,
+    now: Instant,
+) -> Option<Vec<(&'static str, String)>> {
+    let with_count = |suppressed: u64| {
+        let mut fields = fields.clone();
+        if suppressed > 0 {
+            fields.push(("suppressed", suppressed.to_string()));
+        }
+        fields
+    };
+    let suppressed = error_budget(
+        own,
+        all,
+        |n| shown(&crate::call_diag::line("rpc.error", &with_count(n))),
+        now,
+    )?;
+    Some(with_count(suppressed))
+}
+
+/// `rpc.error` lines, of one connection or of all: when the current minute started, the lines
+/// written in it, and (one connection) the lines suppressed since the last line written.
+#[derive(Debug, Default)]
+struct ErrorLines {
+    minute: Option<Instant>,
+    written: u32,
+    suppressed: u64,
+}
+
+impl ErrorLines {
+    const NEW: ErrorLines = ErrorLines {
+        minute: None,
+        written: 0,
+        suppressed: 0,
+    };
+
+    /// Whether the minute of `now` has room for a line under `limit`. Starts a new minute
+    /// when the last one is over.
+    fn has_room(&mut self, now: Instant, limit: u32) -> bool {
+        let new_minute = self
+            .minute
+            .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(60));
+        if new_minute {
+            self.minute = Some(now);
+            self.written = 0;
+        }
+        self.written < limit
+    }
 }
 
 /// The reply to an app-level ping, as the reader queues it.
@@ -712,11 +813,14 @@ pub(crate) struct Connection {
     /// threads on staging (#1595).
     opening: Arc<tokio::sync::Semaphore>,
     /// Bounds how many query-running calls one connection evaluates at once (#1736):
-    /// `perspective.querySparql`, `perspective.getLinks`, `perspective.modelQuery`,
-    /// `perspective.evaluateGetters` and `perspective.subscribe`. A call acquires one slot in
+    /// `perspective.querySparql`, `perspective.getLinks`, `perspective.modelQuery` and
+    /// `perspective.evaluateGetters`. A call acquires one slot in
     /// `sparql_store::query_gate`, which hangs the permit on the eval's stop:
     /// the slot frees only when the blocking evaluation has actually ended,
-    /// not when the call's future ends.
+    /// not when the call's future ends. `perspective.subscribe` is not one:
+    /// its first run is bounded by the executor's subscription share of the
+    /// run slots (`sparql_store::subscribe_gate`), and `opening` bounds how
+    /// many opens one connection runs at once.
     queries: Arc<tokio::sync::Semaphore>,
     /// What the connection's log lines count (`[call-diag]`).
     pub(crate) stats: Arc<ConnStats>,
@@ -898,6 +1002,7 @@ impl Connection {
         let origin = self.origin.clone();
         let inflight = self.inflight.clone();
         let session_over = self.session_over.clone();
+        let stats = self.stats.clone();
         let tx = tx.clone();
         let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
         while calls.try_join_next().is_some() {}
@@ -999,22 +1104,30 @@ impl Connection {
             let mut guard = inflight.lock().await;
             guard.remove(&id);
             drop(guard);
+            let outcome = outcome(&response);
             let response = response.to_string();
             let done = Instant::now();
             let total = done.saturating_duration_since(received);
-            if let Some(reason) = rpc_trigger(total, response.len()) {
+            if let Some((level, event, reason)) = rpc_event(total, response.len(), &outcome) {
                 let (queued_ms, handler_ms, total_ms) =
                     rpc_timing(received, handler_started.get().copied(), done);
                 let mut fields = vec![
-                    ("method", msg_type), ("did", caller_label(&base_ctx)),
+                    // The caller's own text, also for a method that does not exist.
+                    ("method", crate::call_diag::model::bounded(&msg_type, 64)),
+                    ("did", caller_label(&base_ctx)),
                     ("conn", base_ctx.connection_id.clone().unwrap_or_default()),
                     ("origin", origin), ("reason", reason.to_string()),
                     ("kind", if opens_live_query { "initial" } else { "response" }.into()),
                     ("queued_ms", queued_ms.to_string()), ("handler_ms", handler_ms.to_string()),
                     ("total_ms", total_ms.to_string()), ("response_bytes", response.len().to_string()),
-                    ("outcome", outcome(&response)),
+                    ("outcome", outcome),
                 ];
-                fields.extend(model_fields);
+                // A model call's shape and class names can run to kilobytes: only `rpc.slow`
+                // carries them. Every field of `rpc.error` is bounded (the longest, `origin`, at
+                // 512 bytes), so a budget of lines bounds its bytes too.
+                if event == "rpc.slow" {
+                    fields.extend(model_fields);
+                }
                 // Where the store's share went: the SPARQL queries the call awaited (the
                 // `query_timing` debug log has their text).
                 let sparql_n = phases.iter().filter(|(n, _)| *n == "sparql").count();
@@ -1022,7 +1135,20 @@ impl Connection {
                     fields.push(("sparql_ms", crate::call_diag::phase_ms(&phases, "sparql").to_string()));
                     fields.push(("sparql_n", sparql_n.to_string()));
                 }
-                crate::call_diag::emit(log::Level::Warn, module_path!(), "rpc.slow", &fields);
+                let fields = if event == "rpc.error" {
+                    rpc_error_line(
+                        fields,
+                        &stats.errors,
+                        (&ALL_ERROR_LINES, RPC_ERROR_LINES_PER_MINUTE_ALL),
+                        |line| crate::call_diag::shown(level, module_path!(), line),
+                        done,
+                    )
+                } else {
+                    Some(fields)
+                };
+                if let Some(fields) = fields {
+                    crate::call_diag::emit(level, module_path!(), event, &fields);
+                }
             }
             let _ = tx.send(response);
         });
@@ -1038,6 +1164,22 @@ fn rpc_trigger(total: Duration, bytes: usize) -> Option<&'static str> {
         (false, false) => None,
     }
 }
+
+/// The `[call-diag]` line a finished call gets, if any: `rpc.slow` at warn when [`rpc_trigger`]
+/// fires, else `rpc.error` at info when the reply is an error (`outcome` is not `ok`), with
+/// `reason=error`. One line per call at most, and a fast failed call leaves a trace too.
+fn rpc_event(
+    total: Duration,
+    bytes: usize,
+    outcome: &str,
+) -> Option<(log::Level, &'static str, &'static str)> {
+    match rpc_trigger(total, bytes) {
+        Some(reason) => Some((log::Level::Warn, "rpc.slow", reason)),
+        None if outcome != "ok" => Some((log::Level::Info, "rpc.error", "error")),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod size_trigger_tests {
     use super::*;
@@ -1054,6 +1196,175 @@ mod size_trigger_tests {
             Some("slow,size")
         );
     }
+
+    #[test]
+    fn a_failed_call_gets_a_line_even_when_fast() {
+        assert_eq!(rpc_event(Duration::ZERO, 10, "ok"), None);
+        assert_eq!(
+            rpc_event(Duration::ZERO, 10, "error:499"),
+            Some((log::Level::Info, "rpc.error", "error"))
+        );
+        // A slow failed call is one rpc.slow line; its outcome field carries the error.
+        assert_eq!(
+            rpc_event(SLOW_RPC + Duration::from_nanos(1), 10, "error:504"),
+            Some((log::Level::Warn, "rpc.slow", "slow"))
+        );
+    }
+
+    /// [`error_budget`] of the connection `own` under a budget of `limit` lines for `all`.
+    fn budget(
+        own: &std::sync::Mutex<ErrorLines>,
+        all: &std::sync::Mutex<ErrorLines>,
+        limit: u32,
+        shown: bool,
+        now: Instant,
+    ) -> Option<u64> {
+        error_budget(own, (all, limit), |_| shown, now)
+    }
+
+    #[test]
+    fn rpc_error_lines_per_minute() {
+        let (own, all) = Default::default();
+        let line = |now| budget(&own, &all, u32::MAX, true, now);
+        let start = Instant::now();
+        for _ in 0..RPC_ERROR_LINES_PER_MINUTE {
+            assert_eq!(line(start), Some(0));
+        }
+        // The rest of the minute is counted, not written.
+        assert_eq!(line(start + Duration::from_secs(30)), None);
+        assert_eq!(line(start + Duration::from_secs(59)), None);
+        // The next minute's first line carries the count, and the count starts again.
+        assert_eq!(line(start + Duration::from_secs(60)), Some(2));
+        assert_eq!(line(start + Duration::from_secs(61)), Some(0));
+    }
+
+    /// Many connections share one budget: past it, each connection counts its own lines.
+    #[test]
+    fn rpc_error_lines_per_minute_of_all_connections() {
+        let (one, two, all) = Default::default();
+        let start = Instant::now();
+        assert_eq!(budget(&one, &all, 2, true, start), Some(0));
+        assert_eq!(budget(&two, &all, 2, true, start), Some(0));
+        assert_eq!(budget(&one, &all, 2, true, start), None);
+        assert_eq!(budget(&one, &all, 2, true, start), None);
+        assert_eq!(budget(&two, &all, 2, true, start), None);
+        let next = start + Duration::from_secs(60);
+        assert_eq!(budget(&one, &all, 2, true, next), Some(2));
+        assert_eq!(budget(&two, &all, 2, true, next), Some(1));
+    }
+
+    #[test]
+    fn a_line_the_filter_hides_spends_no_budget() {
+        let (own, all) = Default::default();
+        let line = |shown, now| budget(&own, &all, u32::MAX, shown, now);
+        let start = Instant::now();
+        for _ in 0..RPC_ERROR_LINES_PER_MINUTE {
+            assert_eq!(line(false, start), None);
+        }
+        // The hidden lines left the connection's whole minute.
+        for _ in 0..RPC_ERROR_LINES_PER_MINUTE {
+            assert_eq!(line(true, start), Some(0));
+        }
+        assert_eq!(line(true, start), None);
+        // A hidden line in the next minute keeps that count for the next line written.
+        let next = start + Duration::from_secs(60);
+        assert_eq!(line(false, next), None);
+        assert_eq!(line(true, next), Some(1));
+    }
+
+    /// `RUST_LOG=info/method=test.keep`: the failed `test.noise` calls write no line, so they
+    /// spend no budget, and a failed `test.keep` call after them is still written.
+    #[test]
+    fn a_line_the_message_filter_hides_spends_no_budget() {
+        let filter = crate::log_filter::FilterState::for_test("info/method=test.keep");
+        let shown = |line: &str| {
+            filter.message_enabled(log::Level::Info, "rust_executor::api::ws_rpc", line)
+        };
+        let fields = |method: &str| -> Vec<(&'static str, String)> {
+            vec![
+                ("method", method.to_string()),
+                ("outcome", "error:500".to_string()),
+            ]
+        };
+        let (own, all) = Default::default();
+        let now = Instant::now();
+        // One line a minute over all connections: one noise line written would leave none.
+        for _ in 0..=RPC_ERROR_LINES_PER_MINUTE {
+            assert_eq!(
+                rpc_error_line(fields("test.noise"), &own, (&all, 1), shown, now),
+                None
+            );
+        }
+        assert_eq!(
+            rpc_error_line(fields("test.keep"), &own, (&all, 1), shown, now),
+            Some(fields("test.keep"))
+        );
+        // The next one is past the budget: the budget still counts the lines written.
+        assert_eq!(
+            rpc_error_line(fields("test.keep"), &own, (&all, 1), shown, now),
+            None
+        );
+    }
+
+    /// `RUST_LOG=info/outcome=error:404$`: the filter sees the line as written. A line that
+    /// carries `suppressed=1` no longer ends in `error:404`, so the logger hides it, and it
+    /// spends no budget that another connection's line needs.
+    #[test]
+    fn the_message_filter_sees_the_suppressed_count() {
+        let filter = crate::log_filter::FilterState::for_test("info/outcome=error:404$");
+        let shown = |line: &str| {
+            filter.message_enabled(log::Level::Info, "rust_executor::api::ws_rpc", line)
+        };
+        let fields = || vec![("outcome", "error:404".to_string())];
+        let (one, two, all) = Default::default();
+        let start = Instant::now();
+        for _ in 0..RPC_ERROR_LINES_PER_MINUTE {
+            assert!(rpc_error_line(fields(), &one, (&all, u32::MAX), shown, start).is_some());
+        }
+        // Past the connection's minute: counted on `one`.
+        assert_eq!(
+            rpc_error_line(fields(), &one, (&all, u32::MAX), shown, start),
+            None
+        );
+        // The next minute, with room for one line over all connections: `one`'s line carries
+        // `suppressed=1` and is hidden, so `two`'s line still gets the room.
+        let next = start + Duration::from_secs(60);
+        assert_eq!(rpc_error_line(fields(), &one, (&all, 1), shown, next), None);
+        assert_eq!(
+            rpc_error_line(fields(), &two, (&all, 1), shown, next),
+            Some(fields())
+        );
+    }
+
+    /// Every field `rpc.error` holds at its bound, in the characters that escaping makes
+    /// longest: a budget of lines is a budget of bytes too.
+    #[test]
+    fn an_rpc_error_line_is_bounded() {
+        use crate::call_diag::model::bounded;
+        // A frame's `type` can hold control characters (6 bytes each, escaped); an Origin
+        // header only visible ASCII, of which `"` doubles.
+        let method = bounded(&"\u{1}".repeat(500), 64);
+        let origin = bounded(&"\"".repeat(1000), 512);
+        let number = u128::MAX.to_string();
+        let fields: Vec<(&str, String)> = vec![
+            ("method", method),
+            ("did", format!("did:key:z6Mk{}", "x".repeat(44))),
+            ("conn", uuid::Uuid::new_v4().to_string()),
+            ("origin", origin),
+            ("reason", "error".into()),
+            ("kind", "response".into()),
+            ("queued_ms", number.clone()),
+            ("handler_ms", number.clone()),
+            ("total_ms", number.clone()),
+            ("response_bytes", number.clone()),
+            ("outcome", format!("error:{}", i64::MIN)),
+            ("suppressed", number.clone()),
+            ("sparql_ms", number.clone()),
+            ("sparql_n", number),
+        ];
+        let longest = crate::call_diag::line("rpc.error", &fields).len() as u64 + 1;
+        assert!(longest <= 2048, "{longest} bytes");
+    }
 }
 
 /// Milliseconds queued before the handler, inside the handler, and in total, all measured
@@ -1066,11 +1377,12 @@ fn rpc_timing(received: Instant, started: Option<Instant>, done: Instant) -> (u1
     (queued.as_millis(), handler.as_millis(), total.as_millis())
 }
 
-/// `ok`, or `error:<code>`, from a reply's JSON text.
-fn outcome(response: &str) -> String {
-    serde_json::from_str::<Value>(response)
-        .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.get("code")).cloned())
+/// `ok`, or `error:<code>`, from a reply before it is written as text: a lookup, not a parse,
+/// so every reply can be checked.
+fn outcome(response: &Value) -> String {
+    response
+        .get("error")
+        .and_then(|e| e.get("code"))
         .map_or("ok".to_string(), |code| format!("error:{code}"))
 }
 

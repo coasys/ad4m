@@ -3290,7 +3290,7 @@ async fn a_checkpoint_kept_by_the_port_survives_a_new_via_store() {
 /// A checkpoint port whose storage fails (a persistent adapter's disk error): the phone fails
 /// closed, it admits no log it cannot hold to its checkpoint, and `identity.resetLog` reports
 /// the failure rather than pretending to forget. The port returns errors so that a persistent
-/// adapter (as WE's) has a channel for them.
+/// adapter has a channel for them.
 struct BrokenCheckpoints;
 
 impl LogCheckpoints for BrokenCheckpoints {

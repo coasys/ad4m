@@ -1,5 +1,11 @@
 {
   "name": "bootstrap-store-gateway",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "test": "node --test src/gateway.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.127.1"
+  }
 }

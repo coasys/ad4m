@@ -364,33 +364,36 @@ pub fn sign_offer(
 /// head, signature valid, `now < expires <= now + OFFER_TTL_S`, and a well-formed shape.
 /// A position the log holds below the head gives [`LinkError::Moved`] (the store's `409`).
 pub fn verify_offer(o: &SignedOffer, chain: &KelChain, now: u64) -> Result<(), LinkError> {
-    check_offer_shape(&o.offer)?;
-    if &o.offer.scid != chain.id() {
-        return Err(LinkError::WrongScid);
-    }
-    let master = chain.state().current_master().ok_or(LinkError::Signer)?;
-    if o.by.key_id != master.id {
-        return Err(LinkError::Signer);
-    }
-    let head = chain.head();
-    if o.by.kel_seq != head.seq || o.by.kel_hash != head.hash {
-        let known = chain.hash_at(o.by.kel_seq) == Some(&o.by.kel_hash);
-        return Err(if known && o.by.kel_seq >= master.added {
-            LinkError::Moved
-        } else {
-            LinkError::Signer
-        });
-    }
-    let sig = decode_proof_value(&o.sig).ok_or(LinkError::Signature)?;
-    let value = json!({ "offer": o.offer, "by": o.by });
-    if !verify_signed(OFFER_DOMAIN, &value, &master.sign, &sig) {
-        return Err(LinkError::Signature);
+    verify_offer_signer(o, chain)?;
+    if o.by.kel_seq != chain.head().seq {
+        return Err(LinkError::Moved);
     }
     if o.offer.expires <= now {
         return Err(LinkError::Expired);
     }
     if o.offer.expires > now.saturating_add(OFFER_TTL_S) {
         return Err(LinkError::TooLong);
+    }
+    Ok(())
+}
+
+/// [`verify_offer`] without the time and the head: a well-formed offer of this identity that the
+/// log's current master key signed as it stands, at a position the log holds. An offer the store
+/// took before another event joined the log still passes, as it does the store's [`check_add`].
+pub fn verify_offer_signer(o: &SignedOffer, chain: &KelChain) -> Result<(), LinkError> {
+    check_offer_shape(&o.offer)?;
+    if &o.offer.scid != chain.id() {
+        return Err(LinkError::WrongScid);
+    }
+    let master = chain.state().current_master().ok_or(LinkError::Signer)?;
+    let known = chain.hash_at(o.by.kel_seq) == Some(&o.by.kel_hash);
+    if o.by.key_id != master.id || !known || o.by.kel_seq < master.added {
+        return Err(LinkError::Signer);
+    }
+    let sig = decode_proof_value(&o.sig).ok_or(LinkError::Signature)?;
+    let value = json!({ "offer": o.offer, "by": o.by });
+    if !verify_signed(OFFER_DOMAIN, &value, &master.sign, &sig) {
+        return Err(LinkError::Signature);
     }
     Ok(())
 }
