@@ -10,7 +10,7 @@
 
 A link write is charged once, and the charge is logged. It runs only for a managed agent. Free hosting, or free access on that agent, skips it.
 
-1. `bill_compute` deducts the host rate and writes a `compute_log` row (`deduct_credits_and_log`). The instance's writers do this, so every entry that writes through the instance (RPC, MCP, `perspective.mutate`, interpretation, flows) is charged the same: `add_link` and `update_link` for one link, `add_links` for each link (a batched link is charged when it is queued, the commit charges nothing), `link_mutations` for each addition (removals are free). `check_compute_credits` runs before the write and allows it when free hosting is on, the agent has free access, or credits > 0.
+1. `bill_compute` deducts the host rate and writes a `compute_log` row (`deduct_credits_and_log`). The instance's writers do this, so every entry that writes through the instance (RPC, MCP, `perspective.mutate`, interpretation, flows) is charged the same: `add_link` and `update_link` for one link, `add_links` for each link (a batched link is charged when it is queued, also when the batch is never committed; the commit charges nothing), `link_mutations` for each addition (removals are free). `check_compute_credits` runs before the write and allows it when free hosting is on, the agent has free access, or credits > 0.
 2. `perspective.addLinkExpression` writes through `add_link_expression`, which takes no `AgentContext` (link languages and imports use it too, and are not billed). Its handler calls `bill_compute` for the caller: one link, one row.
 
 The RPC handlers do not deduct a second time. They only gate: `check_credits` refuses a managed agent without credits before the write.

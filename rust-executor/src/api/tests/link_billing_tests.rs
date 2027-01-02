@@ -242,7 +242,12 @@ async fn a_mutate_is_billed_by_what_the_log_names() {
 
     let charged = spent(&user) - before;
     let named: f64 = logged(&user).iter().map(|(_, c)| c).sum::<f64>() - logged_before;
-    assert!(charged > 0.0, "a mutate that writes links is billed");
+    // The constructor's type link and the title setter's link.
+    let expected = 2.0 * get_link_write_rate();
+    assert!(
+        (charged - expected).abs() < 1e-9,
+        "a mutate that writes two links is billed {expected}, the balance fell by {charged}"
+    );
     assert!(
         (charged - named).abs() < 1e-9,
         "the balance fell by {charged}, the log names {named}"
