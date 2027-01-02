@@ -45,7 +45,7 @@ pub struct VerifiedExpression<T> {
 pub struct DecoratedExpressionProof {
     pub key: String,
     pub signature: String,
-    /// `true` only when the link counts for logic reads (its verdict is `valid`).
+    /// True for admitted links. Widened reads can also return unadmitted links.
     pub valid: Option<bool>,
     pub invalid: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,9 +332,7 @@ pub struct DecoratedLinkExpression {
     pub proof: DecoratedExpressionProof,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<LinkStatus>,
-    /// The link's verdict, as this executor judged it. Logic reads count only `valid`;
-    /// display reads show `cantCheck` and `flagged` with it, and show `invalid` only with
-    /// `includeUnverified: true`.
+    /// The executor verdict. Reads default to valid links unless includeUnverified or the perspective default widens them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verdict: Option<crate::identity::verdict::LinkVerdict>,
@@ -352,12 +350,7 @@ pub struct DecoratedLinkExpression {
 }
 
 impl DecoratedLinkExpression {
-    /// Whether this link counts: its stored verdict is `valid`
-    /// (`proof.valid == Some(true)` — the same `proofValid` a model query
-    /// requires on the reifier). `invalid`, `cantCheck` and `flagged` do not
-    /// count. This is the one cut every logic read of stored links makes —
-    /// schema discovery, property metadata, action lookup — so no reader
-    /// invents a second notion of "counts".
+    /// Admission for schema, provenance and consensus, independent of query widening.
     pub fn counts(&self) -> bool {
         self.proof.valid == Some(true)
     }
@@ -399,6 +392,14 @@ impl DecoratedLinkExpression {
         self.set_judgement(checked);
     }
 
+    /// [`DecoratedLinkExpression::verify_signature`] for a link this executor's own agent signs
+    /// in the call that carries it ([`crate::identity::check_signed_own`]): a signal the
+    /// executor signs and routes to its own agents. Never for a link that arrives signed.
+    pub fn verify_signature_own(&mut self) {
+        let checked = self.check_with(|expr| crate::identity::check_signed_own(expr, None, None));
+        self.set_judgement(checked);
+    }
+
     fn set_judgement(&mut self, checked: crate::identity::resolver::CheckedLink) {
         let valid = checked.verdict.counts();
         self.proof.valid = Some(valid);
@@ -409,11 +410,24 @@ impl DecoratedLinkExpression {
     }
 }
 
-impl From<(LinkExpression, LinkStatus)> for DecoratedLinkExpression {
-    fn from((expr, status): (LinkExpression, LinkStatus)) -> Self {
+impl DecoratedLinkExpression {
+    /// A link this executor's own agent signs in the call that carries it, judged as
+    /// [`DecoratedLinkExpression::verify_signature_own`] judges it: the verdict a signal made of
+    /// it later verifies to, whatever the age of its log's last confirmation.
+    pub fn own(expr: LinkExpression, status: LinkStatus) -> Self {
+        Self::judged(expr, status, |expr| {
+            crate::identity::check_signed_own(expr, None, None)
+        })
+    }
+
+    fn judged(
+        expr: LinkExpression,
+        status: LinkStatus,
+        check: impl FnOnce(&Expression<Link>) -> crate::identity::resolver::CheckedLink,
+    ) -> Self {
         let mut expr: Expression<Link> = expr.into();
         expr.data = expr.data.normalize();
-        let checked = crate::identity::check_signed(&expr);
+        let checked = check(&expr);
         DecoratedLinkExpression {
             proof: expr.proof.decorated(checked.verdict.counts()),
             author: expr.author,
@@ -424,6 +438,12 @@ impl From<(LinkExpression, LinkStatus)> for DecoratedLinkExpression {
             by_bot: checked.by_bot.then_some(true),
             person: checked.person,
         }
+    }
+}
+
+impl From<(LinkExpression, LinkStatus)> for DecoratedLinkExpression {
+    fn from((expr, status): (LinkExpression, LinkStatus)) -> Self {
+        Self::judged(expr, status, crate::identity::check_signed)
     }
 }
 

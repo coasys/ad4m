@@ -9,7 +9,7 @@ fi
 
 # The executor listens on 0.0.0.0 in this container. Without an admin credential,
 # a caller with no token on a network listener is anonymous (#1059), so nothing in
-# this script (agent setup, model registration, the WE frontend) could act as the
+# this script (agent setup, model registration) could act as the
 # operator. Fail here, before anything starts, instead of halfway through setup.
 if [ -z "${ADMIN_CREDENTIAL:-}" ]; then
     echo "ERROR: ADMIN_CREDENTIAL is not set." >&2
@@ -18,65 +18,11 @@ if [ -z "${ADMIN_CREDENTIAL:-}" ]; then
 fi
 
 # ── First-run init ──────────────────────────────────────────────────────────
-# Use the Docker seed (local bootstrap languages, no external dependencies)
-# unless the operator supplies a custom seed via NETWORK_BOOTSTRAP_SEED.
-SEED_FILE="${NETWORK_BOOTSTRAP_SEED:-/opt/ad4m/docker_seed.json}"
-
+# The image runs the local universe (AD4M_UNIVERSE=local in the Dockerfile): its compiled-in
+# seed carries the plain-JS bootstrap languages, so there is nothing to pre-populate.
 if [ ! -f /data/mainnet_seed.seed ]; then
     echo "Initializing AD4M data directory..."
-    ad4m-executor init --data-path /data --network-bootstrap-seed "${SEED_FILE}"
-fi
-
-# Pre-populate language bundles on disk so the executor finds them
-# without needing to fetch from any external language-language store.
-# Runs on every boot but only copies bundles that don't already exist,
-# so language upgrades in a new image get picked up while runtime state
-# in existing language directories stays untouched.
-if [ -d /opt/ad4m/bootstrap-languages ]; then
-    seeded=0
-    for lang_dir in /opt/ad4m/bootstrap-languages/*/; do
-        lang_hash=$(basename "${lang_dir}")
-        target="/data/ad4m/languages/${lang_hash}"
-        if [ ! -f "${target}/bundle.js" ]; then
-            mkdir -p "${target}"
-            cp "${lang_dir}bundle.js" "${target}/bundle.js"
-            seeded=$((seeded + 1))
-        fi
-    done
-    [ "${seeded}" -gt 0 ] && echo "Pre-seeded ${seeded} bootstrap language bundle(s)."
-fi
-
-# The language-language serves the bootstrap languages' bundles and metadata
-# from files: its shared mode (`storagePath`, see
-# bootstrap-languages/local/language-language.js), pointed at a directory in
-# its own storage directory. Every boot copies the bootstrap entries in again
-# (so applyTemplateAndPublish finds them) and keeps the languages published at
-# runtime, which live in the same directory. A `storagePath` the operator set
-# in settings.json stays, and gets the entries; other settings stay too.
-LL_SEED=/opt/ad4m/language-language-store
-if [ -f "${LL_SEED}/address.txt" ]; then
-    LL_ADDR=$(cat "${LL_SEED}/address.txt")
-    LL_DIR="/data/ad4m/languages/${LL_ADDR}"
-    LL_SETTINGS="${LL_DIR}/settings.json"
-    LL_STORE="${LL_DIR}/store"
-    mkdir -p "${LL_DIR}"
-    if [ -f "${LL_SETTINGS}" ]; then
-        if ! configured=$(jq -r '.storagePath | strings | select(. != "")' "${LL_SETTINGS}"); then
-            echo "ERROR: ${LL_SETTINGS} is not a JSON object; fix or remove it" >&2
-            exit 1
-        fi
-        if [ -n "${configured}" ]; then
-            LL_STORE="${configured}"
-        else
-            jq --arg p "${LL_STORE}" '.storagePath = $p' "${LL_SETTINGS}" > "${LL_SETTINGS}.tmp"
-            mv "${LL_SETTINGS}.tmp" "${LL_SETTINGS}"
-        fi
-    else
-        jq -n --arg p "${LL_STORE}" '{storagePath: $p}' > "${LL_SETTINGS}"
-    fi
-    mkdir -p "${LL_STORE}"
-    cp "${LL_SEED}"/meta-*.json "${LL_SEED}"/bundle-*.js "${LL_STORE}/"
-    echo "Seeded the language-language store ${LL_STORE} for ${LL_ADDR}"
+    ad4m-executor init --data-path /data
 fi
 
 # ── Build executor args ─────────────────────────────────────────────────────
@@ -105,7 +51,7 @@ fi
 # ── Agent auto-generation + auto-unlock ─────────────────────────────────────
 # On first boot, if AGENT_PASSPHRASE is set, auto-generate the agent.
 # On subsequent boots (agent already initialised), auto-unlock with the same
-# passphrase so multi-user signup/login (which requires the wallet's `main`
+# passphrase so multi-user key login (which requires the wallet's `main`
 # secret key to sign JWTs) works without a manual `agent unlock` step.
 # If AGENT_PASSPHRASE is not set and the agent is not yet initialised, the
 # container fails fast so the operator knows they forgot to supply it.
@@ -243,45 +189,6 @@ maybe_setup_agent() {
     fi
 }
 
-# Rewrite the bootstrap languages' meta files in the language-language store so
-# Expression.author (and data.author) is the container agent's DID.
-# generate-seed.mjs hashes local bootstrap-language files (own deploy) and
-# cannot know that DID at image build time. Runtime already trusts the local
-# DID via get_trusted_agents(); the install path still requires
-# language_author == that DID (or a seed trustedAgent). Empty author fails
-# with AgentIsUntrusted. The language reads the files on every request, so the
-# rewrite takes effect while the executor runs.
-stamp_bootstrap_language_authors() {
-    local did
-    # LL_STORE: the store the seeding above chose (a configured storagePath, or the default).
-    if [ -z "${LL_STORE:-}" ]; then
-        return 0
-    fi
-
-    local status_output
-    status_output=$(run_ad4m_cli agent status 2>&1 || true)
-    did=$(printf '%s' "${status_output}" | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE 'did:key:z[A-Za-z0-9]+' | head -1)
-    if [ -z "${did}" ]; then
-        echo "ERROR: could not read agent DID; cannot stamp bootstrap language authors." >&2
-        return 1
-    fi
-
-    # Only the bootstrap languages' meta: a language published at runtime
-    # keeps the author that signed it.
-    local seed_meta target
-    for seed_meta in "${LL_SEED}"/meta-*.json; do
-        target="${LL_STORE}/$(basename "${seed_meta}")"
-        if ! jq -c --arg did "${did}" '.author = $did | .data.author = $did' \
-            "${seed_meta}" > "${target}.tmp"; then
-            echo "ERROR: jq failed to stamp ${target} with ${did}" >&2
-            rm -f "${target}.tmp"
-            return 1
-        fi
-        mv "${target}.tmp" "${target}"
-    done
-    echo "Stamped bootstrap language meta authors as ${did}"
-}
-
 # ── AI endpoints from the environment ─────────────────────────────────────────
 # setup_ai_models and the AD4M_AI_* variables it reads: docker/ai-env.sh.
 ws_rpc() {
@@ -298,98 +205,20 @@ ws_rpc() {
 # shellcheck source=docker/ai-env.sh
 . /usr/local/lib/ad4m/ai-env.sh
 
-# ── Global discovery space (create on first boot, inject URL into WE) ───
-setup_global_space() {
-    local we_dist="/opt/ad4m/we-dist"
-
-    # Skip if WE not bundled
-    if [ -f "${we_dist}/SKIPPED" ] || [ ! -f "${we_dist}/index.html" ]; then
-        return
+# ── API proxy (Caddy: the executor's /api/* and /health on one port) ─────────
+# PROXY_PORT is its port. WE_PORT, the old name, is read when PROXY_PORT is not set.
+CADDY_PID=""
+start_api_proxy() {
+    local proxy_port="${PROXY_PORT:-}"
+    if [ -z "${proxy_port}" ] && [ -n "${WE_PORT:-}" ]; then
+        echo "WE_PORT is an old name: set PROXY_PORT instead."
+        proxy_port="${WE_PORT}"
     fi
+    proxy_port="${proxy_port:-8080}"
 
-    local url_file="/data/global_space_url"
-    local neighbourhood_url
-
-    if [ -f "${url_file}" ]; then
-        neighbourhood_url=$(cat "${url_file}")
-        echo "Using existing global space: ${neighbourhood_url}"
-    else
-        echo "Creating global discovery space..."
-
-        # Extract link language hash from the Docker seed
-        local link_lang
-        link_lang=$(grep -A1 'knownLinkLanguages' /opt/ad4m/docker_seed.json | grep -oE '(Qm|bafk)[A-Za-z0-9]+' | head -1 || true)
-
-        if [ -z "${link_lang}" ]; then
-            echo "WARNING: could not extract link language from docker_seed.json" >&2
-            return
-        fi
-
-        # Create a perspective
-        local perspective_output perspective_uuid
-        perspective_output=$(run_ad4m_cli perspectives add "Global Space" 2>&1 || true)
-        perspective_uuid=$(printf '%s' "${perspective_output}" | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1)
-
-        if [ -z "${perspective_uuid}" ]; then
-            echo "WARNING: could not create perspective for global space. Raw output:" >&2
-            echo "${perspective_output}" >&2
-            return
-        fi
-
-        # Publish as neighbourhood using the Docker bootstrap link language
-        local neighbourhood_output
-        neighbourhood_output=$(run_ad4m_cli neighbourhoods create "${perspective_uuid}" "${link_lang}" 2>&1 || true)
-        neighbourhood_url=$(printf '%s' "${neighbourhood_output}" | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE 'neighbourhood://[A-Za-z0-9]+' | head -1)
-
-        if [ -z "${neighbourhood_url}" ]; then
-            echo "WARNING: could not publish global space. Raw output:" >&2
-            echo "${neighbourhood_output}" >&2
-            return
-        fi
-
-        # Persist for subsequent boots
-        echo "${neighbourhood_url}" > "${url_file}"
-        echo "Global space created: ${neighbourhood_url}"
-    fi
-
-    # Inject hosting config into WE index.html (idempotent)
-    if [ -n "${neighbourhood_url}" ]; then
-        sed -i '/__WE_HOSTING_CONFIG/d' "${we_dist}/index.html"
-        sed -i "s|</head>|<script>window.__WE_HOSTING_CONFIG={globalSpaceUrl:\"${neighbourhood_url}\"};</script></head>|" \
-          "${we_dist}/index.html"
-    fi
-}
-
-# ── Auto-auth: inject ad4m-connect credentials into WE so it skips interactive login ──
-inject_we_auth() {
-    local we_dist="/opt/ad4m/we-dist"
-
-    if [ -f "${we_dist}/SKIPPED" ] || [ ! -f "${we_dist}/index.html" ]; then
-        return
-    fi
-
-    # Remove previous injection (idempotent on restart — strip the tag, keep the rest of the line)
-    sed -i 's|<script id="__AD4M_AUTO_AUTH">[^<]*</script>||g' "${we_dist}/index.html"
-
-    # Two-stage escaping:
-    #   1. JavaScript string literal: \ → \\  and  ' → \'
-    #   2. sed replacement string:    \ → \\  and  & → \&  and  | → \|
-    local safe_cred
-    safe_cred=$(printf '%s' "${ADMIN_CREDENTIAL}" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g" | sed 's/[\\&|]/\\&/g')
-
-    sed -i "s|</head>|<script id=\"__AD4M_AUTO_AUTH\">localStorage.setItem('ad4m-token','${safe_cred}');localStorage.setItem('ad4m-url',window.location.origin);</script></head>|" \
-      "${we_dist}/index.html"
-    echo "Injected auto-auth credentials into WE frontend."
-}
-
-# ── WE reverse proxy (Caddy: static files + executor API on one origin) ───
-WE_PID=""
-start_we_server() {
-    local we_dist="/opt/ad4m/we-dist"
-    local we_port="${WE_PORT:-8080}"
-
-    if [ -f "${we_dist}/SKIPPED" ] || [ ! -f "${we_dist}/index.html" ]; then
-        echo "WE frontend not bundled — skipping reverse proxy."
+    # The agent-harness image (tests/agent-harness/interop/executor) has no Caddy.
+    if ! command -v caddy >/dev/null 2>&1; then
+        echo "No caddy in this image: the API is on port 12000 only."
         return
     fi
 
@@ -399,7 +228,7 @@ start_we_server() {
     admin off
 }
 
-:${we_port} {
+:${proxy_port} {
     handle /health {
         reverse_proxy localhost:12000
     }
@@ -407,36 +236,12 @@ start_we_server() {
     handle /api/* {
         reverse_proxy localhost:12000
     }
-
-    # Flux assets referenced as root-relative paths from inside the /apps/flux/ iframe
-    handle /audio-processor.js {
-        root * /opt/ad4m/flux-dist
-        file_server
-    }
-    handle /icon.png {
-        root * /opt/ad4m/flux-dist
-        file_server
-    }
-
-    handle_path /apps/flux/* {
-        root * /opt/ad4m/flux-dist
-        try_files {path} /index.html
-        file_server
-        header -X-Frame-Options
-    }
-
-    handle {
-        root * ${we_dist}
-        try_files {path} /index.html
-        file_server
-    }
 }
 CADDYEOF
 
-    echo "Starting Caddy reverse proxy on port ${we_port}..."
+    echo "Starting the API proxy (/api/*, /health) on port ${proxy_port}..."
     caddy run --config "${caddyfile}" --adapter caddyfile &
-    WE_PID=$!
-    echo "WE frontend + API proxy serving at http://0.0.0.0:${we_port}/"
+    CADDY_PID=$!
 }
 
 # ── Local AI shipped in the image (INCLUDE_MODELS=true) ──────────────────────
@@ -458,17 +263,14 @@ EXECUTOR_PID=$!
 # untrapped SIGTERM).
 cleanup() {
     kill -TERM "${EXECUTOR_PID}" 2>/dev/null
-    [ -n "${WE_PID}" ] && kill -TERM "${WE_PID}" 2>/dev/null
+    [ -n "${CADDY_PID}" ] && kill -TERM "${CADDY_PID}" 2>/dev/null
 }
 trap cleanup TERM INT
 
 wait_for_executor
 maybe_setup_agent
-stamp_bootstrap_language_authors
 setup_ai_models || true
-setup_global_space
-inject_we_auth
-start_we_server
+start_api_proxy
 
 # Wait for executor to exit; propagate its exit code.
 wait "${EXECUTOR_PID}"

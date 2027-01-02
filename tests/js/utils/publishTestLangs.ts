@@ -33,6 +33,8 @@ const languagesToPublish = {
     // aren't code-templated — they get through to the language meta so tests
     // can assert on `socialContext.name` the same way they do for p-diff-sync.
     "server-link-language": {name: "server-link-language", description: "", possibleTemplateParams: ["SERVER_URL", "UID", "name", "description"]} as LanguageMetaInput,
+    // The seed's file storage language: the local plain-JS one, which needs no network.
+    "file-storage-language": {name: "file-storage-language", description: "", possibleTemplateParams: []} as LanguageMetaInput,
     // The agent language on the identity store; the identity suite seeds it.
     "centralized-agent-language": {name: "centralized-agent-language", description: "", possibleTemplateParams: []} as LanguageMetaInput,
 }
@@ -41,6 +43,7 @@ const languageHashes = {
     "agentLanguage": "",
     "perspectiveLanguage": "",
     "neighbourhoodLanguage": "",
+    "fileStorageLanguage": "",
     "perspectiveDiffSync": "",
     "serverLinkLanguage": "",
     "centralizedAgentLanguage": ""
@@ -71,6 +74,7 @@ function injectSystemLanguages() {
         bootstrapSeed["agentLanguage"] = languageHashes["agentLanguage"];
         bootstrapSeed["perspectiveLanguage"] = languageHashes["perspectiveLanguage"];
         bootstrapSeed["neighbourhoodLanguage"] = languageHashes["neighbourhoodLanguage"];
+        bootstrapSeed["fileStorageLanguage"] = languageHashes["fileStorageLanguage"];
         bootstrapSeed["knownLinkLanguages"] = [languageHashes["perspectiveDiffSync"]];
         fs.writeFileSync(bootstrapSeedPath, JSON.stringify(bootstrapSeed));
     } else {
@@ -142,6 +146,9 @@ async function publish() {
             }
             if (language === "neighbourhood-store") {
                 languageHashes["neighbourhoodLanguage"] = publishedLang.address;
+            }
+            if (language === "file-storage-language") {
+                languageHashes["fileStorageLanguage"] = publishedLang.address;
             }
             if (language === "perspective-language") {
                 languageHashes["perspectiveLanguage"] = publishedLang.address;

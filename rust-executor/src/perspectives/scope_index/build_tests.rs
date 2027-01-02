@@ -836,7 +836,7 @@ fn a_phase_0_seen_under_the_lock_takes_a_new_snapshot() {
 
 /// `runtime.importData` loads links through the store's bulk loader, which
 /// writes no scope index entry. A class that is ready when the file lands
-/// (the feed-scale suite registers its shapes, then imports) is ready when the
+/// (a client registers its shapes, then imports) is ready when the
 /// import returns, over the entries of the file's members, and the index is the
 /// one the write paths keep (`import_tests.rs` has the other cases).
 #[test]

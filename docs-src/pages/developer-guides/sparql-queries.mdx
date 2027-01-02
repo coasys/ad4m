@@ -26,21 +26,9 @@ Match the triple to read the data. Match the reifier to read who wrote it and wh
 
 | Graph | Holds |
 |---|---|
-| default graph | every link and its reifier |
-| `GRAPH <ad4m://derived/all>` | the type index: `?base a <ClassIri>` |
-| `GRAPH <ad4m://derived/shared>` | the type index from shared links only |
-| `GRAPH <ad4m://derived/current>` | the current value of each single-valued property |
-| `GRAPH <ad4m://derived/current-shared>` | the same, from shared links only |
+| default graph | each link whose signature is valid, with its reifier |
 
-The derived graphs count only links whose signature is valid. The default graph also holds links that are not valid. To read valid links only, filter on the reifier:
-
-```sparql
-SELECT ?s ?o WHERE {
-  ?s <app://follows> ?o .
-  ?link rdf:reifies <<( ?s <app://follows> ?o )>> ;
-        ad4m:proofValid true .
-}
-```
+A query sees the shared links and the caller's own `Local` links, and no other agent's `Local` links. The default graph holds only the links whose signature is valid, so a query needs no `proofValid` pattern to leave out a forged link. A query sees links and no graph derived from them: a class or a current value is a pattern over links.
 
 ### Querying with `perspective.querySparql()`
 
@@ -92,18 +80,29 @@ const followersOfAlice = await perspective.querySparql(`
 
 ## One Value for Each Property
 
-A class declares a property single-valued, but two replicas can each write a value. The default graph then holds both. A current-value graph holds the one that is current: the link with the latest timestamp, and with equal timestamps the greater target.
+A class declares a property single-valued, but two replicas can each write a value. The default graph then holds both. The current one is the link with the latest timestamp, and with equal timestamps the greater target. A model query returns that value; a SPARQL query picks it with the reifier's timestamp:
 
 ```typescript
-const posts = await perspective.querySparql(`
-  SELECT ?post ?title WHERE {
-    GRAPH <ad4m://derived/shared> { ?post a <app://models/Post> }
-    GRAPH <ad4m://derived/current-shared> { ?post <app://title> ?title }
+const titles = await perspective.querySparql(`
+  SELECT DISTINCT ?post ?title WHERE {
+    ?post <app://title> ?title .
+    ?link rdf:reifies <<( ?post <app://title> ?title )>> ;
+          ad4m:timestamp ?timestamp .
+    FILTER NOT EXISTS {
+      ?later rdf:reifies <<( ?post <app://title> ?other )>> ;
+             ad4m:timestamp ?laterTimestamp .
+      FILTER(?laterTimestamp > ?timestamp
+             || (?laterTimestamp = ?timestamp && STR(?other) > STR(?title)))
+    }
   }
 `);
 ```
 
-Collections have no current value: read them from the default graph. A property declared `local: true` is only in `ad4m://derived/current`.
+The tie-break compares the stored text. A model query compares the link's target as written (`literal:string:a%20b`), so on a tie between two strings that contain an escaped character the two can pick different values. `DISTINCT` keeps one row when two authors write the same value at the same time.
+
+A model query reads a property declared `local: true` from the reader's `Local` links only. To pick the same value, put both reifier patterns (the link and `?later`) in `GRAPH <ad4m://graph/local> { … }`.
+
+Collections have no current value: read all their links.
 
 ## Accessing Metadata
 
@@ -176,15 +175,15 @@ const feedPosts = await perspective.querySparql(`
 
 ### Child Items with Types
 
-The type of an item is in the type index, for each subject class that the perspective holds:
+The classes of an item come from `perspective.subjectClassesOf()`, which tests each class's flags and required properties over the item's links. Query the children with SPARQL, then classify them:
 
 ```typescript
-const childTypes = await perspective.querySparql(`
-  SELECT ?child ?type WHERE {
+const rows = await perspective.querySparql(`
+  SELECT ?child WHERE {
     <parent://123> <ad4m://has_child> ?child .
-    GRAPH <ad4m://derived/all> { ?child a ?type }
   }
 `);
+const classes = await perspective.subjectClassesOf(rows.map((r) => r.child));
 ```
 
 ## Sorting and Pagination

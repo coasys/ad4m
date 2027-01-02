@@ -19,7 +19,7 @@ use ts_rs::TS;
 
 use crate::agent::capabilities::pending::PendingRequests;
 use crate::agent::capabilities::{
-    anonymous_capabilities_when, capability_matches, capability_matches_any_pointer,
+    anonymous_capabilities, capability_matches, capability_matches_any_pointer,
     perspective_query_capability, AuthInfo, Capability, AGENT_AUTH_CAPABILITY,
     AGENT_READ_CAPABILITY, AGENT_UPDATE_CAPABILITY, AI_PROMPT_CAPABILITY,
 };
@@ -93,9 +93,9 @@ pub(super) fn unrelated_capability() -> Capability {
     perspective_query_capability(vec!["matrix-unrelated-perspective".to_string()])
 }
 
-/// Whether a caller without a token holds `cap` (multi-user mode on: the widest set).
+/// Whether a caller without a token holds `cap`.
 fn anonymous_holds(cap: &Capability) -> bool {
-    capability_matches(&anonymous_capabilities_when(true), cap)
+    capability_matches(&anonymous_capabilities(), cap)
 }
 
 /// Guards that name no resource: who passes each. `Guard::Owns` has its own rows
@@ -157,7 +157,7 @@ pub(super) fn resource_rows(guard: &Guard) -> Vec<(Caller, Expect)> {
             ),
             (
                 Anonymous,
-                if capability_matches_any_pointer(&anonymous_capabilities_when(true), cap) {
+                if capability_matches_any_pointer(&anonymous_capabilities(), cap) {
                     Granted
                 } else {
                     Forbidden
@@ -439,24 +439,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "id": "n1", "granted": true }),
     ),
     ("runtime.deleteNotification", || json!({ "id": "n1" })),
-    (
-        "user.create",
-        || json!({ "email": "new@example.org", "password": "p" }),
-    ),
-    (
-        "user.login",
-        || json!({ "email": "new@example.org", "password": "p" }),
-    ),
-    (
-        "user.verifyEmail",
-        || json!({ "email": "new@example.org", "code": "123456" }),
-    ),
-    (
-        "user.requestVerification",
-        || json!({ "email": "new@example.org" }),
-    ),
     ("user.wallet", || json!({ "did": "did:key:new" })),
-    ("user.emailTest", || json!({ "action": "clear" })),
     (
         "neighbourhood.join",
         || json!({ "url": "neighbourhood://Qm" }),
@@ -532,6 +515,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("perspective.create", || json!({ "name": "n" })),
     // Guard::Owns on a perspective: the params beside `uuid`.
+    (
+        "perspective.setIncludeUnverifiedByDefault",
+        || json!({"enabled":true}),
+    ),
     ("perspective.queryProlog", || json!({ "query": "true." })),
     ("perspective.querySparql", || json!({ "query": "ASK {}" })),
     (
@@ -731,6 +718,30 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("identity.deleteRequest", || json!({ "id": "r" })),
     ("identity.unwrapRecordKey", || json!({ "wrapped": "w" })),
+    // The host.
+    (
+        "host.join",
+        || json!({ "didScid": "did:scid:coasys:1:Qm", "offer": "coasys:offer:1:x", "inviteSecret": null }),
+    ),
+    ("host.joinStatus", || json!({ "joinHandle": "h" })),
+    ("host.leave", || json!({ "keepData": true })),
+    (
+        "data.exportChunk",
+        || json!({ "exportId": "e", "index": 0 }),
+    ),
+    ("data.importBegin", || json!({ "size": 1, "sha256": "00" })),
+    (
+        "data.importChunk",
+        || json!({ "importId": "i", "index": 0, "data": "" }),
+    ),
+    ("data.importCommit", || json!({ "importId": "i" })),
+    ("host.setPolicy", || json!({ "signup": "no_one" })),
+    (
+        "host.createInvite",
+        || json!({ "expiresInDays": 7, "note": null }),
+    ),
+    ("host.revokeInvite", || json!({ "inviteId": "i" })),
+    ("host.removeTenant", || json!({ "tenantId": "t" })),
     (
         "identity.signHolderFact",
         || json!({ "masterIndex": 0, "vault": "1111111111111111", "n": 1 }),
@@ -739,6 +750,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     (
         "user.loginWithKey",
         || json!({ "proof": signed_key_statement("login"), "app": { "appName": "a", "appDesc": "", "appDomain": "" } }),
+    ),
+    (
+        "user.redeemCode",
+        || json!({ "code": "c", "codeVerifier": "v".repeat(43) }),
     ),
     (
         "user.renewSession",
@@ -832,8 +847,9 @@ fn entanglement_proof() -> Value {
 }
 
 /// The params of `method` naming `target` (the id of a perspective, task, grant or request):
-/// as the `uuid` param of a perspective method, and wherever its [`EXTRA_PARAMS`] put
-/// [`TARGET`], inside a string too.
+/// wherever its [`EXTRA_PARAMS`] put [`TARGET`], inside a string too, else as the `uuid`
+/// param of a perspective method. Params refuse a field their method does not take, so a
+/// method that names its perspective otherwise (`neighbourhood.publish`) gets no `uuid`.
 fn params(method: &str, target: Option<&str>, uuid_param: bool) -> Value {
     fn replace(value: &mut Value, target: &str) {
         match value {
@@ -848,8 +864,9 @@ fn params(method: &str, target: Option<&str>, uuid_param: bool) -> Value {
         .find(|(name, _)| *name == method)
         .map_or_else(|| json!({}), |(_, extra)| extra());
     if let Some(target) = target {
+        let names_target = params.to_string().contains(TARGET);
         replace(&mut params, target);
-        if uuid_param {
+        if uuid_param && !names_target {
             params["uuid"] = json!(target);
         }
     }
@@ -877,11 +894,10 @@ fn context(caller: Caller, capability: Option<Capability>) -> RequestContext {
         Caller::UserAppWithout => {
             RequestContext::user_for_test(USER_DID, vec![unrelated_capability()])
         }
-        // The most a caller without a token holds: multi-user mode on adds signing up,
-        // logging in and verifying an email.
+        // The most a caller without a token holds.
         Caller::Anonymous => RequestContext::for_session(
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Anonymous)
-                .with_caps(anonymous_capabilities_when(true)),
+                .with_caps(anonymous_capabilities()),
         ),
     }
 }
@@ -1234,6 +1250,8 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
         vec![
             "agent.signSessionStatement",
             "agent.unlock",
+            "hosting.payoutNow",
+            "hosting.setPayoutConfig",
             "identity.acceptJoin",
             "identity.cancelJoin",
             "identity.custodyStatus",
@@ -1389,10 +1407,104 @@ async fn every_method_admits_exactly_the_callers_its_guard_names() {
     assert!(checked >= least, "only {checked} rows checked");
 }
 
+/// The methods whose params `#[serde(flatten)]` another type: serde cannot refuse an unknown
+/// field there, so they accept one.
+const FLATTENED_PARAMS: &[&str] = &[
+    "ai.sessionUpdate",
+    "perspective.addLink",
+    "perspective.addLinkExpression",
+    "perspective.addLinks",
+    "perspective.commitBatch",
+    "perspective.discardBatch",
+    "perspective.getSubjectData",
+    "perspective.linkMutations",
+    "perspective.removeLink",
+    "perspective.removeLinks",
+    "perspective.update",
+    "perspective.updateLink",
+    "runtime.updateNotification",
+];
+
+/// Every method refuses a top-level param field it does not take: 400, naming the field (an
+/// untagged enum's 400 names none, see below). The
+/// exceptions accept it: the methods of [`FLATTENED_PARAMS`], and every method whose params
+/// are [`NoParams`] (read from the map's contracts, so a new one needs no list). An exception
+/// that refuses the field fails too, so the list stays true. The caller is the operator, which
+/// every guard admits (on a perspective or resource of the main agent for `Guard::Owns`), so an
+/// exception's call is admitted.
+#[tokio::test]
+async fn every_method_refuses_a_param_field_it_does_not_take() {
+    let world = World::new().await;
+    let map = build_handler_map();
+    let cfg = ts_rs::Config::from_env();
+    let no_params = <NoParams as TS>::name(&cfg);
+    let takes_no_params: Vec<&str> = map
+        .specs()
+        .into_iter()
+        .filter(|spec| spec.params.name == no_params)
+        .map(|spec| spec.name.as_str())
+        .collect();
+    let methods: Vec<&str> = map.guards().into_iter().map(|(name, _)| name).collect();
+    let mut failures = Vec::new();
+    for name in FLATTENED_PARAMS {
+        if !methods.contains(name) {
+            failures.push(format!("{name} is in FLATTENED_PARAMS but is no method"));
+        }
+    }
+    // Serde's error for params that are an untagged enum (`ai.discoverModels`) names no
+    // field: each variant refused the params, and serde reports only that none matched.
+    let names_the_field = |message: &str| {
+        message.contains("noSuchField")
+            || message.contains("did not match any variant of untagged enum")
+    };
+    let (mut refused, mut accepted) = (0, 0);
+    for (method, guard) in map.guards() {
+        let Some(guard) = guard else {
+            failures.push(format!("{method} has no guard"));
+            continue;
+        };
+        let owner = match guard {
+            Guard::Owns { owner, .. } => Some(*owner),
+            _ => None,
+        };
+        let target = owner.map(|owner| world.id(owner, Target::MainAgents));
+        let mut params = params(method, target.as_deref(), owner == Some(Owner::Perspective));
+        let Some(fields) = params.as_object_mut() else {
+            failures.push(format!(
+                "{method}: its params are not a JSON object: {params}"
+            ));
+            continue;
+        };
+        fields.insert("noSuchField".to_string(), json!(true));
+        let ctx = context(Caller::Operator, guard.capability("*"));
+        let got = map.admit(method, &params, &ctx).await;
+        let exception = FLATTENED_PARAMS.contains(&method) || takes_no_params.contains(&method);
+        match (exception, got) {
+            (false, Err(e)) if e.code == 400 && names_the_field(&e.message) => refused += 1,
+            (false, got) => failures.push(format!(
+                "{method} took the field noSuchField: expected a 400 naming it, got {:?}",
+                got.map_err(|e| e.to_string())
+            )),
+            (true, Ok(())) => accepted += 1,
+            (true, Err(e)) => failures.push(format!(
+                "{method} is an exception, so it takes noSuchField, but answered {e}"
+            )),
+        }
+    }
+    world.remove().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(
+        refused > 0 && accepted > 0,
+        "{refused} refused, {accepted} accepted"
+    );
+}
+
 /// An app the user approved acts as the user's agent, but with only what it was granted: one
 /// with an unrelated narrow capability cannot end the user's logins and apps.
 #[tokio::test]
 async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
+    // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+    crate::perspectives::interpretation_test_support::ensure_db_init();
     let map = build_handler_map();
     let app = context(Caller::UserAppWithout, None);
     let refused = map
@@ -1413,6 +1525,8 @@ async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
 /// the admin credential does. A user does each for their own agent (a login, for `identity.unlinkSelf`).
 #[tokio::test]
 async fn only_the_operator_binds_the_main_agent_to_an_identity() {
+    // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+    crate::perspectives::interpretation_test_support::ensure_db_init();
     let map = build_handler_map();
     let app = RequestContext::app_for_test(vec![
         crate::agent::capabilities::AGENT_SIGN_CAPABILITY.clone(),
@@ -1485,12 +1599,9 @@ fn anonymous_callers_reach_only_the_anonymous_capabilitys_methods() {
         vec![
             "agent.generateJwt",
             "agent.requestCapability",
-            "user.create",
-            "user.login",
             "user.loginWithKey",
             "user.multiUserEnabled",
-            "user.requestVerification",
-            "user.verifyEmail",
+            "user.redeemCode",
         ]
     );
 }
@@ -1513,6 +1624,18 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "ai.localRemove",
             "ai.localStart",
             "ai.localStop",
+            "host.createInvite",
+            "host.listInvites",
+            "host.policy",
+            "host.removeTenant",
+            "host.revokeInvite",
+            "host.setPolicy",
+            "host.tenants",
+            "hosting.payoutConfig",
+            "hosting.payoutLog",
+            "hosting.payoutNow",
+            "hosting.payoutStatus",
+            "hosting.setPayoutConfig",
             "identity.acceptJoin",
             "identity.cancelJoin",
             "identity.custodyStatus",
@@ -1983,6 +2106,9 @@ fn only_methods_whose_guard_checks_no_capability_are_open() {
         open,
         vec![
             "agent.isLocked",
+            "host.info",
+            "host.join",
+            "host.joinStatus",
             "runtime.freeHostingEnabled",
             "runtime.info",
             "runtime.tlsDomain",

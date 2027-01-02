@@ -8,7 +8,8 @@
 import axiod from "https://deno.land/x/axiod/mod.ts";
 import { defineLanguage, agentCreateSignedExpression, hash } from "@coasys/ad4m-ldk";
 
-const PROXY_URL = "https://bootstrap-store-gateway.perspect3vism.workers.dev/";
+// The universe's bootstrap store gateway: replaced when the bundle is built (universe-build.ts).
+const PROXY_URL = "@ad4m-universe:bootstrapStoreGateway@/";
 
 // A neighbourhood's address is the hash of its content, so the expression under
 // an address never changes: keep the ones written or read here, and answer a
@@ -25,8 +26,11 @@ const language = defineLanguage({
 
     expression: {
         async create(neighbourhood: object): Promise<string> {
-            const address = hash(JSON.stringify(neighbourhood));
+            // The address hashes the signed data: the signer sorts its keys, so the
+            // address does not depend on the key order the caller sent, and it is
+            // the content address of the stored expression's data.
             const expression = agentCreateSignedExpression(neighbourhood);
+            const address = hash(JSON.stringify(expression.data));
 
             const neighbourhoodPostData = {
                 key: address,

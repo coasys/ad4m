@@ -8,7 +8,8 @@
 import axiod from "https://deno.land/x/axiod/mod.ts";
 import { defineLanguage, agentCreateSignedExpression, hash } from "@coasys/ad4m-ldk";
 
-const PROXY_URL = "https://bootstrap-store-gateway.perspect3vism.workers.dev/";
+// The universe's bootstrap store gateway: replaced when the bundle is built (universe-build.ts).
+const PROXY_URL = "@ad4m-universe:bootstrapStoreGateway@/";
 
 export interface FileData {
     name: string;
@@ -43,8 +44,10 @@ const language = defineLanguage({
                 data_base64: fileData.data_base64,
             };
 
-            const address = hash(JSON.stringify(fileMetadata));
+            // The address is the hash of the signed `data` as it is stored (signing sorts its keys),
+            // which is what the gateway checks the key against.
             const expression = agentCreateSignedExpression(fileMetadata);
+            const address = hash(JSON.stringify(expression.data));
 
             const postData = {
                 key: address,
@@ -52,8 +55,9 @@ const language = defineLanguage({
             };
             try {
                 const postResult = await axiod.post(PROXY_URL, postData);
+                // An upload that stored nothing must not return an address.
                 if (postResult.status != 200) {
-                    console.error("Upload file data gets error: ", postResult);
+                    throw new Error(`Upload of file ${address} failed: ${postResult.status} ${JSON.stringify(postResult.data)}`);
                 }
             } catch (e: any) {
                 if (e?.response?.status === 400 && e?.response?.data === "Key already exists") {

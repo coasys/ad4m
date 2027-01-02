@@ -85,6 +85,7 @@ pub struct RuntimeConfig {
 
 /// `runtime.setConfig` params: keys to write, keys to remove (each then takes its default).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct SetConfigParams {
     #[serde(default)]
@@ -173,6 +174,7 @@ const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("app_data_path", KeyClass::Machine),
     ("hc_admin_port", KeyClass::Machine),
     ("hc_app_port", KeyClass::Machine),
+    ("host", KeyClass::Machine),
     ("identity", KeyClass::Machine),
     ("local_ai_device", KeyClass::Machine),
     ("local_ai_dir", KeyClass::Machine),
@@ -335,8 +337,8 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
     merged.extend(start.config_overrides.clone());
     let file: ExecutorConfigFile =
         serde_json::from_value(Value::Object(merged)).map_err(|e| e.to_string())?;
-    let secrets = ExecutorSecrets::from_env(crate::config_file::process_env, &file)
-        .map_err(|e| e.to_string())?;
+    let secrets =
+        ExecutorSecrets::from_env(crate::config_file::process_env).map_err(|e| e.to_string())?;
     let mut next = file.to_ad4m_config(&secrets).map_err(|e| e.to_string())?;
     // `run` stops on SFU addresses it cannot use.
     crate::sfu::server::sfu_media_addrs(
@@ -358,7 +360,8 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
     // The credential and the flag that allows none are not in the file: this start's.
     next.admin_credential.clone_from(&start.admin_credential);
     next.insecure_no_admin_credential = start.insecure_no_admin_credential;
-    next.check_admin_credential()
+    next.check_admin_credential()?;
+    next.check_public_service_urls()
 }
 
 /// Writes `values` to `file`: a temporary file in the same folder, mode 0600, `fsync`, then a
@@ -590,6 +593,7 @@ mod tests {
             identity: Some(Default::default()),
             log_dir: Some("a".into()),
             public_origins: Some(vec!["https://a.example".into()]),
+            host: Some(Default::default()),
             ai_endpoints: Some(Vec::new()),
             ai_models: Some(Vec::new()),
             ai_defaults: Some(Default::default()),
@@ -823,15 +827,15 @@ mod tests {
     fn runtime_config_leaves_out_a_secret_pasted_into_the_file() {
         let (_dir, path) = config_file(
             r#"{"port": 12000, "admin_credential": "pasted",
-                "multi_user_config": {"smtp_config": {"password": "pasted", "port": 465}}}"#,
+                "custody_credential": "pasted", "multi_user_config": {"enabled": true}}"#,
         );
         let config = runtime_config(Some(&path), &[]).unwrap();
         let text = serde_json::to_string(&config.values).unwrap();
         assert!(!text.contains("pasted"), "{text}");
         assert_eq!(config.values.get("port"), Some(&json!(12000)));
         assert_eq!(
-            Value::Object(config.values).pointer("/multi_user_config/smtp_config/port"),
-            Some(&json!(465))
+            Value::Object(config.values).pointer("/multi_user_config/enabled"),
+            Some(&json!(true))
         );
     }
 
@@ -862,7 +866,7 @@ mod tests {
     #[tokio::test]
     async fn the_next_start_is_checked_with_the_flags_of_this_start() {
         let (_dir, path) = config_file("{}");
-        let tls = json!({ "multi_user_config": { "enabled": false, "smtp_config": null,
+        let tls = json!({ "multi_user_config": { "enabled": false,
             "tls_config": { "enabled": true, "cert_file_path": "/tls/cert.pem",
             "key_file_path": "/tls/key.pem" } } });
         let mut start = started(Some(&path), &["port"]);
@@ -888,10 +892,8 @@ mod tests {
     #[tokio::test]
     async fn multi_user_mode_is_invalid_where_the_next_start_refuses_it() {
         let (_dir, path) = config_file("{}");
-        let multi_user = set(
-            json!({ "multi_user_config": { "enabled": true, "smtp_config": null,
-                "tls_config": null } }),
-        );
+        let multi_user = set(json!({ "multi_user_config": { "enabled": true,
+                "tls_config": null } }));
         let without_credential = started(Some(&path), &[]);
         let mut custody = started(Some(&path), &[]);
         custody.admin_credential = Some("operator".to_string().into());

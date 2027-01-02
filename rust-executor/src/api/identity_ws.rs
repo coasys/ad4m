@@ -680,6 +680,8 @@ mod tests {
     /// before any handler runs; a user's session on its own agent passes the guard.
     #[tokio::test]
     async fn an_app_with_the_default_capabilities_does_not_speak_for_this_device() {
+        // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+        crate::perspectives::interpretation_test_support::ensure_db_init();
         let mut map = HandlerMap::new();
         register_ws_handlers(&mut map);
         let defaults = crate::agent::capabilities::get_user_default_capabilities();
@@ -1203,6 +1205,8 @@ mod tests {
     #[tokio::test]
     async fn a_managed_users_claim_never_enters_host_custody() {
         use crate::agent::session::{Principal, Session};
+        // A managed session's call passes the tenant gate, which reads the database.
+        crate::perspectives::interpretation_test_support::ensure_db_init();
         let saved = crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap().clone();
         crate::config::set_global_config(crate::Ad4mConfig {
             custody_channel: Some(true),

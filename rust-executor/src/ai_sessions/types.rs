@@ -24,7 +24,7 @@ pub struct AiSession {
     /// The perspective the conversation is about: a hint for the model, not a limit. The
     /// session's tools may act on every perspective the caller and the capabilities allow.
     pub default_perspective: Option<String>,
-    /// The perspective holding the agent's WE template library (#1663).
+    /// The perspective holding the agent's template library.
     pub library_perspective: Option<String>,
     /// What the session's tools may do, as a caller holds them: `with.domain`,
     /// `with.pointers` and `can`, e.g. read on perspective A, read+update on perspective B.

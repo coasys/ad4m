@@ -1,4 +1,4 @@
-//! The language language as the compiled-in seed ships it (`mainnet_seed.json`,
+//! The language language as the compiled-in seed ships it (`seeds/<network>.json`,
 //! `languageLanguageBundle`), not a fake. Its only way out is `fetch` to the
 //! Cloudflare store gateway, so the test swaps `globalThis.fetch` in that
 //! runtime for an in-memory store that speaks the gateway's protocol

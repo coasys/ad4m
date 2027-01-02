@@ -5,12 +5,12 @@
 .hc-toolchain/
 # Per-job CI test artifacts (.circleci/config.yml test_artifacts_dir)
 /test-artifacts/
+# Profiles that the executor's unit tests write for key-only managed agents
+/rust-executor/test/did_key_*/
 *.js
 !executor/scripts/*.js
 !skills/ad4m/waker/*.js
 !bootstrap-languages/local/*.js
-!rust-executor/src/tool_bundles/*.js
-bootstrap-languages/local/dist/
 build/*
 node_modules
 !executor/src/rollup-plugin-hc-dna.js
@@ -58,12 +58,13 @@ target
 /release-units/
 /release-units.partial/
 /.ci-wasm-tools/
+# The identity-services checkout of the local universe CI job
+/.ci/
 
 tests/ad4m1
 tests/ad4m2
 /tests/ad4mJS
 
-test-runner/.ad4m-test
 
 temp
 
@@ -113,6 +114,3 @@ rust-executor/CUSTOM_DENO_SNAPSHOT.inputs
 
 # Multi-machine verification config (contains SSH hosts / network details)
 tests/js/helpers/sfu/multi-machine.config.json
-
-# A local WE checkout (scripts/build-we.sh clones the commit of we.ref here)
-/we/

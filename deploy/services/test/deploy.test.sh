@@ -7,6 +7,10 @@
 # fails (nothing runs), the rollback subcommand, and the refusals (a tag, a foreign
 # repository, an env file everyone can read).
 #
+# The hosting index's image is built from another repository (coasys/adam-executor-index). Its
+# cases use that image when DEPLOY_TEST_INDEX_IMAGE names a built one, and otherwise a stand-in
+# with the same contract (port 3000, /hosts, data in /data, uid 1000).
+#
 # Needs docker, curl, jq, flock. Builds the two images from this checkout unless
 # DEPLOY_TEST_STORE_IMAGE / DEPLOY_TEST_LINK_IMAGE name built ones. Every container, volume
 # and the registry it makes is named coasys-deploytest-<pid>-* and removed on exit.
@@ -92,9 +96,11 @@ env_file() { # env_file <service> <environment> <port> [extra line]
   printf 'DEPLOY_PORT=%s\nDEPLOY_SECRETS_DIR=%s\n%s\n' "$3" "$T/secrets" "${4:-}" >"$T/config/$1-$2.env"
   chmod 600 "$T/config/$1-$2.env"
 }
-env_file identity-store production "$PORT_BASE" 'POW_BITS=4'
-env_file identity-store staging $((PORT_BASE + 1))
-env_file link-server staging $((PORT_BASE + 2)) 'AUTO_ADMIT=false'
+STORE_ENV=$'POW_BITS=4\nMEMBRANE_AUD=ids.example'
+env_file identity-store production "$PORT_BASE" "$STORE_ENV"
+env_file identity-store staging $((PORT_BASE + 1)) 'MEMBRANE_AUD=ids.example'
+LINK_ENV=$'AUTO_ADMIT=false\nMEMBRANE_STORE_KEYS=z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166'
+env_file link-server staging $((PORT_BASE + 2)) "$LINK_ENV"
 echo secret >"$T/secrets/token"
 chmod 644 "$T/secrets/token"
 
@@ -210,9 +216,19 @@ check "staging and production do not share a volume" bash -c "docker volume insp
 # --- The staging store is its own: another key.
 check "the staging store deploys" deploy $S staging "$STORE_V1"
 check "its head key is its own" test "$(store_key $S staging)" != "$KEY1"
+env_file $S staging $((PORT_BASE + 1)) 'POW_BITS=4'
+! deploy $S staging "$STORE_V2" && rc=0 || rc=$?
+check "an identity store without MEMBRANE_AUD is refused" test "$rc" = 0
+for blank in '' ' ' $'\t' $' \t '; do
+  env_file $S staging $((PORT_BASE + 1)) "POW_BITS=4"$'\n'"MEMBRANE_AUD=$blank"
+  ! deploy $S staging "$STORE_V2" >"$T/out" 2>&1 && rc=0 || rc=$?
+  check "an identity store whose MEMBRANE_AUD is '$blank' is refused" test "$rc" = 0
+  check "and the error names MEMBRANE_AUD" grep -q "MEMBRANE_AUD is missing, empty or blank" "$T/out"
+done
+env_file $S staging $((PORT_BASE + 1)) 'MEMBRANE_AUD=ids.example'
 
 # --- keygen makes the key before the first start, and the store then uses it.
-env_file $S production "$PORT_BASE" 'POW_BITS=4'
+env_file $S production "$PORT_BASE" "$STORE_ENV"
 docker rm -f "$(container $S production)" >/dev/null
 docker volume rm "$P-$S-production-data" >/dev/null
 keygen() { COASYS_DEPLOY_IMAGE_REPO=${2%@*} "$DEPLOY" keygen "$1" "$2"; }
@@ -227,6 +243,13 @@ check "and the key is still the one served" eq "$(store_key $S production)" "$KG
 
 # --- The link server: the same script, its own table.
 L=link-server
+env_file $L staging $((PORT_BASE + 2)) 'AUTO_ADMIT=false'
+! deploy $L staging "$LINK_V1" && rc=0 || rc=$?
+check "a link server without MEMBRANE_STORE_KEYS is refused" test "$rc" = 0
+env_file $L staging $((PORT_BASE + 2)) $'AUTO_ADMIT=false\nMEMBRANE_STORE_KEYS= , '
+! deploy $L staging "$LINK_V1" && rc=0 || rc=$?
+check "a link server whose MEMBRANE_STORE_KEYS names no key is refused" test "$rc" = 0
+env_file $L staging $((PORT_BASE + 2)) "$LINK_ENV"
 check "the link server deploys" deploy $L staging "$LINK_V1"
 check "its /health answers" healthy $((PORT_BASE + 2)) /health
 check "it runs its digest" eq "$(running_image $L staging)" "$LINK_V1"
@@ -242,6 +265,28 @@ jq --arg i "$STORE_V2" '.deployed_image = $i' "$T/state/$S-production/status.jso
 check "deploying the running image again succeeds" deploy $S production "$STORE_V1"
 check "and records it" eq "$(status $S production deployed_image)" "$STORE_V1"
 check "keeping the recorded one to go back to" eq "$(status $S production previous_image)" "$STORE_V2"
+
+# --- The hosting index: the same script, its own table (port 3000, /hosts, /data).
+X=hosting-index
+if [[ -n ${DEPLOY_TEST_INDEX_IMAGE:-} ]]; then
+  INDEX_BASE=$DEPLOY_TEST_INDEX_IMAGE
+else
+  # A stand-in with the index's contract: it listens on $PORT, answers only /hosts, and writes
+  # index.db in /data, as uid 1000.
+  INDEX_BASE=$(derive "$LINK_BASE" index-standin 'HEALTHCHECK NONE' 'WORKDIR /' \
+    "CMD [\"node\", \"-e\", \"require('fs').writeFileSync('/data/index.db', ''), require('http').createServer((q, s) => { s.statusCode = q.url === '/hosts' ? 200 : 404, s.end() }).listen(process.env.PORT)\"]")
+fi
+INDEX_V1=$(derive "$INDEX_BASE" hosting-index 'LABEL test.version=1')
+# A throwaway secret for the test only.
+env_file $X staging $((PORT_BASE + 3)) "JWT_SECRET=$(openssl rand -hex 32)"
+check "the hosting index deploys" deploy $X staging "$INDEX_V1"
+check "its /hosts answers" healthy $((PORT_BASE + 3)) /hosts
+check "it runs its digest" eq "$(running_image $X staging)" "$INDEX_V1"
+check "the port is bound to localhost only" bash -c "docker port $(container $X staging) 3000/tcp | grep -q '^127.0.0.1:'"
+check "its database is in the data volume" bash -c "docker run --rm -v $P-$X-staging-data:/data --entrypoint ls $INDEX_V1 /data | grep -q '^index.db'"
+check "it runs as uid 1000" eq "$(docker exec "$(container $X staging)" id -u)" 1000
+check "DEPLOY_* settings stay out of the container" bash -c "out=\$(docker exec $(container $X staging) env) && ! grep -q '^DEPLOY_' <<<\"\$out\""
+check "status records it" eq "$(status $X staging last_result)" deployed
 
 # --- The registry is down: a digest already on the host still deploys.
 docker stop "$P-registry" >/dev/null

@@ -84,7 +84,7 @@ export async function startExecutor(log: (s: string) => void): Promise<WtExecuto
   let proc: Awaited<ReturnType<typeof spawnExecutor>> | undefined;
   let client: Ad4mClient | undefined;
   try {
-    execFileSync(binary, ["init", "--data-path", dataPath, "--network-bootstrap-seed", BOOTSTRAP_SEED], { stdio: "ignore" });
+    execFileSync(binary, ["init", "--data-path", dataPath, "--bootstrap-seed", BOOTSTRAP_SEED], { stdio: "ignore" });
     // The executor seeds endpoints from AD4M_AI_* variables: none may leak in from the shell.
     const env: Record<string, string> = {};
     for (const k of Object.keys(process.env)) if (k.startsWith("AD4M_AI_")) env[k] = "";

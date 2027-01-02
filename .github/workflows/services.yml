@@ -45,6 +45,7 @@ on:
       - 'ad4m-identity-core/**'
       - 'ad4m-ldk/rust/**'
       - 'link-server/**'
+      - 'identity-wasm/scripts/**'
       # The image's one-member workspace repeats the root's workspace tables (lints).
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -58,6 +59,7 @@ on:
       - 'ad4m-identity-core/**'
       - 'ad4m-ldk/rust/**'
       - 'link-server/**'
+      - 'identity-wasm/scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/services.yml'
@@ -204,21 +206,19 @@ jobs:
         with:
           persist-credentials: false
 
-      # The Node major of the image (link-server/Dockerfile, node:22-slim).
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.x
-          cache: npm
-          cache-dependency-path: link-server/package-lock.json
-
-      - name: link-server tests
-        working-directory: link-server
-        run: |
-          npm ci
-          npm run build
-          npm test
-
       - uses: docker/setup-buildx-action@v3
+
+      # The Dockerfile's `test` stage: `npm test` on the image's own Node and its own build of
+      # `@coasys/identity-wasm`. The image build below reuses its stages from the cache.
+      - name: link-server tests
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: link-server/Dockerfile
+          target: test
+          platforms: linux/amd64
+          cache-from: type=gha,scope=link-server
+          cache-to: type=gha,mode=max,scope=link-server
 
       - name: Log in to GitHub Container Registry
         if: github.event_name == 'push'
@@ -232,7 +232,7 @@ jobs:
         id: image
         uses: docker/build-push-action@v6
         with:
-          context: link-server
+          context: .
           file: link-server/Dockerfile
           platforms: linux/amd64
           push: ${{ github.event_name == 'push' }}
@@ -285,9 +285,9 @@ jobs:
           BRANCH: ${{ github.ref_name }}
           IDENTITY_STORE_DIGEST: ${{ needs.identity-store.outputs.digest }}
           LINK_SERVER_DIGEST: ${{ needs.link-server.outputs.digest }}
-          STAGING_IDENTITY_STORE_URL: ${{ vars.STAGING_IDENTITY_STORE_URL || 'https://store.ad4m.dev' }}
+          STAGING_IDENTITY_STORE_URL: ${{ vars.STAGING_IDENTITY_STORE_URL || 'https://store-staging.coasys.app' }}
           PRODUCTION_IDENTITY_STORE_URL: ${{ vars.PRODUCTION_IDENTITY_STORE_URL || 'https://store.coasys.id' }}
-          STAGING_LINK_SERVER_URL: ${{ vars.STAGING_LINK_SERVER_URL || 'https://link.ad4m.dev' }}
+          STAGING_LINK_SERVER_URL: ${{ vars.STAGING_LINK_SERVER_URL || 'https://link-staging.coasys.app' }}
           PRODUCTION_LINK_SERVER_URL: ${{ vars.PRODUCTION_LINK_SERVER_URL }}
         run: |
           set -euo pipefail
@@ -310,7 +310,7 @@ jobs:
             # --full-history: count every such commit, also one on a merged side whose change a merge
             # later undid (default simplification hides it).
             newer=$(git rev-list --full-history --count "$GITHUB_SHA..origin/$BRANCH" -- identity-store ad4m-hash-chain \
-              ad4m-identity-core ad4m-ldk/rust link-server Cargo.toml Cargo.lock \
+              ad4m-identity-core ad4m-ldk/rust link-server identity-wasm/scripts Cargo.toml Cargo.lock \
               .github/workflows/services.yml .github/actions/deploy-service)
             if [ "$newer" != 0 ]; then
               echo "::notice::$BRANCH moved past $GITHUB_SHA with a service change; that run deploys $SERVICE"

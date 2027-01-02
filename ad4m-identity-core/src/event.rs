@@ -3,7 +3,7 @@
 //!
 //! An event is parsed only through [`Event::from_json`] (the serde `Deserialize` impl calls it),
 //! which refuses unknown ops, unknown fields, floats, integers at or above 2^53, `kind` other
-//! than `human` and `bot`, and any JSON that would not serialise back to the same value. The
+//! than `human`, `bot` and `sign-in`, and any JSON that would not serialise back to the same value. The
 //! last rule keeps the event hash a receiver computes equal to the hash of the bytes it got.
 //! Text is read by [`Event::from_json_text`] or the `Deserialize` impl, which also refuse an
 //! object that names one member twice: one text must not carry two events.
@@ -79,7 +79,7 @@ impl Op {
 }
 
 /// A device key as the log lists it. Serialises flat:
-/// `{id, sign, enc}` · `{id, sign, enc, kind: "bot"}`.
+/// `{id, sign, enc}` · `{id, sign, enc, kind: "bot"}` · `{id, sign, enc, kind: "sign-in"}`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceKey {
     pub id: KeyId,
@@ -88,13 +88,18 @@ pub struct DeviceKey {
     pub life: KeyLife,
 }
 
-/// Whether a device key carries the bot flag. Either kind is valid until revoked or unlinked.
+/// The mark a device key carries in the log. Every kind is valid until revoked or unlinked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyLife {
     /// No `kind`.
     Standing,
     /// `kind: "bot"`.
     Bot,
+    /// `kind: "sign-in"`: a key that only proves the person is here. It signs logins and store
+    /// requests; what it signs otherwise does not count as the person's
+    /// ([`crate::KeyState::speaks_for_person`]). Which logins it may sign is the host's rule
+    /// ([`crate::link::life_may_keep_master`] and the `client: web` rule of the device module).
+    SignIn,
 }
 
 /// The kind of identity. `"group"` is reserved: format 1 refuses it.
@@ -122,8 +127,10 @@ impl Serialize for DeviceKey {
         map.serialize_entry("id", &self.id)?;
         map.serialize_entry("sign", &self.sign)?;
         map.serialize_entry("enc", &self.enc)?;
-        if self.life == KeyLife::Bot {
-            map.serialize_entry("kind", "bot")?;
+        match self.life {
+            KeyLife::Standing => {}
+            KeyLife::Bot => map.serialize_entry("kind", "bot")?,
+            KeyLife::SignIn => map.serialize_entry("kind", "sign-in")?,
         }
         map.end()
     }
@@ -327,14 +334,21 @@ impl Event {
     /// spec. A `Value` cannot hold a duplicate member name; text is read with
     /// [`Event::from_json_text`].
     pub fn from_json(value: &Value) -> Result<Event, FoldError> {
+        // The format comes first: a later format is named with its seq before format 1's
+        // canonical form or any other format-1 rule can call the event invalid.
+        if let Some(format) = value.get("format").and_then(Value::as_str) {
+            if format != crate::FORMAT {
+                return Err(format_err(FormatError::Version {
+                    format: format.to_string(),
+                    seq: value.get("seq").and_then(Value::as_u64),
+                }));
+            }
+        }
         check_canonical(value)?;
         let map = value
             .as_object()
             .ok_or_else(|| format_err(FormatError::Type("event".into())))?;
         let format = string(map, "format")?;
-        if format != crate::FORMAT {
-            return Err(format_err(FormatError::Version(format)));
-        }
         let op_name = string(map, "op")?;
         let op_fields: &[&str] = match op_name.as_str() {
             "incept" => &["kind", "master", "next", "add"],
@@ -525,6 +539,7 @@ fn parse_device_key(value: &Value) -> Result<DeviceKey, FoldError> {
     let life = match map.get("kind") {
         None => KeyLife::Standing,
         Some(Value::String(kind)) if kind == "bot" => KeyLife::Bot,
+        Some(Value::String(kind)) if kind == "sign-in" => KeyLife::SignIn,
         Some(Value::String(kind)) => {
             return Err(format_err(FormatError::UnsupportedKind(kind.clone())))
         }

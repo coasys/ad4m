@@ -11,15 +11,15 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 | `mod.rs` | Global registry `PERSPECTIVES` (uuid → `PerspectiveInstance`), `add/update/remove_perspective`, `get_perspective(uuid)`, `all_perspectives()`, link-language signal routing (`handle_*_from_link_language`), telepresence publish, import/export |
 | `perspective_instance.rs` (7.6k) | **The** instance: link CRUD + batches, neighbourhood sync/commit loops, SDNA/SHACL registration, subject create/update/read, `execute_commands`, query subscriptions, notifications, telepresence signals, Prolog facade, auto-processor tick. One `impl`; being split into `perspective_instance/` |
 | `sparql_store.rs` | Per-perspective oxigraph store. Links stored as reified triples. `add_link/remove_link`, `query_links`, `query_arbitrary` (read-only SPARQL from clients), custom SPARQL fns (`expression_data`, `strip_html`), named-graph → reifier migration |
-| `sparql_store/` | `facts.rs`: the typed terms of the facts on a link's reifier (author IRI, `xsd:dateTime`, `xsd:boolean`, `wireTimestamp`). `type_index.rs`: the derived `rdf:type` graphs. `current.rs`: the derived current-value graphs and the rule that selects a value (`supersedes`, also used by hydration). Both derived graphs change in the same transaction as the links |
+| `sparql_store/` | `facts.rs`: the typed terms of the facts on a link's reifier (author IRI, `xsd:dateTime`, `xsd:boolean`, `wireTimestamp`). The store holds links and their scope index entries, no derived graph. `private.rs`: `PrivateStores`, one store per agent for its `Local` links under `{perspective}/private/{agent-key}/sparql_store` (opened on the agent's first Local write); `overlay.rs`: the dataset a read runs on, shared plus the viewer's private store. `SparqlStore::view_for(did)` is a caller's handle, `shared_only()` the background readers' and the link language's. `write_link`, `apply_diff` and the file import route by status: Shared to the shared store, Local to the private store of the agent that stores it (`local_owner`: the handle's viewer, whoever signed the link; with no viewer the signer if it is an agent of this executor, else the main agent); a removal or update acts in the shared store and that private store. A reader made for a caller goes through `PerspectiveInstance::for_caller`; an instance without a viewer reads the shared store only. No query reaches `ad4m://graph/unadmitted` by name: only a `with_unadmitted` handle reads those links, as part of the default graph |
 | `types/prefixes.rs` | (in `src/types/`) The prefix table. Write entry points expand link terms before they sign; every SPARQL parser and evaluator declares the prefixes. Use `prefixes::sparql_parser()`, not `SparqlParser::new()` |
 | `write_log.rs` | The store's log of recent writes by generation: the links each one only added, or `Other` (`SparqlStore::additions_since`) |
-| `model_query/` | Typed queries over SHACL shapes: `shape.rs` loads `ModelShape` from SHACL triples → `sparql_builder.rs` → `SparqlStore` → `hydration.rs` → `filtering.rs` → `getters.rs`/`relations.rs`/`projection.rs`. Entry: `execute_model_query` (`query.rs`). `mod.rs` has the pipeline diagram. `index_path.rs` gives the id phase from `scope_index/` when the query is one the index answers exactly (its module docs list the conditions); `index_path_tests.rs` checks it equals the SPARQL path on random queries |
-| `scope_index/` | Ordered member lists per class and per `(parent, relation)` in the store's auxiliary key space (coasys/oxigraph#1), written in the same transaction as the quads (`SparqlStore::commit_indexed`). `mod.rs`: keys (`E`/`M`/`C`/`F`/`B`/`V`), `ScopeReader`, readiness. `writer.rs`: `RuleTable::apply`. `build.rs`: the resumable first build (a batch holds the writer lock for at most 512 members or 50 ms, then waits 5 ms without it; one build per store at a time, the others queued). `compact.rs`: head-removal tracking. A class is indexed when `PerspectiveShapeResolver::get_shape` answers a shape with a flag that `index_path::index_serves` accepts (its [type index](../../../mental-models/perspectives/querying/type-index.md) rule is the flag alone, so the list holds the type index's members; a member whose flag time is not a whole millisecond sends the class to SPARQL) — the call also restarts a build that failed, on a cache hit too; other shapes always use SPARQL and get no index. Native only: on wasm32 `ScopeIndex::open` returns the index off (no threads to build or compact with) |
+| `model_query/` | Typed queries over SHACL shapes: `shape.rs` loads `ModelShape` from SHACL triples → `sparql_builder.rs` → `SparqlStore` → `hydration.rs` → `filtering.rs` → `getters.rs`/`relations.rs`/`projection.rs`. Entry: `execute_model_query` (`query.rs`). `mod.rs` has the pipeline diagram. A query reads the dataset that `SparqlStore::for_query` builds from its `linkStatus`: the default graph normally holds admitted links only (a link that is not `valid` lives in `ad4m://graph/unadmitted`), and a `local` property reads `GRAPH <ad4m://graph/local>`. No pattern tests `proofValid` or the status. Class membership is the structural rule of `subject_classes_of.rs` (`membership_triples`) as triple patterns (`class_member` in `sparql_builder.rs`); under `linkStatus: local` it reads `GRAPH <ad4m://graph/view>` (shared plus private, `overlay.rs`) and needs a `Local` link that matches one of the class's membership patterns (a flag with its value). `index_path.rs` gives the id phase from `scope_index/` when the query is one the index answers exactly (its module docs list the conditions); otherwise the id phase orders and pages in SPARQL. `index_path_tests.rs` checks the two paths agree on random queries |
+| `scope_index/` | Ordered member lists per class and per `(parent, relation)` in the store's auxiliary key space (coasys/oxigraph#1), written in the same transaction as the quads (`SparqlStore::commit_indexed`). `mod.rs`: keys (`E`/`M`/`C`/`F`/`B`/`V`), `ScopeReader`, readiness. `writer.rs`: `RuleTable::apply`. `build.rs`: the resumable first build (a batch holds the writer lock for at most 512 members or 50 ms, then waits 5 ms without it; one build per store at a time, the others queued). `compact.rs`: head-removal tracking. `import.rs`: the entries after a bulk import. A class is indexed when `PerspectiveShapeResolver::get_shape` answers a shape with a flag that `index_path::index_serves` accepts (its membership rule, `membership_triples`, is the flag alone; a member whose flag time is not a whole millisecond sends the class to SPARQL) — the call also restarts a build that failed, on a cache hit too; other shapes always use SPARQL and get no index. Native only: on wasm32 `ScopeIndex::open` returns the index off (no threads to build or compact with) |
 | `shacl_parser.rs` | Writer side: a class's links (`shape_links`; `parse_shacl_to_links` from JSON), which links on a class node are its own (`is_own_link`), links → shape (`shape_from_links`), `canonical_json`; flow JSON ↔ links (`parse_flow_to_links`, `parse_flow_from_links`). Types `SHACLShape`, `SHACLFlow`, `AD4MAction` |
 | `perspective_instance/shapes.rs` | Class registration: `register_shapes` (all-unchanged fast path over the cached registry link sets, otherwise a diff under `sdna_change_mutex`) and `shapes` / `class_names` over the cached registry |
 | `instances/` | Validated instance writes (create, update, remove, collection items) against a class's SHACL shape: the shared core of the MCP `instance_*` tools and the `perspective.mutate` RPC method. See `instances/AGENTS.md` |
-| `subject_classes_of.rs` | Which classes a URI is an instance of: the membership rule of a class (`membership_triples`, `class_rules`) and the reads of the type index (`sparql_store/type_index.rs`) |
+| `subject_classes_of.rs` | Which classes a URI is an instance of: the membership rule of a class (`membership_triples`) and its test over the links of a subject (`subject_class_iris_of_with_pending`) |
 | `sdna.rs` | Prolog fact generation from links. Only used when Prolog mode ≠ Disabled |
 | `flow_classes.rs`, `flow_evaluator.rs`, `flow_spawn.rs`, `flow_semantic_check.rs`, `flow_context/` | SHACLFlow state machines: hard-wired classes, deterministic transition evaluation, spawn candidates, LLM flow context. Moving to `agentic/` (spec item 7) |
 | `interpretation/` | LLM interpretation: text → typed subjects. `run.rs` orchestrates, `prompt.rs`, `parse.rs`, `dedup.rs`, `graph/{read,write}.rs`, `overlay/` (provenance + human accept). Depends on `ai_service::harness` |
@@ -48,7 +48,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   and the later steps do not run. A peer's diff goes through `ingest::persist_remote_diff`
   instead, which writes link by link and publishes only the links it wrote.
 - `SparqlStore::reload` clears and rewrites
-  the links, with the type index and the scope index, in one transaction under the writer lock
+  the links and the scope index entries in one transaction under the writer lock
   (the receipts stay): a read in one SPARQL
   query or one store call never sees the store empty or half written, and a failed reload leaves
   the old contents. A read of several store calls (`for_each_matched_link`: a triple scan, then a
@@ -64,9 +64,6 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   cancelled after the write cannot leave the link stored and the cache stale. No caller clears
   after its write (`register_shapes`, `import_perspective`, the publish path); a reload that
   rebuilds the store clears too. So an IRI key and a name key never hold a stale or crossed shape.
-  The clear also gives the store the type rules (`refresh_type_index`), which it holds in memory
-  only. A start-up that keeps the stored data calls it itself (`initialize_from_db`), after the
-  sweep and the migrations and before the perspective is registered.
   `get_shape(class)` → `Arc<ModelShape>`, `class` a target class IRI or a name.
 - An action link (`ad4m://constructor` and `ad4m://destructor` on the shape, `ad4m://setter`,
   `ad4m://adder` and `ad4m://remover` on a property shape) targets a literal that holds a JSON
@@ -87,7 +84,8 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   The registry caches each class's own-link triple set beside its `ShapeSummary`
   (`abstract_cache.own_links`, same generation, lifetime and clearing): an
   all-unchanged call answers from those sets before `sdna_change_mutex`, with only the
-  shape-URI holder check left to run, so registering on every start is cheap. The
+  shape-URI holder check left to
+  run, so registering on every start is cheap. The
   comparison is of the stored triples, never a shape hash — a stale `ad4m://shape` link
   changes the set where `shape_from_links` still parses the least URI to the same shape.
   The answer can come from the state just before a concurrent write commits, as a
@@ -107,12 +105,12 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   containment edges, stored auto-processor `interpretation_classes` and signed flow
   `OutputRef`s (resolved by `get_shape` before storing/signing; a class not registered yet is
   kept as given). Abstract reads walk `concrete_subject_classes` and writes intersect
-  `indexed_class_iris_of` with the resolution, so two classes of one name read and write
+  `subject_class_iris_of_with_pending` with the resolution, so two classes of one name read and write
   apart. MCP `describe_perspective` and the CLI list `class_keys` (the name, the IRI when
   shared); the per-class MCP tools are named by `class_names`, so a shared name gets tools
   for its least IRI only. `subject_classes_of` (the `subjectClassesOf` RPC, and flow spawn
-  matching a flow's `inputTypes`) still answers names; `indexed_class_iris_of` the IRIs.
-  Both read the type index. `subject_classes_of_with_pending` applies the rule to staged links.
+  matching a flow's `inputTypes`) still answers names; `subject_class_iris_of_with_pending` the IRIs.
+  Both evaluate the structural rule over the subject's links, and over staged links too.
 - The executor's own paths address the six hard-wired classes by IRI (`ad4m://FlowInstance`,
   `flow_classes::FLOW_INSTANCE_CLASS` and the like), so an app's `app://FlowInstance` is
   stored beside them and never read in their place.
@@ -153,6 +151,10 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `is_pending = 0` (`Ad4mDb::park_pending_diffs`; the export lists it), logged at
   error level by row id (its links stay local). The failure may have been transient, so the row
   is kept, but it is never sent again after its successors: that would reorder it behind newer diffs.
+  Only a refusal parks: when the second failure is an `httpFetch` timeout or network error
+  (`is_transport_failure`, matched on the text of js_core/host.js), the tick returns it without
+  trying the later rows, so the diff stays first and the loop backs off. A diff that always times
+  out therefore holds the queue.
   The fallback sync (`ensure_public_links_are_shared`) skips every unsent addition, queued or
   parked: the queue owns them. `fallback_sync_loop` runs no pass while a row is queued
   (`has_queued_diffs`): a pass then would ask the language about every link sent so far while
@@ -221,10 +223,17 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `SparqlStore::write_generation` and `shapes_generation` (a shape change alters a result without a link write; a peer diff and a
   local commit both advance the write generation through `note_write`). The run is spawned under
   its own deadline gate and takes one of `RECHECK_SLOTS`, so store reads never block async
-  workers; the entry leaves the map when the run settles. A waiter's own gate (deadline, cancel,
-  closed socket) ends its wait only; the last waiter to leave stops the run, and a run still
-  queued for a slot leaves the queue without running (the permit is acquired against the run's
-  cancel token, and the shape wait observes the run's stop). The connection's
+  workers; a run a subscription drives (`RunLane::Subscription` — a model live query's first run
+  and its re-checks) first takes one of `SUB_RUN_SLOTS` — half of `RECHECK_SLOTS`, at least one,
+  so on a one-core executor the whole pool — then its pool slot, and holds both while it runs,
+  so subscription work fills at most the share. A SPARQL live query's first eval and re-checks
+  hold the same share and pool permits through `run_rechecks` (`subscriptions.rs`). A caller that
+  joins a run rides that run's lane: an interactive call sharing a subscription's run queues on
+  the share with it, not on the pool alone. The entry leaves the map when the run settles. A
+  waiter's own gate (deadline, cancel, closed socket) ends its wait only; the last waiter to
+  leave stops the run, and a run still queued for a slot leaves the queue without running (the
+  permit is acquired against the run's cancel token, and the shape wait observes the run's
+  stop). The connection's
   running-query slot is held by the waiter, not the run. The agent is not in the key: a model
   query's result does not depend on who asks (nothing under `model_query/` reads `AgentContext`),
   so two agents' identical queries share one run. A re-check pass groups its subscriptions by
@@ -277,7 +286,12 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   The extra above 266 comes from one process-wide pool: the soft `RLIMIT_NOFILE` read at
   open, minus a reserve (the larger of half that limit and 8192, kept for Deno runtimes,
   Holochain, sockets and sqlx), minus extras already granted to live stores. A store's
-  allowance is `266 + min(derived - 266, pool remaining)`. The number stays for that open.
+  allowance is `266 + min(derived - 266, pool remaining)`. The number stays for that open,
+  except after a bulk import: each 8 MB segment's load writes its own SSTs, so a new
+  perspective opened at 266 can hold thousands after the import and reopen a file on almost
+  every read. `import_segmented` then calls `HeldStore::widen_table_cache`, which derives the
+  cap again from the SSTs now present, claims the wider grant, sets it on the open database
+  (`Store::set_max_open_files`, RocksDB `SetDBOptions`) and returns the old grant.
   A limit of 8192 or below (including the old 1024 default) leaves an empty pool, so every
   store stays at 266. A 65536 limit leaves a pool of 32768, about eight stores at the 4106
   ceiling. An unreadable limit, a non-unix target and wasm32 grant no extra. The grant is
@@ -286,7 +300,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   grant until it drops the store. An open that never produces a store returns its claim
   before it sleeps and tries again. A same-path re-open that claims while the old store is
   still closing sees a pool that still counts it and may get less than its derived value;
-  the store keeps that allowance until its next open. Oxigraph's default (the process fd limit
+  the store keeps that allowance until its next open or import. Oxigraph's default (the process fd limit
   minus 48, per store) applies only when `max_open_files` is left unset; passing it
   explicitly skips that logic. RocksDB splits the table cache over 64
   shards (oxigraph exposes `max_open_files` and `fd_reserve`, not the shard bits). 266 (the
@@ -304,6 +318,28 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   pool can fund the extra above 266), measures a typical store
   against the floor budget, and checks the release on drop. Never open a second `SparqlStore`
   on a path that is already open: RocksDB's LOCK refuses it, and `PerspectiveInstance::new` panics.
+- **Write-ahead log bound.** `SparqlStore::new` opens the store with
+  `StoreOptions::with_max_total_wal_size(MAX_TOTAL_WAL_BYTES)` (256 MiB, RocksDB
+  `max_total_wal_size`). RocksDB deletes a WAL file only when every column family with data in
+  it has flushed, and its default bound (4 times all write buffers, tens of GiB) lets a family
+  that is rarely written keep every WAL alive. Past the
+  bound RocksDB flushes the families that hold the oldest WAL and deletes it. The option also
+  turns on atomic flush: flushed one by one, concurrent flushes left the oldest WAL marked as
+  needed and the bound never freed it. The bound is on the sum of the store's WAL files, and
+  RocksDB checks it only when a write arrives. One transaction is never split across files,
+  so a transaction larger than the bound leaves one file above it, and a store that only
+  reads keeps its logs until its next write. An existing store needs
+  no step: RocksDB's recovery flushes the old log at open and drops it. Tests:
+  `the_write_ahead_log_stays_bounded_over_link_writes`,
+  `reopening_a_store_with_a_large_write_ahead_log_shrinks_it` (`sparql_store.rs`).
+- **Import.** `import_links_file` loads the file's links; the scope index is the only thing
+  derived from them (see **Scope index writes**). The import fetches no key log, so an
+  unanchored shared link of a signer the key map has not asked about is stored `cantCheck` and
+  makes no member until the `CantCheck` re-check judges it valid. The file's `Local` links go
+  through one bulk loader per private store (`private::PrivateLoads`), never a transaction per
+  link; they commit after the shared load, and the re-check does not read them, so they are
+  judged as a write judges them. The store's format is `AD4M_FORMAT` `4`: an older store is
+  refused at open.
 - **Scope index writes.** Every store write path ends in `SparqlStore::commit_indexed`, under
   the writer lock, so the index commits with the quads. `E`/`M`/`F` keys are put only when absent
   and removed only with `aux_single_delete`; `C`/`B`/`V` keys only with `aux_delete` (a single
@@ -311,21 +347,22 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `proofValid true`; a member's key is its earliest valid flag time. Read a class only when
   `scope_index_readiness` is `Ready`. A verdict re-check that changes `proofValid`
   (`SparqlStore::rejudge_link`) writes through `commit_indexed`, so membership follows it.
-  `SparqlStore::clear` empties the default graph, never the receipts graph, then the index. The one write that skips `commit_indexed` is the file import
-  (`import_links_file`, the bulk loader): it sends every class back to building
-  (`ScopeIndex::begin_rebuild`) before its ingest, so no query reads the index over links it
-  misses, and after the loader's commit it writes the entries itself (`scope_index/import.rs`) and
-  marks ready again the classes that were ready. The import workers name the candidate members of
-  each ready class (flag-link subjects; objects of node links that are members already); a
-  candidate with no flag record gets its entries from the committed store in bounded transactions
-  (same rules as `reconcile_member`: `earliest_flag_time`, `pick_key`, `member_scopes`), one that
-  has a record goes through `reconcile_member`. A class that was building, one registered after,
-  and a failed or interrupted index step stay `Building` and use the background build
-  (`import_tests.rs`, `an_import_into_a_ready_class_ends_with_the_incremental_index`).
-  The import fetches no key log, so an unanchored link of a signer the key map has not asked about
-  is stored `cantCheck` and makes no member until the `CantCheck` re-check judges it valid
-  (`an_imported_link_that_waits_for_a_key_log_is_indexed_by_its_recheck`).
-  A store this executor opened has the auxiliary column
+  `SparqlStore::clear` empties the default graph, never the receipts graph, then the index.
+  The one write that skips `commit_indexed` is the file import (`import_links_file`, the bulk
+  loader): it sends every class back to building (`ScopeIndex::begin_rebuild`) before its
+  ingest, so no query reads the index over links it misses, and after the loader's commit it
+  writes the entries itself (`scope_index/import.rs`) and marks ready again the classes that were
+  ready. The import workers name the candidate members of each ready class (flag-link subjects;
+  objects of node links that are members already); a candidate with no flag record gets its
+  entries from the committed store in bounded transactions (same rules as `reconcile_member`:
+  `earliest_flag_time`, `pick_key`, `member_scopes`), one that has a record goes through
+  `reconcile_member`. A class that was building, one registered after, and a failed or
+  interrupted index step stay `Building` and use the background build (`import_tests.rs`,
+  `an_import_into_a_ready_class_ends_with_the_incremental_index`); `import_links_file` resumes
+  the unfinished builds. An unanchored shared link that waits for a key log makes no member until
+  its `CantCheck` re-check judges it valid
+  (`an_imported_link_that_waits_for_a_key_log_is_indexed_by_its_recheck`). The layout carries its
+  own version key in the auxiliary space. A store this executor opened has the auxiliary column
   family: an executor without it cannot open the store.
 
 ## Do / don't
@@ -347,3 +384,15 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   (`perspective_instance/persisted_handle.rs`) still calls `persisted.lock()`.
   That call is now `load()`, `snapshot()` or `update(|h| ...)`. After a merge-up the
   tests fail with `E0599`. Port the call sites.
+
+## Evidence selection
+
+Caller queries inherit `includeUnverifiedByDefault` (initially false) unless
+`includeUnverified` explicitly overrides it (`PerspectiveInstance::admitting`).
+A subscription stores the caller's choice, not the resolved one, so it follows
+a change of the setting. Change the setting through
+`PerspectiveInstance::set_include_unverified_by_default`, which runs the
+subscriptions again. Keep the admitted and all-evidence
+datasets separate. Use `processing_view()` for interpretation
+and processor inputs: shared only, following the perspective setting, never
+a caller override. Keep provenance checks, flows and governance admitted-only.

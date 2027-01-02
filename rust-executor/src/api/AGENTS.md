@@ -87,12 +87,24 @@ map.method::<AiIdParams, bool>("ai.removeTask", remove_task)
 (400) → the guard's capability (403) → the guard's rule (403, or 404 for a resource) → the
 handler. `HandlerMap::admit` runs the steps before the handler alone.
 
+A params struct `P` carries `#[serde(deny_unknown_fields)]`, so a field it does not name is a
+400 naming the field instead of a filter dropped in silence. The rule covers the top-level
+params only: a nested input (`model`, `task`) does not carry it and drops a field it does not
+name. A `NoParams` method accepts any params. Serde cannot combine the rule with
+`#[serde(flatten)]`: a `P` that flattens another type (the link mutations, the batch calls,
+`perspective.update`, `perspective.getSubjectData`, `runtime.updateNotification`,
+`ai.sessionUpdate`) accepts extra fields. A struct a handler
+parses from the same params for a part of them (`AddLinkRequest` above) sees every field and
+does not carry it. `every_method_refuses_a_param_field_it_does_not_take` in
+`tests/method_matrix_tests.rs` sends each method an unknown field. A new flattening `P` goes
+into its `FLATTENED_PARAMS`; it finds the `NoParams` methods itself.
+
 | Guard | Rule after the capability |
 |---|---|
 | `Open` | no capability and no rule: every caller, anonymous included, reaches the handler, which decides |
 | `Operator` | no capability; `ctx.is_operator()` (the admin credential, or no token on a loopback listener of an executor without one), else 403 "Admin credential required" (`guards::OPERATOR_ONLY`), whatever the caller's capabilities |
 | `Cap(cap)` | none: any caller holding `cap`. An anonymous caller holds only the anonymous set (request a capability, redeem it, sign up, log in, verify an email); the handler acts on `ctx.acts_as()` |
-| `Executor(cap)` | the operator or a grant on the main agent: 403 naming the method to a session on a managed agent, whatever its capabilities, and to an anonymous caller. A grant on the main agent passes (D5): WE web administers a local executor with an app token holding `*` |
+| `Executor(cap)` | the operator or a grant on the main agent: 403 naming the method to a session on a managed agent, whatever its capabilities, and to an anonymous caller. A grant on the main agent passes (D5): a web app administers a local executor with an app token holding `*` |
 | `UserOrOperator(cap)` | the operator, or a session on a managed agent (a user, or an app the user approved): 403 "<method> for the main agent needs the admin credential" to a grant on the main agent, whatever its capabilities, and to an anonymous caller. For calls that bind the caller's agent for good (`identity.cosignIncept`, `identity.publish`) or speak for this device to its identity's other devices (`identity.record`, `identity.recordPut`, `identity.requests`, `identity.postRequest`, `identity.deleteRequest`): every app holds their capabilities by default |
 | `UserLoginOrOperator(cap)` | the operator, or a user's own session on a managed agent (`LiveGrant::is_login`: a password login, which answers no capability request, or a key session, whose key binding is not delegated): 403 "<method> may not be called by an app, a user must call it" to an app the user approved, though it holds the capability; 403 "<method> for the main agent needs the admin credential" to a grant on the main agent and to an anonymous caller. For a call that ends the device's key for good (`identity.unlinkSelf`) |
 | `Owns { cap, id, owner }` | the resource `id` reads from the params exists and the operator or the session's agent owns it (`guards::owns`), else 404, missing or not |
@@ -212,7 +224,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-259 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 45, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+279 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 57, Owns 68, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 24.
 
 | Method | Guard |
 |---|---|
@@ -278,15 +290,37 @@ the guard checked:
 | `ai.updateEndpoint` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateModel` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateTask` | `Owns(Task task.taskId, artificial intelligence:CREATE)` |
+| `data.exportChunk` | `CapAnyPointer(perspective:READ)` |
+| `data.exportPrepare` | `CapAnyPointer(perspective:READ)` |
+| `data.importBegin` | `Cap(perspective:CREATE)` |
+| `data.importChunk` | `Cap(perspective:CREATE)` |
+| `data.importCommit` | `Cap(perspective:CREATE)` |
 | `expression.create` | `Cap(expression:CREATE)` |
 | `expression.get` | `Cap(expression:READ)` |
 | `expression.getMany` | `Cap(expression:READ)` |
 | `expression.getRaw` | `Cap(expression:READ)` |
 | `expression.interact` | `Cap(expression:UPDATE)` |
 | `expression.interactions` | `Cap(expression:READ)` |
+| `host.createInvite` | `Operator` |
+| `host.info` | `Open` |
+| `host.join` | `Open` |
+| `host.joinStatus` | `Open` |
+| `host.leave` | `Cap(runtime.hosting:UPDATE)` |
+| `host.listInvites` | `Operator` |
+| `host.policy` | `Operator` |
+| `host.removeTenant` | `Operator` |
+| `host.revokeInvite` | `Operator` |
+| `host.setPolicy` | `Operator` |
+| `host.tenants` | `Operator` |
+| `host.usage` | `Cap(runtime.hosting:READ)` |
 | `hosting.info` | `Cap(runtime.hosting:READ)` |
+| `hosting.payoutConfig` | `Operator` |
+| `hosting.payoutLog` | `Operator` |
+| `hosting.payoutNow` | `Operator`, local only |
+| `hosting.payoutStatus` | `Operator` |
 | `hosting.requestPayment` | `Cap(runtime.hosting:UPDATE)` |
 | `hosting.setHotWallet` | `Cap(agent:UPDATE)` |
+| `hosting.setPayoutConfig` | `Operator`, local only |
 | `hosting.wallet` | `Executor(runtime.hosting:READ)` |
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
 | `identity.acceptJoin` | `Operator`, local only |
@@ -354,6 +388,7 @@ the guard checked:
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
+| `perspective.getIncludeUnverifiedByDefault` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.languageLog` | `Owns(Perspective uuid, perspective:READ)` |
@@ -377,6 +412,7 @@ the guard checked:
 | `perspective.runAgent` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.runInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.runInterpretationWithHarness` | `Owns(Perspective uuid, perspective:UPDATE)` |
+| `perspective.setIncludeUnverifiedByDefault` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.shapes` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.snapshot` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.status` | `Owns(Perspective uuid, perspective:READ)` |
@@ -457,23 +493,19 @@ the guard checked:
 | `sfu.startRoom` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.status` | `Cap(neighbourhood:READ)` |
 | `sfu.stopRoom` | `Cap(neighbourhood:UPDATE)` |
-| `user.create` | `Cap(runtime.user_management:CREATE)` |
 | `user.credits` | `Operator` |
 | `user.currentSession` | `Open` |
-| `user.emailTest` | `Executor(*:*)` |
 | `user.endAllSessions` | `Open` |
 | `user.freeAccess` | `Operator` |
 | `user.list` | `Executor(runtime.user_management:READ)` |
-| `user.login` | `Cap(runtime.user_management:LOGIN)` |
 | `user.loginWithKey` | `Cap(agent:AUTHENTICATE)` |
 | `user.logout` | `Open` |
 | `user.multiUserEnabled` | `Cap(runtime.user_management[enabled]:READ)` |
+| `user.redeemCode` | `Cap(agent:AUTHENTICATE)` |
 | `user.renewSession` | `Open` |
-| `user.requestVerification` | `Cap(runtime.user_management:VERIFY)` |
 | `user.revokeAllSessions` | `Cap(agent:UPDATE)` |
 | `user.sessionChallenge` | `Open` |
 | `user.setMultiUserEnabled` | `Operator` |
-| `user.verifyEmail` | `Cap(runtime.user_management:VERIFY)` |
 | `user.wallet` | `Executor(runtime.user_management:READ)` |
 
 <!-- guard-table:end -->
@@ -589,7 +621,7 @@ them against those two guards.
   the same frame a failed check sends. A grant revoked before the socket starts serving gives an
   already-cancelled child, so there is no race to check. Only the socket's own task writes the
   close frame. The RPC socket first delivers in-flight replies for up to `REPLY_GRACE`, so
-  `user.logout` gets its answer; each call's `cancel_token` is a child of the socket's token, so
+  `user.logout` gets its answer (the SDK rejects only the call a 401 reply answers, and fails auth when the socket closes, or after a 2 s safety timer, so a call that ends its own session still gets its reply); each call's `cancel_token` is a child of the socket's token, so
   calls still running are cancelled (401), except mutations that already attempted a language
   interaction: those finish to retain their result or partial-effects error. A socket whose token opens no session is closed
   by `close_refused` right after the upgrade, which then reads (and ignores) what the client

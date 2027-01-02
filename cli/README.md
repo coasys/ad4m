@@ -269,11 +269,13 @@ friend(X, Y), hobby(Y, 'coding')
 
 ### Development Commands
 ```bash
-# Generate bootstrap seed
-ad4m dev generate-bootstrap <agent-path> <passphrase> <seed-proto>
+# Publish a universe's bootstrap languages (see docs-src/pages/developer-guides/universes.mdx).
+# The gateway takes the write only with its REPLACE_TOKEN: set it in AD4M_GATEWAY_TOKEN.
+# Set AD4M_GATEWAY_TOKEN only for this run, never on an executor that serves agents.
+ad4m-executor dev --universe <universe> generate-bootstrap <agent-path> <passphrase> <seed-proto>
 
 # Test expression language
-ad4m dev publish-and-test-expression-language <language-path> <data>
+ad4m-executor dev publish-and-test-expression-language <language-path> <data>
 ```
 
 For a complete list of commands and their options:

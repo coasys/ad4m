@@ -23,7 +23,7 @@ const READY: &str = "API server starting on http://127.0.0.1:";
 const SHUT_DOWN: &str = "Graceful shutdown complete, exiting";
 const STARTUP: Duration = Duration::from_secs(120);
 /// How long the executor may take to end. Callers escalate to SIGKILL after 5 s (tests/js SFU
-/// harness) or 10 s (tests/js `gracefulShutdown`, WE's `stopProcess`).
+/// harness) or 10 s (tests/js `gracefulShutdown`, desktop apps).
 const EXIT_WITHIN: Duration = Duration::from_secs(10);
 
 struct Executor {

@@ -2,7 +2,7 @@
  * Proxies an HTTP fetch request through window.parent via postMessage.
  *
  * Used in embedded proxy mode where the iframe cannot reach the AD4M executor
- * directly (e.g. when hosted on a different origin inside WE).  The parent
+ * directly (e.g. when hosted on a different origin inside a host app).  The parent
  * receives the AD4M_PROXY_HTTP_REQUEST message, performs the real fetch, and
  * replies with AD4M_PROXY_HTTP_RESPONSE / AD4M_PROXY_HTTP_ERROR.
  *

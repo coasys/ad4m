@@ -467,15 +467,18 @@ async fn generate_agent(params: Value, _ctx: Arc<RequestContext>) -> Result<Valu
     Ok(serde_json::to_value(agent)?)
 }
 
-/// agent.lock — lock agent
+/// agent.lock — lock agent. The passphrase is the one the executor was unlocked
+/// with; another one is refused (403) and changes nothing.
 async fn lock_agent(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: LockAgentRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
     let agent = AgentService::with_mutable_global_instance(|agent_service| {
-        agent_service.lock(body.passphrase.clone());
-        agent_service.dump().clone()
+        agent_service
+            .lock(body.passphrase.clone())
+            .map(|_| agent_service.dump().clone())
     })
+    .map_err(|e| WsRpcError::forbidden(e.to_string()))?
     .with_identity()
     .await;
 
@@ -661,7 +664,7 @@ async fn request_capability(params: Value, _ctx: Arc<RequestContext>) -> Result<
 
         // Dev-mode auto-permit needs `rand` to call agent.generateJwt.
         // Print it to stdout ONLY when AD4M_LOG_SECRETS=1 (dev opt-in),
-        // matching the gate used by email_service/mcp-auth. Wire response
+        // matching the gate used by the MCP auth tools. Wire response
         // stays Value::String(request_id) so existing clients and the
         // integration tests are unaffected. Non-opt-in operators still see
         // a diagnostic log line telling them how to obtain the value.
@@ -824,9 +827,7 @@ async fn get_trusted_agents(
     _params: Value,
     _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let agents = crate::runtime_service::RuntimeService::with_global_instance(|runtime| {
-        runtime.get_trusted_agents()
-    });
+    let agents = crate::runtime_service::RuntimeService::trusted_agents();
     Ok(serde_json::to_value(agents)?)
 }
 
@@ -839,9 +840,7 @@ async fn add_trusted_agents(params: Value, _ctx: Arc<RequestContext>) -> Result<
         runtime.add_trusted_agent(body.agents);
     });
 
-    let result = crate::runtime_service::RuntimeService::with_global_instance(|runtime| {
-        runtime.get_trusted_agents()
-    });
+    let result = crate::runtime_service::RuntimeService::trusted_agents();
     Ok(serde_json::to_value(result)?)
 }
 
@@ -857,9 +856,7 @@ async fn delete_trusted_agents(
         runtime.remove_trusted_agent(body.agents);
     });
 
-    let result = crate::runtime_service::RuntimeService::with_global_instance(|runtime| {
-        runtime.get_trusted_agents()
-    });
+    let result = crate::runtime_service::RuntimeService::trusted_agents();
     Ok(serde_json::to_value(result)?)
 }
 
@@ -1093,21 +1090,21 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 // ── Contracts ───────────────────────────────────────────────────────────────
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AgentByDidParams {
     pub did: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AgentRemoveAppParams {
     pub id: String,
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AgentRevokeTokenParams {
     pub token: String,
@@ -1116,7 +1113,7 @@ pub struct AgentRevokeTokenParams {
 /// `{ proofs }`, plus `preflight: true` to sign the first proof's device key
 /// instead of storing the proofs.
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct AgentAddEntanglementProofsParams {
     pub proofs: Vec<EntanglementProofInput>,
@@ -2332,14 +2329,14 @@ mod generate_agent_tests {
         fn start() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let seed = dir.path().join("seed.json");
-            let empty = json!({
-                "trustedAgents": [], "knownLinkLanguages": [],
-                "directMessageLanguage": "", "agentLanguage": "",
-                "perspectiveLanguage": "", "neighbourhoodLanguage": "",
-                "languageLanguageBundle": "throw new Error('not a language')",
-            });
+            let empty = serde_json::to_value(crate::runtime_service::BootstrapSeed {
+                universe: crate::runtime_service::selected_universe(),
+                language_language_bundle: "throw new Error('not a language')".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
             std::fs::write(&seed, empty.to_string()).unwrap();
-            RuntimeService::init_global_instance(seed.to_string_lossy().into_owned());
+            RuntimeService::init_global_instance(seed.to_string_lossy().into_owned()).unwrap();
             assert!(RuntimeService::global_instance().lock().unwrap().is_some());
             RuntimeServiceGuard
         }
@@ -2469,5 +2466,60 @@ mod generate_agent_tests {
             file_before,
             "the refusal must not have rewritten agent.json"
         );
+    }
+
+    /// `agent.lock` takes the passphrase the executor was unlocked with: another
+    /// one is refused, the agent stays unlocked and its file is untouched. The
+    /// passphrase in use still locks, and the wallet opens under it again.
+    #[tokio::test]
+    async fn lock_refuses_a_passphrase_that_is_not_the_one_in_use() {
+        let fresh = FreshAgent::new();
+        AgentService::with_mutable_global_instance(|s| {
+            s.create_new_keys();
+            s.save("pw-in-use".to_string());
+            s.passphrase = Some("pw-in-use".to_string());
+        });
+        let file_before = std::fs::read_to_string(fresh.agent_file()).unwrap();
+
+        let mut map = HandlerMap::new();
+        register_ws_handlers(&mut map);
+        let err = map
+            .dispatch(
+                "agent.lock",
+                json!({ "passphrase": "pw-typo" }),
+                Arc::new(RequestContext::operator_for_test()),
+            )
+            .await
+            .expect_err("a passphrase that is not the one in use is refused");
+        assert_eq!(err.code, 403, "{}", err.message);
+        for passphrase in ["pw-typo", "pw-in-use"] {
+            assert!(
+                !err.message.contains(passphrase),
+                "the reply must not carry a passphrase: {}",
+                err.message
+            );
+        }
+
+        assert!(AgentService::with_global_instance(|s| s.is_unlocked()));
+        assert_eq!(
+            std::fs::read_to_string(fresh.agent_file()).unwrap(),
+            file_before,
+            "a refused lock must not rewrite agent.json"
+        );
+
+        // The passphrase in use still locks, and the wallet opens under it again.
+        let locked = map
+            .dispatch(
+                "agent.lock",
+                json!({ "passphrase": "pw-in-use" }),
+                Arc::new(RequestContext::operator_for_test()),
+            )
+            .await
+            .expect("the passphrase in use locks");
+        assert_eq!(locked["isUnlocked"], json!(false), "{locked}");
+        AgentService::with_mutable_global_instance(|s| {
+            s.unlock("pw-in-use".to_string())
+                .expect("the same passphrase unlocks");
+        });
     }
 }

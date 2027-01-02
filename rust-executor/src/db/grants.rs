@@ -135,7 +135,7 @@ impl Ad4mDb {
             .prepare("SELECT name FROM pragma_table_info('grants')")?
             .query_map([], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::begin_write(conn)?;
         for (name, definition) in KEY_LOGIN_COLUMNS {
             if !existing.iter().any(|c| c == name) {
                 tx.execute(

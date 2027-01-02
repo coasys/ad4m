@@ -32,6 +32,19 @@ pub const INTERPRETATION_MAX_ATTEMPTS: u8 = 5;
 /// How much of an unparseable model response the debug log shows.
 const RAW_LOG_CHARS: usize = 500;
 
+/// How much of the previous parse error a retry prompt carries. A serde data
+/// error can quote a value of the model's own answer, which can be long.
+const PARSE_FEEDBACK_CHARS: usize = 200;
+
+/// `error` cut to [`PARSE_FEEDBACK_CHARS`] characters, on a character boundary,
+/// with `…` when something was cut.
+fn cap_feedback(error: &str) -> String {
+    match error.char_indices().nth(PARSE_FEEDBACK_CHARS) {
+        Some((end, _)) => format!("{}…", &error[..end]),
+        None => error.to_string(),
+    }
+}
+
 /// One line on the single extra ask after a non-empty transcript parsed to
 /// nothing and thinking is already off. It makes that call a different
 /// request from the thinking-off retry that just returned no ops.
@@ -43,6 +56,11 @@ const ZERO_BASE_NUDGE: &str = "The transcript contains items to classify.";
 /// async closure so callers can inject anything (real `AIService`, a canned
 /// script, a mock) without a live LLM.
 ///
+/// `prompt_fn` gets the attempt number and, after a parse failure, the reason
+/// the last answer was rejected ([`with_parse_feedback`] adds it to the
+/// prompt). A model that left out a required field answers the same way to an
+/// unchanged prompt, so a bare resend does not recover it.
+///
 /// This is deliberately a thin generic wrapper: it never mutates state, and it
 /// is the only place we tolerate LLM flake. Any bug in prompt assembly should
 /// fail deterministically in [`build_interpretation_input`], not here.
@@ -50,12 +68,14 @@ pub async fn retry_interpretation_parse<F, Fut>(
     mut prompt_fn: F,
 ) -> anyhow::Result<InterpretationOutput>
 where
-    F: FnMut(u8) -> Fut,
+    F: FnMut(u8, Option<String>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<String>>,
 {
     let mut last_err: Option<anyhow::Error> = None;
+    // The parse error of the previous attempt, `None` after a failed call.
+    let mut feedback: Option<String> = None;
     for attempt in 1..=INTERPRETATION_MAX_ATTEMPTS {
-        let raw = match prompt_fn(attempt).await {
+        let raw = match prompt_fn(attempt, feedback.take()).await {
             Ok(r) => r,
             Err(e) => {
                 // A prompt that does not fit the window will not fit on a
@@ -81,6 +101,11 @@ where
                     raw.len(),
                     raw.chars().take(RAW_LOG_CHARS).collect::<String>()
                 );
+                // A syntax error carries serde's position and the payload length
+                // (see `parse_error_does_not_leak_llm_payload`). A data error from
+                // `from_value` can quote a value of the answer, so the feedback is
+                // capped; it goes only to the same model that wrote it.
+                feedback = Some(cap_feedback(&format!("{e:#}")));
                 last_err = Some(e);
             }
         }
@@ -90,6 +115,19 @@ where
             "interpretation: failed after {INTERPRETATION_MAX_ATTEMPTS} attempts with no captured error"
         )
     }))
+}
+
+/// The prompt for one parse attempt: `prompt` itself on the first, and on a
+/// retry `prompt` plus the reason the last answer was rejected, so the model
+/// can correct that instead of repeating it.
+pub(crate) fn with_parse_feedback(prompt: &str, feedback: Option<&str>) -> String {
+    match feedback {
+        None => prompt.to_string(),
+        Some(why) => format!(
+            "{prompt}\nYour previous answer was rejected: {why}. Answer again with the JSON \
+             only, in the shape the instructions describe; every element carries `class`."
+        ),
+    }
 }
 
 /// One interpretation prompt: the request and response events, then the model
@@ -181,6 +219,7 @@ pub async fn strip_noop_updates(
     shapes: &[ModelShape],
     ops: Vec<InterpretationOp>,
 ) -> anyhow::Result<Vec<InterpretationOp>> {
+    let perspective = &perspective.processing_view();
     let mut kept = Vec::with_capacity(ops.len());
     for op in ops {
         let InterpretationOp::Update {
@@ -879,10 +918,17 @@ pub(super) async fn run_interpretation_once(
         // falls back, later parse retries stay there. A parsed empty answer
         // after that fallback is asked once more here, with thinking left off.
         let stick_no_thinking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut parsed = retry_interpretation_parse(|_attempt| {
+        // The prompt of the latest parse attempt: with the retry line, the kept
+        // answer was sampled from that text, not from `prompt`.
+        let parse_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut parsed = retry_interpretation_parse(|_attempt, feedback| {
             let service = service.clone();
             let task_id = task.task_id.clone();
-            let prompt = prompt.clone();
+            let prompt = with_parse_feedback(&prompt, feedback.as_deref());
+            if let Ok(mut slot) = parse_prompt.lock() {
+                *slot = Some(prompt.clone());
+            }
             let capture = debug_response_capture.clone();
             let emit_ctx_cloned = emit_ctx.cloned();
             let stick_no_thinking = stick_no_thinking.clone();
@@ -916,7 +962,13 @@ pub(super) async fn run_interpretation_once(
         // The debug prompt is the text the kept answer was sampled from.
         // A retry that parses replaces it. A retry that does not parse, or
         // that does not fit, leaves the original.
-        let mut debug_prompt = emit_debug_events.then(|| prompt.clone());
+        let mut debug_prompt = emit_debug_events.then(|| {
+            parse_prompt
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .unwrap_or_else(|| prompt.clone())
+        });
         if parsed.instances.is_empty()
             && parsed.flow_proposals.is_empty()
             && !transcript.is_empty()
@@ -1612,7 +1664,8 @@ fn offered_class_tools(
 
 /// The MCP context of an interpretation pass on `perspective`. The pass runs in-process but
 /// has no request headers, so its reach is `Network`: a tokenless fallback inside it is
-/// anonymous. Its dynamic tool list names the classes of `perspective` only.
+/// anonymous. Its dynamic tool list names the classes of `perspective` only, and its tools
+/// read shared links only: no `Local` link reaches the model.
 ///
 /// - A pass with a caller acts as the caller's session: the one its RPC request arrived on,
 ///   so the pass's tools reach what the caller reaches, and stop once that session's grant
@@ -1644,6 +1697,7 @@ pub(crate) async fn pass_mcp_context(
         true,
     )
     .scoped_to(&perspective.uuid)
+    .reading_shared_links_only()
     .with_session(session)
 }
 
@@ -1966,6 +2020,77 @@ mod pass_session_tests {
                 .unwrap_or_else(|e| e.to_string());
             assert!(!answer.contains(B_SECRET), "{tool} read B: {answer}");
             assert!(!answer.contains(&b.uuid), "{tool} named B: {answer}");
+        }
+    }
+
+    /// The class tools of a pass read shared links only: what they answer goes to the model,
+    /// and a `Local` link is its author's alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tools_of_a_pass_do_not_read_local_links() {
+        const BASE: &str = "pass://private-note";
+        const PARENT: &str = "pass://private-parent";
+        const SECRET: &str = "pass-test-local-secret";
+        let mut note = fixture("Note", NOTE_SDNA, None).await;
+        let author = AgentContext::main_agent();
+        note.perspective
+            .add_links(
+                vec![
+                    crate::types::Link {
+                        source: BASE.into(),
+                        predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into()),
+                        target: "pass://Note".into(),
+                    },
+                    crate::types::Link {
+                        source: BASE.into(),
+                        predicate: Some("pass://note_title".into()),
+                        target: format!("literal:string:{SECRET}"),
+                    },
+                    crate::types::Link {
+                        source: PARENT.into(),
+                        predicate: Some("ad4m://has_child".into()),
+                        target: BASE.into(),
+                    },
+                ],
+                crate::types::LinkStatus::Local,
+                None,
+                &author,
+            )
+            .await
+            .expect("the author's Local note");
+
+        // The author's own session reads it: it is there for a tool to leak.
+        let operator = crate::mcp::tools::test_support::handler_as(
+            crate::mcp::tools::test_support::operator(),
+        );
+        let pass = pass_handler(&note, &author).await;
+        // `query` and `list` answer with addresses; `get` is asked for one, so only its
+        // values tell.
+        for (tool, args, private) in [
+            ("note_query", json!({ "perspective_id": note.uuid }), BASE),
+            (
+                "note_list",
+                json!({ "perspective_id": note.uuid, "parent": PARENT }),
+                BASE,
+            ),
+            (
+                "note_get",
+                json!({ "perspective_id": note.uuid, "expression_address": BASE }),
+                SECRET,
+            ),
+        ] {
+            let own = operator
+                .call_tool_by_name(tool, args.clone())
+                .await
+                .unwrap();
+            assert!(own.contains(private), "{tool}: {own}");
+            let answer = pass
+                .call_tool_by_name(tool, args)
+                .await
+                .unwrap_or_else(|e| e.to_string());
+            assert!(
+                !answer.contains(private),
+                "{tool} read a Local link: {answer}"
+            );
         }
     }
 
@@ -3014,7 +3139,7 @@ mod empty_answer_retry_tests {
     const RECORD: &str = r#"[{"class":"Task","title":"Write the spec"}]"#;
     const FLOW_ONLY: &str = r#"{"instances":[],"flow_proposals":[{"instance":"ad4m://flow/instance/1","toState":"scoped"}]}"#;
 
-    fn reply(content: &str, finish: &str) -> String {
+    pub(super) fn reply(content: &str, finish: &str) -> String {
         serde_json::json!({
             "choices": [{
                 "message": { "content": content },
@@ -3058,7 +3183,7 @@ mod empty_answer_retry_tests {
         thinking_off(request) && has_zero_base_nudge(request)
     }
 
-    async fn install_llama(base_url: &str) {
+    pub(super) async fn install_llama(base_url: &str) {
         AIService::init_global_instance().await.expect("AIService");
         let service = AIService::global_instance().await.expect("AIService");
         service.wait_loaded().await;
@@ -3113,7 +3238,7 @@ mod empty_answer_retry_tests {
         (outcome, titles)
     }
 
-    fn said(text: &str) -> Vec<TranscriptTurn> {
+    pub(super) fn said(text: &str) -> Vec<TranscriptTurn> {
         vec![TranscriptTurn::from_speaker_text("Ada", text)]
     }
 
@@ -3644,6 +3769,102 @@ mod empty_answer_retry_tests {
         thinking_off_call.assert_async().await;
     }
 
+    fn has_parse_feedback(request: &mockito::Request) -> bool {
+        body(request)
+            .get("messages")
+            .and_then(|messages| messages.as_array())
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message
+                        .get("content")
+                        .and_then(|content| content.as_str())
+                        .is_some_and(|text| text.contains("Your previous answer was rejected"))
+                })
+            })
+    }
+
+    /// The first answer has no `class`, so the parse fails; the retry carries
+    /// the error, and its answer parses. The stored prompt is the one the kept
+    /// answer was sampled from: the retry prompt with the line, not the first.
+    #[tokio::test]
+    async fn a_retry_after_a_parse_error_stores_the_prompt_that_carried_the_error() {
+        let mut upstream = mockito::Server::new_async().await;
+        let first = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(|request| !has_parse_feedback(request))
+            .with_body(reply(r#"[{"title":"Write the spec"}]"#, "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let second = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(has_parse_feedback)
+            .with_body(reply(RECORD, "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+
+        let (mut perspective, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        install_llama(&upstream.url()).await;
+        let outcome = run_interpretation_with_strategy_and_model(
+            &mut perspective,
+            &shapes,
+            &said("Please write the spec by Friday"),
+            "ad4m://parse-feedback/",
+            &ctx,
+            &DedupStrategy::default(),
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+        .await;
+        let outcome = outcome.expect("the retry that names the error is applied");
+        assert!(!outcome.bases.is_empty(), "{outcome:?}");
+        let debug = outcome.debug.expect("emit_debug_events keeps the capture");
+        assert!(
+            debug.prompt.contains("Your previous answer was rejected")
+                && debug.prompt.contains("missing field `class`"),
+            "the stored prompt is the retry prompt, got {}",
+            debug.prompt
+        );
+        assert!(
+            debug.response.contains("Write the spec"),
+            "the stored response is the reply that parsed, got {}",
+            debug.response
+        );
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    /// A data error can quote a long value of the answer: the feedback is cut
+    /// to a fixed length, on a character boundary, and a short one is kept.
+    #[test]
+    fn the_parse_feedback_is_cut_to_a_fixed_length_on_a_character_boundary() {
+        let short = "interpretation JSON parse failed: missing field `class`";
+        assert_eq!(super::cap_feedback(short), short);
+        let exact = "x".repeat(super::PARSE_FEEDBACK_CHARS);
+        assert_eq!(super::cap_feedback(&exact), exact);
+
+        let long = format!(
+            "invalid type: string \"{}\", expected an object",
+            "é😀".repeat(400)
+        );
+        let cut = super::cap_feedback(&long);
+        assert_eq!(
+            cut.chars().count(),
+            super::PARSE_FEEDBACK_CHARS + 1,
+            "{cut}"
+        );
+        assert!(cut.ends_with('…'), "{cut}");
+        assert!(
+            long.starts_with(cut.trim_end_matches('…')),
+            "the cut is a prefix"
+        );
+    }
+
     /// The nudged reply parses. The stored prompt is that ask, including
     /// the line that the transcript contains items to classify, and the
     /// stored response is the reply that parsed.
@@ -3747,5 +3968,122 @@ mod empty_answer_retry_tests {
         first.assert_async().await;
         second.assert_async().await;
         third.assert_async().await;
+    }
+}
+
+/// A class that declares a property or collection `Local` cannot be interpreted: the pass
+/// reads and writes shared links only. It is refused by name before the model is called.
+#[cfg(test)]
+mod local_class_tests {
+    use super::empty_answer_retry_tests::{install_llama, reply, said};
+    use super::*;
+    use crate::perspectives::interpretation_test_support::{
+        graph_titles_lower, setup_perspective_no_llm,
+    };
+
+    /// `owner` is a Local property.
+    const LOCAL_OWNER_SDNA: &str = r#"{
+      "target_class":"ns://Task",
+      "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
+      "properties":[
+        {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
+        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
+        {"path":"ns://owner","name":"owner","local":true,"min_count":0,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://owner","target":"value"}]}
+      ]
+    }"#;
+
+    /// `blocks` is a Local collection.
+    const LOCAL_BLOCKS_SDNA: &str = r#"{
+      "target_class":"ns://Task",
+      "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
+      "properties":[
+        {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
+        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
+        {"path":"ns://blocks","name":"blocks","local":true,"relation_kind":"hasMany","target_class_name":"Task","class":"ns://TaskShape"}
+      ]
+    }"#;
+
+    const RECORD: &str = r#"[{"class":"Task","title":"Write the spec","owner":"Ada"}]"#;
+
+    /// An LLM that must not be called.
+    async fn uncalled_llm() -> (mockito::ServerGuard, mockito::Mock) {
+        let mut upstream = mockito::Server::new_async().await;
+        let call = upstream
+            .mock("POST", "/v1/chat/completions")
+            .with_body(reply(RECORD, "stop"))
+            .expect(0)
+            .create_async()
+            .await;
+        (upstream, call)
+    }
+
+    fn assert_refused(outcome: anyhow::Result<InterpretationOutcome>, property: &str) {
+        let error = outcome.expect_err("a class with a Local property is refused");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "interpretation refuses class `Task`: its property `{property}` is Local, \
+                 and interpretation reads and writes shared links only"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_class_with_a_local_property_is_refused_before_the_model_is_called() {
+        let (upstream, call) = uncalled_llm().await;
+        let (mut perspective, shapes, ctx) =
+            setup_perspective_no_llm(&[("Task", LOCAL_OWNER_SDNA)]).await;
+        install_llama(&upstream.url()).await;
+
+        let outcome = run_interpretation_with_strategy_and_model(
+            &mut perspective,
+            &shapes,
+            &said("Ada, write the spec"),
+            "ad4m://local-class/",
+            &ctx,
+            &DedupStrategy::default(),
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await;
+
+        call.assert_async().await;
+        assert_refused(outcome, "owner");
+        let titles = graph_titles_lower(&perspective, &shapes).await;
+        assert!(titles.is_empty(), "nothing is written, got {titles:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_harness_pass_refuses_a_class_with_a_local_collection() {
+        let (upstream, call) = uncalled_llm().await;
+        let (mut perspective, shapes, ctx) =
+            setup_perspective_no_llm(&[("Task", LOCAL_BLOCKS_SDNA)]).await;
+        install_llama(&upstream.url()).await;
+
+        let outcome = run_interpretation_with_harness_and_model(
+            &mut perspective,
+            &shapes,
+            &said("Ada, write the spec"),
+            "ad4m://local-class/",
+            &ctx,
+            None,
+            None,
+            None,
+            4,
+            None,
+            None,
+            false,
+            None,
+            None,
+            &[],
+        )
+        .await;
+
+        call.assert_async().await;
+        assert_refused(outcome, "blocks");
     }
 }

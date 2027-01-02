@@ -1,5 +1,14 @@
 # AD4M Connection Library and Authentication Wizard
 
+> **Deprecated.** This package, `@coasys/ad4m-connect`, is deprecated.
+> New apps use [`@coasys/connect`](../connect-lib/README.md).
+>
+> The email sign-in of this package does not work with an executor from this release on.
+> This covers `createUser`, `loginUser`, `requestLoginVerification` and `verifyEmailCode`.
+> The executor no longer has these calls.
+> This package is still published. It depends on the published `@coasys/ad4m` 0.13.1-staging.31,
+> not on the `@coasys/ad4m` of this repository.
+
 A powerful library that simplifies connecting applications to AD4M executors by handling:
 - Executor discovery and connection
 - Capability-based authentication

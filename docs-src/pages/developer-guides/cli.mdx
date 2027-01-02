@@ -123,11 +123,11 @@ holds — whatever name resolves to that file is skipped instead), or an
 final component is refused, never normalized).
 `--operator` is checked and the seed is read before the wipe — unusable
 inputs leave the old state untouched — and a supplied
-`--network-bootstrap-seed` is staged at the wiped folder's
+`--bootstrap-seed` is staged at the wiped folder's
 `mainnet_seed.seed`, so `init` uses the captured bytes even when the
 seed's own path was inside the folder and is gone. The `ad4m` CLI's own login
 state goes with the wipe — the tokens stored for the port recorded in that
-folder's `executor-port` (every loopback host). A missing `sessions.json` is filled from `tokens.json`, those loopback entries are removed from the new file, and `tokens.json` is left as it was. An existing `sessions.json` is not filled from `tokens.json`. The wipe also removes the legacy capability-token
+folder's `executor-port` (every loopback host). A missing `sessions.json` is filled from `tokens.json`, those loopback entries are removed from the new file, and `tokens.json` is left as it was — except its seed-less `url|app` tokens, which belong to no universe and are never carried. An existing `sessions.json` is not filled from `tokens.json`. The wipe also removes the legacy capability-token
 file, and the saved Unyt host session and provision caches (an
 `AD4M_HOSTING_SESSION` override included). A folder with no `executor-port`
 file does not clear a port's tokens. Cleanup runs once the wipe completes,
@@ -318,6 +318,31 @@ ad4m expression get <url>
 ad4m expression get-raw <url>
 ```
 
+### Invite links for your host (`ad4m host invite`)
+
+A person joins a host by an invite link from its operator; there is no public host list. On a
+multi-user executor whose sign-up policy is `by_invite`, make one link per person (operator
+credential, as for any operator call):
+
+```bash
+# Make an invite and print its link; --days is 1 to 30 (the executor's default when left out)
+ad4m host invite create --days 7 --note "for Ada" --public-url https://host.example.org
+
+# The invites (never their secrets), and revoking an open one
+ad4m host invite list
+ad4m host invite revoke <id>
+```
+
+The link is `https://<identity site>/invite#host=<host origin>&secret=<secret>`: the identity site
+is the one of the executor's universe (`https://coasys.id`, `https://staging.coasys.id` or
+`https://dev.coasys.id`), and the host and the secret are both in the fragment, which a browser
+never sends to a server. The host origin is `--public-url`, else the first `public_origins` entry of
+the executor's config file. A `--public-url` that is loopback (an IPv4 loopback address inside an
+IPv6 one included) or not `https` stops `create` before
+it makes an invite. A configured origin that is loopback or not `https`, or none, gets no link:
+`create` prints the secret alone and asks for `--public-url`. `list` shows an invite past its time
+as expired. The secret is shown once, and the invite works once.
+
 ### Hosting payments in HoloFuel (`ad4m unyt`)
 
 A host that charges for hosting is paid in HoloFuel (HF) through the Unyt DNA. `ad4m unyt` joins
@@ -355,11 +380,13 @@ limit and fee agreements and its global definition, which creates the HF unit.
 For development and testing:
 
 ```bash
-# Generate bootstrap seed
-ad4m dev generate-bootstrap <agent-path> <passphrase> <seed-proto>
+# Publish a universe's bootstrap languages (see Universes).
+# The gateway takes the write only with its REPLACE_TOKEN: set it in AD4M_GATEWAY_TOKEN.
+# Set AD4M_GATEWAY_TOKEN only for this run, never on an executor that serves agents.
+ad4m-executor dev --universe <universe> generate-bootstrap <agent-path> <passphrase> <seed-proto>
 
 # Test expression language
-ad4m dev publish-and-test-expression-language <language-path> <data>
+ad4m-executor dev publish-and-test-expression-language <language-path> <data>
 ```
 
 For a complete list of commands and their options:
@@ -421,6 +448,6 @@ on the network or erase historical network transactions or old lair key material
 Do not use `ad4m-executor init --reset` for this: that replaces the entire AD4M agent.
 ## Remembered login target
 
-After `ad4m login https://staging.example --email you@example.org`, subsequent commands use that executor and its stored token, not the local executor. Admin-credential login remembers the target too. Resolution order: `-e` / `--executor-url`, then `AD4M_EXECUTOR_URL`, then the last successful login for the CLI app, then the local executor's recorded port (default 12000). A remembered remote target is printed once on stderr; `-e` overrides it.
+After `ad4m --admin-credential <credential> login https://staging.example`, subsequent commands use that executor and its stored token, not the local executor. `ad4m login` has no email or password route: a multi-user host signs people in with a key from their key log, which the CLI does not hold, so the command refuses it. Resolution order: `-e` / `--executor-url`, then `AD4M_EXECUTOR_URL`, then the last successful login for the CLI app, then the local executor's recorded port (default 12000). A remembered remote target is printed once on stderr; `-e` overrides it.
 
 `ad4m login` without a URL or credentials prints the current target without connecting. `ad4m logout [url]` forgets that target's token and remembered URL in this and older same-minor versions; it does not revoke the token on the server. Other executors and apps remain logged in.

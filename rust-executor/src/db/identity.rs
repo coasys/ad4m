@@ -364,7 +364,7 @@ impl Ad4mDb {
         set_at: u64,
         offer_id: &str,
     ) -> Ad4mDbResult<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         match join_accept_in(&tx, offer_id)? {
             Some(JoinAccept::Cancelled) => {
                 return Err(anyhow::anyhow!(
@@ -395,7 +395,7 @@ impl Ad4mDb {
         set_at: u64,
         offer_id: &str,
     ) -> Ad4mDbResult<OperatorRecordRow> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         match join_accept_in(&tx, offer_id)? {
             Some(JoinAccept::Accepted) => {}
             Some(other) => {
@@ -509,7 +509,7 @@ impl Ad4mDb {
     /// keeps the identity, the agent and the decision (`accept`) the first one recorded, so a
     /// retry never undoes a cancel or an accept.
     pub fn add_join(&self, join: &JoinRow) -> Ad4mDbResult<JoinAdded> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         let added = match join_in(&tx, &join.offer_id)? {
             None => {
                 tx.execute(
@@ -552,7 +552,7 @@ impl Ad4mDb {
         if FAIL_NEXT_JOIN_CANCEL.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err(rusqlite::Error::InvalidQuery.into());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         let scid: Option<String> = tx
             .query_row(
                 "SELECT scid FROM identity_joins WHERE offer_id = ?1",

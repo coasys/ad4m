@@ -133,7 +133,7 @@ fn store_opened_with_n_ssts_persists_the_derived_max_open_files() {
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("sparql_store");
     std::fs::create_dir_all(&store_dir).unwrap();
-    std::fs::write(store_dir.join("AD4M_FORMAT"), "1").unwrap();
+    std::fs::write(store_dir.join("AD4M_FORMAT"), "4").unwrap();
     // Names RocksDB does not parse as its own table files (`000123.sst`).
     // The counter still sees the `.sst` suffix. 200 * 3/2 + 10 = 310.
     const N: u64 = 200;
@@ -144,20 +144,21 @@ fn store_opened_with_n_ssts_persists_the_derived_max_open_files() {
     assert_eq!(derived, 310, "200 SST files derive 310");
     assert_eq!(i64::from(table_cache_files(N)), derived);
     let store = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
-    let extra = store.store._grant.extra;
-    // Extras other stores in this process still hold. Nextest gives this
-    // test its own process, so this is zero; a shared process may not be.
-    let held_others = store
-        .store
-        ._grant
-        .pool
-        .extras
-        .load(std::sync::atomic::Ordering::Acquire)
-        .saturating_sub(extra);
+    let (allowance, extra, held_others) = {
+        let grant = store.store.grant.lock().unwrap();
+        // Extras other stores in this process still hold. Nextest gives this
+        // test its own process, so this is zero; a shared process may not be.
+        let held = grant.pool.extras.load(std::sync::atomic::Ordering::Acquire);
+        (
+            grant.allowance(),
+            grant.extra,
+            held.saturating_sub(grant.extra),
+        )
+    };
     let (expected, expected_extra) =
         table_cache_allowance(table_cache_files(N), soft_nofile_limit(), held_others);
     assert_eq!(
-        (store.store._grant.allowance(), extra),
+        (allowance, extra),
         (expected, expected_extra),
         "allowance is the derived cap cut by the process pool (soft limit {:?}, {held_others} already granted)",
         soft_nofile_limit()

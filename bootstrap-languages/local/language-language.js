@@ -4,10 +4,7 @@
 //
 // - Default (no `storagePath` setting): ad4m:host storageGet/storagePut.
 //   That KV store is scoped to this executor and this language, so
-//   languages published here are only visible to this executor. For
-//   local/standalone deployments, bundles are pre-populated on disk
-//   during startup (see generate-seed.mjs), so the language-language
-//   never needs network access.
+//   languages published here are only visible to this executor.
 //
 // - Shared (`{"storagePath": "<dir>"}` in the language settings): files
 //   `meta-<address>.json` and `bundle-<address>.js` in <dir>, written and
@@ -50,12 +47,17 @@ function filePath(key) {
 
 // Returns the stored string, or null when there is none.
 function load(key) {
-    if (!storagePath) return storageGet(key) || null;
-    try {
-        return readStorageFile(filePath(key));
-    } catch (_) {
-        return null;
+    let stored = null;
+    if (!storagePath) {
+        stored = storageGet(key) || null;
+    } else {
+        try {
+            stored = readStorageFile(filePath(key));
+        } catch (_) {
+            stored = null;
+        }
     }
+    return stored || null;
 }
 
 function store(key, value) {

@@ -31,8 +31,9 @@ ad4m-client = { path = "../rust-client" }
 ad4m-ldk = { path = "../ad4m-ldk/rust" }
 # Make, restore and rotate-with-words, the steps the phone (`ad4m-phone-custody`) runs too.
 ad4m-identity-steps = { path = "../ad4m-identity-steps" }
-# `io-std` and `io-util`: the sidecar's lines on stdin and stdout.
-tokio = { version = "1", features = ["rt", "sync", "macros", "time", "io-std", "io-util"] }
+# `io-std` and `io-util`: the sidecar's lines on stdin and stdout. `net`: the email page's loopback
+# listener (`email_page`).
+tokio = { version = "1", features = ["rt", "sync", "macros", "time", "io-std", "io-util", "net"] }
 serde = { version = "1", features = ["derive"] }
 # `raw_value`: the sidecar borrows a step's input from its line (`src/sidecar.rs`).
 serde_json = { version = "1", features = ["raw_value"] }
@@ -48,6 +49,10 @@ log = "0.4"
 bs58 = "0.5"
 # Where the custody folder is (`host::custody_dir`), the same in every desktop app.
 dirs = "5"
+# Reads the address of a host the person types (`hosted::host_url`).
+url = "2"
+# Opens the email page in the system browser (`email_page::open_in_browser`).
+open = "5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure Rust over zbus, so no libdbus or libsecret is needed to build.

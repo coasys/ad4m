@@ -311,13 +311,6 @@ fn parse_link_language_templates_request() {
 // ── Users ──
 
 #[test]
-fn parse_create_user_request() {
-    let json = json!({"email": "user@example.com", "password": "pass123"});
-    let req: CreateUserRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.email, "user@example.com");
-}
-
-#[test]
 fn parse_set_multi_user_request() {
     let json = json!({"enabled": true});
     let req: SetMultiUserRequest = serde_json::from_value(json).unwrap();
@@ -424,10 +417,15 @@ fn wrong_type_fails() {
 }
 
 #[test]
-fn extra_fields_ignored() {
-    let json = json!({"passphrase": "secret", "extraField": "ignored"});
-    let req: GenerateAgentRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.passphrase, "secret");
+fn extra_fields_refused_naming_the_field() {
+    let json = json!({"passphrase": "secret", "extraField": "refused"});
+    let Err(err) = serde_json::from_value::<GenerateAgentRequest>(json) else {
+        panic!("a field GenerateAgentRequest does not name must be refused");
+    };
+    assert!(
+        err.to_string().contains("unknown field `extraField`"),
+        "{err}"
+    );
 }
 
 // ── camelCase enforcement ──

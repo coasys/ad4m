@@ -64,8 +64,8 @@ pub struct SetAgentPublicPerspectiveParams {
     pub links_json: String,
 }
 
-/// The file-storage language that holds profile pictures.
-const FILE_STORAGE_LANGUAGE: &str = "QmzSYwddqhm49PrRMzSrJf3AvmmreXMKtr1u56nbTjBFVmCzS8N";
+/// The file-storage language that holds profile pictures: the seed's, by its system alias.
+const FILE_STORAGE_LANGUAGE: &str = crate::languages::FILE_STORAGE_ALIAS;
 
 /// The profile text fields: `(predicate, field name)`.
 const PROFILE_FIELDS: [(&str, &str); 5] = [
