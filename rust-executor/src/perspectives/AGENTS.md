@@ -34,6 +34,17 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 
 ## Invariants
 
+- A private perspective (no neighbourhood, no shared URL) is closed until something asks for it:
+  the start-up (`initialize_from_db`) opens only shared ones, `get_perspective(uuid)` opens a
+  stored one on the first ask (`open_perspective`, one instance per uuid under `OPEN_LOCKS`),
+  and a lazy open judges its links again against the key logs (`Recheck::Logged`, `CantCheck`).
+  `all_perspectives()` and `find_open_perspective` see only open ones: a caller that needs every
+  perspective's handle (lists, counts, the meter, export, owner moves) uses `all_handles()`; one
+  that needs its links calls `get_perspective` for the ones it needs. A closed perspective's
+  folder holds its shared store and its private stores (`private/{agent-key}`). A copy of that
+  folder runs in `while_closed`. A removal deletes the whole folder. A re-key opens a closed
+  perspective only when a retired DID has a private store in it (`has_private_store`), because
+  `move_private` moves an open store. No idle close yet: an opened perspective stays open.
 - Handle reads use `persisted.load()` (shared immutable value) or `persisted.snapshot()`
   (owned clone), never the writer mutex. Keep related fields on one snapshot. Handle writes
   use `persisted.update(...)`: its synchronous closure serializes mutations and ordered DB/cache

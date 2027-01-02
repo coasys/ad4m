@@ -44,7 +44,8 @@ impl Persisted {
         p
     }
 
-    /// Start the executor's perspectives again and return this one.
+    /// Start the executor's perspectives again and ask for this one (a private one opens on
+    /// the ask).
     async fn restart(&self) -> PerspectiveInstance {
         for task in crate::perspectives::initialize_from_db() {
             task.await.unwrap();
@@ -264,4 +265,255 @@ async fn hardwired_string_datatypes_are_stored_as_full_iris() {
         7
     );
     crate::perspectives::remove_perspective(&p.uuid).await;
+}
+
+/// The perspective `persisted` holds, stored as shared (a URL and no link language): the
+/// start-up opens it.
+fn make_shared(persisted: &Persisted) {
+    let mut shared = persisted.handle.clone();
+    shared.shared_url = Some(format!("neighbourhood://{}", persisted.handle.uuid));
+    crate::db_backend::db_backend()
+        .update_perspective(&shared)
+        .unwrap();
+}
+
+async fn start_up() {
+    for task in crate::perspectives::initialize_from_db() {
+        task.await.unwrap();
+    }
+}
+
+/// A private perspective is not opened by the start-up (an open store costs memory); the first
+/// ask opens it with its links, and it stays listed while closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_perspective_stays_closed_at_start_and_opens_on_first_ask() {
+    let persisted = Persisted::new();
+    let uuid = persisted.handle.uuid.clone();
+    drop(persisted.with_tasks(&["ad4m://t1"]).await);
+
+    start_up().await;
+
+    assert!(crate::perspectives::find_open_perspective(&uuid).is_none());
+    assert!(!crate::perspectives::all_perspectives()
+        .iter()
+        .any(|p| p.uuid == uuid));
+    assert!(
+        crate::perspectives::all_handles()
+            .iter()
+            .any(|h| h.uuid == uuid),
+        "a closed perspective is still listed"
+    );
+    assert!(!crate::perspectives::failed_to_open(&uuid));
+
+    let p = crate::perspectives::get_perspective(&uuid).expect("the first ask opens it");
+    assert_eq!(tasks_among(&p, &["ad4m://t1"]), ["ad4m://t1"]);
+    assert!(crate::perspectives::find_open_perspective(&uuid).is_some());
+    crate::perspectives::remove_perspective(&uuid).await;
+}
+
+/// A change of a closed perspective's row (owners, name) is stored without opening a store.
+#[tokio::test(flavor = "multi_thread")]
+async fn updating_a_closed_perspective_changes_its_row_and_leaves_it_closed() {
+    let persisted = Persisted::new();
+    let uuid = persisted.handle.uuid.clone();
+    drop(persisted.with_tasks(&[]).await);
+
+    let handle = crate::perspectives::update_perspective_with(&uuid, |h| {
+        h.name = Some("renamed".to_string());
+    })
+    .await
+    .expect("a stored perspective is updated");
+
+    assert_eq!(handle.name.as_deref(), Some("renamed"));
+    assert!(crate::perspectives::find_open_perspective(&uuid).is_none());
+    assert_eq!(
+        crate::perspectives::find_handle(&uuid).and_then(|h| h.name),
+        Some("renamed".to_string())
+    );
+    assert!(
+        crate::perspectives::update_perspective_with("no-such", |_| {})
+            .await
+            .is_err()
+    );
+    let p = crate::perspectives::get_perspective(&uuid).expect("it opens on the first ask");
+    assert_eq!(p.persisted.snapshot().name.as_deref(), Some("renamed"));
+    crate::perspectives::remove_perspective(&uuid).await;
+}
+
+/// Two asks at once for a closed perspective make one instance: two stores on one folder
+/// could not both open it.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_first_asks_open_one_instance() {
+    let persisted = Persisted::new();
+    let uuid = persisted.handle.uuid.clone();
+    drop(persisted.with_tasks(&[]).await);
+
+    let asks: Vec<_> = (0..4)
+        .map(|_| {
+            let uuid = uuid.clone();
+            tokio::task::spawn_blocking(move || crate::perspectives::get_perspective(&uuid))
+        })
+        .collect();
+    let mut opened = Vec::new();
+    for ask in asks {
+        opened.push(ask.await.unwrap().expect("opens"));
+    }
+    assert!(opened
+        .iter()
+        .all(|p| std::sync::Arc::ptr_eq(&p.sparql_store, &opened[0].sparql_store)));
+    crate::perspectives::remove_perspective(&uuid).await;
+}
+
+/// A shared perspective opens at start: it must run its sync tasks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_perspective_opens_at_start() {
+    let persisted = Persisted::new();
+    let uuid = persisted.handle.uuid.clone();
+    drop(persisted.with_tasks(&[]).await);
+    make_shared(&persisted);
+
+    start_up().await;
+
+    assert!(crate::perspectives::find_open_perspective(&uuid).is_some());
+    crate::perspectives::remove_perspective(&uuid).await;
+}
+
+/// A perspective whose sweep fails stays reported as failed, at start (shared) and on a lazy
+/// open (private), and opens once the sweep works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_perspective_whose_sweep_fails_is_reported_failed_until_it_opens() {
+    let shared = Persisted::new();
+    drop(shared.with_tasks(&[]).await);
+    make_shared(&shared);
+    let private = Persisted::new();
+    drop(private.with_tasks(&[]).await);
+    let (shared_uuid, private_uuid) = (shared.handle.uuid.clone(), private.handle.uuid.clone());
+    crate::perspectives::FAIL_METADATA_SWEEP
+        .lock()
+        .unwrap()
+        .extend([shared_uuid.clone(), private_uuid.clone()]);
+
+    start_up().await;
+    assert!(crate::perspectives::failed_to_open(&shared_uuid));
+    assert!(crate::perspectives::find_open_perspective(&shared_uuid).is_none());
+    assert!(
+        crate::perspectives::get_perspective(&private_uuid).is_none(),
+        "opened unswept"
+    );
+    assert!(crate::perspectives::failed_to_open(&private_uuid));
+
+    crate::perspectives::FAIL_METADATA_SWEEP
+        .lock()
+        .unwrap()
+        .retain(|u| u != &shared_uuid && u != &private_uuid);
+    assert!(crate::perspectives::get_perspective(&private_uuid).is_some());
+    assert!(!crate::perspectives::failed_to_open(&private_uuid));
+    start_up().await;
+    assert!(crate::perspectives::find_open_perspective(&shared_uuid).is_some());
+    assert!(!crate::perspectives::failed_to_open(&shared_uuid));
+    crate::perspectives::remove_perspective(&shared_uuid).await;
+    crate::perspectives::remove_perspective(&private_uuid).await;
+}
+
+/// A `Local` link signed by `signer`.
+fn local_link(signer: &TestSigner, source: &str) -> LinkExpression {
+    let link = Link {
+        source: source.to_string(),
+        predicate: Some("ns://p".to_string()),
+        target: "ns://t".to_string(),
+    };
+    let mut expression = LinkExpression::from(signer.sign(link.normalize()));
+    expression.status = Some(LinkStatus::Local);
+    expression
+}
+
+/// Removing a closed perspective deletes its row and its files, as for an open one: the
+/// shared store and the private stores.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_closed_perspective_deletes_its_row_and_files() {
+    let persisted = Persisted::new();
+    let uuid = persisted.handle.uuid.clone();
+    let agent = TestSigner::generate();
+    {
+        let first = persisted.with_tasks(&["ad4m://t1"]).await;
+        first
+            .sparql_store
+            .view_for(&agent.did)
+            .add_link(&local_link(&agent, "ns://mine"))
+            .unwrap();
+    }
+    start_up().await;
+    assert!(crate::perspectives::find_open_perspective(&uuid).is_none());
+    let dir = crate::perspectives::perspective_dir(&uuid).unwrap();
+    assert!(dir.exists());
+    assert!(crate::perspectives::has_private_store(&uuid, &agent.did));
+
+    // No instance to hand back: a closed perspective was never opened.
+    assert!(crate::perspectives::remove_perspective(&uuid)
+        .await
+        .is_none());
+
+    assert!(crate::perspectives::find_open_perspective(&uuid).is_none());
+    assert!(!dir.exists());
+    assert!(!crate::perspectives::all_handles()
+        .iter()
+        .any(|h| h.uuid == uuid));
+    assert!(crate::perspectives::get_perspective(&uuid).is_none());
+}
+
+/// A re-key moves a retired DID's private store in a closed perspective: the perspective opens
+/// for the move, and the `Local` link is the new DID's. A closed perspective with no private
+/// store of the retired DID stays closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rekey_moves_the_private_store_of_a_closed_perspective() {
+    let (old, new) = (TestSigner::generate(), TestSigner::generate());
+    let persisted = Persisted::new();
+    let mut with_private = persisted.handle.clone();
+    with_private.owners = Some(vec![old.did.clone()]);
+    crate::db_backend::db_backend()
+        .update_perspective(&with_private)
+        .unwrap();
+    let mut without_private = PerspectiveHandle::new_from_name("untouched".to_string());
+    without_private.owners = Some(vec![old.did.clone()]);
+    crate::db_backend::db_backend()
+        .add_perspective(&without_private)
+        .unwrap();
+    {
+        let first = PerspectiveInstance::new(with_private.clone(), None);
+        first
+            .sparql_store
+            .view_for(&old.did)
+            .add_link(&local_link(&old, "ns://mine"))
+            .unwrap();
+    }
+    drop(PerspectiveInstance::new(without_private.clone(), None));
+    let (moved, untouched) = (with_private.uuid, without_private.uuid);
+    start_up().await;
+    assert!(crate::perspectives::find_open_perspective(&moved).is_none());
+
+    let failed = crate::identity::rekey::move_from_retired(&[old.did.clone()], &new.did).await;
+
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(
+        crate::perspectives::find_open_perspective(&untouched).is_none(),
+        "a perspective with nothing to move stays closed"
+    );
+    assert_eq!(
+        crate::perspectives::find_handle(&untouched).and_then(|h| h.owners),
+        Some(vec![new.did.clone()])
+    );
+    let p = crate::perspectives::find_open_perspective(&moved).expect("opened for the move");
+    assert!(!crate::perspectives::has_private_store(&moved, &old.did));
+    assert!(crate::perspectives::has_private_store(&moved, &new.did));
+    let mine: Vec<String> = p
+        .sparql_store
+        .view_for(&new.did)
+        .get_all_links(&EvalStop::none())
+        .unwrap()
+        .into_iter()
+        .map(|l| l.data.source)
+        .collect();
+    assert_eq!(mine, ["ns://mine"]);
+    crate::perspectives::remove_perspective(&moved).await;
+    crate::perspectives::remove_perspective(&untouched).await;
 }

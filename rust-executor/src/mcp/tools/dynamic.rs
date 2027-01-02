@@ -7,7 +7,7 @@
 use super::side_effects::generated_verb_writes;
 use super::Ad4mMcpHandler;
 use crate::mcp::shacl::{self, ShaclProperty};
-use crate::perspectives::{all_perspectives, get_perspective};
+use crate::perspectives::get_perspective;
 use crate::types::Link;
 use crate::types::{LinkQuery, LinkStatus};
 use rmcp::model::{CallToolResult, Content, Tool};
@@ -22,11 +22,12 @@ impl Ad4mMcpHandler {
         let uuids = match &self.context.perspective_scope {
             Some(uuid) => vec![uuid.clone()],
             None => {
-                let mut uuids = Vec::new();
-                for p in all_perspectives() {
-                    uuids.push(p.persisted.load().uuid.clone());
-                }
-                uuids
+                // Every stored perspective, open or not: the ones the caller may read open
+                // below to load their classes.
+                crate::perspectives::all_handles()
+                    .into_iter()
+                    .map(|h| h.uuid)
+                    .collect()
             }
         };
         let mut tools = Vec::new();

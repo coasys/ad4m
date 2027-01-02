@@ -340,9 +340,9 @@ pub async fn snapshot() -> Snapshot {
     // Per user: (live subscriptions, perspectives owned).
     let mut gauges: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let instances = crate::perspectives::all_perspectives();
-    for p in &instances {
-        let owners = p.persisted.load().owners.clone();
-        match owners.filter(|o| !o.is_empty()) {
+    // Owned perspectives count every stored one; the rows below are the open ones.
+    for handle in crate::perspectives::all_handles() {
+        match handle.owners.filter(|o| !o.is_empty()) {
             Some(owners) => {
                 for owner in owners {
                     gauges.entry(owner).or_default().1 += 1;
@@ -354,6 +354,8 @@ pub async fn snapshot() -> Snapshot {
                 }
             }
         }
+    }
+    for p in &instances {
         let subscribers = p.subscription_subscribers().await;
         for subscriber in &subscribers {
             if let Some(did) = subscriber.as_ref().or(main_did.as_ref()) {

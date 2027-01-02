@@ -187,18 +187,43 @@ pub(crate) async fn move_from_retired(retired: &[String], new: &str) -> Vec<Stri
             Err(e) => failed.push(format!("the AI turns of {did} did not end: {e:#}")),
         }
     }
-    for instance in crate::perspectives::all_perspectives() {
-        let handle = instance.persisted.snapshot();
+    for handle in crate::perspectives::all_handles() {
         if !movable.iter().any(|did| handle.is_owned_by(did)) {
             continue;
         }
-        if let Err(e) = retired
+        let owners: Vec<&String> = retired
             .iter()
             .filter(|did| handle.is_owned_by(did))
-            .try_for_each(|did| instance.sparql_store.move_private(did, new))
-        {
-            failed.push(format!("private store of {}: {e}", handle.uuid));
-            continue;
+            .collect();
+        // A closed perspective opens only when a retired DID has a private store in it: the
+        // move checkpoints an open store. One with none has nothing to move.
+        let instance = match crate::perspectives::find_open_perspective(&handle.uuid) {
+            Some(open) => Some(open),
+            None if owners
+                .iter()
+                .any(|did| crate::perspectives::has_private_store(&handle.uuid, did)) =>
+            {
+                match crate::perspectives::get_perspective(&handle.uuid) {
+                    Some(opened) => Some(opened),
+                    None => {
+                        failed.push(format!(
+                            "private store of {}: the perspective did not open",
+                            handle.uuid
+                        ));
+                        continue;
+                    }
+                }
+            }
+            None => None,
+        };
+        if let Some(instance) = instance {
+            if let Err(e) = owners
+                .iter()
+                .try_for_each(|did| instance.sparql_store.move_private(did, new))
+            {
+                failed.push(format!("private store of {}: {e}", handle.uuid));
+                continue;
+            }
         }
         let moved = crate::perspectives::update_perspective_with(&handle.uuid, |h| {
             if let Some(owners) = h.owners.as_mut() {

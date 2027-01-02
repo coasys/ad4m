@@ -115,7 +115,7 @@ async fn remove_gone(db: &dyn crate::db_backend::DbBackend, uuid: &str) -> Resul
 /// transaction.
 async fn leave_owner(uuid: &str, did: &str) -> Result<crate::db::OwnerLeave, String> {
     use crate::db::OwnerLeave;
-    if crate::perspectives::get_perspective(uuid).is_none() {
+    if crate::perspectives::find_open_perspective(uuid).is_none() {
         return crate::db_backend::db_backend()
             .leave_perspective_owner(uuid, did)
             .map_err(db_error);
@@ -201,8 +201,8 @@ impl HostEnv for LiveEnv {
         // that is also how a move is undone (the roles swapped). With no kept account (`from`
         // empty), the account is made as a first join's is.
         let from = Some(from).filter(|old| !old.is_empty() && *old != to);
-        // The move enumerates the loaded perspectives, so one that did not open at start-up
-        // would stay with `from` while the move reports done: nothing moves until it opens.
+        // A perspective that failed to open at start-up has no instance to guard its owners:
+        // nothing moves until it opens.
         if let Some(old) = from {
             owned_perspectives_all_open(old).await?;
         }

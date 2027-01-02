@@ -243,6 +243,39 @@ fn missing_stores(
         .collect()
 }
 
+/// Copies the folder of each closed perspective in `closed` from `source` (the data folder's
+/// `perspectives`) into `staging` (the `perspectives` folder of a snapshot). The folder holds
+/// the shared store and the private stores, in the layout a restore expects. A closed store
+/// is quiescent, and a lazy open waits while its folder is copied. A perspective that opened
+/// meanwhile is checkpointed like an open one.
+fn archive_closed_stores(closed: &[String], source: &Path, staging: &Path) -> Result<(), AnyError> {
+    for uuid in closed {
+        let from = source.join(uuid);
+        let to = staging.join(uuid);
+        let copied = crate::perspectives::while_closed(uuid, || {
+            if from.exists() {
+                std::fs::create_dir_all(&to)
+                    .map_err(|e| anyhow!("Failed to create {:?}: {}", to, e))?;
+                let options = fs_extra::dir::CopyOptions::new().content_only(true);
+                fs_extra::dir::copy(&from, &to, &options)
+                    .map_err(|e| anyhow!("Failed to copy {:?}: {}", from, e))?;
+            }
+            Ok::<(), AnyError>(())
+        });
+        match copied {
+            Some(result) => result?,
+            None => {
+                if let Some(p) = crate::perspectives::find_open_perspective(uuid) {
+                    let stores = [(p.uuid.clone(), p.sparql_store.clone())];
+                    let parent = staging.parent().unwrap_or(staging);
+                    checkpoint_stores(&stores, parent)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Backup all perspective data to the platform backend.
 ///
 /// 1. Checkpoint every open SPARQL store into a staging directory next to
@@ -263,13 +296,24 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
         .into_iter()
         .map(|p| (p.uuid.clone(), p.sparql_store.clone()))
         .collect();
-    // Start-up opens each stored perspective in its own task. An archive taken
+    // Start-up opens each shared perspective in its own task. An archive taken
     // before all are open would replace the last full snapshot with a partial
-    // one, so refuse until every stored perspective has its store.
+    // one, so refuse until the start-up has opened them, and while a perspective
+    // it could not open has no store to archive. A closed private perspective is
+    // copied from its folder below.
     let stored = crate::db_backend::db_backend()
         .get_all_perspectives()
         .map_err(|e| anyhow!("Failed to list perspectives: {}", e))?;
-    let loading = missing_stores(&stored, &stores);
+    let closed = missing_stores(&stored, &stores);
+    let loading: Vec<String> = if crate::perspectives::is_opened() {
+        closed
+            .iter()
+            .filter(|uuid| crate::perspectives::failed_to_open(uuid))
+            .cloned()
+            .collect()
+    } else {
+        closed.clone()
+    };
     if !loading.is_empty() {
         return Err(anyhow!(
             "Skipping snapshot: {} perspective(s) still loading: {}",
@@ -282,7 +326,9 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
         .parent()
         .unwrap_or(&persp_dir)
         .join(format!(".snapshot-{}", uuid::Uuid::new_v4()));
-    let data = checkpoint_stores(&stores, &staging).and_then(|dir| create_snapshot(&dir));
+    let data = checkpoint_stores(&stores, &staging)
+        .and_then(|dir| archive_closed_stores(&closed, &persp_dir, &dir).map(|()| dir))
+        .and_then(|dir| create_snapshot(&dir));
     if let Err(e) = std::fs::remove_dir_all(&staging) {
         log::warn!("Failed to remove snapshot staging {:?}: {}", staging, e);
     }
@@ -461,35 +507,17 @@ mod tests {
     /// to its author, and to no one else.
     #[test]
     fn checkpointed_private_stores_restore_with_their_local_links_for_their_owner_only() {
-        use crate::agent::signatures::TestSigner;
         use crate::perspectives::sparql_store::EvalStop;
-        use crate::types::{Link, LinkExpression, LinkStatus};
+        use crate::types::LinkStatus;
         use std::sync::Arc;
 
-        let signer = TestSigner::generate();
-        let link = |i: usize, status: LinkStatus| {
-            let signed = signer.sign(
-                Link {
-                    source: format!("ad4m://s/{i}"),
-                    predicate: Some("ad4m://p".to_string()),
-                    target: format!("ad4m://t/{i}"),
-                }
-                .normalize(),
-            );
-            LinkExpression {
-                author: signed.author,
-                timestamp: signed.timestamp,
-                data: signed.data,
-                proof: signed.proof,
-                status: Some(status),
-            }
-        };
-
+        let (shared, local) = (
+            signed_link(1, LinkStatus::Shared),
+            signed_link(2, LinkStatus::Local),
+        );
         let live = TempDir::new().unwrap();
         let dir = live.path().join("perspectives").join("uuid-a");
         let store = Arc::new(SparqlStore::new(Some(dir.to_str().unwrap())).unwrap());
-        let shared = link(1, LinkStatus::Shared);
-        let local = link(2, LinkStatus::Local);
         store.add_link(&shared).unwrap();
         store.view_for(&local.author).add_link(&local).unwrap();
         let author = shared.author.clone();
@@ -524,6 +552,76 @@ mod tests {
                 .len(),
             1,
             "another agent reads the Shared link only"
+        );
+    }
+
+    /// A link signed by one test signer, numbered by `i`, with `status`.
+    fn signed_link(i: usize, status: crate::types::LinkStatus) -> crate::types::LinkExpression {
+        use crate::types::{Link, LinkExpression};
+        use std::sync::LazyLock;
+
+        static SIGNER: LazyLock<crate::agent::signatures::TestSigner> =
+            LazyLock::new(crate::agent::signatures::TestSigner::generate);
+        let signed = SIGNER.sign(
+            Link {
+                source: format!("ad4m://s/{i}"),
+                predicate: Some("ad4m://p".to_string()),
+                target: format!("ad4m://t/{i}"),
+            }
+            .normalize(),
+        );
+        LinkExpression {
+            author: signed.author,
+            timestamp: signed.timestamp,
+            data: signed.data,
+            proof: signed.proof,
+            status: Some(status),
+        }
+    }
+
+    /// A closed perspective's folder goes into the archive as it is. The restored perspective
+    /// opens with its Shared link and with the Local link in its owner's private store.
+    #[test]
+    fn a_closed_store_is_archived_by_copying_its_folder() {
+        use crate::perspectives::sparql_store::EvalStop;
+        use crate::types::LinkStatus;
+
+        let (shared, local) = (
+            signed_link(1, LinkStatus::Shared),
+            signed_link(2, LinkStatus::Local),
+        );
+        let author = local.author.clone();
+        let live = TempDir::new().unwrap();
+        let source = live.path().join("perspectives");
+        let closed_dir = source.join("closed-uuid");
+        {
+            let store = SparqlStore::new(Some(closed_dir.to_str().unwrap())).unwrap();
+            store.add_link(&shared).unwrap();
+            store.view_for(&author).add_link(&local).unwrap();
+        }
+
+        let staging = live.path().join(".snapshot-test");
+        let persp_dir = checkpoint_stores(&[], &staging).unwrap();
+        archive_closed_stores(&["closed-uuid".to_string()], &source, &persp_dir).unwrap();
+        let data = create_snapshot(&persp_dir).unwrap();
+
+        let restored = TempDir::new().unwrap();
+        restore_snapshot(restored.path(), &data).unwrap();
+        let dir = restored.path().join("perspectives").join("closed-uuid");
+        let store = SparqlStore::new(Some(dir.to_str().unwrap())).unwrap();
+        assert_eq!(
+            store.get_all_links(&EvalStop::none()).unwrap().len(),
+            1,
+            "the shared store holds the Shared link"
+        );
+        assert_eq!(
+            store
+                .view_for(&author)
+                .get_all_links(&EvalStop::none())
+                .unwrap()
+                .len(),
+            2,
+            "the private store came with the folder"
         );
     }
 

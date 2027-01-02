@@ -45,6 +45,11 @@ pub fn agent_key(did: &str) -> String {
     digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The private directory of agent `did` in the perspective folder `perspective_dir`.
+pub fn agent_dir(perspective_dir: &Path, did: &str) -> PathBuf {
+    perspective_dir.join(PRIVATE_DIR).join(agent_key(did))
+}
+
 /// Name the agent a private directory belongs to.
 pub(super) fn write_agent_file(agent_dir: &Path, did: &str) -> Result<(), Error> {
     let path = agent_dir.join(AGENT_FILE);
@@ -145,7 +150,7 @@ impl PrivateStores {
         }
         let agent_dir = match &self.dir {
             Some(dir) => {
-                let agent_dir = dir.join(PRIVATE_DIR).join(agent_key(did));
+                let agent_dir = agent_dir(dir, did);
                 std::fs::create_dir_all(&agent_dir)
                     .map_err(|e| anyhow!("Failed to create {:?}: {}", agent_dir, e))?;
                 write_agent_file(&agent_dir, did)?;
