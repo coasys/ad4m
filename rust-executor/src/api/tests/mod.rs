@@ -25,6 +25,8 @@ pub mod held_tenant_tests;
 #[cfg(test)]
 pub mod interaction_command_ws_tests;
 #[cfg(test)]
+pub mod link_billing_tests;
+#[cfg(test)]
 pub mod link_status_ws_tests;
 #[cfg(test)]
 pub mod live_query_tests;

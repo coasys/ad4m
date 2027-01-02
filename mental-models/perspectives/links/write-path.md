@@ -36,7 +36,7 @@ Batch: `perspective.createBatch` → writes with `batchId` → `perspective.comm
 - [perspectives/monotonic.rs](../../../rust-executor/src/perspectives/monotonic.rs): `MONOTONIC_PREDICATES`, `Ending`, `refuse_monotonic_removal`, `drop_monotonic_removals`, `retraction_effects`.
 - [perspectives/perspective_instance/expected_links.rs](../../../rust-executor/src/perspectives/perspective_instance/expected_links.rs): `commit_batch_if`, `expect_links`, `ExpectedLinks`, `LinksChanged`.
 - [events.rs](../../../rust-executor/src/events.rs): `Topic`, `Audience`, `Event`; events reach clients through `api/events_ws.rs` ([Events](../../agents/interfaces/events.md)).
-- [api/perspectives_ws.rs](../../../rust-executor/src/api/perspectives_ws.rs): the RPC handlers and their credit checks (`check_credits`, `reserve_credits`).
+- [api/perspectives_ws.rs](../../../rust-executor/src/api/perspectives_ws.rs): the RPC handlers and their credit check (`check_credits`); the instance's writers charge the write.
 - [billing.rs](../../../rust-executor/src/billing.rs): `check_compute_credits`, `bill_compute`.
 - Guide: [docs-src/pages/developer-guides/batch-operations.mdx](../../../docs-src/pages/developer-guides/batch-operations.mdx).
 
