@@ -29,6 +29,19 @@ use zeroize::Zeroizing;
 /// [`WalletBackend::sign`], which uses the stored key material.
 pub const DID_DOCUMENT_CONFIG: did_key::Config = did_key::CONFIG_LD_PUBLIC;
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the key pairs [`key_pair`] derived on this thread.
+    pub(crate) static KEY_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The key pair of a stored key. With the secret, this derives the public point from it.
+fn key_pair(public: &[u8], secret: Option<&[u8]>) -> PatchedKeyPair {
+    #[cfg(test)]
+    KEY_DERIVATIONS.with(|count| count.set(count.get() + 1));
+    did_key::from_existing_key::<Ed25519KeyPair>(public, secret)
+}
+
 /// On-disk keystore format, version 2.
 ///
 /// Argon2id derives the key from the whole passphrase and a random salt, and every write
@@ -342,27 +355,26 @@ impl Wallet {
         self.keys.as_ref()?.by_name.get(name).map(|key| {
             // A key whose secret was destroyed still has its public side and its document.
             let secret = Some(&key.secret).filter(|secret| !secret.is_empty());
-            let key = did_key::from_existing_key::<Ed25519KeyPair>(
-                &key.public.clone(),
-                secret.map(|s| s.as_slice()),
-            );
-            key.get_did_document(DID_DOCUMENT_CONFIG)
+            key_pair(&key.public, secret.map(|s| s.as_slice()))
+                .get_did_document(DID_DOCUMENT_CONFIG)
         })
     }
 
     pub fn sign(&self, name: &String, message: &[u8]) -> Option<Vec<u8>> {
-        self.keys
+        self.sign_many(name, &[message])?.pop()
+    }
+
+    /// Signs each of `messages` with the key named `name`, in order. The key pair is derived
+    /// once for all of them: a derivation costs about as much as a signature.
+    pub fn sign_many(&self, name: &String, messages: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+        let key = self
+            .keys
             .as_ref()?
             .by_name
             .get(name)
-            .filter(|key| !key.secret.is_empty())
-            .map(|key| {
-                let key = did_key::from_existing_key::<Ed25519KeyPair>(
-                    &key.public.clone(),
-                    Some(&key.secret.clone()),
-                );
-                key.sign(message)
-            })
+            .filter(|key| !key.secret.is_empty())?;
+        let key = key_pair(&key.public, Some(&key.secret));
+        Some(messages.iter().map(|message| key.sign(message)).collect())
     }
 
     pub fn lock(&mut self, passphrase: String) {
@@ -517,6 +529,15 @@ pub trait WalletBackend: Send + Sync {
 
     /// Sign `message` with the key named `name`. None if key not found.
     fn sign(&self, name: &str, message: &[u8]) -> Option<Vec<u8>>;
+
+    /// Sign each of `messages` with the key named `name`, in order. None if key not found.
+    /// A backend whose `sign` takes a lock or derives the key overrides this to do so once.
+    fn sign_many(&self, name: &str, messages: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+        messages
+            .iter()
+            .map(|message| self.sign(name, message))
+            .collect()
+    }
 
     /// List all key names in the backend.
     fn list_key_names(&self) -> Vec<String>;
@@ -773,6 +794,11 @@ impl WalletBackend for LocalWallet {
         wallet.sign(&name.to_string(), message)
     }
 
+    fn sign_many(&self, name: &str, messages: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+        let wallet = self.inner.lock().expect("wallet lock");
+        wallet.sign_many(&name.to_string(), messages)
+    }
+
     fn list_key_names(&self) -> Vec<String> {
         let wallet = self.inner.lock().expect("wallet lock");
         wallet.list_key_names()
@@ -992,14 +1018,17 @@ impl WalletBackend for SharedWallet {
 
     fn get_did_document(&self, name: &str) -> Option<did_key::Document> {
         let (secret, public) = self.get_key_material(name)?;
-        let key_pair = did_key::from_existing_key::<Ed25519KeyPair>(&public, Some(&secret));
-        Some(key_pair.get_did_document(DID_DOCUMENT_CONFIG))
+        Some(key_pair(&public, Some(&secret)).get_did_document(DID_DOCUMENT_CONFIG))
     }
 
     fn sign(&self, name: &str, message: &[u8]) -> Option<Vec<u8>> {
+        self.sign_many(name, &[message])?.pop()
+    }
+
+    fn sign_many(&self, name: &str, messages: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
         let (secret, public) = self.get_key_material(name)?;
-        let key_pair = did_key::from_existing_key::<Ed25519KeyPair>(&public, Some(&secret));
-        Some(key_pair.sign(message))
+        let key = key_pair(&public, Some(&secret));
+        Some(messages.iter().map(|message| key.sign(message)).collect())
     }
 
     fn list_key_names(&self) -> Vec<String> {

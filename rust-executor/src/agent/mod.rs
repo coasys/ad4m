@@ -345,6 +345,28 @@ pub fn did_for_context(context: &AgentContext) -> Result<String, AnyError> {
 }
 
 pub fn sign_for_context(payload: &[u8], context: &AgentContext) -> Result<Vec<u8>, AnyError> {
+    refuse_fenced_key(context)?;
+    sign_for_context_unfenced(payload, context)
+}
+
+/// [`sign_for_context`] for each of `payloads`, in order, with one wallet call: the wallet
+/// derives the key once for all of them. The fence is checked before and after that call, so
+/// a key fenced while the batch signs gives no signature from it.
+pub fn sign_many_for_context(
+    payloads: &[&[u8]],
+    context: &AgentContext,
+) -> Result<Vec<Vec<u8>>, AnyError> {
+    refuse_fenced_key(context)?;
+    let key_name = context.wallet_key_name()?;
+    let signatures = wallet_backend()
+        .sign_many(&key_name, payloads)
+        .ok_or(anyhow!("{} key not found", key_name))?;
+    refuse_fenced_key(context)?;
+    Ok(signatures)
+}
+
+/// An error when the key of `context` is fenced ([`fence`]).
+fn refuse_fenced_key(context: &AgentContext) -> Result<(), AnyError> {
     if fence::any() {
         // The DID of the key that would sign, read from the wallet: `AgentService`'s lock may
         // be held by the caller (a re-key signs the profile under it).
@@ -358,7 +380,7 @@ pub fn sign_for_context(payload: &[u8], context: &AgentContext) -> Result<Vec<u8
             }
         }
     }
-    sign_for_context_unfenced(payload, context)
+    Ok(())
 }
 
 /// [`sign_for_context`] without the signing fence: only the `unlink` event of the key that is
@@ -429,24 +451,54 @@ pub fn create_signed_expression_anchored<T: Serialize>(
     context: &AgentContext,
     anchor: Option<u64>,
 ) -> Result<Expression<T>, AnyError> {
-    let now = chrono::Utc::now();
-    let timestamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let payload = match anchor {
-        Some(anchor) => signatures::anchored_signing_bytes(&data, &timestamp, anchor)?,
-        None => signatures::hash_data_and_timestamp(&data, &now),
-    };
-    let signature = hex::encode(sign_for_context(&payload, context)?);
+    create_signed_expressions_anchored(vec![data], context, anchor)?
+        .pop()
+        .ok_or(anyhow!("the batch of one signed nothing"))
+}
 
-    Ok(Expression {
-        author: did_for_context(context)?,
-        timestamp,
-        data,
-        proof: ExpressionProof {
-            key: signing_key_id_for_context(context)?,
-            signature,
-            anchor,
-        },
-    })
+/// [`create_signed_expression_anchored`] for each of `data`, in order. Each expression has its
+/// own timestamp and signature. The wallet derives the key twice for the whole batch (to sign
+/// and for the key id), under its process-wide lock, so concurrent batches do not queue on
+/// that lock link by link.
+pub fn create_signed_expressions_anchored<T: Serialize>(
+    data: Vec<T>,
+    context: &AgentContext,
+    anchor: Option<u64>,
+) -> Result<Vec<Expression<T>>, AnyError> {
+    if data.is_empty() {
+        return Ok(vec![]);
+    }
+    let stamped = data
+        .into_iter()
+        .map(|data| {
+            let now = chrono::Utc::now();
+            let timestamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let payload = match anchor {
+                Some(anchor) => signatures::anchored_signing_bytes(&data, &timestamp, anchor)?,
+                None => signatures::hash_data_and_timestamp(&data, &now),
+            };
+            Ok((data, timestamp, payload))
+        })
+        .collect::<Result<Vec<_>, AnyError>>()?;
+    let payloads: Vec<&[u8]> = stamped.iter().map(|(_, _, p)| p.as_slice()).collect();
+    let signatures = sign_many_for_context(&payloads, context)?;
+    let author = did_for_context(context)?;
+    let key = signing_key_id_for_context(context)?;
+
+    Ok(stamped
+        .into_iter()
+        .zip(signatures)
+        .map(|((data, timestamp, _), signature)| Expression {
+            author: author.clone(),
+            timestamp,
+            data,
+            proof: ExpressionProof {
+                key: key.clone(),
+                signature: hex::encode(signature),
+                anchor,
+            },
+        })
+        .collect())
 }
 
 /// Signs a link for `context`, anchored at the trusted head of the agent's identity's log when
@@ -1743,6 +1795,55 @@ mod tests {
                 .into();
         assert_eq!(signed.data.predicate, None);
         assert!(signatures::signature_holds(&Expression::from(signed)));
+    }
+
+    /// A batch of expressions derives the agent's key pair twice, whatever its size: once to
+    /// sign them all and once for the key id. Every derivation runs under the process-wide
+    /// wallet lock, so a derivation per expression made concurrent batches queue on that lock.
+    /// Each expression keeps its own data, timestamp and signature, and each holds.
+    #[test]
+    fn a_batch_derives_the_key_twice_whatever_its_size() {
+        ensure_setup();
+        let context = AgentContext::main_agent();
+        let links: Vec<crate::types::Link> = (0..10)
+            .map(|i| crate::types::Link {
+                source: format!("ad4m://batch/{i}"),
+                predicate: None,
+                target: "ad4m://b".into(),
+            })
+            .collect();
+        let derived = || crate::wallet::KEY_DERIVATIONS.with(|count| count.get());
+        let before = derived();
+        let signed = create_signed_expressions_anchored(links.clone(), &context, Some(0))
+            .expect("the batch signs");
+        // 2, or 4 while a test on another thread holds a fence up: then each of the two fence
+        // checks reads the key's document. One derivation per link would be 20 or more.
+        let derivations = derived() - before;
+        assert!(
+            derivations <= 4,
+            "{derivations} key pair derivations for a batch of 10"
+        );
+
+        assert_eq!(signed.len(), links.len());
+        for (expression, link) in signed.iter().zip(&links) {
+            assert_eq!(expression.data.source, link.source);
+            assert_eq!(expression.author, did_for_context(&context).unwrap());
+            assert_eq!(
+                expression.proof.key,
+                signing_key_id_for_context(&context).unwrap()
+            );
+            assert_eq!(expression.proof.anchor, Some(0));
+            assert!(signatures::signature_holds(&Expression::from(
+                crate::types::LinkExpression::from(expression.clone())
+            )));
+        }
+        let signatures: std::collections::HashSet<&str> =
+            signed.iter().map(|e| e.proof.signature.as_str()).collect();
+        assert_eq!(
+            signatures.len(),
+            links.len(),
+            "each expression has its own signature"
+        );
     }
 
     /// An anchored link whose timestamp is not a date does not hold, though its key signed
